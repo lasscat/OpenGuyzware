@@ -10,7 +10,9 @@ pub mod runtime;
 
 pub use aim::{build_synthetic_aim, AimDirective, AimLink, AimNode, AimScene};
 pub use error::{MotionPortraitError, Result};
-pub use fgeo2::{build_synthetic_fgeo2, Fgeo2Geometry, Fgeo2Segment, FGEO2_MAGIC};
+pub use fgeo2::{
+    build_synthetic_fgeo2, Fgeo2Geometry, Fgeo2Segment, FGEO2_MAGIC, FGEO2_SOLID_TEXTURE_KEY,
+};
 pub use fmdl::{
     build_synthetic_fmdl, FmdlMaterial, FmdlModel, FmdlNode, FmdlSkinBatch, FmdlVertex, FMDL_MAGIC,
     FMDL_SENTINEL,

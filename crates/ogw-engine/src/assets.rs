@@ -51,6 +51,14 @@ pub fn mp_bundle_name_for_model_id(model_id: i16) -> Option<&'static str> {
 /// Decoded texture lookup map (`gpu_key -> DecodedGim`) returned with resolved MotionPortrait / 3D rigs.
 pub type DecodedTextureMap = HashMap<String, Arc<DecodedGim>>;
 
+/// Assembled 3D character rig tuple `(rig_name, instance, textures, optional_active_fmot_stem)`.
+pub type Resolved3dRig = (
+    String,
+    MotionPortraitInstance,
+    DecodedTextureMap,
+    Option<String>,
+);
+
 /// Resident UI sound effect semantic category backed by `first.dat/systemse`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UiSfxKind {
@@ -416,6 +424,119 @@ impl SceneAssetResolver {
 
     pub fn mp_emotion_table(&self) -> Option<&Arc<MpEmotionTable>> {
         self.mp_emotion_table.as_ref()
+    }
+
+    /// Returns a sorted list of all indexed `.fmot` skeletal animation stems on disc.
+    pub fn fmot_stems(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.fmot_by_stem.keys().cloned().collect();
+        out.sort();
+        out
+    }
+
+    /// Returns a sorted list of all indexed `.fgeo2` stage prop stems on disc.
+    pub fn fgeo2_stems(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.fgeo2_by_stem.keys().cloned().collect();
+        out.sort();
+        out
+    }
+
+    /// Resolves a matching 3D character rig (`.fskl` + `.fmdl` + optional idle `.fmot`)
+    /// from `act.res` / `aim.res` / `amm.res` / `card.res` for a Toradora `OP 800` `model_id`
+    /// or bundle name (e.g. `MP_TAIGA01` -> `"TAIGA"`, `MP_AMI00` -> `"AMI"`).
+    pub fn resolve_3d_rig_for_mp_model(
+        &mut self,
+        vfs: &mut MountedVfs,
+        model_id: i16,
+        bundle_hint: Option<&str>,
+    ) -> Result<Option<Resolved3dRig>> {
+        let char_hint = bundle_hint
+            .or_else(|| mp_bundle_name_for_model_id(model_id))
+            .unwrap_or("TAIGA");
+        let char_key = char_hint
+            .trim()
+            .to_ascii_lowercase()
+            .strip_prefix("mp_")
+            .unwrap_or(&char_hint.to_ascii_lowercase())
+            .trim_end_matches(|c: char| c.is_ascii_digit())
+            .to_string();
+
+        let manifests: Vec<Arc<RigManifest>> = [
+            self.act_manifest.clone(),
+            self.aim_manifest.clone(),
+            self.amm_manifest.clone(),
+            self.card_manifest.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        for manifest in &manifests {
+            let matched = manifest
+                .characters
+                .iter()
+                .find(|c| {
+                    let low = c.id.to_ascii_lowercase();
+                    low == char_key || low.starts_with(&char_key) || char_key.starts_with(&low)
+                })
+                .or_else(|| manifest.characters.first())
+                .cloned();
+            let Some(chr) = matched else {
+                continue;
+            };
+            if let Some((mut inst, textures)) =
+                self.assemble_3d_character_rig(vfs, manifest, &chr.id, 0, 0)?
+            {
+                let mut active_motion = None;
+                let motion_candidates: Vec<String> = manifest
+                    .motions
+                    .iter()
+                    .cloned()
+                    .chain(self.fmot_stems().into_iter().take(4))
+                    .collect();
+                for mstem in motion_candidates {
+                    if let Ok(Some(clip)) = self.resolve_fmot(vfs, &mstem) {
+                        inst.play_fmot(clip, true);
+                        active_motion = Some(mstem);
+                        break;
+                    }
+                }
+                return Ok(Some((chr.id, inst, textures, active_motion)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves a matching `.fgeo2` stage prop geometry for Toradora 3D / MotionPortrait scenes.
+    pub fn resolve_default_stage_fgeo2(
+        &mut self,
+        vfs: &mut MountedVfs,
+        preferred_stem: Option<&str>,
+    ) -> Option<(String, Arc<Fgeo2Geometry>)> {
+        if let Some(stem) = preferred_stem {
+            if let Ok(Some(geo)) = self.resolve_fgeo2(vfs, stem) {
+                return Some((stem.to_string(), geo));
+            }
+        }
+        // Check manifest `GEO2` declarations first
+        for manifest in [
+            self.card_manifest.clone(),
+            self.act_manifest.clone(),
+            self.aim_manifest.clone(),
+            self.amm_manifest.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for (_alias, stem) in &manifest.geo2_entries {
+                if let Ok(Some(geo)) = self.resolve_fgeo2(vfs, stem) {
+                    return Some((stem.clone(), geo));
+                }
+            }
+        }
+        // Fall back to first indexed `.fgeo2` on disc
+        let first_stem = self.fgeo2_stems().into_iter().next()?;
+        let geo = self.resolve_fgeo2(vfs, &first_stem).ok().flatten()?;
+        Some((first_stem, geo))
     }
 
     /// Loads a 2.5D MotionPortrait `MP_*.dat` bundle by script stem (preferred) or `OP 800` `model_id`.

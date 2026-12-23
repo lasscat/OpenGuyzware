@@ -80,6 +80,8 @@ pub struct ToradoraClockVoice {
 pub struct ToradoraExtrasIndex {
     pub card_characters: Vec<String>,
     pub card_motions: Vec<String>,
+    #[serde(default)]
+    pub card_geo2_props: Vec<String>,
     pub card_textures: Vec<ToradoraCardEntry>,
     pub album_voices: Vec<ToradoraVoiceEntry>,
     pub clock_bg_path: Option<String>,
@@ -508,6 +510,52 @@ fn build_toradora_extras(vfs: &MountedVfs, resolver: &SceneAssetResolver) -> Tor
             .map(|c| c.id.clone())
             .collect();
         extra.card_motions = card_manifest.motions.clone();
+        extra.card_geo2_props = card_manifest
+            .geo2_entries
+            .iter()
+            .map(|(_, stem)| stem.clone())
+            .collect();
+    }
+
+    // Supplement card `.fmot` animations & `.fgeo2` stage props from `act.res` / `aim.res` / `amm.res`
+    // and seekmap indices when `card.res.gz` delegates shared motions or stage geometry.
+    if extra.card_motions.is_empty() {
+        for m in [
+            resolver.act_manifest(),
+            resolver.amm_manifest(),
+            resolver.aim_manifest(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for mot in &m.motions {
+                if !extra.card_motions.contains(mot) {
+                    extra.card_motions.push(mot.clone());
+                }
+            }
+        }
+        if extra.card_motions.is_empty() {
+            extra.card_motions = resolver.fmot_stems().into_iter().take(24).collect();
+        }
+    }
+    if extra.card_geo2_props.is_empty() {
+        for m in [
+            resolver.act_manifest(),
+            resolver.aim_manifest(),
+            resolver.amm_manifest(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for (_, stem) in &m.geo2_entries {
+                if !extra.card_geo2_props.contains(stem) {
+                    extra.card_geo2_props.push(stem.clone());
+                }
+            }
+        }
+        if extra.card_geo2_props.is_empty() {
+            extra.card_geo2_props = resolver.fgeo2_stems().into_iter().take(24).collect();
+        }
     }
 
     // Prioritize `clock.dat`'s MP bundles first, followed by other MP bundles for Clock Mode character switching

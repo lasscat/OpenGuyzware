@@ -127,6 +127,8 @@ pub struct AudioPlayer {
     voice_info: Option<AudioInfo>,
     voice_rms_envelope: Vec<f32>,
     movie_sink: Option<Sink>,
+    movie_telemetry: Arc<PlaybackTelemetry>,
+    movie_sample_rate: u32,
     pub master_volume: f32,
     pub bgm_volume: f32,
     pub se_volume: f32,
@@ -144,6 +146,7 @@ impl AudioPlayer {
         let telemetry = mk_tel(true);
         let bgm_telemetry = [mk_tel(true), mk_tel(true)];
         let voice_telemetry = mk_tel(false);
+        let movie_telemetry = mk_tel(false);
 
         match OutputStream::try_default() {
             Ok((stream, handle)) => Self {
@@ -166,6 +169,8 @@ impl AudioPlayer {
                 voice_info: None,
                 voice_rms_envelope: Vec::new(),
                 movie_sink: None,
+                movie_telemetry,
+                movie_sample_rate: 44_100,
                 master_volume: 0.85,
                 bgm_volume: 0.80,
                 se_volume: 0.90,
@@ -191,6 +196,8 @@ impl AudioPlayer {
                 voice_info: None,
                 voice_rms_envelope: Vec::new(),
                 movie_sink: None,
+                movie_telemetry,
+                movie_sample_rate: 44_100,
                 master_volume: 0.85,
                 bgm_volume: 0.80,
                 se_volume: 0.90,
@@ -268,7 +275,7 @@ impl AudioPlayer {
             sink.set_volume((self.voice_volume * self.master_volume).clamp(0.0, 1.5));
         }
         if let Some(ref sink) = self.movie_sink {
-            sink.set_volume(self.master_volume);
+            sink.set_volume((self.master_volume * self.bgm_volume).clamp(0.0, 1.5));
         }
     }
 
@@ -438,7 +445,8 @@ impl AudioPlayer {
             .store(0, Ordering::Relaxed);
     }
 
-    /// Plays decoded PCM16 cutscene audio for an active `.pmf` movie.
+    /// Plays decoded PCM16 cutscene audio for an active `.pmf` movie, scaled by
+    /// `UserSettings` (`master_volume * bgm_volume`) with a sample-accurate A/V sync clock.
     pub fn play_movie_pcm(
         &mut self,
         samples: Vec<i16>,
@@ -452,22 +460,51 @@ impl AudioPlayer {
                 .unwrap_or_else(|| "No audio output".into())
         })?;
         let sink = Sink::try_new(handle).map_err(|e| e.to_string())?;
-        sink.set_volume(self.master_volume);
-        let tel = Arc::new(PlaybackTelemetry {
-            current_frame: AtomicU64::new(0),
-            loop_enabled: AtomicBool::new(false),
-        });
-        let source = LoopingPcmSource::new(Arc::new(samples), channels, sample_rate, None, tel);
+        sink.set_volume((self.master_volume * self.bgm_volume).clamp(0.0, 1.5));
+        self.movie_sample_rate = sample_rate.max(1);
+        self.movie_telemetry
+            .current_frame
+            .store(0, Ordering::Relaxed);
+        let source = LoopingPcmSource::new(
+            Arc::new(samples),
+            channels,
+            sample_rate,
+            None,
+            Arc::clone(&self.movie_telemetry),
+        );
         sink.append(source);
         sink.play();
         self.movie_sink = Some(sink);
         Ok(())
     }
 
+    pub fn set_movie_paused(&self, paused: bool) {
+        if let Some(ref sink) = self.movie_sink {
+            if paused {
+                sink.pause();
+            } else {
+                sink.play();
+            }
+        }
+    }
+
+    /// Returns the sample-accurate elapsed seconds of the active `.pmf` cutscene audio track.
+    pub fn movie_playback_seconds(&self) -> Option<f64> {
+        let sink = self.movie_sink.as_ref()?;
+        if sink.empty() {
+            return None;
+        }
+        let frame = self.movie_telemetry.current_frame.load(Ordering::Relaxed);
+        Some(frame as f64 / f64::from(self.movie_sample_rate.max(1)))
+    }
+
     pub fn stop_movie_audio(&mut self) {
         if let Some(sink) = self.movie_sink.take() {
             sink.stop();
         }
+        self.movie_telemetry
+            .current_frame
+            .store(0, Ordering::Relaxed);
     }
 
     /// Stops all VN playback channels (BGM ch0/ch1, SE, Voice, Movie).

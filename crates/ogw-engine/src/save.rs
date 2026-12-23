@@ -2,14 +2,42 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ogw_gfx::{decode_png_rgba, downscale_rgba_bilinear, encode_png_rgba, DecodedRgbaImage};
 use ogw_script::{DialogueLine, LayerSlot, VmState};
 use ogw_vfs::format_disc_id;
 use serde::{Deserialize, Serialize};
 
-use crate::fingerprint::Result;
+use crate::fingerprint::{EngineError, Result};
 use crate::portrait::{SavedLive2dPortraitState, SavedMotionPortraitState, SavedPortraitState};
 use crate::profile::canonical_series_save_id;
 use crate::settings::UserSettings;
+
+/// Standard save slot thumbnail width in pixels (`16:9`, matches PSP aspect cleanly).
+pub const SAVE_THUMB_WIDTH: u32 = 160;
+/// Standard save slot thumbnail height in pixels.
+pub const SAVE_THUMB_HEIGHT: u32 = 90;
+
+/// Formats accumulated play time in seconds as `HH:MM:SS`.
+pub fn format_play_time(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+/// Builds a concise single-line dialogue preview snippet suitable for save slot cards.
+pub fn build_dialogue_preview(speaker: Option<&str>, text: &str) -> String {
+    let clean = text
+        .replace(['\r', '\n'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let combined = match speaker.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sp) if !clean.starts_with(sp) && !clean.is_empty() => format!("{sp}: {clean}"),
+        _ => clean,
+    };
+    combined.chars().take(64).collect()
+}
 
 /// Single entry in the rolling dialogue backlog history.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -188,6 +216,12 @@ pub struct SaveSnapshot {
     pub chapter_title: Option<String>,
     pub last_speaker: Option<String>,
     pub last_dialogue: String,
+    /// Concise single-line dialogue preview shown on Save/Load slot cards.
+    #[serde(default)]
+    pub dialogue_preview: String,
+    /// Accumulated play time in seconds when the save was captured.
+    #[serde(default)]
+    pub play_time_secs: u64,
     pub saved_at_unix: u64,
     pub vm_state: VmState,
     pub scene_layers: BTreeMap<LayerSlot, i32>,
@@ -242,7 +276,36 @@ pub struct SaveSlotInfo {
     pub chapter_title: Option<String>,
     pub last_speaker: Option<String>,
     pub last_dialogue: String,
+    #[serde(default)]
+    pub dialogue_preview: String,
+    #[serde(default)]
+    pub play_time_secs: u64,
     pub saved_at_unix: u64,
+    /// Path to companion `160×90` PNG thumbnail (`slot_XX.png` or `quicksave.png`) if present on disk.
+    #[serde(default)]
+    pub thumbnail_path: Option<PathBuf>,
+}
+
+impl SaveSlotInfo {
+    fn from_snapshot(slot: usize, snap: SaveSnapshot, thumb_path: PathBuf) -> Self {
+        let dialogue_preview = if !snap.dialogue_preview.trim().is_empty() {
+            snap.dialogue_preview
+        } else {
+            build_dialogue_preview(snap.last_speaker.as_deref(), &snap.last_dialogue)
+        };
+        Self {
+            slot,
+            disc_id: snap.disc_id,
+            script_name: snap.script_name,
+            chapter_title: snap.chapter_title,
+            last_speaker: snap.last_speaker,
+            last_dialogue: snap.last_dialogue,
+            dialogue_preview,
+            play_time_secs: snap.play_time_secs,
+            saved_at_unix: snap.saved_at_unix,
+            thumbnail_path: thumb_path.is_file().then_some(thumb_path),
+        }
+    }
 }
 
 /// Manages per-slot JSON story saves and the shared cross-disc `system.json` System Save
@@ -296,8 +359,16 @@ impl SaveManager {
         self.save_dir.join(format!("slot_{slot:02}.json"))
     }
 
+    pub fn slot_thumbnail_path(&self, slot: usize) -> PathBuf {
+        self.save_dir.join(format!("slot_{slot:02}.png"))
+    }
+
     pub fn quicksave_path(&self) -> PathBuf {
         self.save_dir.join("quicksave.json")
+    }
+
+    pub fn quicksave_thumbnail_path(&self) -> PathBuf {
+        self.save_dir.join("quicksave.png")
     }
 
     pub fn system_save_path(&self) -> PathBuf {
@@ -368,6 +439,39 @@ impl SaveManager {
         Ok(path)
     }
 
+    /// Writes a save snapshot plus downscaled `160×90` PNG thumbnail (`slot_XX.png`) atomically.
+    pub fn save_slot_with_thumbnail(
+        &self,
+        slot: usize,
+        snapshot: &SaveSnapshot,
+        thumb_rgba: Option<(u32, u32, &[u8])>,
+    ) -> Result<PathBuf> {
+        let path = self.save_slot(slot, snapshot)?;
+        if let Some((w, h, rgba)) = thumb_rgba {
+            let _ = self.save_slot_thumbnail(slot, w, h, rgba);
+        }
+        Ok(path)
+    }
+
+    /// Encodes and writes a downscaled `160×90` PNG thumbnail for numbered slot `slot`.
+    pub fn save_slot_thumbnail(
+        &self,
+        slot: usize,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<PathBuf> {
+        let path = self.slot_thumbnail_path(slot);
+        write_thumbnail_png_atomic(&path, width, height, rgba)?;
+        Ok(path)
+    }
+
+    /// Loads and decodes a slot's `160×90` PNG thumbnail (`slot_XX.png`) if present.
+    pub fn load_slot_thumbnail(&self, slot: usize) -> Option<DecodedRgbaImage> {
+        let bytes = std::fs::read(self.slot_thumbnail_path(slot)).ok()?;
+        decode_png_rgba(&bytes).ok()
+    }
+
     /// Loads a save snapshot from numbered slot `slot`.
     pub fn load_slot(&self, slot: usize) -> Result<SaveSnapshot> {
         let json = std::fs::read_to_string(self.slot_path(slot))?;
@@ -381,10 +485,51 @@ impl SaveManager {
         Ok(path)
     }
 
+    /// Writes the quick-save slot (`quicksave.json`) alongside its `160×90` PNG thumbnail (`quicksave.png`).
+    pub fn quick_save_with_thumbnail(
+        &self,
+        snapshot: &SaveSnapshot,
+        thumb_rgba: Option<(u32, u32, &[u8])>,
+    ) -> Result<PathBuf> {
+        let path = self.quick_save(snapshot)?;
+        if let Some((w, h, rgba)) = thumb_rgba {
+            let _ = self.save_quicksave_thumbnail(w, h, rgba);
+        }
+        Ok(path)
+    }
+
+    /// Encodes and writes the `160×90` quick-save PNG thumbnail (`quicksave.png`).
+    pub fn save_quicksave_thumbnail(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<PathBuf> {
+        let path = self.quicksave_thumbnail_path();
+        write_thumbnail_png_atomic(&path, width, height, rgba)?;
+        Ok(path)
+    }
+
+    /// Loads and decodes `quicksave.png` if present.
+    pub fn load_quicksave_thumbnail(&self) -> Option<DecodedRgbaImage> {
+        let bytes = std::fs::read(self.quicksave_thumbnail_path()).ok()?;
+        decode_png_rgba(&bytes).ok()
+    }
+
     /// Loads the quick-save slot (`quicksave.json`).
     pub fn quick_load(&self) -> Result<SaveSnapshot> {
         let json = std::fs::read_to_string(self.quicksave_path())?;
         SaveSnapshot::from_json(&json)
+    }
+
+    /// Returns lightweight slot metadata (including `quicksave.png` path) if a quick-save exists.
+    pub fn quicksave_info(&self) -> Option<SaveSlotInfo> {
+        let snap = self.quick_load().ok()?;
+        Some(SaveSlotInfo::from_snapshot(
+            0,
+            snap,
+            self.quicksave_thumbnail_path(),
+        ))
     }
 
     /// Writes the shared cross-disc **System Save** (`system.json`) atomically.
@@ -411,9 +556,13 @@ impl SaveManager {
             .unwrap_or_else(|| SystemSave::new(series_id)))
     }
 
-    /// Deletes a numbered save slot if it exists.
+    /// Deletes a numbered save slot (and its companion `slot_XX.png` thumbnail) if it exists.
     pub fn delete_slot(&self, slot: usize) -> Result<bool> {
         let path = self.slot_path(slot);
+        let thumb = self.slot_thumbnail_path(slot);
+        if thumb.exists() {
+            let _ = std::fs::remove_file(thumb);
+        }
         if path.exists() {
             std::fs::remove_file(path)?;
             Ok(true)
@@ -429,20 +578,30 @@ impl SaveManager {
             let path = self.slot_path(slot);
             if let Ok(json) = std::fs::read_to_string(path) {
                 if let Ok(snap) = SaveSnapshot::from_json(&json) {
-                    out.push(SaveSlotInfo {
+                    out.push(SaveSlotInfo::from_snapshot(
                         slot,
-                        disc_id: snap.disc_id,
-                        script_name: snap.script_name,
-                        chapter_title: snap.chapter_title,
-                        last_speaker: snap.last_speaker,
-                        last_dialogue: snap.last_dialogue,
-                        saved_at_unix: snap.saved_at_unix,
-                    });
+                        snap,
+                        self.slot_thumbnail_path(slot),
+                    ));
                 }
             }
         }
         out
     }
+}
+
+fn write_thumbnail_png_atomic(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+    let downscaled =
+        downscale_rgba_bilinear(width, height, rgba, SAVE_THUMB_WIDTH, SAVE_THUMB_HEIGHT);
+    let png_bytes = encode_png_rgba(SAVE_THUMB_WIDTH, SAVE_THUMB_HEIGHT, &downscaled)
+        .map_err(|e| EngineError::Runtime(format!("thumbnail PNG encode failed: {e}")))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("png.tmp");
+    std::fs::write(&tmp, png_bytes)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 fn write_string_atomic(path: &Path, json: &str) -> Result<()> {
@@ -455,7 +614,7 @@ fn write_string_atomic(path: &Path, json: &str) -> Result<()> {
     Ok(())
 }
 
-fn default_user_data_dir() -> PathBuf {
+pub(crate) fn default_user_data_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
         if let Ok(home) = std::env::var("HOME") {
@@ -510,6 +669,8 @@ mod tests {
             chapter_title: Some("プロローグ".into()),
             last_speaker: Some("桐乃".into()),
             last_dialogue: "人生相談があるの".into(),
+            dialogue_preview: "桐乃: 人生相談があるの".into(),
+            play_time_secs: 3725,
             saved_at_unix: 1_700_000_000,
             vm_state,
             scene_layers: BTreeMap::from([(LayerSlot::Background, 65)]),
@@ -608,6 +769,87 @@ mod tests {
         assert!(final_sys.cleared_endings.contains("KIRINO_GOOD"));
         assert_eq!(final_sys.unlocked_cgs.len(), 2);
         assert_eq!(final_sys.last_disc_id.as_deref(), Some("NPJH-50569"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saves_and_reloads_160x90_png_thumbnails_and_rich_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "ogw_thumb_save_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mgr = SaveManager::new(&dir);
+
+        let snap = SaveSnapshot {
+            schema_version: 1,
+            disc_id: "NPJH-50568".into(),
+            script_name: "AKYO_0000A".into(),
+            chapter_title: Some("Chapter 1".into()),
+            last_speaker: Some("Kirino".into()),
+            last_dialogue: "I have a life consultation.".into(),
+            dialogue_preview: build_dialogue_preview(Some("Kirino"), "I have a life consultation."),
+            play_time_secs: 4512,
+            saved_at_unix: 1_700_123_456,
+            vm_state: VmState::default(),
+            scene_layers: BTreeMap::new(),
+            portraits: Vec::new(),
+            live2d_portraits: Vec::new(),
+            motion_portrait: None,
+            portrait_tint: [1.0, 1.0, 1.0],
+            backlog: Vec::new(),
+            location_name: None,
+            location_bg_id: None,
+            calendar_date: None,
+            map_pins: Vec::new(),
+            inventory: Vec::new(),
+            document_popup: None,
+        };
+
+        // Pass an oversized 320x180 RGBA buffer to verify automatic 160x90 downscaling
+        let mut src = vec![0u8; 320 * 180 * 4];
+        for px in src.as_chunks_mut::<4>().0 {
+            *px = [42, 128, 220, 255];
+        }
+
+        mgr.save_slot_with_thumbnail(2, &snap, Some((320, 180, &src)))
+            .unwrap();
+        mgr.quick_save_with_thumbnail(&snap, Some((320, 180, &src)))
+            .unwrap();
+
+        assert!(mgr.slot_thumbnail_path(2).is_file());
+        assert!(mgr.quicksave_thumbnail_path().is_file());
+
+        let slot_thumb = mgr.load_slot_thumbnail(2).unwrap();
+        assert_eq!((slot_thumb.width, slot_thumb.height), (160, 90));
+        assert_eq!(&slot_thumb.rgba[0..4], &[42, 128, 220, 255]);
+
+        let q_thumb = mgr.load_quicksave_thumbnail().unwrap();
+        assert_eq!((q_thumb.width, q_thumb.height), (160, 90));
+
+        let listed = mgr.list_slots(8);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].slot, 2);
+        assert_eq!(listed[0].play_time_secs, 4512);
+        assert_eq!(format_play_time(listed[0].play_time_secs), "01:15:12");
+        assert_eq!(listed[0].chapter_title.as_deref(), Some("Chapter 1"));
+        assert_eq!(listed[0].disc_id, "NPJH-50568");
+        assert_eq!(
+            listed[0].dialogue_preview,
+            "Kirino: I have a life consultation."
+        );
+        assert_eq!(listed[0].thumbnail_path, Some(mgr.slot_thumbnail_path(2)));
+
+        let q_info = mgr.quicksave_info().unwrap();
+        assert_eq!(q_info.thumbnail_path, Some(mgr.quicksave_thumbnail_path()));
+
+        // Deleting slot removes companion PNG too
+        assert!(mgr.delete_slot(2).unwrap());
+        assert!(!mgr.slot_thumbnail_path(2).exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

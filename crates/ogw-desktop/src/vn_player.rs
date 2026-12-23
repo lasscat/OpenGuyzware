@@ -17,7 +17,6 @@ pub struct VnSession {
     pub last_tick: Instant,
     pub chapter_picker_open: bool,
     pub chapter_filter: String,
-    pub save_modal_open: bool,
 }
 
 impl VnSession {
@@ -52,7 +51,6 @@ impl VnSession {
             last_tick: Instant::now(),
             chapter_picker_open: false,
             chapter_filter: String::new(),
-            save_modal_open: false,
         })
     }
 
@@ -130,6 +128,26 @@ impl VnSession {
         self.core.active_video_frame_key = None;
     }
 
+    pub fn toggle_movie_pause(&mut self, audio: &AudioPlayer) {
+        if self.pmf_player.is_decoding_live() {
+            let paused = self.pmf_player.toggle_pause(audio);
+            self.notify(if paused {
+                "Cutscene Paused (P to resume)"
+            } else {
+                "Cutscene Resumed"
+            });
+        }
+    }
+
+    pub fn refresh_gpu_thumbnail(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        compositor: &SceneCompositor,
+    ) {
+        self.core.refresh_gpu_thumbnail(device, queue, compositor);
+    }
+
     pub fn quick_save(&mut self) {
         self.core.quick_save();
     }
@@ -137,15 +155,6 @@ impl VnSession {
     pub fn quick_load(&mut self, audio: &mut AudioPlayer) {
         self.stop_movie(audio);
         self.core.quick_load(audio);
-    }
-
-    pub fn save_slot(&mut self, slot: usize) {
-        self.core.save_slot(slot);
-    }
-
-    pub fn load_slot(&mut self, slot: usize, audio: &mut AudioPlayer) {
-        self.stop_movie(audio);
-        self.core.load_slot(slot, audio);
     }
 
     pub fn switch_next_disc(&mut self, audio: &mut AudioPlayer) {
@@ -156,7 +165,14 @@ impl VnSession {
     pub fn handle_action(&mut self, action: PlayerAction, audio: &mut AudioPlayer) {
         match action {
             PlayerAction::ToggleSaveModal => {
-                self.save_modal_open = !self.save_modal_open;
+                if self.core.overlay_mode == PlayerOverlayMode::SaveSlot
+                    || self.core.overlay_mode == PlayerOverlayMode::LoadSlot
+                {
+                    self.core
+                        .handle_action(PlayerAction::ToggleSaveModal, audio);
+                } else {
+                    self.core.open_save_slot_overlay(PlayerOverlayMode::InGame);
+                }
             }
             PlayerAction::Advance if *self.core.runtime.block() == RuntimeBlock::Movie => {
                 self.stop_movie(audio);

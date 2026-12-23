@@ -1,33 +1,86 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use ogw_engine::{PlayerAction, VnPlayerCore};
+use ogw_engine::{PlayerAction, PlayerOverlayMode, RuntimeBlock, VnPlayerCore};
 use ogw_gfx::{SceneCompositor, ViewportRect};
 use ogw_vfs::MultiDiscMount;
+use serde::{Deserialize, Serialize};
 
 use crate::audio::AndroidAudioBridge;
+use crate::gamepad::AndroidGamepadState;
 use crate::gesture::{TouchGesture, TouchGestureRecognizer, TouchPhase};
+use crate::movie::{prepare_android_movie, PreparedAndroidMovie};
 
 /// Launch configuration handed from Kotlin `MainActivity` (Storage Access Framework `.iso`/folder
-/// picker + app-local save directory) into the native `ogw-android` shell.
+/// picker + app-local save directory + optional mod override dirs & custom font) into `ogw-android`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AndroidLaunchConfig {
     pub disc1_path: PathBuf,
     pub disc2_path: Option<PathBuf>,
     pub save_dir: PathBuf,
+    pub override_dirs: Vec<PathBuf>,
+    pub custom_font_path: Option<PathBuf>,
     pub start_script: Option<String>,
 }
 
+/// Persisted Android launcher & mod configuration saved alongside `saves/android_session.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AndroidSessionConfig {
+    pub schema_version: u32,
+    pub disc1_path: Option<PathBuf>,
+    pub disc2_path: Option<PathBuf>,
+    pub override_dirs: Vec<PathBuf>,
+    pub custom_font_path: Option<PathBuf>,
+}
+
+impl AndroidSessionConfig {
+    pub fn config_path(save_dir: &Path) -> PathBuf {
+        save_dir.join("android_session.json")
+    }
+
+    pub fn load_or_default(save_dir: &Path) -> Self {
+        let path = Self::config_path(save_dir);
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(Self {
+                schema_version: 1,
+                ..Default::default()
+            })
+    }
+
+    pub fn save(&self, save_dir: &Path) -> Result<PathBuf, String> {
+        std::fs::create_dir_all(save_dir).map_err(|e| e.to_string())?;
+        let path = Self::config_path(save_dir);
+        let tmp = path.with_extension("json.tmp");
+        let mut copy = self.clone();
+        copy.schema_version = 1;
+        let json = serde_json::to_string_pretty(&copy).map_err(|e| e.to_string())?;
+        std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+}
+
 /// Platform-independent Android player session state integrating:
-/// - Shared [`VnPlayerCore`] (rendering, virtual `480×272` hit-testing, glyph atlas, audio cues)
+/// - Shared [`VnPlayerCore`] (rendering, virtual `480×272` hit-testing, glyph atlas, audio cues, save thumbnails)
 /// - Mobile [`TouchGestureRecognizer`] (tap, two-finger tap, long-press, swipe backlog)
-/// - Android lifecycle handling (`on_pause` with audio pause + auto-quicksave, `on_resume`, `on_resize`)
+/// - Hardware [`AndroidGamepadState`] (analog stick scrolling, L2/R2 Quick-Load/Disc Switch, Back overlay nav)
+/// - Native `.pmf` cutscene demuxing bridge (`ogw-video::PsmfDemuxer` -> Kotlin `MediaCodec` + `AudioTrack`)
+/// - Persistent [`AndroidSessionConfig`] (disc paths, loose-file override dirs, custom `.ttf`/`.otf` font)
 pub struct AndroidPlayerState {
     pub player: Option<VnPlayerCore>,
     pub gestures: TouchGestureRecognizer,
+    pub gamepad: AndroidGamepadState,
     pub surface_size: (u32, u32),
     pub paused: bool,
     pub auto_quicksave_count: usize,
     pub last_error: Option<String>,
+    pub save_dir: Option<PathBuf>,
+    pub session_config: AndroidSessionConfig,
+    library_picker_requested: bool,
+    attempted_movie_filename: Option<String>,
+    movie_playing_externally: bool,
 }
 
 impl Default for AndroidPlayerState {
@@ -41,21 +94,57 @@ impl AndroidPlayerState {
         Self {
             player: None,
             gestures: TouchGestureRecognizer::new(),
+            gamepad: AndroidGamepadState::new(),
             surface_size: (1280, 720),
             paused: false,
             auto_quicksave_count: 0,
             last_error: None,
+            save_dir: None,
+            session_config: AndroidSessionConfig {
+                schema_version: 1,
+                ..Default::default()
+            },
+            library_picker_requested: false,
+            attempted_movie_filename: None,
+            movie_playing_externally: false,
         }
     }
 
-    /// Mounts 1 or 2 discs from [`AndroidLaunchConfig`] and opens the shared [`VnPlayerCore`]
-    /// with the mobile touch HUD bar enabled.
+    /// Mounts 1 or 2 discs from [`AndroidLaunchConfig`], merges persisted override/font settings,
+    /// and opens the shared [`VnPlayerCore`] with the mobile touch HUD bar enabled.
     pub fn open_config(&mut self, cfg: AndroidLaunchConfig) -> Result<(), String> {
-        let mut paths = vec![cfg.disc1_path];
-        if let Some(d2) = cfg.disc2_path {
-            paths.push(d2);
+        let mut persisted = AndroidSessionConfig::load_or_default(&cfg.save_dir);
+        persisted.disc1_path = Some(cfg.disc1_path.clone());
+        if cfg.disc2_path.is_some() {
+            persisted.disc2_path = cfg.disc2_path.clone();
         }
-        let mount = MultiDiscMount::open_discs(&paths, &[], false).map_err(|e| e.to_string())?;
+        for dir in &cfg.override_dirs {
+            if !persisted.override_dirs.iter().any(|p| p == dir) {
+                persisted.override_dirs.push(dir.clone());
+            }
+        }
+        if cfg.custom_font_path.is_some() {
+            persisted.custom_font_path = cfg.custom_font_path.clone();
+        }
+        // Keep only existing override dirs when mounting
+        let active_overrides: Vec<PathBuf> = persisted
+            .override_dirs
+            .iter()
+            .filter(|p| p.is_dir())
+            .cloned()
+            .collect();
+
+        let mut paths = vec![cfg.disc1_path];
+        if let Some(ref d2) = cfg.disc2_path {
+            paths.push(d2.clone());
+        } else if let Some(ref d2) = persisted.disc2_path {
+            if d2.exists() {
+                paths.push(d2.clone());
+            }
+        }
+
+        let mount = MultiDiscMount::open_discs(&paths, &active_overrides, false)
+            .map_err(|e| e.to_string())?;
         let mut core = VnPlayerCore::open(
             mount,
             cfg.start_script.as_deref(),
@@ -63,7 +152,19 @@ impl AndroidPlayerState {
             true, // enable slim mobile touch HUD bar
         )
         .map_err(|e| e.to_string())?;
+
+        if let Some(ref font_path) = persisted.custom_font_path {
+            if font_path.is_file() {
+                let _ = core.set_custom_font(Some(font_path.as_path()), true);
+            }
+        }
+
         core.last_viewport = ViewportRect::fit_aspect(self.surface_size.0, self.surface_size.1);
+        let _ = persisted.save(&cfg.save_dir);
+        self.save_dir = Some(cfg.save_dir);
+        self.session_config = persisted;
+        self.attempted_movie_filename = None;
+        self.movie_playing_externally = false;
         self.player = Some(core);
         self.last_error = None;
         Ok(())
@@ -71,6 +172,10 @@ impl AndroidPlayerState {
 
     /// Dynamically attaches a Disc 2 image/folder selected while already running.
     pub fn attach_disc2(&mut self, path: PathBuf) -> Result<(), String> {
+        self.session_config.disc2_path = Some(path.clone());
+        if let Some(ref dir) = self.save_dir {
+            let _ = self.session_config.save(dir);
+        }
         let Some(ref mut player) = self.player else {
             return Err("no active VN session".into());
         };
@@ -82,12 +187,132 @@ impl AndroidPlayerState {
         Ok(())
     }
 
+    /// Adds a loose-file mod / translation override folder (from Android SAF picker) and applies it immediately.
+    pub fn set_override_dir(&mut self, dir: PathBuf) -> Result<(), String> {
+        if dir.as_os_str().is_empty() {
+            self.session_config.override_dirs.clear();
+            if let Some(ref sdir) = self.save_dir {
+                let _ = self.session_config.save(sdir);
+            }
+            if let Some(ref mut player) = self.player {
+                player.notify("Cleared mod/translation overrides (relaunch to unload)");
+            }
+            return Ok(());
+        }
+        if !self.session_config.override_dirs.iter().any(|p| p == &dir) {
+            self.session_config.override_dirs.push(dir.clone());
+        }
+        if let Some(ref sdir) = self.save_dir {
+            let _ = self.session_config.save(sdir);
+        }
+        if let Some(ref mut player) = self.player {
+            player.runtime.push_override_dir(dir.clone());
+            let name = dir
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dir.display().to_string());
+            player.notify(format!("Mod/translation folder active: {name}"));
+        }
+        Ok(())
+    }
+
+    /// Sets or resets a custom `.ttf` / `.otf` / `.ttc` font file selected via Android SAF.
+    pub fn set_custom_font(&mut self, font_path: Option<PathBuf>) -> Result<(), String> {
+        self.session_config.custom_font_path = font_path.clone();
+        if let Some(ref sdir) = self.save_dir {
+            let _ = self.session_config.save(sdir);
+        }
+        if let Some(ref mut player) = self.player {
+            player.set_custom_font(font_path.as_deref(), true)?;
+        }
+        Ok(())
+    }
+
+    /// Signals Kotlin `MainActivity` to open the native SAF Game Library / Mod Picker dialog.
+    pub fn request_library_picker(&mut self) {
+        self.library_picker_requested = true;
+    }
+
+    /// Drains any pending library-picker request (from JNI or Title Screen's "Game Library" item).
+    pub fn take_library_picker_request(&mut self) -> bool {
+        let from_title = self
+            .player
+            .as_mut()
+            .is_some_and(VnPlayerCore::take_return_to_library_request);
+        let from_flag = std::mem::take(&mut self.library_picker_requested);
+        from_title || from_flag
+    }
+
+    /// Checks whether `SceneRuntime` has entered `RuntimeBlock::Movie` and demuxes the `.pmf`
+    /// stream into `<save_dir>/movie_cache/active_movie.ogwv` (+ `.oma`) ready for Kotlin's
+    /// native `MediaCodec` + `AudioTrack` bridge (no `ffmpeg`).
+    ///
+    /// Returns `Some((PreparedAndroidMovie, volume))` once per cutscene, or `None` if no new
+    /// cutscene needs starting (or if demuxing failed, falling back to the skippable card).
+    pub fn poll_pending_android_movie(&mut self) -> Option<(PreparedAndroidMovie, f32)> {
+        let player = self.player.as_ref()?;
+        if player.overlay_mode != PlayerOverlayMode::InGame
+            || *player.runtime.block() != RuntimeBlock::Movie
+        {
+            self.attempted_movie_filename = None;
+            self.movie_playing_externally = false;
+            return None;
+        }
+        let movie_file = player.runtime.state().movie.as_ref()?.filename.clone();
+        if self
+            .attempted_movie_filename
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case(&movie_file))
+        {
+            return None;
+        }
+        self.attempted_movie_filename = Some(movie_file.clone());
+
+        let cache_dir = self
+            .save_dir
+            .clone()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("movie_cache");
+        let volume = (player.settings.master_volume * player.settings.bgm_volume).clamp(0.0, 1.0);
+
+        match prepare_android_movie(player.runtime.host().vfs(), &movie_file, &cache_dir) {
+            Ok(prepared) => {
+                self.movie_playing_externally = true;
+                Some((prepared, volume))
+            }
+            Err(err) => {
+                self.last_error = Some(err);
+                self.movie_playing_externally = false;
+                None
+            }
+        }
+    }
+
+    pub fn is_movie_playing_externally(&self) -> bool {
+        self.movie_playing_externally
+    }
+
+    /// Invoked when Kotlin `PmfMediaCodecPlayer` finishes, is tapped to skip (`completed == true`),
+    /// or fails / is unsupported (`completed == false`, keeping the clean skippable fallback card).
+    pub fn on_movie_finished(&mut self, completed: bool, audio: &mut AndroidAudioBridge) {
+        self.movie_playing_externally = false;
+        if let Some(ref mut player) = self.player {
+            if completed && *player.runtime.block() == RuntimeBlock::Movie {
+                let _ = player.runtime.skip_movie();
+                player.dispatch_audio(audio);
+            } else if !completed {
+                player.notify("Hardware video codec unavailable — tap to skip cutscene");
+            }
+        }
+    }
+
     /// Handles Android `MainEvent::Pause` / `LostFocus`: pauses audio, persists shared `system.json`,
-    /// and writes an automatic quicksave so progress is never lost if Android kills the background app.
+    /// and writes an automatic quicksave (+ `160×90` PNG thumbnail) so progress is never lost.
     pub fn on_pause(&mut self, audio: &mut AndroidAudioBridge) {
         self.paused = true;
         audio.pause();
         self.gestures.reset();
+        self.gamepad.reset();
         if let Some(ref mut player) = self.player {
             player.quick_save();
             self.auto_quicksave_count += 1;
@@ -124,6 +349,27 @@ impl AndroidPlayerState {
         }
     }
 
+    /// Feeds hardware gamepad analog stick, D-pad hat, and L2/R2 trigger axes into
+    /// [`AndroidGamepadState`] and dispatches any triggered actions immediately.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_gamepad_axes(
+        &mut self,
+        stick_x: f32,
+        stick_y: f32,
+        hat_x: f32,
+        hat_y: f32,
+        l2_value: f32,
+        r2_value: f32,
+        audio: &mut AndroidAudioBridge,
+    ) {
+        let actions = self
+            .gamepad
+            .update_axes(stick_x, stick_y, hat_x, hat_y, l2_value, r2_value);
+        for act in actions {
+            self.handle_action(act, audio);
+        }
+    }
+
     /// Dispatches a recognized [`TouchGesture`] to [`VnPlayerCore`].
     pub fn dispatch_gesture(&mut self, gesture: TouchGesture, audio: &mut AndroidAudioBridge) {
         let Some(ref mut player) = self.player else {
@@ -156,20 +402,38 @@ impl AndroidPlayerState {
         }
     }
 
-    /// Dispatches a hardware key or Android gamepad action.
+    /// Dispatches a hardware key or Android gamepad action (including `Back` overlay navigation
+    /// and analog stick Backlog scrolling).
     pub fn handle_action(&mut self, action: PlayerAction, audio: &mut AndroidAudioBridge) {
         if let Some(ref mut player) = self.player {
+            // When Backlog is open, analog stick / D-pad Up & Down scroll smoothly
+            if player.overlay_mode == PlayerOverlayMode::InGame && player.runtime.backlog_open {
+                match action {
+                    PlayerAction::NavigateUp => {
+                        player.scroll_backlog(1);
+                        return;
+                    }
+                    PlayerAction::NavigateDown => {
+                        player.scroll_backlog(-1);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             player.handle_action(action, audio);
         }
     }
 
-    /// Advances long-press timers and ticks [`VnPlayerCore`] when active and unpaused.
+    /// Advances long-press timers, gamepad stick repeaters, and [`VnPlayerCore`] when active.
     pub fn tick(&mut self, dt_seconds: f32, audio: &mut AndroidAudioBridge) {
         if self.paused {
             return;
         }
         if let Some(gesture) = self.gestures.tick(dt_seconds) {
             self.dispatch_gesture(gesture, audio);
+        }
+        if let Some(gp_act) = self.gamepad.tick(dt_seconds) {
+            self.handle_action(gp_act, audio);
         }
         if let Some(ref mut player) = self.player {
             if let Err(err) = player.tick(dt_seconds, audio) {
@@ -178,8 +442,22 @@ impl AndroidPlayerState {
         }
     }
 
-    /// Renders the active VN scene (or native Title / Flowchart / Gallery / Settings overlay) via
-    /// the shared `SceneCompositor` pipeline.
+    /// Refreshes the cached `160×90` GPU scene thumbnail before opening Save Slots or pausing.
+    pub fn refresh_gpu_thumbnail(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        compositor: &SceneCompositor,
+    ) {
+        if let Some(ref mut player) = self.player {
+            if player.overlay_mode == PlayerOverlayMode::InGame {
+                player.refresh_gpu_thumbnail(device, queue, compositor);
+            }
+        }
+    }
+
+    /// Renders the active VN scene (or native Title / Save / Load / Flowchart / Gallery / Settings overlay)
+    /// via the shared `SceneCompositor` pipeline.
     #[allow(clippy::too_many_arguments)]
     pub fn render_frame(
         &mut self,
@@ -354,6 +632,8 @@ mod tests {
         let d1 = base.join("disc1");
         let d2 = base.join("disc2");
         let save_dir = base.join("saves");
+        let override_dir = base.join("my_translation");
+        std::fs::create_dir_all(&override_dir).unwrap();
         build_synthetic_disc(&d1, 1, "Androidテスト１");
         build_synthetic_disc(&d2, 2, "Androidテスト２");
 
@@ -362,9 +642,11 @@ mod tests {
         state.on_resize(960, 544); // exact 2x PSP virtual scale
         state
             .open_config(AndroidLaunchConfig {
-                disc1_path: d1,
-                disc2_path: Some(d2),
+                disc1_path: d1.clone(),
+                disc2_path: Some(d2.clone()),
                 save_dir: save_dir.clone(),
+                override_dirs: Vec::new(),
+                custom_font_path: None,
                 start_script: None,
             })
             .unwrap();
@@ -448,6 +730,27 @@ mod tests {
             "NPJH-50569"
         );
 
+        // Analog R2 trigger hot-swaps back to Disc 1 (`NPJH-50568`)
+        state.on_gamepad_axes(0.0, 0.0, 0.0, 0.0, 0.0, 0.9, &mut audio);
+        assert_eq!(
+            state.player.as_ref().unwrap().runtime.host().disc_id(),
+            "NPJH-50568"
+        );
+
+        // Override dir & custom font reset persist into android_session.json
+        state.set_override_dir(override_dir.clone()).unwrap();
+        state.set_custom_font(None).unwrap();
+        let reloaded_cfg = AndroidSessionConfig::load_or_default(&save_dir);
+        assert_eq!(reloaded_cfg.disc1_path, Some(d1));
+        assert_eq!(reloaded_cfg.disc2_path, Some(d2));
+        assert_eq!(reloaded_cfg.override_dirs, vec![override_dir]);
+        assert_eq!(reloaded_cfg.custom_font_path, None);
+
+        // Library picker request works via JNI request AND Title Screen Game Library button
+        state.request_library_picker();
+        assert!(state.take_library_picker_request());
+        assert!(!state.take_library_picker_request());
+
         // Tap MENU touch HUD button -> opens native Title Screen & Main Menu
         let menu_rect = state
             .player
@@ -467,12 +770,13 @@ mod tests {
             ogw_engine::PlayerOverlayMode::TitleMenu
         );
 
-        // Android Pause pauses audio AND writes auto-quicksave + system.json
+        // Android Pause pauses audio AND writes auto-quicksave + quicksave.png thumbnail + system.json
         state.on_pause(&mut audio);
         assert!(state.paused);
         assert!(audio.is_paused());
         assert_eq!(state.auto_quicksave_count, 1);
         assert!(save_dir.join("quicksave.json").is_file());
+        assert!(save_dir.join("quicksave.png").is_file());
         assert!(save_dir.join("system.json").is_file());
 
         // Android Resume restores audio playback

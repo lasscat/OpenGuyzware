@@ -131,6 +131,171 @@ impl CameraTransform {
     }
 }
 
+/// GPU-accelerated scene transition kind driven by `SceneRuntime` opcodes (`OP 202`, `OP 204..220`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u32)]
+pub enum TransitionKind {
+    #[default]
+    None = 0,
+    Crossfade = 1,
+    WipeLeft = 2,
+    WipeRight = 3,
+    WipeDown = 4,
+    WipeUp = 5,
+    IrisIn = 6,
+    Curtain = 7,
+}
+
+impl TransitionKind {
+    /// Maps Guyzware script `mode` operand (`0..=6`) to a GPU transition kind.
+    pub fn from_script_mode(mode: i32) -> Self {
+        match mode.rem_euclid(7) {
+            0 => Self::Crossfade,
+            1 => Self::WipeLeft,
+            2 => Self::WipeRight,
+            3 => Self::WipeDown,
+            4 => Self::WipeUp,
+            5 => Self::IrisIn,
+            _ => Self::Curtain,
+        }
+    }
+}
+
+/// GPU color-grading post-filter kind for flashbacks, dream sequences, and mood lighting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u32)]
+pub enum ColorFilterKind {
+    #[default]
+    None = 0,
+    /// Warm sepia tone (flashbacks / memories).
+    Sepia = 1,
+    /// Rec.709 luminance grayscale (dramatic / dream sequences).
+    Monochrome = 2,
+    /// Configurable RGB mood tint (evening amber, twilight blue, crimson tension, dream violet).
+    Tint = 3,
+}
+
+/// Complete GPU transition & post-effect state passed to [`SceneCompositor`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PostEffectState {
+    pub transition_kind: TransitionKind,
+    /// Normalized progress `0.0` (start) .. `1.0` (completed).
+    pub transition_progress: f32,
+    /// Edge feathering width for wipe/iris/curtain masks (`0.01..=0.25`).
+    pub transition_softness: f32,
+    /// When `true`, masks against solid `transition_color` instead of the previous scene snapshot.
+    pub transition_to_color: bool,
+    pub transition_color: [f32; 3],
+    pub flash_color: [f32; 3],
+    pub flash_alpha: f32,
+    pub filter_kind: ColorFilterKind,
+    pub filter_strength: f32,
+    pub filter_tint: [f32; 3],
+    pub vignette_strength: f32,
+    /// Screen-space camera shake offset in normalized viewport UV coordinates (`[-0.1, 0.1]`).
+    pub shake_offset_uv: [f32; 2],
+}
+
+impl Default for PostEffectState {
+    fn default() -> Self {
+        Self {
+            transition_kind: TransitionKind::None,
+            transition_progress: 1.0,
+            transition_softness: 0.06,
+            transition_to_color: false,
+            transition_color: [0.0, 0.0, 0.0],
+            flash_color: [1.0, 1.0, 1.0],
+            flash_alpha: 0.0,
+            filter_kind: ColorFilterKind::None,
+            filter_strength: 0.0,
+            filter_tint: [1.0, 1.0, 1.0],
+            vignette_strength: 0.0,
+            shake_offset_uv: [0.0, 0.0],
+        }
+    }
+}
+
+impl PostEffectState {
+    /// Returns `true` when no transition, flash, shake, vignette, or color filter is active.
+    pub fn is_identity(&self) -> bool {
+        let transition_idle =
+            self.transition_kind == TransitionKind::None || self.transition_progress >= 0.999;
+        let filter_idle =
+            self.filter_kind == ColorFilterKind::None || self.filter_strength <= 0.001;
+        transition_idle
+            && filter_idle
+            && self.flash_alpha <= 0.001
+            && self.vignette_strength <= 0.001
+            && self.shake_offset_uv[0].abs() <= 1e-5
+            && self.shake_offset_uv[1].abs() <= 1e-5
+    }
+
+    /// Packs the high-level effect state into the 80-byte WGSL uniform struct.
+    pub fn to_uniforms(&self) -> PostEffectUniforms {
+        let trans_kind = if self.transition_progress >= 0.999 {
+            0.0
+        } else {
+            (self.transition_kind as u32) as f32
+        };
+        let filter_kind = if self.filter_strength <= 0.001 {
+            0.0
+        } else {
+            (self.filter_kind as u32) as f32
+        };
+        PostEffectUniforms {
+            transition_params: [
+                trans_kind,
+                self.transition_progress.clamp(0.0, 1.0),
+                self.transition_softness.clamp(0.005, 0.35),
+                if self.transition_to_color { 1.0 } else { 0.0 },
+            ],
+            transition_color: [
+                self.transition_color[0].clamp(0.0, 1.0),
+                self.transition_color[1].clamp(0.0, 1.0),
+                self.transition_color[2].clamp(0.0, 1.0),
+                0.0,
+            ],
+            flash_rgba: [
+                self.flash_color[0].clamp(0.0, 1.0),
+                self.flash_color[1].clamp(0.0, 1.0),
+                self.flash_color[2].clamp(0.0, 1.0),
+                self.flash_alpha.clamp(0.0, 1.0),
+            ],
+            filter_params: [
+                filter_kind,
+                self.filter_strength.clamp(0.0, 1.0),
+                self.vignette_strength.clamp(0.0, 1.0),
+                VIRTUAL_WIDTH / VIRTUAL_HEIGHT,
+            ],
+            tint_and_shake: [
+                self.filter_tint[0].clamp(0.0, 2.0),
+                self.filter_tint[1].clamp(0.0, 2.0),
+                self.filter_tint[2].clamp(0.0, 2.0),
+                self.shake_offset_uv[0].clamp(-0.15, 0.15),
+            ],
+            extra: [self.shake_offset_uv[1].clamp(-0.15, 0.15), 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// 16-byte aligned uniform block uploaded to the WGSL post-effect & transition shader.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable, PartialEq)]
+pub struct PostEffectUniforms {
+    /// `[kind, progress, softness, to_color_flag]`
+    pub transition_params: [f32; 4],
+    /// `[r, g, b, _]`
+    pub transition_color: [f32; 4],
+    /// `[r, g, b, alpha]`
+    pub flash_rgba: [f32; 4],
+    /// `[filter_kind, filter_strength, vignette_strength, aspect_ratio]`
+    pub filter_params: [f32; 4],
+    /// `[tint_r, tint_g, tint_b, shake_u]`
+    pub tint_and_shake: [f32; 4],
+    /// `[shake_v, 0, 0, 0]`
+    pub extra: [f32; 4],
+}
+
 /// Blend mode supported by `SceneCompositor` pipelines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum BlendMode {
@@ -391,6 +556,143 @@ struct DrawBatch {
     index_count: u32,
 }
 
+struct OffscreenSceneTarget {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+}
+
+const POST_EFFECT_SHADER_WGSL: &str = r#"
+struct PostUniforms {
+    transition_params: vec4<f32>, // [kind, progress, softness, to_color]
+    transition_color: vec4<f32>,  // [r, g, b, _]
+    flash_rgba: vec4<f32>,        // [r, g, b, alpha]
+    filter_params: vec4<f32>,     // [filter_kind, strength, vignette, aspect]
+    tint_and_shake: vec4<f32>,    // [tint_r, tint_g, tint_b, shake_u]
+    extra: vec4<f32>,             // [shake_v, 0, 0, 0]
+};
+
+struct PostVertexOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_post(@builtin(vertex_index) vid: u32) -> PostVertexOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    var uvs = array<vec2<f32>, 3>(
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(2.0, 1.0),
+        vec2<f32>(0.0, -1.0),
+    );
+    var out: PostVertexOut;
+    out.pos = vec4<f32>(positions[vid], 0.0, 1.0);
+    out.uv = uvs[vid];
+    return out;
+}
+
+@group(0) @binding(0)
+var t_curr: texture_2d<f32>;
+
+@group(0) @binding(1)
+var t_prev: texture_2d<f32>;
+
+@group(0) @binding(2)
+var s_post: sampler;
+
+@group(0) @binding(3)
+var<uniform> u_post: PostUniforms;
+
+@fragment
+fn fs_post(in: PostVertexOut) -> @location(0) vec4<f32> {
+    let shake = vec2<f32>(u_post.tint_and_shake.w, u_post.extra.x);
+    let suv = clamp(in.uv + shake, vec2<f32>(0.0005, 0.0005), vec2<f32>(0.9995, 0.9995));
+
+    let curr = textureSample(t_curr, s_post, suv);
+    let prev_tex = textureSample(t_prev, s_post, suv);
+    let prev = select(prev_tex, vec4<f32>(u_post.transition_color.rgb, 1.0), u_post.transition_params.w > 0.5);
+
+    let kind = u32(u_post.transition_params.x + 0.5);
+    let p = clamp(u_post.transition_params.y, 0.0, 1.0);
+    let soft = max(u_post.transition_params.z, 0.005);
+
+    var mask = 1.0;
+    if (kind == 1u) {
+        // Smooth crossfade
+        mask = p;
+    } else if (kind == 2u) {
+        // Horizontal wipe left-to-right
+        let edge = p * (1.0 + soft * 2.0) - soft;
+        mask = 1.0 - smoothstep(edge - soft, edge + soft, in.uv.x);
+    } else if (kind == 3u) {
+        // Horizontal wipe right-to-left
+        let edge = p * (1.0 + soft * 2.0) - soft;
+        mask = 1.0 - smoothstep(edge - soft, edge + soft, 1.0 - in.uv.x);
+    } else if (kind == 4u) {
+        // Vertical wipe top-to-bottom
+        let edge = p * (1.0 + soft * 2.0) - soft;
+        mask = 1.0 - smoothstep(edge - soft, edge + soft, in.uv.y);
+    } else if (kind == 5u) {
+        // Vertical wipe bottom-to-top
+        let edge = p * (1.0 + soft * 2.0) - soft;
+        mask = 1.0 - smoothstep(edge - soft, edge + soft, 1.0 - in.uv.y);
+    } else if (kind == 6u) {
+        // Circular iris mask (aspect-corrected around center)
+        let aspect = max(u_post.filter_params.w, 0.5);
+        let d = vec2<f32>((in.uv.x - 0.5) * aspect, in.uv.y - 0.5);
+        let max_r = length(vec2<f32>(0.5 * aspect, 0.5)) + soft;
+        let radius = p * max_r;
+        mask = 1.0 - smoothstep(radius - soft, radius + soft, length(d));
+    } else if (kind == 7u) {
+        // Theatrical curtain mask opening symmetrically from center
+        let dist = abs(in.uv.x - 0.5) * 2.0;
+        let edge = p * (1.0 + soft * 2.0) - soft;
+        mask = 1.0 - smoothstep(edge - soft, edge + soft, dist);
+    }
+
+    var rgb = mix(prev.rgb, curr.rgb, clamp(mask, 0.0, 1.0));
+
+    // GPU color-grading filters (Sepia, Monochrome, Mood Tint)
+    let fkind = u32(u_post.filter_params.x + 0.5);
+    let fstr = clamp(u_post.filter_params.y, 0.0, 1.0);
+    if (fkind == 1u && fstr > 0.001) {
+        let sepia = vec3<f32>(
+            dot(rgb, vec3<f32>(0.393, 0.769, 0.189)),
+            dot(rgb, vec3<f32>(0.349, 0.686, 0.168)),
+            dot(rgb, vec3<f32>(0.272, 0.534, 0.131)),
+        );
+        rgb = mix(rgb, clamp(sepia, vec3<f32>(0.0), vec3<f32>(1.0)), fstr);
+    } else if (fkind == 2u && fstr > 0.001) {
+        let lum = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        rgb = mix(rgb, vec3<f32>(lum, lum, lum), fstr);
+    } else if (fkind == 3u && fstr > 0.001) {
+        let tinted = rgb * u_post.tint_and_shake.rgb;
+        rgb = mix(rgb, clamp(tinted, vec3<f32>(0.0), vec3<f32>(1.0)), fstr);
+    }
+
+    // Optional vignette (for blur / flashback atmosphere)
+    let vig = clamp(u_post.filter_params.z, 0.0, 1.0);
+    if (vig > 0.001) {
+        let cdist = length((in.uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(1.35, 1.15));
+        let factor = 1.0 - smoothstep(0.35, 0.95, cdist) * vig * 0.65;
+        rgb = rgb * factor;
+    }
+
+    // Full-screen flash blend (`OP 203`)
+    let flash_a = clamp(u_post.flash_rgba.a, 0.0, 1.0);
+    if (flash_a > 0.001) {
+        rgb = clamp(mix(rgb, u_post.flash_rgba.rgb, flash_a) + u_post.flash_rgba.rgb * (flash_a * 0.2), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    return vec4<f32>(rgb, 1.0);
+}
+"#;
+
 const COMPOSITOR_SHADER_WGSL: &str = r#"
 struct VertexInput {
     @location(0) pos: vec3<f32>,
@@ -436,13 +738,22 @@ fn fs_multiply(in: VertexOutput) -> @location(0) vec4<f32> {
 /// HiDPI `wgpu` 2D & projected-3D scene compositor operating in virtual `480×272` PSP coordinates
 /// with aspect-preserving letterboxing/pillarboxing, layered alpha/additive/multiply blending,
 /// depth-buffered 3D `.fmdl` / MotionPortrait meshes, indexed 2D Live2D `.moc` triangle meshes,
+/// GPU-accelerated transitions & color-grading post-effects, offscreen thumbnail capture,
 /// sprite tint/scale, screen fades, and camera transforms.
 pub struct SceneCompositor {
+    surface_format: wgpu::TextureFormat,
     pipeline_alpha: wgpu::RenderPipeline,
     pipeline_additive: wgpu::RenderPipeline,
     pipeline_multiply: wgpu::RenderPipeline,
     pipeline_depth_3d: wgpu::RenderPipeline,
     pipeline_depth_3d_culled: wgpu::RenderPipeline,
+    pipeline_post: wgpu::RenderPipeline,
+    post_bgl: wgpu::BindGroupLayout,
+    post_uniform_buf: wgpu::Buffer,
+    post_bind_group: Option<wgpu::BindGroup>,
+    scene_rt: Option<OffscreenSceneTarget>,
+    prev_scene_rt: Option<OffscreenSceneTarget>,
+    has_rendered_scene_rt: bool,
     depth_target: Option<DepthAttachment>,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler_linear: wgpu::Sampler,
@@ -623,12 +934,106 @@ impl SceneCompositor {
             mapped_at_creation: false,
         });
 
+        // GPU transition & post-effect fullscreen pipeline
+        let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ogw-gfx-post-effect-shader"),
+            source: wgpu::ShaderSource::Wgsl(POST_EFFECT_SHADER_WGSL.into()),
+        });
+        let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ogw-gfx-post-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ogw-gfx-post-layout"),
+            bind_group_layouts: &[&post_bgl],
+            push_constant_ranges: &[],
+        });
+        let pipeline_post = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ogw-gfx-pipeline-post"),
+            layout: Some(&post_layout),
+            vertex: wgpu::VertexState {
+                module: &post_shader,
+                entry_point: Some("vs_post"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &post_shader,
+                entry_point: Some("fs_post"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let post_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ogw-gfx-post-uniforms"),
+            size: std::mem::size_of::<PostEffectUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         Self {
+            surface_format,
             pipeline_alpha,
             pipeline_additive,
             pipeline_multiply,
             pipeline_depth_3d,
             pipeline_depth_3d_culled,
+            pipeline_post,
+            post_bgl,
+            post_uniform_buf,
+            post_bind_group: None,
+            scene_rt: None,
+            prev_scene_rt: None,
+            has_rendered_scene_rt: false,
             depth_target: None,
             bind_group_layout,
             sampler_linear,
@@ -639,6 +1044,84 @@ impl SceneCompositor {
             vertex_capacity: initial_vcap,
             index_buffer,
             index_capacity: initial_icap,
+        }
+    }
+
+    fn ensure_scene_targets(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needs_recreate = self
+            .scene_rt
+            .as_ref()
+            .is_none_or(|t| t.width != w || t.height != h);
+        if needs_recreate {
+            let extent = wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            };
+            let curr_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("ogw-gfx-scene-rt"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.surface_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let curr_view = curr_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+            let prev_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("ogw-gfx-prev-scene-rt"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.surface_format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let prev_view = prev_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ogw-gfx-post-bg"),
+                layout: &self.post_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&curr_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&prev_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler_linear),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.post_uniform_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            self.scene_rt = Some(OffscreenSceneTarget {
+                texture: curr_tex,
+                view: curr_view,
+                width: w,
+                height: h,
+            });
+            self.prev_scene_rt = Some(OffscreenSceneTarget {
+                texture: prev_tex,
+                view: prev_view,
+                width: w,
+                height: h,
+            });
+            self.post_bind_group = Some(bg);
+            self.has_rendered_scene_rt = false;
         }
     }
 
@@ -939,6 +1422,341 @@ impl SceneCompositor {
                 0..1,
             );
         }
+    }
+
+    /// Two-pass GPU scene compositor applying hardware transitions (crossfade, horizontal/vertical
+    /// wipes, iris, curtain), full-screen flash, camera shake, and color-grading filters (sepia,
+    /// monochrome, mood tint) to `scene_commands` while keeping `ui_commands` razor-sharp on top.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_scene_and_ui_with_effects(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        viewport: ViewportRect,
+        camera: CameraTransform,
+        scene_commands: &[DrawCommand],
+        ui_commands: &[DrawCommand],
+        post_effect: PostEffectState,
+        capture_prev_snapshot: bool,
+        clear_color: wgpu::Color,
+    ) {
+        let surf_w = viewport.surface_width.round().max(1.0) as u32;
+        let surf_h = viewport.surface_height.round().max(1.0) as u32;
+        self.ensure_scene_targets(device, surf_w, surf_h);
+
+        // Snapshot previous frame into `prev_scene_rt` right before rendering the incoming scene
+        if capture_prev_snapshot && self.has_rendered_scene_rt {
+            if let (Some(ref src), Some(ref dst)) = (&self.scene_rt, &self.prev_scene_rt) {
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &src.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &dst.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: src.width,
+                        height: src.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+
+        // Upload both scene + UI geometry into one shared VBO/IBO so buffer writes never alias
+        let (mut vertices, mut indices, scene_batches) =
+            build_indexed_batches(viewport, camera, scene_commands);
+        let ui_v_base = vertices.len() as u32;
+        let ui_i_base = indices.len() as u32;
+        let (ui_verts, ui_idxs, mut ui_batches) =
+            build_indexed_batches(viewport, CameraTransform::default(), ui_commands);
+        vertices.extend(ui_verts);
+        indices.extend(ui_idxs.into_iter().map(|i| i + ui_v_base));
+        for b in &mut ui_batches {
+            b.index_start += ui_i_base;
+        }
+
+        if vertices.len() > self.vertex_capacity {
+            let new_cap = vertices.len().next_power_of_two();
+            self.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ogw-gfx-vbo"),
+                size: (new_cap * std::mem::size_of::<CompositorVertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.vertex_capacity = new_cap;
+        }
+        if indices.len() > self.index_capacity {
+            let new_cap = indices.len().next_power_of_two();
+            self.index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ogw-gfx-ibo"),
+                size: (new_cap * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.index_capacity = new_cap;
+        }
+        if !vertices.is_empty() {
+            queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+        }
+        if !indices.is_empty() {
+            queue.write_buffer(&self.index_buffer, 0, bytemuck::cast_slice(&indices));
+        }
+
+        let uniforms = post_effect.to_uniforms();
+        queue.write_buffer(&self.post_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        self.ensure_depth_target(device, surf_w, surf_h);
+        let scissor_x = viewport.offset_x.floor().max(0.0) as u32;
+        let scissor_y = viewport.offset_y.floor().max(0.0) as u32;
+        let scissor_w = (viewport.width.ceil() as u32)
+            .min(surf_w.saturating_sub(scissor_x))
+            .max(1);
+        let scissor_h = (viewport.height.ceil() as u32)
+            .min(surf_h.saturating_sub(scissor_y))
+            .max(1);
+
+        // Pass 1: Render world/portrait scene into offscreen `scene_rt`
+        {
+            let scene_view = &self.scene_rt.as_ref().unwrap().view;
+            let depth_view = &self.depth_target.as_ref().unwrap().view;
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ogw-gfx-scene-offscreen-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: scene_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear_color),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+            rpass.set_scissor_rect(scissor_x, scissor_y, scissor_w, scissor_h);
+            self.draw_batches_in_pass(&mut rpass, &scene_batches);
+        }
+        self.has_rendered_scene_rt = true;
+
+        // Pass 2: Fullscreen GPU post-effect & transition composite onto `target_view`
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ogw-gfx-post-effect-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear_color),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+            rpass.set_scissor_rect(scissor_x, scissor_y, scissor_w, scissor_h);
+            rpass.set_pipeline(&self.pipeline_post);
+            rpass.set_bind_group(0, self.post_bind_group.as_ref().unwrap(), &[]);
+            rpass.draw(0..3, 0..1);
+        }
+
+        // Pass 3: Crisp HiDPI UI overlays directly onto `target_view` (LoadOp::Load)
+        if !ui_batches.is_empty() {
+            let depth_view = &self.depth_target.as_ref().unwrap().view;
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ogw-gfx-ui-overlay-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+            rpass.set_scissor_rect(scissor_x, scissor_y, scissor_w, scissor_h);
+            self.draw_batches_in_pass(&mut rpass, &ui_batches);
+        }
+    }
+
+    fn draw_batches_in_pass(&self, rpass: &mut wgpu::RenderPass<'_>, batches: &[DrawBatch]) {
+        if batches.is_empty() {
+            return;
+        }
+        rpass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        rpass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        let mut active_pipeline: Option<PipelineKind> = None;
+        for batch in batches {
+            if active_pipeline != Some(batch.pipeline) {
+                let pipeline = match batch.pipeline {
+                    PipelineKind::Alpha2d => &self.pipeline_alpha,
+                    PipelineKind::Additive2d => &self.pipeline_additive,
+                    PipelineKind::Multiply2d => &self.pipeline_multiply,
+                    PipelineKind::AlphaDepth3d => &self.pipeline_depth_3d,
+                    PipelineKind::AlphaDepth3dCulled => &self.pipeline_depth_3d_culled,
+                };
+                rpass.set_pipeline(pipeline);
+                active_pipeline = Some(batch.pipeline);
+            }
+            let bind_group = match &batch.texture {
+                TextureRef::SolidWhite => &self.white_tex.bind_group,
+                TextureRef::GlyphAtlas => &self.glyph_tex.bind_group,
+                TextureRef::Cached(key) => self
+                    .cached_textures
+                    .get(key)
+                    .map(|e| &e.bind_group)
+                    .unwrap_or(&self.white_tex.bind_group),
+            };
+            rpass.set_bind_group(0, bind_group, &[]);
+            rpass.draw_indexed(
+                batch.index_start..(batch.index_start + batch.index_count),
+                0,
+                0..1,
+            );
+        }
+    }
+
+    /// Reads back the last rendered GPU scene (from `scene_rt`) and downscales it to a `160×90`
+    /// `RGBA8888` thumbnail (handling both RGBA and BGRA surface formats cleanly).
+    pub fn capture_last_scene_thumbnail_rgba(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        viewport: ViewportRect,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Option<Vec<u8>> {
+        if !self.has_rendered_scene_rt {
+            return None;
+        }
+        let rt = self.scene_rt.as_ref()?;
+        let is_bgra = matches!(
+            self.surface_format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let is_rgba = matches!(
+            self.surface_format,
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb
+        );
+        if !is_bgra && !is_rgba {
+            return None;
+        }
+
+        let crop_x = viewport.offset_x.floor().max(0.0) as u32;
+        let crop_y = viewport.offset_y.floor().max(0.0) as u32;
+        let crop_w = (viewport.width.floor() as u32)
+            .min(rt.width.saturating_sub(crop_x))
+            .max(1);
+        let crop_h = (viewport.height.floor() as u32)
+            .min(rt.height.saturating_sub(crop_y))
+            .max(1);
+
+        let unpadded_bpr = crop_w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let buf_size = u64::from(padded_bpr) * u64::from(crop_h);
+
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ogw-gfx-thumb-readback"),
+            size: buf_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ogw-gfx-thumb-copy"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &rt.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: crop_x,
+                    y: crop_y,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(crop_h),
+                },
+            },
+            wgpu::Extent3d {
+                width: crop_w,
+                height: crop_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        if rx.recv().ok()?.is_err() {
+            return None;
+        }
+
+        let mapped = slice.get_mapped_range();
+        let mut rgba = vec![0u8; (crop_w as usize) * (crop_h as usize) * 4];
+        for y in 0..crop_h as usize {
+            let src_row =
+                &mapped[y * padded_bpr as usize..y * padded_bpr as usize + unpadded_bpr as usize];
+            let dst_row = &mut rgba[y * unpadded_bpr as usize..(y + 1) * unpadded_bpr as usize];
+            if is_bgra {
+                for (s, d) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = s[3];
+                }
+            } else {
+                dst_row.copy_from_slice(src_row);
+            }
+        }
+        drop(mapped);
+        staging.unmap();
+
+        Some(crate::image_io::downscale_rgba_bilinear(
+            crop_w, crop_h, &rgba, dst_w, dst_h,
+        ))
     }
 }
 
@@ -1349,5 +2167,51 @@ mod tests {
         assert_eq!(batches[3].pipeline, PipelineKind::AlphaDepth3dCulled);
         assert!((verts[13].pos[2] - 0.2).abs() < 1e-5);
         assert!((verts[15].pos[2] - 0.6).abs() < 1e-5);
+    }
+
+    #[test]
+    fn packs_gpu_transition_and_post_filter_uniforms_cleanly() {
+        let idle = PostEffectState::default();
+        assert!(idle.is_identity());
+        let u_idle = idle.to_uniforms();
+        assert_eq!(u_idle.transition_params[0], 0.0);
+        assert_eq!(u_idle.filter_params[0], 0.0);
+
+        assert_eq!(
+            TransitionKind::from_script_mode(0),
+            TransitionKind::Crossfade
+        );
+        assert_eq!(
+            TransitionKind::from_script_mode(1),
+            TransitionKind::WipeLeft
+        );
+        assert_eq!(TransitionKind::from_script_mode(5), TransitionKind::IrisIn);
+        assert_eq!(TransitionKind::from_script_mode(6), TransitionKind::Curtain);
+
+        let active = PostEffectState {
+            transition_kind: TransitionKind::IrisIn,
+            transition_progress: 0.45,
+            transition_softness: 0.08,
+            transition_to_color: true,
+            transition_color: [0.0, 0.0, 0.0],
+            flash_color: [1.0, 0.9, 0.8],
+            flash_alpha: 0.35,
+            filter_kind: ColorFilterKind::Sepia,
+            filter_strength: 0.85,
+            filter_tint: [1.1, 0.9, 0.75],
+            vignette_strength: 0.4,
+            shake_offset_uv: [0.015, -0.01],
+        };
+        assert!(!active.is_identity());
+        let u = active.to_uniforms();
+        assert_eq!(u.transition_params[0], 6.0);
+        assert!((u.transition_params[1] - 0.45).abs() < 1e-5);
+        assert_eq!(u.transition_params[3], 1.0);
+        assert_eq!(u.filter_params[0], 1.0);
+        assert!((u.filter_params[1] - 0.85).abs() < 1e-5);
+        assert!((u.flash_rgba[3] - 0.35).abs() < 1e-5);
+        assert!((u.tint_and_shake[3] - 0.015).abs() < 1e-5);
+        assert!((u.extra[0] - (-0.01)).abs() < 1e-5);
+        assert_eq!(std::mem::size_of::<PostEffectUniforms>(), 96);
     }
 }

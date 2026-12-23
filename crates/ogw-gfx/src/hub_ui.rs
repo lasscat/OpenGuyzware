@@ -21,11 +21,16 @@ pub struct TitleScreenView<'a> {
     pub footer_hint: &'a str,
 }
 
-/// Load Slot item view model for native Load Slot overlay.
+/// Save/Load Slot card view model with live `160×90` PNG thumbnail & rich metadata.
 pub struct LoadSlotRowView<'a> {
     pub index: usize,
     pub label: &'a str,
     pub summary: &'a str,
+    pub disc_id: &'a str,
+    pub chapter_title: &'a str,
+    pub play_time: &'a str,
+    pub dialogue_preview: &'a str,
+    pub thumb_tex_key: Option<&'a str>,
     pub populated: bool,
     pub selected: bool,
 }
@@ -137,6 +142,8 @@ pub const HIT_ACTION_A: usize = 10_300;
 pub const HIT_ACTION_B: usize = 10_301;
 pub const HIT_ACTION_C: usize = 10_302;
 pub const HIT_ACTION_D: usize = 10_303;
+pub const HIT_ACTION_E: usize = 10_304;
+pub const HIT_ACTION_F: usize = 10_305;
 
 /// Emits the native Title Screen & Main Menu overlay in virtual `480×272` space, returning
 /// interactive button hit rectangles.
@@ -242,12 +249,12 @@ pub fn push_title_screen_ui(
         [0.50, 0.78, 1.0, 0.70],
     ));
 
-    // 4. Interactive Main Menu buttons
+    // 4. Interactive Main Menu buttons (compact spacing supports 8 buttons cleanly in 480×272)
     let btn_x = 18.0;
     let btn_w = 172.0;
-    let btn_h = 25.0;
-    let gap = 5.0;
-    let start_y = 36.0;
+    let btn_h = if view.items.len() >= 8 { 22.0 } else { 25.0 };
+    let gap = if view.items.len() >= 8 { 3.8 } else { 5.0 };
+    let start_y = if view.items.len() >= 8 { 33.0 } else { 36.0 };
 
     let mut hits = Vec::with_capacity(view.items.len());
     for (row, item) in view.items.iter().enumerate() {
@@ -293,8 +300,8 @@ pub fn push_title_screen_ui(
             out,
             item.label,
             btn_x + 11.0,
-            y + 7.0,
-            9.6,
+            y + (btn_h - 10.0) * 0.5,
+            9.2,
             viewport_scale,
             text_col,
             true,
@@ -316,85 +323,367 @@ pub fn push_title_screen_ui(
     hits
 }
 
-/// Emits the native Load Slot overlay (`Quick Save` + numbered slots `1..=8`), returning hit rects.
+/// Emits the shared native Save Slot / Load Slot overlay with live `160×90` PNG thumbnails,
+/// `play_time_secs`, `chapter_title`, `disc_id`, and `dialogue_preview`, returning hit rects.
+#[allow(clippy::too_many_arguments)]
+pub fn push_save_load_slot_overlay_ui(
+    out: &mut Vec<QuadCommand>,
+    atlas: &mut GlyphAtlas,
+    is_save_mode: bool,
+    can_toggle_mode: bool,
+    rows: &[LoadSlotRowView<'_>],
+    page: usize,
+    total_pages: usize,
+    viewport_scale: f32,
+) -> Vec<UiHitRect> {
+    out.push(QuadCommand::solid_hud(
+        [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
+        [0.03, 0.04, 0.09, 0.95],
+    ));
+    let mut hits = Vec::new();
+    let header_title = if is_save_mode {
+        "SAVE GAME SLOTS"
+    } else {
+        "LOAD GAME SLOTS"
+    };
+    let subtitle = if is_save_mode {
+        "Arrows/Click: Select  |  Enter: Save Slot"
+    } else {
+        "Arrows/Click: Select  |  Enter: Load Slot"
+    };
+    push_overlay_header(
+        out,
+        atlas,
+        header_title,
+        subtitle,
+        viewport_scale,
+        &mut hits,
+    );
+
+    // Optional Save <-> Load mode toggle button in header (when opened during gameplay)
+    if can_toggle_mode {
+        let toggle_rect = [VIRTUAL_WIDTH - 134.0, 3.0, 74.0, 15.0];
+        hits.push(UiHitRect {
+            index: HIT_ACTION_A,
+            rect: toggle_rect,
+        });
+        let (tbg, tborder, tlbl) = if is_save_mode {
+            (
+                [0.14, 0.30, 0.46, 0.95],
+                [0.56, 0.90, 1.0, 1.0],
+                "MODE: LOAD",
+            )
+        } else {
+            (
+                [0.32, 0.22, 0.10, 0.95],
+                [1.0, 0.78, 0.42, 1.0],
+                "MODE: SAVE",
+            )
+        };
+        out.push(QuadCommand::solid_hud(
+            [
+                toggle_rect[0] - 0.6,
+                toggle_rect[1] - 0.6,
+                toggle_rect[2] + 1.2,
+                toggle_rect[3] + 1.2,
+            ],
+            tborder,
+        ));
+        out.push(QuadCommand::solid_hud(toggle_rect, tbg));
+        atlas.push_plain_text(
+            out,
+            tlbl,
+            toggle_rect[0] + 9.0,
+            toggle_rect[1] + 3.5,
+            7.2,
+            viewport_scale,
+            [1.0, 0.98, 0.95, 1.0],
+            true,
+        );
+    }
+
+    // 2 columns × 3 rows of rich thumbnail slot cards (`226 × 68` virtual pixels each)
+    let cols = 2usize;
+    let card_w = 226.0;
+    let card_h = 68.0;
+    let gap_x = 8.0;
+    let gap_y = 5.0;
+    let start_x = 10.0;
+    let start_y = 27.0;
+
+    for (slot_pos, r) in rows.iter().take(6).enumerate() {
+        let col_idx = slot_pos % cols;
+        let row_idx = slot_pos / cols;
+        let x = start_x + col_idx as f32 * (card_w + gap_x);
+        let y = start_y + row_idx as f32 * (card_h + gap_y);
+        let rect = [x, y, card_w, card_h];
+        hits.push(UiHitRect {
+            index: r.index,
+            rect,
+        });
+
+        let (bg, border, title_col) = if r.selected {
+            if is_save_mode {
+                (
+                    [0.24, 0.18, 0.10, 0.96],
+                    [1.0, 0.80, 0.44, 1.0],
+                    [1.0, 0.98, 0.90, 1.0],
+                )
+            } else {
+                (
+                    [0.14, 0.26, 0.44, 0.96],
+                    [0.58, 0.90, 1.0, 1.0],
+                    [1.0, 1.0, 1.0, 1.0],
+                )
+            }
+        } else if !r.populated {
+            (
+                [0.05, 0.07, 0.11, 0.78],
+                [0.28, 0.32, 0.40, 0.55],
+                [0.58, 0.62, 0.70, 0.76],
+            )
+        } else {
+            (
+                [0.07, 0.10, 0.18, 0.90],
+                [0.42, 0.56, 0.74, 0.76],
+                [0.94, 0.96, 1.0, 0.96],
+            )
+        };
+
+        out.push(QuadCommand::solid_hud(
+            [x - 0.9, y - 0.9, card_w + 1.8, card_h + 1.8],
+            border,
+        ));
+        out.push(QuadCommand::solid_hud(rect, bg));
+
+        // Left: 16:9 live thumbnail box (`96 × 54`)
+        let tx = x + 5.0;
+        let ty = y + 7.0;
+        let tw = 96.0;
+        let th = 54.0;
+        out.push(QuadCommand::solid_hud(
+            [tx - 0.7, ty - 0.7, tw + 1.4, th + 1.4],
+            [0.38, 0.48, 0.66, 0.75],
+        ));
+        if r.populated {
+            if let Some(tex_key) = r.thumb_tex_key {
+                out.push(QuadCommand::textured_hud(
+                    tex_key,
+                    [tx, ty, tw, th],
+                    [1.0, 1.0, 1.0, 1.0],
+                ));
+            } else {
+                out.push(QuadCommand::solid_hud(
+                    [tx, ty, tw, th],
+                    [0.10, 0.14, 0.24, 0.95],
+                ));
+                atlas.push_plain_text(
+                    out,
+                    "NO THUMB",
+                    tx + 22.0,
+                    ty + 22.0,
+                    7.4,
+                    viewport_scale,
+                    [0.64, 0.74, 0.88, 0.85],
+                    true,
+                );
+            }
+        } else {
+            out.push(QuadCommand::solid_hud(
+                [tx, ty, tw, th],
+                [0.04, 0.05, 0.09, 0.96],
+            ));
+            atlas.push_plain_text(
+                out,
+                if is_save_mode {
+                    "EMPTY (SAVE)"
+                } else {
+                    "EMPTY"
+                },
+                tx + if is_save_mode { 15.0 } else { 32.0 },
+                ty + 22.0,
+                7.2,
+                viewport_scale,
+                [0.46, 0.52, 0.62, 0.80],
+                true,
+            );
+        }
+
+        // Right: Slot header, Disc ID, Chapter + Play Time, Dialogue Preview
+        let rx = tx + tw + 6.0;
+        atlas.push_plain_text(
+            out,
+            r.label,
+            rx,
+            y + 6.0,
+            8.2,
+            viewport_scale,
+            if is_save_mode && r.selected {
+                [1.0, 0.86, 0.52, 1.0]
+            } else {
+                [
+                    0.68,
+                    0.90,
+                    1.0,
+                    if r.populated || is_save_mode {
+                        1.0
+                    } else {
+                        0.6
+                    },
+                ]
+            },
+            true,
+        );
+
+        if r.populated {
+            if !r.disc_id.is_empty() {
+                atlas.push_plain_text(
+                    out,
+                    r.disc_id,
+                    x + card_w - 55.0,
+                    y + 6.5,
+                    6.8,
+                    viewport_scale,
+                    [0.72, 0.84, 0.96, 0.92],
+                    false,
+                );
+            }
+
+            let meta_line = if !r.chapter_title.is_empty() && !r.play_time.is_empty() {
+                format!("{} • {}", r.chapter_title, r.play_time)
+            } else if !r.chapter_title.is_empty() {
+                r.chapter_title.to_string()
+            } else if !r.play_time.is_empty() {
+                format!("Time {}", r.play_time)
+            } else {
+                r.summary.to_string()
+            };
+            let meta_trunc: String = meta_line.chars().take(21).collect();
+            atlas.push_plain_text(
+                out,
+                &meta_trunc,
+                rx,
+                y + 19.0,
+                7.2,
+                viewport_scale,
+                [0.78, 0.92, 0.86, 0.95],
+                false,
+            );
+
+            let preview_src = if !r.dialogue_preview.is_empty() {
+                r.dialogue_preview
+            } else {
+                r.summary
+            };
+            let line1: String = preview_src.chars().take(19).collect();
+            let line2: String = preview_src.chars().skip(19).take(19).collect();
+            atlas.push_plain_text(
+                out,
+                &line1,
+                rx,
+                y + 33.0,
+                7.2,
+                viewport_scale,
+                title_col,
+                false,
+            );
+            if !line2.is_empty() {
+                atlas.push_plain_text(
+                    out,
+                    &line2,
+                    rx,
+                    y + 45.0,
+                    7.2,
+                    viewport_scale,
+                    title_col,
+                    false,
+                );
+            }
+        } else {
+            atlas.push_plain_text(
+                out,
+                if is_save_mode {
+                    "Click or Enter to save here"
+                } else {
+                    "(Empty slot)"
+                },
+                rx,
+                y + 26.0,
+                7.2,
+                viewport_scale,
+                [0.52, 0.58, 0.68, 0.78],
+                false,
+            );
+        }
+    }
+
+    // Bottom pagination & navigation footer
+    let fy = VIRTUAL_HEIGHT - 22.0;
+    out.push(QuadCommand::solid_hud(
+        [0.0, fy, VIRTUAL_WIDTH, 22.0],
+        [0.05, 0.08, 0.15, 0.95],
+    ));
+    let page_txt = format!(
+        "Page {}/{}  —  160×90 Live Thumbnails  |  Esc: Back",
+        page + 1,
+        total_pages.max(1)
+    );
+    atlas.push_plain_text(
+        out,
+        &page_txt,
+        12.0,
+        fy + 6.0,
+        7.5,
+        viewport_scale,
+        [0.76, 0.86, 0.98, 0.94],
+        true,
+    );
+
+    if total_pages > 1 {
+        for (hit_id, lbl, bx) in [
+            (HIT_ACTION_B, "◀ PREV", VIRTUAL_WIDTH - 122.0),
+            (HIT_ACTION_C, "NEXT ▶", VIRTUAL_WIDTH - 64.0),
+        ] {
+            let brect = [bx, fy + 3.0, 54.0, 16.0];
+            hits.push(UiHitRect {
+                index: hit_id,
+                rect: brect,
+            });
+            out.push(QuadCommand::solid_hud(
+                [
+                    brect[0] - 0.6,
+                    brect[1] - 0.6,
+                    brect[2] + 1.2,
+                    brect[3] + 1.2,
+                ],
+                [0.52, 0.78, 1.0, 0.85],
+            ));
+            out.push(QuadCommand::solid_hud(brect, [0.10, 0.16, 0.28, 0.94]));
+            atlas.push_plain_text(
+                out,
+                lbl,
+                bx + 8.0,
+                fy + 6.5,
+                7.2,
+                viewport_scale,
+                [1.0, 1.0, 1.0, 1.0],
+                true,
+            );
+        }
+    }
+
+    hits
+}
+
+/// Emits the native Load Slot overlay (`Quick Save` + numbered slots), delegating to
+/// [`push_save_load_slot_overlay_ui`].
 pub fn push_load_slot_overlay_ui(
     out: &mut Vec<QuadCommand>,
     atlas: &mut GlyphAtlas,
     rows: &[LoadSlotRowView<'_>],
     viewport_scale: f32,
 ) -> Vec<UiHitRect> {
-    out.push(QuadCommand::solid_hud(
-        [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
-        [0.03, 0.04, 0.09, 0.94],
-    ));
-    let mut hits = Vec::new();
-    push_overlay_header(
-        out,
-        atlas,
-        "LOAD SAVE SLOT",
-        "Up/Down/Click: Select  |  Enter: Load",
-        viewport_scale,
-        &mut hits,
-    );
-
-    let start_y = 28.0;
-    let row_h = 24.0;
-    let gap = 2.5;
-    for (i, r) in rows.iter().take(9).enumerate() {
-        let y = start_y + i as f32 * (row_h + gap);
-        let rect = [14.0, y, VIRTUAL_WIDTH - 28.0, row_h];
-        hits.push(UiHitRect {
-            index: r.index,
-            rect,
-        });
-        let (bg, border, col) = if !r.populated {
-            (
-                [0.06, 0.07, 0.11, 0.72],
-                [0.28, 0.32, 0.40, 0.50],
-                [0.52, 0.56, 0.64, 0.70],
-            )
-        } else if r.selected {
-            (
-                [0.14, 0.26, 0.44, 0.95],
-                [0.56, 0.88, 1.0, 1.0],
-                [1.0, 1.0, 1.0, 1.0],
-            )
-        } else {
-            (
-                [0.07, 0.10, 0.18, 0.88],
-                [0.42, 0.54, 0.72, 0.72],
-                [0.92, 0.95, 1.0, 0.95],
-            )
-        };
-        out.push(QuadCommand::solid_hud(
-            [rect[0] - 0.8, rect[1] - 0.8, rect[2] + 1.6, rect[3] + 1.6],
-            border,
-        ));
-        out.push(QuadCommand::solid_hud(rect, bg));
-        atlas.push_plain_text(
-            out,
-            r.label,
-            rect[0] + 8.0,
-            y + 6.5,
-            8.6,
-            viewport_scale,
-            [0.72, 0.90, 1.0, if r.populated { 1.0 } else { 0.55 }],
-            true,
-        );
-        let sum_trunc: String = r.summary.chars().take(42).collect();
-        atlas.push_plain_text(
-            out,
-            &sum_trunc,
-            rect[0] + 74.0,
-            y + 6.5,
-            8.2,
-            viewport_scale,
-            col,
-            false,
-        );
-    }
-
-    hits
+    push_save_load_slot_overlay_ui(out, atlas, false, false, rows, 0, 1, viewport_scale)
 }
 
 /// Emits the interactive **Route Flowchart** graph overlay in virtual `480×272` space with
@@ -1328,16 +1617,67 @@ pub fn push_toradora_extras_list_ui(
             [1.0, 1.0, 1.0, 1.0],
         ));
     }
-    atlas.push_plain_text(
-        out,
-        preview_caption,
-        px + 8.0,
-        py + ph - 22.0,
-        7.6,
-        viewport_scale,
-        [0.96, 0.92, 0.82, 0.96],
-        true,
-    );
+
+    // When viewing a 3D Card Album rig (`subtab_index == 0` and no 2D GIM preview), render
+    // interactive turntable yaw / zoom / .fmot / .fgeo2 control pills right under the preview.
+    let show_3d_controls = subtab_index == 0 && preview_tex_key.is_none();
+    if show_3d_controls {
+        let cap_trunc: String = preview_caption.chars().take(36).collect();
+        atlas.push_plain_text(
+            out,
+            &cap_trunc,
+            px + 6.0,
+            py + ph - 34.0,
+            6.9,
+            viewport_scale,
+            [0.96, 0.92, 0.82, 0.96],
+            true,
+        );
+        let ctrl_y = py + ph - 21.0;
+        let ctrl_btns = [
+            (HIT_ACTION_A, "◀YAW", 34.0),
+            (HIT_ACTION_B, "YAW▶", 34.0),
+            (HIT_ACTION_C, "Z+", 24.0),
+            (HIT_ACTION_D, "Z-", 24.0),
+            (HIT_ACTION_E, "MOT▶", 44.0),
+            (HIT_ACTION_F, "PROP▶", 46.0),
+        ];
+        let mut bx = px + 5.0;
+        for (hit_id, lbl, bw) in ctrl_btns {
+            let rect = [bx, ctrl_y, bw, 16.0];
+            hits.push(UiHitRect {
+                index: hit_id,
+                rect,
+            });
+            out.push(QuadCommand::solid_hud(
+                [rect[0] - 0.5, rect[1] - 0.5, rect[2] + 1.0, rect[3] + 1.0],
+                [0.95, 0.72, 0.38, 0.82],
+            ));
+            out.push(QuadCommand::solid_hud(rect, [0.16, 0.11, 0.10, 0.94]));
+            atlas.push_plain_text(
+                out,
+                lbl,
+                bx + 3.5,
+                ctrl_y + 4.0,
+                6.5,
+                viewport_scale,
+                [1.0, 0.96, 0.88, 1.0],
+                true,
+            );
+            bx += bw + 3.0;
+        }
+    } else {
+        atlas.push_plain_text(
+            out,
+            preview_caption,
+            px + 8.0,
+            py + ph - 22.0,
+            7.6,
+            viewport_scale,
+            [0.96, 0.92, 0.82, 0.96],
+            true,
+        );
+    }
     if voice_rms > 0.01 {
         let bw = (voice_rms.clamp(0.0, 1.0) * (pw - 16.0)).max(4.0);
         out.push(QuadCommand::solid_hud(

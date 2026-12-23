@@ -7,12 +7,15 @@ use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use ogw_vfs::MountedVfs;
-use ogw_video::{wrap_psp_atrac3plus_as_oma, PsmfDemuxer, StreamKind};
+use ogw_video::{wrap_psp_atrac3plus_as_oma, PsmfDemuxer, StreamKind, PTS_CLOCK_HZ};
 
 use crate::audio_player::AudioPlayer;
 
 /// Stable GPU texture key used in `SceneCompositor::upsert_texture` for live PMF video frames.
 pub const PMF_VIDEO_TEXTURE_KEY: &str = "__ogw_pmf_video_frame__";
+
+/// Standard Sony PSP PMF frame interval (`1001 / 30000` = NTSC 29.97 fps).
+const PSP_FRAME_INTERVAL_SECS: f64 = 1001.0 / 30_000.0;
 
 /// Decoded `RGBA8888` video frame streamed from the optional FFmpeg CLI pipe.
 pub struct DecodedVideoFrame {
@@ -21,11 +24,13 @@ pub struct DecodedVideoFrame {
     pub rgba: Vec<u8>,
 }
 
-/// Decoded stereo PCM16 cutscene audio ready for `rodio` playback.
+/// Decoded stereo PCM16 cutscene audio ready for `rodio` playback, paired with its 90 kHz A/V PTS offset.
 struct DecodedMovieAudio {
     samples: Vec<i16>,
     channels: u16,
     sample_rate: u32,
+    /// `(first_video_pts - first_audio_pts)` in seconds for lip-accurate A/V sync.
+    av_pts_offset_secs: f64,
 }
 
 /// Frame poll result returned by [`PmfVideoPlayer::poll`].
@@ -34,7 +39,7 @@ pub enum PmfPollState {
     FallbackCard,
     /// Active decoder emitted a new `RGBA8888` video frame to upload into `SceneCompositor`.
     NewFrame(DecodedVideoFrame),
-    /// Active decoder is still playing; keep displaying the previous uploaded frame.
+    /// Active decoder is still playing or paused; keep displaying the previous uploaded frame.
     KeepCurrentFrame,
     /// Active `.pmf` cutscene finished naturally (EOF); caller should resume the script.
     Finished,
@@ -72,10 +77,14 @@ struct ActivePmfStream {
     frame_rx: Receiver<DecodedVideoFrame>,
     audio_rx: Receiver<DecodedMovieAudio>,
     audio_started: bool,
+    paused: bool,
     cancel: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
-    frame_interval_secs: f32,
-    frame_accum_secs: f32,
+    frame_interval_secs: f64,
+    duration_secs: f64,
+    av_pts_offset_secs: f64,
+    clock_secs: f64,
+    presented_frames: u64,
     has_presented_first_frame: bool,
 }
 
@@ -98,8 +107,9 @@ impl Drop for ActivePmfStream {
 ///
 /// Feeds `ogw-video::PsmfDemuxer`'s extracted H.264 video and Sony ATRAC3plus audio (wrapped in
 /// Sony OpenMG `EA3` OMA) into a runtime-detected `ffmpeg` CLI pipe, producing live `RGBA8888`
-/// frames for `SceneCompositor` and synced PCM16 audio for `rodio`. Automatically falls back
-/// cleanly to the existing skippable PMF handoff card when no system `ffmpeg` codec is present.
+/// frames for `SceneCompositor` and sample-synced PCM16 audio for `rodio` scaled by `UserSettings`
+/// (`master_volume * bgm_volume`), with full pause/resume support and graceful fallback when no
+/// system `ffmpeg` codec is present.
 #[derive(Default)]
 pub struct PmfVideoPlayer {
     active: Option<ActivePmfStream>,
@@ -113,6 +123,32 @@ impl PmfVideoPlayer {
 
     pub fn is_decoding_live(&self) -> bool {
         self.active.is_some()
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| a.paused)
+    }
+
+    /// Pauses or resumes active `.pmf` video and audio playback in lockstep.
+    pub fn set_paused(&mut self, paused: bool, audio: &AudioPlayer) {
+        if let Some(ref mut stream) = self.active {
+            stream.paused = paused;
+            audio.set_movie_paused(paused);
+        }
+    }
+
+    /// Toggles pause/resume on an active `.pmf` cutscene and returns the new paused state.
+    pub fn toggle_pause(&mut self, audio: &AudioPlayer) -> bool {
+        let next = !self.is_paused();
+        self.set_paused(next, audio);
+        next
+    }
+
+    /// Returns `(elapsed_secs, total_duration_secs)` for an active cutscene if playing.
+    pub fn playback_progress(&self, audio: &AudioPlayer) -> Option<(f64, f64)> {
+        let stream = self.active.as_ref()?;
+        let elapsed = audio.movie_playback_seconds().unwrap_or(stream.clock_secs);
+        Some((elapsed, stream.duration_secs))
     }
 
     /// Stops any active `.pmf` decoder threads/processes and cutscene audio cleanly.
@@ -167,8 +203,9 @@ impl PmfVideoPlayer {
         } else {
             44_100
         };
+        let duration_secs = hdr.duration_seconds();
 
-        let (frame_tx, frame_rx) = mpsc::sync_channel::<DecodedVideoFrame>(6);
+        let (frame_tx, frame_rx) = mpsc::sync_channel::<DecodedVideoFrame>(8);
         let (audio_tx, audio_rx) = mpsc::sync_channel::<DecodedMovieAudio>(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
@@ -192,70 +229,128 @@ impl PmfVideoPlayer {
             frame_rx,
             audio_rx,
             audio_started: false,
+            paused: false,
             cancel,
             worker: Some(worker),
-            // Sony PSP PMF cutscenes run at NTSC 29.97 fps (`30000/1001`)
-            frame_interval_secs: 1001.0 / 30_000.0,
-            frame_accum_secs: 0.0,
+            frame_interval_secs: PSP_FRAME_INTERVAL_SECS,
+            duration_secs,
+            av_pts_offset_secs: 0.0,
+            clock_secs: 0.0,
+            presented_frames: 0,
             has_presented_first_frame: false,
         });
         true
     }
 
-    /// Advances cutscene pacing by `dt_seconds`, starts decoded ATRAC3plus audio on `rodio`
-    /// once ready, and returns the next RGBA video frame when due.
+    /// Advances cutscene pacing by `dt_seconds` using sample-accurate audio master clock A/V
+    /// synchronization, honors pause/resume cleanly, and returns the next RGBA video frame when due.
     pub fn poll(&mut self, dt_seconds: f32, audio: &mut AudioPlayer) -> PmfPollState {
         let Some(ref mut stream) = self.active else {
             return PmfPollState::FallbackCard;
         };
 
+        // Start decoded ATRAC3plus PCM audio (volume automatically follows `master * bgm`)
         if !stream.audio_started {
             if let Ok(decoded_audio) = stream.audio_rx.try_recv() {
+                stream.av_pts_offset_secs = decoded_audio.av_pts_offset_secs;
                 let _ = audio.play_movie_pcm(
                     decoded_audio.samples,
                     decoded_audio.channels,
                     decoded_audio.sample_rate,
                 );
+                if stream.paused {
+                    audio.set_movie_paused(true);
+                }
                 stream.audio_started = true;
             }
         }
 
-        stream.frame_accum_secs += dt_seconds.max(0.0);
-        let should_pull = !stream.has_presented_first_frame
-            || stream.frame_accum_secs >= stream.frame_interval_secs;
-        if !should_pull {
+        if stream.paused {
+            return if stream.has_presented_first_frame {
+                PmfPollState::KeepCurrentFrame
+            } else {
+                PmfPollState::FallbackCard
+            };
+        }
+
+        // Advance master playback clock: prefer sample-accurate audio telemetry when active
+        if stream.has_presented_first_frame {
+            if let Some(audio_secs) = audio.movie_playback_seconds() {
+                // Smoothly track audio clock without jumping backwards
+                let drift = audio_secs - stream.clock_secs;
+                if drift.abs() > 0.15 {
+                    stream.clock_secs = audio_secs.max(stream.clock_secs);
+                } else {
+                    stream.clock_secs += f64::from(dt_seconds.max(0.0)) + drift * 0.25;
+                }
+            } else {
+                stream.clock_secs += f64::from(dt_seconds.max(0.0));
+            }
+        }
+
+        let target_frame = compute_target_video_frame(
+            stream.clock_secs,
+            stream.av_pts_offset_secs,
+            stream.frame_interval_secs,
+        );
+
+        if stream.has_presented_first_frame && stream.presented_frames > target_frame {
             return PmfPollState::KeepCurrentFrame;
         }
 
-        match stream.frame_rx.try_recv() {
-            Ok(frame) => {
-                if stream.has_presented_first_frame {
-                    stream.frame_accum_secs =
-                        (stream.frame_accum_secs - stream.frame_interval_secs).max(0.0);
-                } else {
+        // Pull due frame(s), skipping stale frames if video fell > 1 frame behind audio
+        let frames_behind = if stream.has_presented_first_frame {
+            (target_frame.saturating_sub(stream.presented_frames) + 1).min(4)
+        } else {
+            1
+        };
+
+        let mut latest_frame: Option<DecodedVideoFrame> = None;
+        let mut disconnected = false;
+        for _ in 0..frames_behind {
+            match stream.frame_rx.try_recv() {
+                Ok(frame) => {
+                    stream.presented_frames += 1;
                     stream.has_presented_first_frame = true;
-                    stream.frame_accum_secs = 0.0;
+                    latest_frame = Some(frame);
                 }
-                PmfPollState::NewFrame(frame)
-            }
-            Err(TryRecvError::Empty) => {
-                if stream.has_presented_first_frame {
-                    PmfPollState::KeepCurrentFrame
-                } else {
-                    PmfPollState::FallbackCard
-                }
-            }
-            Err(TryRecvError::Disconnected) => {
-                let presented = stream.has_presented_first_frame;
-                self.stop(audio);
-                if presented {
-                    PmfPollState::Finished
-                } else {
-                    PmfPollState::FallbackCard
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
                 }
             }
         }
+
+        if let Some(frame) = latest_frame {
+            return PmfPollState::NewFrame(frame);
+        }
+
+        if disconnected {
+            let presented = stream.has_presented_first_frame;
+            self.stop(audio);
+            if presented {
+                PmfPollState::Finished
+            } else {
+                PmfPollState::FallbackCard
+            }
+        } else if stream.has_presented_first_frame {
+            PmfPollState::KeepCurrentFrame
+        } else {
+            PmfPollState::FallbackCard
+        }
     }
+}
+
+/// Computes the expected 0-based video frame index given a master clock in seconds,
+/// `(first_video_pts - first_audio_pts)` offset, and frame interval.
+pub fn compute_target_video_frame(
+    master_clock_secs: f64,
+    av_pts_offset_secs: f64,
+    frame_interval_secs: f64,
+) -> u64 {
+    let video_time = (master_clock_secs - av_pts_offset_secs).max(0.0);
+    (video_time / frame_interval_secs.max(1e-4)).floor() as u64
 }
 
 fn locate_pmf_on_umd(vfs: &MountedVfs, filename: &str) -> Option<String> {
@@ -297,14 +392,28 @@ fn run_pmf_decode_pipeline<R: Read + std::io::Seek + Send + 'static>(
     audio_tx: mpsc::SyncSender<DecodedMovieAudio>,
     cancel: Arc<AtomicBool>,
 ) {
-    // 1. Demux elementary H.264 video + Sony ATRAC3plus audio packets via pure-Rust `PsmfDemuxer`.
+    // 1. Demux elementary H.264 video + Sony ATRAC3plus audio packets via pure-Rust `PsmfDemuxer`,
+    // recording leading 90 kHz PTS timestamps for A/V sync offset compensation.
     let mut h264_es = Vec::with_capacity(2 * 1024 * 1024);
     let mut at3_es = Vec::with_capacity(512 * 1024);
+    let mut first_video_pts: Option<u64> = None;
+    let mut first_audio_pts: Option<u64> = None;
+
     while !cancel.load(Ordering::Relaxed) {
         match demuxer.next_packet() {
             Ok(Some(pkt)) => match pkt.stream {
-                StreamKind::VideoH264 => h264_es.extend_from_slice(&pkt.payload),
-                StreamKind::AudioAtrac3Plus => at3_es.extend_from_slice(&pkt.payload),
+                StreamKind::VideoH264 => {
+                    if first_video_pts.is_none() {
+                        first_video_pts = pkt.pts;
+                    }
+                    h264_es.extend_from_slice(&pkt.payload);
+                }
+                StreamKind::AudioAtrac3Plus => {
+                    if first_audio_pts.is_none() {
+                        first_audio_pts = pkt.pts;
+                    }
+                    at3_es.extend_from_slice(&pkt.payload);
+                }
             },
             Ok(None) => break,
             Err(_) => return,
@@ -313,6 +422,13 @@ fn run_pmf_decode_pipeline<R: Read + std::io::Seek + Send + 'static>(
     if cancel.load(Ordering::Relaxed) || h264_es.is_empty() {
         return;
     }
+
+    let av_pts_offset_secs = match (first_video_pts, first_audio_pts) {
+        (Some(v), Some(a)) => {
+            ((v as i64 - a as i64) as f64 / (PTS_CLOCK_HZ as f64)).clamp(-1.5, 1.5)
+        }
+        _ => 0.0,
+    };
 
     // 2. Decode Sony ATRAC3plus audio track (wrapped in Sony EA3 OMA) concurrently if present.
     let audio_handle = if let Some(oma_bytes) = wrap_psp_atrac3plus_as_oma(&at3_es) {
@@ -330,6 +446,7 @@ fn run_pmf_decode_pipeline<R: Read + std::io::Seek + Send + 'static>(
                     samples: pcm,
                     channels: audio_channels,
                     sample_rate: audio_rate,
+                    av_pts_offset_secs,
                 });
             }
         }))
@@ -502,14 +619,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn idle_pmf_player_reports_fallback_card_cleanly() {
+    fn idle_pmf_player_reports_fallback_card_and_computes_av_sync_frame() {
         let mut player = PmfVideoPlayer::new();
         let mut audio = AudioPlayer::new();
         assert!(!player.is_decoding_live());
+        assert!(!player.is_paused());
         assert!(matches!(
             player.poll(0.016, &mut audio),
             PmfPollState::FallbackCard
         ));
         player.stop(&mut audio);
+
+        // 1.0 second at NTSC 29.97 fps with 0.05s video-ahead PTS offset -> ~28 frames
+        let frame_idx = compute_target_video_frame(1.0, 0.05, PSP_FRAME_INTERVAL_SECS);
+        assert_eq!(frame_idx, 28);
+        assert_eq!(
+            compute_target_video_frame(0.01, 0.10, PSP_FRAME_INTERVAL_SECS),
+            0
+        );
     }
 }

@@ -2,10 +2,11 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
+use android_activity::input::{Axis, InputEvent, KeyAction, MotionAction};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent, WindowManagerFlags};
-use jni::objects::{JClass, JString};
-use jni::EnvUnowned;
+use jni::objects::{JClass, JObject, JString, JValue};
+use jni::sys::jboolean;
+use jni::{EnvUnowned, JavaVM};
 use ogw_engine::PlayerAction;
 use ogw_gfx::SceneCompositor;
 use raw_window_handle::{
@@ -13,14 +14,20 @@ use raw_window_handle::{
 };
 
 use crate::audio::AndroidAudioBridge;
+use crate::gamepad::map_android_raw_keycode;
 use crate::gesture::TouchPhase;
+use crate::movie::PreparedAndroidMovie;
 use crate::session::{AndroidLaunchConfig, AndroidPlayerState};
 
 #[derive(Default)]
 struct PendingJniCommands {
     launch_config: Option<AndroidLaunchConfig>,
     disc2_path: Option<PathBuf>,
+    override_dir: Option<PathBuf>,
+    custom_font: Option<Option<PathBuf>>,
     request_disc_switch: bool,
+    request_library_picker: bool,
+    movie_finished: Option<bool>,
 }
 
 fn jni_queue() -> &'static Mutex<PendingJniCommands> {
@@ -62,6 +69,8 @@ pub extern "system" fn Java_dev_openguyzware_android_MainActivity_nativeSetLaunc
                 disc1_path: PathBuf::from(d1),
                 disc2_path: d2,
                 save_dir: save,
+                override_dirs: Vec::new(),
+                custom_font_path: None,
                 start_script: None,
             });
         }
@@ -86,6 +95,56 @@ pub extern "system" fn Java_dev_openguyzware_android_MainActivity_nativeSetDisc2
     });
 }
 
+/// JNI entrypoint invoked by Kotlin `MainActivity` to attach or clear a loose-file mod /
+/// fan-translation override directory staged via Android SAF.
+#[no_mangle]
+pub extern "system" fn Java_dev_openguyzware_android_MainActivity_nativeSetOverrideDir<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    override_dir: JString<'local>,
+) {
+    let _ = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        let dir = read_jstring(env, &override_dir)
+            .map(|s| PathBuf::from(s.trim()))
+            .unwrap_or_default();
+        if let Ok(mut q) = jni_queue().lock() {
+            q.override_dir = Some(dir);
+        }
+        Ok(())
+    });
+}
+
+/// JNI entrypoint invoked by Kotlin `MainActivity` to apply or reset a custom `.ttf`/`.otf` font
+/// staged via Android SAF.
+#[no_mangle]
+pub extern "system" fn Java_dev_openguyzware_android_MainActivity_nativeSetCustomFont<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    font_path: JString<'local>,
+) {
+    let _ = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        let font = read_jstring(env, &font_path)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        if let Ok(mut q) = jni_queue().lock() {
+            q.custom_font = Some(font);
+        }
+        Ok(())
+    });
+}
+
+/// JNI entrypoint invoked by Kotlin `MainActivity` (or native UI) to open the SAF Library/Mod picker.
+#[no_mangle]
+pub extern "system" fn Java_dev_openguyzware_android_MainActivity_nativeOpenLibraryPicker(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+) {
+    if let Ok(mut q) = jni_queue().lock() {
+        q.request_library_picker = true;
+    }
+}
+
 /// JNI entrypoint invoked by Kotlin `MainActivity` to trigger a Disc 1 ↔ Disc 2 hot-swap.
 #[no_mangle]
 pub extern "system" fn Java_dev_openguyzware_android_MainActivity_nativeTriggerDiscSwitch(
@@ -95,6 +154,96 @@ pub extern "system" fn Java_dev_openguyzware_android_MainActivity_nativeTriggerD
     if let Ok(mut q) = jni_queue().lock() {
         q.request_disc_switch = true;
     }
+}
+
+/// JNI entrypoint invoked by Kotlin `PmfMediaCodecPlayer` when native cutscene playback ends,
+/// is skipped by tap (`completed = true`), or fails to initialize (`completed = false` -> fallback card).
+#[no_mangle]
+pub extern "system" fn Java_dev_openguyzware_android_MainActivity_nativeOnMovieFinished(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    completed: jboolean,
+) {
+    if let Ok(mut q) = jni_queue().lock() {
+        q.movie_finished = Some(completed);
+    }
+}
+
+/// Invokes Kotlin `MainActivity.openLibraryPickerFromNative()` via JNI.
+fn call_kotlin_open_library_picker(app: &AndroidApp) {
+    let vm_ptr = app.vm_as_ptr();
+    let act_ptr = app.activity_as_ptr();
+    if vm_ptr.is_null() || act_ptr.is_null() {
+        return;
+    }
+    let vm = unsafe { JavaVM::from_raw(vm_ptr.cast()) };
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let activity = unsafe { JObject::from_raw(env, act_ptr.cast()) };
+        let _ = env.call_method(
+            &activity,
+            jni::jni_str!("openLibraryPickerFromNative"),
+            jni::jni_sig!("()V"),
+            &[],
+        );
+        Ok(())
+    });
+}
+
+/// Invokes Kotlin `MainActivity.startPmfMovieFromNative(videoPath, omaPath, width, height, volume)` via JNI.
+fn call_kotlin_start_pmf_movie(app: &AndroidApp, movie: &PreparedAndroidMovie, volume: f32) {
+    let vm_ptr = app.vm_as_ptr();
+    let act_ptr = app.activity_as_ptr();
+    if vm_ptr.is_null() || act_ptr.is_null() {
+        return;
+    }
+    let vm = unsafe { JavaVM::from_raw(vm_ptr.cast()) };
+    let video_str = movie.video_packets_path.to_string_lossy().into_owned();
+    let audio_str = movie
+        .audio_oma_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let w = i32::from(movie.width);
+    let h = i32::from(movie.height);
+
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let activity = unsafe { JObject::from_raw(env, act_ptr.cast()) };
+        let j_video = env.new_string(&video_str)?;
+        let j_audio = env.new_string(&audio_str)?;
+        let _ = env.call_method(
+            &activity,
+            jni::jni_str!("startPmfMovieFromNative"),
+            jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;IIF)V"),
+            &[
+                JValue::Object(&j_video),
+                JValue::Object(&j_audio),
+                JValue::Int(w),
+                JValue::Int(h),
+                JValue::Float(volume),
+            ],
+        );
+        Ok(())
+    });
+}
+
+/// Invokes Kotlin `MainActivity.stopPmfMovieFromNative()` via JNI.
+fn call_kotlin_stop_pmf_movie(app: &AndroidApp) {
+    let vm_ptr = app.vm_as_ptr();
+    let act_ptr = app.activity_as_ptr();
+    if vm_ptr.is_null() || act_ptr.is_null() {
+        return;
+    }
+    let vm = unsafe { JavaVM::from_raw(vm_ptr.cast()) };
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let activity = unsafe { JObject::from_raw(env, act_ptr.cast()) };
+        let _ = env.call_method(
+            &activity,
+            jni::jni_str!("stopPmfMovieFromNative"),
+            jni::jni_sig!("()V"),
+            &[],
+        );
+        Ok(())
+    });
 }
 
 struct AndroidGpuContext {
@@ -228,7 +377,7 @@ pub fn android_main(app: AndroidApp) {
     let mut last_frame = Instant::now();
 
     while !should_exit {
-        // 1. Drain any JNI commands queued by Kotlin MainActivity (SAF disc picker / Disc 2 / switch)
+        // 1. Drain any JNI commands queued by Kotlin MainActivity (SAF disc/mod/font pickers, movie finish)
         if let Ok(mut q) = jni_queue().lock() {
             if let Some(cfg) = q.launch_config.take() {
                 let show_title = cfg.start_script.is_none();
@@ -249,10 +398,35 @@ pub fn android_main(app: AndroidApp) {
                     log::error!("Failed to attach Disc 2: {err}");
                 }
             }
+            if let Some(ov_dir) = q.override_dir.take() {
+                if let Err(err) = state.set_override_dir(ov_dir) {
+                    log::error!("Failed to set override dir: {err}");
+                }
+            }
+            if let Some(font_opt) = q.custom_font.take() {
+                if let Err(err) = state.set_custom_font(font_opt) {
+                    log::error!("Failed to set custom font: {err}");
+                }
+            }
             if q.request_disc_switch {
                 q.request_disc_switch = false;
                 state.handle_action(PlayerAction::SwitchDisc, &mut audio);
             }
+            if q.request_library_picker {
+                q.request_library_picker = false;
+                state.request_library_picker();
+            }
+            if let Some(completed) = q.movie_finished.take() {
+                state.on_movie_finished(completed, &mut audio);
+            }
+        }
+
+        // Open Kotlin SAF Library / Mod Picker when requested from Title Screen or JNI
+        if state.take_library_picker_request() {
+            if state.is_movie_playing_externally() {
+                call_kotlin_stop_pmf_movie(&app);
+            }
+            call_kotlin_open_library_picker(&app);
         }
 
         // 2. Poll Android lifecycle & input events
@@ -293,30 +467,39 @@ pub fn android_main(app: AndroidApp) {
                         }
                     }
                     MainEvent::Pause | MainEvent::LostFocus => {
+                        if state.is_movie_playing_externally() {
+                            call_kotlin_stop_pmf_movie(&app);
+                        }
+                        if let Some(ref g) = gpu {
+                            state.refresh_gpu_thumbnail(&g.device, &g.queue, &g.compositor);
+                        }
                         state.on_pause(&mut audio);
                     }
                     MainEvent::Resume { .. } | MainEvent::GainedFocus => {
                         state.on_resume(&mut audio);
                     }
                     MainEvent::Destroy => {
+                        if state.is_movie_playing_externally() {
+                            call_kotlin_stop_pmf_movie(&app);
+                        }
                         state.on_pause(&mut audio);
                         should_exit = true;
                     }
                     MainEvent::InputAvailable => {
-                        drain_android_input(&app, &mut state, &mut audio);
+                        drain_android_input(&app, &mut state, &mut audio, gpu.as_ref());
                     }
                     _ => {}
                 }
             }
         });
 
-        drain_android_input(&app, &mut state, &mut audio);
+        drain_android_input(&app, &mut state, &mut audio, gpu.as_ref());
 
         if should_exit {
             break;
         }
 
-        // 3. Tick simulation and render frame via shared SceneCompositor
+        // 3. Tick simulation and hand off any newly triggered `.pmf` cutscene to Kotlin MediaCodec
         let now = Instant::now();
         let dt = now.duration_since(last_frame).as_secs_f32().min(0.1);
         last_frame = now;
@@ -324,6 +507,13 @@ pub fn android_main(app: AndroidApp) {
         state.tick(dt, &mut audio);
 
         if !state.paused {
+            if let Some((prepared, volume)) = state.poll_pending_android_movie() {
+                call_kotlin_start_pmf_movie(&app, &prepared, volume);
+            }
+        }
+
+        // 4. Render frame via shared SceneCompositor
+        if !state.paused && !state.is_movie_playing_externally() {
             if let Some(ref mut g) = gpu {
                 match g.surface.get_current_texture() {
                     Ok(frame) => {
@@ -364,6 +554,7 @@ fn drain_android_input(
     app: &AndroidApp,
     state: &mut AndroidPlayerState,
     audio: &mut AndroidAudioBridge,
+    gpu: Option<&AndroidGpuContext>,
 ) {
     let Ok(mut iter) = app.input_events_iter() else {
         return;
@@ -371,6 +562,23 @@ fn drain_android_input(
     loop {
         if !iter.next(|event| match event {
             InputEvent::MotionEvent(me) => {
+                // Detect hardware joystick / gamepad analog stick + L2/R2 trigger motion events
+                let src = u32::from(me.source());
+                let is_joystick =
+                    (src & 0x0100_0010) == 0x0100_0010 || (src & 0x0000_0401) == 0x0000_0401;
+                if is_joystick && me.action() == MotionAction::Move {
+                    if let Some(p) = me.pointers().next() {
+                        let sx = p.axis_value(Axis::X);
+                        let sy = p.axis_value(Axis::Y);
+                        let hx = p.axis_value(Axis::HatX);
+                        let hy = p.axis_value(Axis::HatY);
+                        let l2 = p.axis_value(Axis::Ltrigger).max(p.axis_value(Axis::Brake));
+                        let r2 = p.axis_value(Axis::Rtrigger).max(p.axis_value(Axis::Gas));
+                        state.on_gamepad_axes(sx, sy, hx, hy, l2, r2, audio);
+                        return InputStatus::Handled;
+                    }
+                }
+
                 let action = me.action();
                 let ptr_idx = me.pointer_index();
                 match action {
@@ -380,6 +588,11 @@ fn drain_android_input(
                     }
                     MotionAction::Up | MotionAction::PointerUp => {
                         let p = me.pointer_at_index(ptr_idx);
+                        if p.y() <= (state.surface_size.1 as f32 * 0.16) {
+                            if let Some(g) = gpu {
+                                state.refresh_gpu_thumbnail(&g.device, &g.queue, &g.compositor);
+                            }
+                        }
                         state.on_touch(p.pointer_id(), TouchPhase::Up, p.x(), p.y(), audio);
                     }
                     MotionAction::Move => {
@@ -396,7 +609,13 @@ fn drain_android_input(
             }
             InputEvent::KeyEvent(ke) => {
                 if ke.action() == KeyAction::Down {
-                    if let Some(act) = map_android_keycode(ke.key_code()) {
+                    let raw: i32 = u32::from(ke.key_code()) as i32;
+                    if let Some(act) = map_android_raw_keycode(raw) {
+                        if matches!(act, PlayerAction::QuickSave | PlayerAction::ToggleSaveModal) {
+                            if let Some(g) = gpu {
+                                state.refresh_gpu_thumbnail(&g.device, &g.queue, &g.compositor);
+                            }
+                        }
                         state.handle_action(act, audio);
                         return InputStatus::Handled;
                     }
@@ -407,25 +626,5 @@ fn drain_android_input(
         }) {
             break;
         }
-    }
-}
-
-fn map_android_keycode(code: Keycode) -> Option<PlayerAction> {
-    match code {
-        Keycode::ButtonA | Keycode::DpadCenter | Keycode::Enter | Keycode::Space => {
-            Some(PlayerAction::Advance)
-        }
-        Keycode::ButtonB | Keycode::Back | Keycode::Escape => Some(PlayerAction::CancelOrHideUi),
-        Keycode::ButtonY => Some(PlayerAction::ToggleAuto),
-        Keycode::ButtonX => Some(PlayerAction::ToggleInventory),
-        Keycode::DpadUp => Some(PlayerAction::NavigateUp),
-        Keycode::DpadDown => Some(PlayerAction::NavigateDown),
-        Keycode::DpadLeft => Some(PlayerAction::NavigateLeft),
-        Keycode::DpadRight => Some(PlayerAction::NavigateRight),
-        Keycode::ButtonL1 => Some(PlayerAction::ToggleBacklog),
-        Keycode::ButtonR1 => Some(PlayerAction::ToggleSkipRead),
-        Keycode::ButtonStart => Some(PlayerAction::QuickSave),
-        Keycode::ButtonSelect => Some(PlayerAction::QuickLoad),
-        _ => None,
     }
 }

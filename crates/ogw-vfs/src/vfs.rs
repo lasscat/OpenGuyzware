@@ -355,6 +355,30 @@ impl MountedVfs {
         let raw = self.read_virtual(virtual_path)?;
         Ok(maybe_gunzip(&raw)?.into_owned())
     }
+
+    /// Reads raw `PSP_GAME/ICON0.PNG` bytes directly from the mounted UMD if present.
+    pub fn read_icon0_png(&mut self) -> Option<Vec<u8>> {
+        self.umd
+            .read_file(crate::disc_meta::UMD_ICON0_PATH)
+            .ok()
+            .filter(|b| b.len() >= 8 && &b[0..8] == b"\x89PNG\r\n\x1a\n")
+    }
+
+    /// Reads raw `PSP_GAME/PIC1.PNG` bytes directly from the mounted UMD if present.
+    pub fn read_pic1_png(&mut self) -> Option<Vec<u8>> {
+        self.umd
+            .read_file(crate::disc_meta::UMD_PIC1_PATH)
+            .ok()
+            .filter(|b| b.len() >= 8 && &b[0..8] == b"\x89PNG\r\n\x1a\n")
+    }
+
+    /// Reads and parses `PSP_GAME/PARAM.SFO` from the mounted UMD if present.
+    pub fn read_param_sfo(&mut self) -> Option<ParamSfo> {
+        self.umd
+            .read_file(crate::disc_meta::UMD_PARAM_SFO_PATH)
+            .ok()
+            .and_then(|b| ParamSfo::parse(&b).ok())
+    }
 }
 
 fn find_in_first_dat(first: &GpdaArchive<'_>, virtual_path: &str) -> Option<(String, String)> {

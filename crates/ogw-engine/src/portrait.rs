@@ -5,7 +5,9 @@ use ogw_gfx::DecodedGim;
 use ogw_live2d::{
     DrawMesh, ExpressionPreset, Live2dModelInstance, MocModel, MotionClip, OisHintKind,
 };
-use ogw_motionportrait::{AimScene, FmotClip, MotionPortraitInstance, MpBundleAssets, RenderMesh};
+use ogw_motionportrait::{
+    AimScene, Fgeo2Geometry, FmotClip, MotionPortraitInstance, MpBundleAssets, RenderMesh,
+};
 use ogw_script::TopicMenuOption;
 use serde::{Deserialize, Serialize};
 
@@ -715,6 +717,12 @@ pub struct MotionPortraitActor {
     pub instance: MotionPortraitInstance,
     /// Decoded GIM textures keyed by the texture key referenced in `RenderMesh::texture_key`.
     pub textures: HashMap<String, Arc<DecodedGim>>,
+    /// Optional `.fgeo2` 2D/perspective stage prop geometry rendered behind the character rig.
+    pub stage_prop: Option<(String, Arc<Fgeo2Geometry>)>,
+    /// Optional companion animated 3D `.fmdl`+`.fskl`+`.fmot` rig paired with this MotionPortrait scene.
+    pub companion_rig_3d: Option<(MotionPortraitInstance, HashMap<String, Arc<DecodedGim>>)>,
+    /// When `true` and `companion_rig_3d` is loaded, renders the animated 3D rig alongside/instead of 2.5D.
+    pub prefer_3d_rig: bool,
     pub active_motion_name: Option<String>,
     pub motion_looping: bool,
     pub in_interactive_block: bool,
@@ -738,6 +746,9 @@ impl MotionPortraitActor {
             bundle_name,
             instance,
             textures,
+            stage_prop: None,
+            companion_rig_3d: None,
+            prefer_3d_rig: false,
             active_motion_name: None,
             motion_looping: false,
             in_interactive_block: false,
@@ -759,6 +770,9 @@ impl MotionPortraitActor {
             bundle_name: rig_name,
             instance,
             textures,
+            stage_prop: None,
+            companion_rig_3d: None,
+            prefer_3d_rig: false,
             active_motion_name: None,
             motion_looping: false,
             in_interactive_block: false,
@@ -767,19 +781,82 @@ impl MotionPortraitActor {
         }
     }
 
+    pub fn set_stage_prop(&mut self, name: String, geo: Arc<Fgeo2Geometry>) {
+        self.stage_prop = Some((name, geo));
+    }
+
+    pub fn attach_companion_3d_rig(
+        &mut self,
+        inst: MotionPortraitInstance,
+        textures: HashMap<String, Arc<DecodedGim>>,
+    ) {
+        self.companion_rig_3d = Some((inst, textures));
+    }
+
     pub fn play_fmot_clip(&mut self, name: String, clip: Arc<FmotClip>, looping: bool) {
         self.active_motion_name = Some(name);
         self.motion_looping = looping;
-        self.instance.play_fmot(clip, looping);
+        self.instance.play_fmot(Arc::clone(&clip), looping);
+        if let Some((ref mut rig, _)) = self.companion_rig_3d {
+            rig.play_fmot(clip, looping);
+        }
     }
 
     pub fn apply_aim_scene(&mut self, scene: Arc<AimScene>) {
-        self.instance.apply_aim_scene(scene);
+        self.instance.apply_aim_scene(Arc::clone(&scene));
+        if let Some((ref mut rig, _)) = self.companion_rig_3d {
+            rig.apply_aim_scene(scene);
+        }
     }
 
-    /// Evaluates projected 3D/2.5D meshes in virtual `480×272` PSP space.
+    /// Evaluates projected 3D/2.5D character meshes plus any attached `.fgeo2` stage prop mesh
+    /// in virtual `480×272` PSP space.
     pub fn evaluate_meshes_virtual(&self) -> Vec<RenderMesh> {
-        self.instance.evaluate_meshes()
+        let mut meshes = if self.prefer_3d_rig {
+            if let Some((ref rig, _)) = self.companion_rig_3d {
+                rig.evaluate_meshes()
+            } else {
+                self.instance.evaluate_meshes()
+            }
+        } else {
+            self.instance.evaluate_meshes()
+        };
+
+        if let Some((ref prop_name, ref geo)) = self.stage_prop {
+            if self.instance.visible && self.instance.alpha > 0.001 {
+                let (vp, yaw, dist) = if self.prefer_3d_rig {
+                    if let Some((ref rig, _)) = self.companion_rig_3d {
+                        (rig.viewport, rig.camera.orbit_yaw_deg, rig.camera.distance)
+                    } else {
+                        (
+                            self.instance.viewport,
+                            self.instance.camera.orbit_yaw_deg,
+                            self.instance.camera.distance,
+                        )
+                    }
+                } else {
+                    (
+                        [40.0, 0.0, 400.0, 272.0],
+                        self.instance.head_pose[1] * 14.0,
+                        self.instance.camera.distance.max(2.6),
+                    )
+                };
+                let prop_mesh = geo.build_stage_prop_mesh(prop_name, vp, yaw, dist);
+                if !prop_mesh.indices.is_empty() {
+                    meshes.push(prop_mesh);
+                }
+            }
+        }
+        meshes
+    }
+
+    /// Returns all active texture maps (primary + optional 3D rig companion textures).
+    pub fn all_textures(&self) -> impl Iterator<Item = (&String, &Arc<DecodedGim>)> {
+        self.textures.iter().chain(
+            self.companion_rig_3d
+                .iter()
+                .flat_map(|(_, texs)| texs.iter()),
+        )
     }
 
     pub fn to_saved(&self) -> SavedMotionPortraitState {
@@ -837,10 +914,19 @@ impl MotionPortraitActor {
 impl PortraitActor for MotionPortraitActor {
     fn update(&mut self, dt_seconds: f32) {
         self.instance.update(dt_seconds);
+        if let Some((ref mut rig, _)) = self.companion_rig_3d {
+            rig.visible = self.instance.visible;
+            rig.set_alpha(self.instance.alpha);
+            rig.head_pose = self.instance.head_pose;
+            rig.update(dt_seconds);
+        }
     }
 
     fn set_mouth_open(&mut self, value: f32) {
         self.instance.set_mouth_open(value);
+        if let Some((ref mut rig, _)) = self.companion_rig_3d {
+            rig.set_mouth_open(value);
+        }
     }
 
     fn set_expression(&mut self, expression_id: &str) {

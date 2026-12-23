@@ -6,7 +6,12 @@ OpenGuyzware makes fan translations, HD texture packs, and audio mods completely
 
 ## 1. Loose-File Override Directory Layout
 
-Pass one or more `--override-dir <path>` arguments to `ogw-desktop` (later directories take higher priority). OpenGuyzware resolves loose overrides per Game ID before falling back to the mounted disc:
+You can attach mod/translation folders without CLI flags in two ways:
+- **Desktop Game Library Launcher (`ogw-desktop`)**: Click **"+ Add Mod / Translation Folder"** and **"Choose Custom Font"** on any game card; settings are saved per game in `library.json`.
+- **Android (`MainActivity` SAF Picker)**: Select **"Game Library"** on the Title Screen (or on first launch) -> **"Select Mod / Translation Folder"** and **"Select Custom Font (.ttf / .otf)"**; staged paths persist across launches in `android_session.json`.
+- **CLI Flag**: Pass one or more `--override-dir <path>` arguments and `--font <path>` to `ogw-desktop` (later override directories take higher priority).
+
+OpenGuyzware resolves loose overrides per Game ID before falling back to the mounted disc:
 
 ```text
 <override_dir>/
@@ -116,7 +121,7 @@ cargo run --release -p ogw-cli -- verify-translations /path/to/game.iso ./my-tra
 
 ### Loading a Custom `.ttf` / `.otf` / `.ttc` Font
 
-Pass `--font` on launch or configure `custom_font_path` inside `settings.json`:
+Pick a font directly in the Desktop Game Library Launcher, Android SAF picker, `settings.json`, or via `--font`:
 
 ```bash
 cargo run --release -p ogw-desktop -- /path/to/game.iso \
@@ -129,16 +134,21 @@ For mixed English + Japanese fan translations (or titles preserving Japanese spe
 
 ---
 
-## 4. Persistent `settings.json` & `system.json`
+## 4. Persistent `library.json`, Save Thumbnails, `settings.json`, & `system.json`
 
-Settings and shared cross-disc progress live outside the game ISO in the platform user data folder (or `--save-dir`):
+Library entries, cached PSP cover art, save slots + `160×90` PNG thumbnails, settings, and shared cross-disc progress live outside the game ISO in the platform user data folder (or `--save-dir`):
 
 ```text
-<user-data>/OpenGuyzware/saves/<SERIES_ID>/
-├── settings.json      # UserSettings: Master/BGM/SE/Voice volumes, typewriter speed, Auto delay, Skip-Unread, custom font, Gallery Unlock-All
-├── system.json        # Shared cross-disc SystemSave: G[*] globals, per-disc zz2/zz3 read tracking, unlocked CGs/BGMs, endings, visited Flowchart nodes
-├── quicksave.json     # Quick-save slot
-└── slot_00.json ...   # Story save slots
+<user-data>/OpenGuyzware/
+├── library.json                           # Scanned/added titles, auto-paired multi-disc cards, per-game override_dirs & custom_font_path
+├── covers/
+│   ├── <SERIES_ID>_icon0.png              # Extracted PSP_GAME/ICON0.PNG
+│   └── <SERIES_ID>_pic1.png               # Extracted PSP_GAME/PIC1.PNG
+└── saves/<SERIES_ID>/
+    ├── settings.json                      # UserSettings: Master/BGM/SE/Voice volumes, typewriter speed, Auto delay, Skip-Unread, custom font, Gallery Unlock-All
+    ├── system.json                        # Shared cross-disc SystemSave: G[*] globals, per-disc zz2/zz3 read tracking, unlocked CGs/BGMs, endings, visited Flowchart nodes
+    ├── quicksave.json + quicksave.png     # Quick-save slot + 160x90 PNG thumbnail
+    └── slot_00.json + slot_00.png ...     # Story save slots with play_time_secs, chapter_title, disc_id, dialogue_preview & 160x90 PNG thumbnail
 ```
 
 ### Example `settings.json`

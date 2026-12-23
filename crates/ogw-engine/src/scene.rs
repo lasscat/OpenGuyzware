@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ogw_gfx::DecodedGim;
+use ogw_gfx::{ColorFilterKind, DecodedGim, PostEffectState, TransitionKind};
 use ogw_motionportrait::MpEmotionLevel;
 use ogw_script::{
     ChoiceOption, DialogueLine, IrOp, IrScript, LayerImageCmd, LayerSlot, ObjOperands, ObjScript,
@@ -24,8 +24,8 @@ use crate::profile::{
     canonical_series_save_id, PortraitActor, PSP_VIRTUAL_HEIGHT, PSP_VIRTUAL_WIDTH,
 };
 use crate::save::{
-    BacklogEntry, InventoryItem, OreimoDocumentKind, OreimoDocumentPopup, SaveSnapshot, SystemSave,
-    TownMapPin,
+    build_dialogue_preview, BacklogEntry, InventoryItem, OreimoDocumentKind, OreimoDocumentPopup,
+    SaveSnapshot, SystemSave, TownMapPin, SAVE_THUMB_HEIGHT, SAVE_THUMB_WIDTH,
 };
 use crate::script_host::{load_disc_text_tables, DiscTextTables, ResolvedScriptEntry};
 use crate::settings::UserSettings;
@@ -174,6 +174,159 @@ pub fn decode_fade_rgb(color_idx: i32) -> [f32; 3] {
     }
 }
 
+/// GPU-accelerated scene transition timer (crossfade, wipes, iris, curtain) driven by
+/// `OP 202` and `OP 204..220` background/CG layer transitions.
+#[derive(Debug, Clone)]
+pub struct SceneTransitionState {
+    pub kind: TransitionKind,
+    pub progress: f32,
+    pub softness: f32,
+    pub to_color: bool,
+    pub color_rgb: [f32; 3],
+    elapsed: f32,
+    duration: f32,
+    needs_snapshot: bool,
+}
+
+impl Default for SceneTransitionState {
+    fn default() -> Self {
+        Self {
+            kind: TransitionKind::None,
+            progress: 1.0,
+            softness: 0.06,
+            to_color: false,
+            color_rgb: [0.0, 0.0, 0.0],
+            elapsed: 0.0,
+            duration: 0.0,
+            needs_snapshot: false,
+        }
+    }
+}
+
+impl SceneTransitionState {
+    pub fn start(
+        &mut self,
+        kind: TransitionKind,
+        duration_ms: u32,
+        to_color: bool,
+        color_rgb: [f32; 3],
+    ) {
+        if kind == TransitionKind::None || duration_ms == 0 {
+            self.kind = TransitionKind::None;
+            self.progress = 1.0;
+            self.elapsed = 0.0;
+            self.duration = 0.0;
+            self.needs_snapshot = false;
+            return;
+        }
+        self.kind = kind;
+        self.progress = 0.0;
+        self.elapsed = 0.0;
+        self.duration = (duration_ms as f32 / 1000.0).max(0.05);
+        self.to_color = to_color;
+        self.color_rgb = color_rgb;
+        self.needs_snapshot = !to_color;
+    }
+
+    pub fn update(&mut self, dt_seconds: f32) {
+        if self.duration > 0.0 {
+            self.elapsed += dt_seconds.max(0.0);
+            self.progress = (self.elapsed / self.duration).clamp(0.0, 1.0);
+            if self.progress >= 1.0 {
+                self.duration = 0.0;
+                self.kind = TransitionKind::None;
+            }
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.kind != TransitionKind::None && self.progress < 0.999
+    }
+
+    pub fn take_snapshot_flag(&mut self) -> bool {
+        std::mem::take(&mut self.needs_snapshot)
+    }
+}
+
+/// GPU color-grading post-filter state (sepia, monochrome, mood tint) for flashbacks & dreams.
+#[derive(Debug, Clone)]
+pub struct ColorGradingState {
+    pub kind: ColorFilterKind,
+    pub strength: f32,
+    pub target_strength: f32,
+    pub tint_rgb: [f32; 3],
+    pub vignette_strength: f32,
+    fade_speed: f32,
+}
+
+impl Default for ColorGradingState {
+    fn default() -> Self {
+        Self {
+            kind: ColorFilterKind::None,
+            strength: 0.0,
+            target_strength: 0.0,
+            tint_rgb: [1.0, 1.0, 1.0],
+            vignette_strength: 0.0,
+            fade_speed: 0.0,
+        }
+    }
+}
+
+impl ColorGradingState {
+    pub fn set(
+        &mut self,
+        kind: ColorFilterKind,
+        strength: f32,
+        tint_rgb: [f32; 3],
+        duration_ms: u32,
+    ) {
+        self.kind = kind;
+        self.tint_rgb = tint_rgb;
+        let clamped = strength.clamp(0.0, 1.0);
+        self.target_strength = if kind == ColorFilterKind::None {
+            0.0
+        } else {
+            clamped
+        };
+        if duration_ms == 0 {
+            self.strength = self.target_strength;
+            self.fade_speed = 0.0;
+        } else {
+            self.fade_speed = 1000.0 / duration_ms as f32;
+        }
+    }
+
+    pub fn clear(&mut self, duration_ms: u32) {
+        self.target_strength = 0.0;
+        self.vignette_strength = 0.0;
+        if duration_ms == 0 {
+            self.strength = 0.0;
+            self.kind = ColorFilterKind::None;
+            self.fade_speed = 0.0;
+        } else {
+            self.fade_speed = 1000.0 / duration_ms as f32;
+        }
+    }
+
+    pub fn update(&mut self, dt_seconds: f32) {
+        if self.fade_speed > 0.0 {
+            let step = self.fade_speed * dt_seconds.max(0.0);
+            if self.strength < self.target_strength {
+                self.strength = (self.strength + step).min(self.target_strength);
+            } else {
+                self.strength = (self.strength - step).max(self.target_strength);
+            }
+            if (self.strength - self.target_strength).abs() <= 1e-4 {
+                self.strength = self.target_strength;
+                self.fade_speed = 0.0;
+                if self.strength <= 0.001 {
+                    self.kind = ColorFilterKind::None;
+                }
+            }
+        }
+    }
+}
+
 /// Camera pan, zoom, and shake state in virtual `480×272` PSP space (`OP 400..407`).
 #[derive(Debug, Clone)]
 pub struct CameraState {
@@ -302,13 +455,19 @@ impl CameraState {
 
     /// Returns the combined pan + shake offset in virtual `480×272` pixels.
     pub fn effective_offset(&self) -> [f32; 2] {
+        let shake = self.shake_delta();
+        [self.offset_x + shake[0], self.offset_y + shake[1]]
+    }
+
+    /// Returns only the active camera shake delta `[dx, dy]` in virtual `480×272` pixels.
+    pub fn shake_delta(&self) -> [f32; 2] {
         if self.shake_remaining > 0.0 {
             let decay = (self.shake_remaining * 3.0).clamp(0.0, 1.0);
             let sx = self.shake_phase.sin() * self.shake_amp_x * decay;
             let sy = (self.shake_phase * 1.37).cos() * self.shake_amp_y * decay;
-            [self.offset_x + sx, self.offset_y + sy]
+            [sx, sy]
         } else {
-            [self.offset_x, self.offset_y]
+            [0.0, 0.0]
         }
     }
 }
@@ -659,6 +818,8 @@ pub struct SceneState {
     pub visited_flowchart_nodes: BTreeSet<String>,
     pub portrait_tint: [f32; 3],
     pub screen_overlay: ScreenOverlayState,
+    pub scene_transition: SceneTransitionState,
+    pub color_grading: ColorGradingState,
     pub camera: CameraState,
     pub window_open: bool,
     pub window_alpha: f32,
@@ -707,6 +868,8 @@ impl Default for SceneState {
             visited_flowchart_nodes: BTreeSet::new(),
             portrait_tint: [1.0, 1.0, 1.0],
             screen_overlay: ScreenOverlayState::default(),
+            scene_transition: SceneTransitionState::default(),
+            color_grading: ColorGradingState::default(),
             camera: CameraState::default(),
             window_open: true,
             window_alpha: 1.0,
@@ -725,6 +888,43 @@ impl Default for SceneState {
             last_se_label: None,
             audio_cues: Vec::new(),
             stats: AssetResolutionStats::default(),
+        }
+    }
+}
+
+impl SceneState {
+    /// Builds the GPU [`PostEffectState`] combining active scene transition, flash, camera shake,
+    /// blur vignette, and color-grading filters (sepia, monochrome, mood tint).
+    pub fn build_post_effect_state(&self) -> PostEffectState {
+        let shake_px = self.camera.shake_delta();
+        let shake_uv = [
+            shake_px[0] / PSP_VIRTUAL_WIDTH as f32,
+            shake_px[1] / PSP_VIRTUAL_HEIGHT as f32,
+        ];
+        let flash_alpha = if self.screen_overlay.is_flash {
+            self.screen_overlay.alpha
+        } else {
+            0.0
+        };
+        let vignette = self
+            .color_grading
+            .vignette_strength
+            .max(self.camera.blur_strength * 0.45)
+            .clamp(0.0, 1.0);
+
+        PostEffectState {
+            transition_kind: self.scene_transition.kind,
+            transition_progress: self.scene_transition.progress,
+            transition_softness: self.scene_transition.softness,
+            transition_to_color: self.scene_transition.to_color,
+            transition_color: self.scene_transition.color_rgb,
+            flash_color: self.screen_overlay.color_rgb,
+            flash_alpha,
+            filter_kind: self.color_grading.kind,
+            filter_strength: self.color_grading.strength,
+            filter_tint: self.color_grading.tint_rgb,
+            vignette_strength: vignette,
+            shake_offset_uv: shake_uv,
         }
     }
 }
@@ -800,6 +1000,13 @@ impl SceneHost {
 
     pub fn vfs(&self) -> &MountedVfs {
         &self.vfs
+    }
+
+    /// Pushes a loose-file mod / translation override directory onto the active VFS and clears
+    /// cached scripts so translation overrides take effect immediately.
+    pub fn push_override_dir(&mut self, dir: PathBuf) {
+        self.vfs.push_override_dir(dir);
+        self.ir_cache.clear();
     }
 
     pub fn vfs_mut(&mut self) -> &mut MountedVfs {
@@ -963,6 +1170,20 @@ impl SceneHost {
         let manifest = self.assets.card_manifest()?.clone();
         self.assets
             .assemble_3d_character_rig(&mut self.vfs, &manifest, char_id, 0, 0)
+            .ok()
+            .flatten()
+    }
+
+    pub fn resolve_fmot_asset(&mut self, stem: &str) -> Option<Arc<ogw_motionportrait::FmotClip>> {
+        self.assets.resolve_fmot(&mut self.vfs, stem).ok().flatten()
+    }
+
+    pub fn resolve_fgeo2_asset(
+        &mut self,
+        stem: &str,
+    ) -> Option<Arc<ogw_motionportrait::Fgeo2Geometry>> {
+        self.assets
+            .resolve_fgeo2(&mut self.vfs, stem)
             .ok()
             .flatten()
     }
@@ -1173,29 +1394,61 @@ impl SceneHost {
         script_stem: Option<&str>,
         model_id: i16,
     ) -> Option<MotionPortraitActor> {
-        match self
+        let mut actor_opt =
+            match self
+                .assets
+                .resolve_mp_bundle(&mut self.vfs, script_stem, model_id)
+            {
+                Ok(Some((bundle, textures))) => {
+                    self.state.stats.mp_models_loaded += 1;
+                    self.state.stats.mp_textures_loaded += textures.len();
+                    Some(MotionPortraitActor::from_mp_bundle(
+                        model_id,
+                        script_stem.map(str::to_string),
+                        bundle,
+                        textures,
+                    ))
+                }
+                Ok(None) => None,
+                Err(err) => {
+                    self.state
+                        .stats
+                        .resolution_errors
+                        .push(format!("MotionPortrait model {model_id}: {err}"));
+                    None
+                }
+            };
+
+        // Attach companion animated 3D `.fmdl`+`.fskl`+`.fmot` rig (or instantiate it directly
+        // when no 2.5D MP_*.dat bundle exists for this model_id) and attach `.fgeo2` stage prop!
+        let bundle_hint = actor_opt.as_ref().map(|a| a.bundle_name.clone());
+        if let Ok(Some((rig_name, rig_inst, rig_textures, active_mot))) = self
             .assets
-            .resolve_mp_bundle(&mut self.vfs, script_stem, model_id)
+            .resolve_3d_rig_for_mp_model(&mut self.vfs, model_id, bundle_hint.as_deref())
         {
-            Ok(Some((bundle, textures))) => {
+            if let Some(ref mut actor) = actor_opt {
+                if actor.active_motion_name.is_none() {
+                    actor.active_motion_name = active_mot;
+                }
+                actor.attach_companion_3d_rig(rig_inst, rig_textures);
+            } else {
                 self.state.stats.mp_models_loaded += 1;
-                self.state.stats.mp_textures_loaded += textures.len();
-                Some(MotionPortraitActor::from_mp_bundle(
-                    model_id,
-                    script_stem.map(str::to_string),
-                    bundle,
-                    textures,
-                ))
-            }
-            Ok(None) => None,
-            Err(err) => {
-                self.state
-                    .stats
-                    .resolution_errors
-                    .push(format!("MotionPortrait model {model_id}: {err}"));
-                None
+                self.state.stats.mp_textures_loaded += rig_textures.len();
+                let mut rig_actor =
+                    MotionPortraitActor::from_3d_rig(model_id, rig_name, rig_inst, rig_textures);
+                rig_actor.active_motion_name = active_mot;
+                actor_opt = Some(rig_actor);
             }
         }
+
+        if let Some(ref mut actor) = actor_opt {
+            if let Some((prop_name, geo)) =
+                self.assets.resolve_default_stage_fgeo2(&mut self.vfs, None)
+            {
+                actor.set_stage_prop(prop_name, geo);
+            }
+        }
+        actor_opt
     }
 
     fn restore_motionportrait_actor(&mut self, saved: &SavedMotionPortraitState) {
@@ -1833,6 +2086,13 @@ impl VmHost for SceneHost {
             mode,
             is_flash,
         );
+        // Mode 1..=6 on OP 202 drives GPU wipe / iris / curtain transition against fade color
+        if !is_flash && mode > 0 && duration_ms > 0 {
+            let kind = TransitionKind::from_script_mode(mode);
+            self.state
+                .scene_transition
+                .start(kind, duration_ms, true, decode_fade_rgb(color_idx));
+        }
     }
 
     fn on_layer_image(&mut self, cmd: &LayerImageCmd) {
@@ -1869,6 +2129,19 @@ impl VmHost for SceneHost {
                         }
                     }
                 }
+                if matches!(
+                    cmd.layer,
+                    LayerSlot::Background | LayerSlot::EventCg | LayerSlot::EventCgDiff
+                ) && cmd.duration_ms > 0
+                {
+                    let kind = TransitionKind::from_script_mode(cmd.mode);
+                    self.state.scene_transition.start(
+                        kind,
+                        cmd.duration_ms,
+                        false,
+                        [0.0, 0.0, 0.0],
+                    );
+                }
                 let layer_state = VisualLayerState::from_cmd(cmd, asset);
                 self.state.layers.insert(cmd.layer, layer_state);
             }
@@ -1883,6 +2156,55 @@ impl VmHost for SceneHost {
 
     fn on_camera_effect(&mut self, opcode: u16, _mnemonic: &str, words: &[u32]) {
         self.state.camera.apply_effect(opcode, words);
+        match opcode {
+            402 => {
+                // SCREEN_EFFECT_STOP resets active color-grading filters smoothly
+                self.state.color_grading.clear(200);
+            }
+            403..=405 => {
+                // Screen color-grading filter opcodes (0=off, 1=sepia, 2=monochrome, 3=tint)
+                let mode = words.first().copied().unwrap_or(0);
+                let color_word = words.get(1).copied().unwrap_or(0) as i32;
+                let strength_raw = words.get(2).copied().unwrap_or(255);
+                let strength = if strength_raw == 0 {
+                    1.0
+                } else {
+                    (strength_raw.min(255) as f32) / 255.0
+                };
+                let dur_ms = words.get(3).copied().unwrap_or(250).min(5000);
+                match mode {
+                    0 => self.state.color_grading.clear(dur_ms),
+                    1 => self.state.color_grading.set(
+                        ColorFilterKind::Sepia,
+                        strength,
+                        [1.0, 0.9, 0.78],
+                        dur_ms,
+                    ),
+                    2 => self.state.color_grading.set(
+                        ColorFilterKind::Monochrome,
+                        strength,
+                        [1.0, 1.0, 1.0],
+                        dur_ms,
+                    ),
+                    _ => {
+                        let tint = if color_word > 1 {
+                            decode_fade_rgb(color_word)
+                        } else {
+                            // Warm sunset/dream default tint
+                            [1.05, 0.86, 0.74]
+                        };
+                        self.state
+                            .color_grading
+                            .set(ColorFilterKind::Tint, strength, tint, dur_ms);
+                    }
+                }
+            }
+            406 => {
+                self.state.color_grading.vignette_strength =
+                    (self.state.camera.blur_strength * 0.45).clamp(0.0, 1.0);
+            }
+            _ => {}
+        }
     }
 
     fn on_portrait(&mut self, op: &PortraitOp) {
@@ -2269,6 +2591,7 @@ pub struct SceneRuntime {
     pub backlog_open: bool,
     pub backlog_scroll: usize,
     external_voice_rms: f32,
+    play_time_secs: f64,
 }
 
 impl SceneRuntime {
@@ -2361,7 +2684,16 @@ impl SceneRuntime {
             backlog_open: false,
             backlog_scroll: 0,
             external_voice_rms: 0.0,
+            play_time_secs: 0.0,
         })
+    }
+
+    pub fn play_time_secs(&self) -> u64 {
+        self.play_time_secs.max(0.0).floor() as u64
+    }
+
+    pub fn reset_play_time(&mut self) {
+        self.play_time_secs = 0.0;
     }
 
     pub fn disc_slots(&self) -> &[DiscSlot] {
@@ -2382,6 +2714,14 @@ impl SceneRuntime {
 
     pub fn logical_series_id(&self) -> &str {
         &self.logical_series_id
+    }
+
+    /// Dynamically adds a loose-file mod / translation override directory at runtime (e.g. Android SAF picker).
+    pub fn push_override_dir(&mut self, dir: PathBuf) {
+        if !self.override_dirs.iter().any(|p| p == &dir) {
+            self.override_dirs.push(dir.clone());
+        }
+        self.host.push_override_dir(dir);
     }
 
     /// Dynamically attaches another disc image/folder (e.g. Disc 2 chosen at runtime on Android).
@@ -2681,6 +3021,8 @@ impl SceneRuntime {
         self.host.pending_document_yield = false;
         self.host.state.portrait_tint = [1.0, 1.0, 1.0];
         self.host.state.screen_overlay = ScreenOverlayState::default();
+        self.host.state.scene_transition = SceneTransitionState::default();
+        self.host.state.color_grading = ColorGradingState::default();
         self.host.state.camera = CameraState::default();
         self.host.state.dialogue = None;
         self.host.state.choice = None;
@@ -2696,12 +3038,15 @@ impl SceneRuntime {
     /// Advances the scene runtime by real frame delta-time `dt_seconds`.
     pub fn update(&mut self, dt_seconds: f32) -> Result<()> {
         let dt = dt_seconds.clamp(0.0, 0.25);
+        self.play_time_secs += f64::from(dt);
 
-        // 1. Interpolate visual layers, screen fade/flash, camera pan/shake, UI window & banner.
+        // 1. Interpolate visual layers, screen fade/flash, GPU transitions, color filters, camera, UI window & banner.
         for layer in self.host.state.layers.values_mut() {
             layer.update(dt);
         }
         self.host.state.screen_overlay.update(dt);
+        self.host.state.scene_transition.update(dt);
+        self.host.state.color_grading.update(dt);
         self.host.state.camera.update(dt);
 
         if self.host.state.window_fade_speed > 0.0 {
@@ -3530,6 +3875,8 @@ impl SceneRuntime {
             .as_ref()
             .map(MotionPortraitActor::to_saved);
 
+        let dialogue_preview = build_dialogue_preview(last_speaker.as_deref(), &last_dialogue);
+
         SaveSnapshot {
             schema_version: 1,
             disc_id: self.host.disc_id().to_string(),
@@ -3542,6 +3889,8 @@ impl SceneRuntime {
                 .or_else(|| vm_state.chapter_title.clone()),
             last_speaker,
             last_dialogue,
+            dialogue_preview,
+            play_time_secs: self.play_time_secs(),
             saved_at_unix: SaveSnapshot::now_unix(),
             vm_state,
             scene_layers,
@@ -3603,6 +3952,8 @@ impl SceneRuntime {
         }
 
         self.host.state.screen_overlay = ScreenOverlayState::default();
+        self.host.state.scene_transition = SceneTransitionState::default();
+        self.host.state.color_grading = ColorGradingState::default();
         self.host.state.camera = CameraState::default();
         self.host.state.chapter_title = snap.chapter_title;
         self.host.state.location_name = snap.location_name;
@@ -3619,6 +3970,7 @@ impl SceneRuntime {
         self.host.state.tsukkomi = None;
         self.host.state.movie = None;
         self.host.state.backlog = snap.backlog.into_iter().collect();
+        self.play_time_secs = snap.play_time_secs as f64;
 
         // Re-emit active BGM playback cues
         self.host.state.audio_cues.push(AudioCue::StopVoice);
@@ -3636,6 +3988,162 @@ impl SceneRuntime {
             self.step_until_blocked(4)?;
         }
         Ok(())
+    }
+
+    /// Software-composites a `160×90` RGBA8888 scene thumbnail directly from active layers,
+    /// portraits, and screen overlays (used as an instant headless / background-pause fallback
+    /// whenever GPU readback isn't available).
+    pub fn capture_thumbnail_rgba(&self) -> Vec<u8> {
+        let tw = SAVE_THUMB_WIDTH as usize;
+        let th = SAVE_THUMB_HEIGHT as usize;
+        let mut fb = vec![0u8; tw * th * 4];
+        // Deep navy default backdrop
+        for px in fb.as_chunks_mut::<4>().0 {
+            *px = [14, 18, 30, 255];
+        }
+
+        let state = &self.host.state;
+        let blit_layer = |fb: &mut [u8],
+                          src_w: u32,
+                          src_h: u32,
+                          src_rgba: &[u8],
+                          dest_virtual: [f32; 4],
+                          tint: [f32; 4]| {
+            if src_w == 0 || src_h == 0 || tint[3] <= 0.005 {
+                return;
+            }
+            let sx_scale = tw as f32 / PSP_VIRTUAL_WIDTH as f32;
+            let sy_scale = th as f32 / PSP_VIRTUAL_HEIGHT as f32;
+            let dx0 = (dest_virtual[0] * sx_scale).floor().max(0.0) as usize;
+            let dy0 = (dest_virtual[1] * sy_scale).floor().max(0.0) as usize;
+            let dx1 = ((dest_virtual[0] + dest_virtual[2]) * sx_scale)
+                .ceil()
+                .clamp(0.0, tw as f32) as usize;
+            let dy1 = ((dest_virtual[1] + dest_virtual[3]) * sy_scale)
+                .ceil()
+                .clamp(0.0, th as f32) as usize;
+            if dx1 <= dx0 || dy1 <= dy0 || dest_virtual[2] <= 0.0 || dest_virtual[3] <= 0.0 {
+                return;
+            }
+            for py in dy0..dy1 {
+                let vy = (py as f32 + 0.5) / sy_scale;
+                let v = ((vy - dest_virtual[1]) / dest_virtual[3]).clamp(0.0, 0.9999);
+                let src_y = (v * src_h as f32) as usize;
+                for px in dx0..dx1 {
+                    let vx = (px as f32 + 0.5) / sx_scale;
+                    let u = ((vx - dest_virtual[0]) / dest_virtual[2]).clamp(0.0, 0.9999);
+                    let src_x = (u * src_w as f32) as usize;
+                    let soff = (src_y * src_w as usize + src_x) * 4;
+                    if soff + 3 >= src_rgba.len() {
+                        continue;
+                    }
+                    let sr = (f32::from(src_rgba[soff]) * tint[0]).clamp(0.0, 255.0);
+                    let sg = (f32::from(src_rgba[soff + 1]) * tint[1]).clamp(0.0, 255.0);
+                    let sb = (f32::from(src_rgba[soff + 2]) * tint[2]).clamp(0.0, 255.0);
+                    let sa = ((f32::from(src_rgba[soff + 3]) / 255.0) * tint[3]).clamp(0.0, 1.0);
+                    let doff = (py * tw + px) * 4;
+                    let inv = 1.0 - sa;
+                    fb[doff] = (sr * sa + f32::from(fb[doff]) * inv).clamp(0.0, 255.0) as u8;
+                    fb[doff + 1] =
+                        (sg * sa + f32::from(fb[doff + 1]) * inv).clamp(0.0, 255.0) as u8;
+                    fb[doff + 2] =
+                        (sb * sa + f32::from(fb[doff + 2]) * inv).clamp(0.0, 255.0) as u8;
+                    fb[doff + 3] = 255;
+                }
+            }
+        };
+
+        // 1. Background & Event CG layers
+        for slot in [
+            LayerSlot::Background,
+            LayerSlot::BackgroundOverlay,
+            LayerSlot::BackgroundSub,
+            LayerSlot::EventCg,
+            LayerSlot::EventCgDiff,
+        ] {
+            if let Some(layer) = state.layers.get(&slot) {
+                if layer.visible && layer.alpha > 0.005 {
+                    if let Some(img) = layer.textures.as_ref().and_then(|t| t.first()) {
+                        let w = PSP_VIRTUAL_WIDTH as f32 * layer.scale;
+                        let h = PSP_VIRTUAL_HEIGHT as f32 * layer.scale;
+                        let x = (PSP_VIRTUAL_WIDTH as f32 - w) * 0.5;
+                        let y = (PSP_VIRTUAL_HEIGHT as f32 - h) * 0.5;
+                        blit_layer(
+                            &mut fb,
+                            img.width,
+                            img.height,
+                            &img.rgba,
+                            [x, y, w, h],
+                            [1.0, 1.0, 1.0, layer.alpha],
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Static character portraits
+        let tint = state.portrait_tint;
+        for portrait in state.portraits.values() {
+            if !portrait.visible || portrait.alpha <= 0.005 {
+                continue;
+            }
+            if let Some(ref layers) = portrait.layers {
+                for lidx in portrait.active_layer_indices() {
+                    if let Some(img) = layers.get(lidx) {
+                        let rect = portrait.dest_rect_virtual(img.width, img.height);
+                        blit_layer(
+                            &mut fb,
+                            img.width,
+                            img.height,
+                            &img.rgba,
+                            rect,
+                            [tint[0], tint[1], tint[2], portrait.alpha],
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Foreground Cut-Ins / Effect overlays
+        for slot in [
+            LayerSlot::CutIn,
+            LayerSlot::CutInAlt,
+            LayerSlot::EffectOverlay,
+        ] {
+            if let Some(layer) = state.layers.get(&slot) {
+                if layer.visible && layer.alpha > 0.005 {
+                    if let Some(img) = layer.textures.as_ref().and_then(|t| t.first()) {
+                        let w = PSP_VIRTUAL_WIDTH as f32 * layer.scale;
+                        let h = PSP_VIRTUAL_HEIGHT as f32 * layer.scale;
+                        let x = (PSP_VIRTUAL_WIDTH as f32 - w) * 0.5;
+                        let y = (PSP_VIRTUAL_HEIGHT as f32 - h) * 0.5;
+                        blit_layer(
+                            &mut fb,
+                            img.width,
+                            img.height,
+                            &img.rgba,
+                            [x, y, w, h],
+                            [1.0, 1.0, 1.0, layer.alpha],
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. Screen fade/flash overlay tint
+        if state.screen_overlay.alpha > 0.005 {
+            let a = state.screen_overlay.alpha.clamp(0.0, 1.0);
+            let inv = 1.0 - a;
+            let [r, g, b] = state.screen_overlay.color_rgb;
+            for px in fb.as_chunks_mut::<4>().0 {
+                px[0] = (r * 255.0 * a + f32::from(px[0]) * inv).clamp(0.0, 255.0) as u8;
+                px[1] = (g * 255.0 * a + f32::from(px[1]) * inv).clamp(0.0, 255.0) as u8;
+                px[2] = (b * 255.0 * a + f32::from(px[2]) * inv).clamp(0.0, 255.0) as u8;
+                px[3] = 255;
+            }
+        }
+
+        fb
     }
 }
 
@@ -4822,5 +5330,66 @@ mod tests {
         assert!(rt.vm().state().read_messages.contains(&0));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn drives_gpu_transitions_flash_shake_and_color_grading_filters() {
+        let mut state = SceneState::default();
+        assert!(state.build_post_effect_state().is_identity());
+
+        // Trigger iris transition to black (`OP 202` mode 5)
+        state
+            .scene_transition
+            .start(TransitionKind::IrisIn, 400, true, [0.0, 0.0, 0.0]);
+        state.scene_transition.update(0.2);
+        let eff = state.build_post_effect_state();
+        assert_eq!(eff.transition_kind, TransitionKind::IrisIn);
+        assert!((eff.transition_progress - 0.5).abs() < 0.02);
+        assert!(eff.transition_to_color);
+
+        // Trigger crossfade snapshot flag (`OP 204` BG transition)
+        state
+            .scene_transition
+            .start(TransitionKind::WipeLeft, 500, false, [0.0; 3]);
+        assert!(state.scene_transition.take_snapshot_flag());
+        assert!(!state.scene_transition.take_snapshot_flag());
+
+        // Trigger full-screen white flash (`OP 203`), camera shake (`OP 407`), and sepia flashback filter (`OP 403`)
+        state.screen_overlay.apply(0xFFFFFF, 255, 0, 500, 0, true);
+        state.camera.start_shake(10.0, 6.0, 500);
+        state
+            .color_grading
+            .set(ColorFilterKind::Sepia, 0.9, [1.0, 0.9, 0.78], 0);
+        state.screen_overlay.update(0.1);
+        state.camera.update(0.05);
+        state.color_grading.update(0.05);
+
+        let pe = state.build_post_effect_state();
+        assert!(!pe.is_identity());
+        assert_eq!(pe.filter_kind, ColorFilterKind::Sepia);
+        assert!((pe.filter_strength - 0.9).abs() < 1e-4);
+        assert!(pe.flash_alpha > 0.5);
+        assert!(pe.shake_offset_uv[0].abs() > 0.0 || pe.shake_offset_uv[1].abs() > 0.0);
+
+        // Monochrome and tint switches + clear
+        state
+            .color_grading
+            .set(ColorFilterKind::Monochrome, 1.0, [1.0; 3], 0);
+        assert_eq!(
+            state.build_post_effect_state().filter_kind,
+            ColorFilterKind::Monochrome
+        );
+        state
+            .color_grading
+            .set(ColorFilterKind::Tint, 0.75, [0.7, 0.8, 1.2], 0);
+        assert_eq!(
+            state.build_post_effect_state().filter_kind,
+            ColorFilterKind::Tint
+        );
+        state.color_grading.clear(0);
+        assert_eq!(
+            state.build_post_effect_state().filter_kind,
+            ColorFilterKind::None
+        );
     }
 }

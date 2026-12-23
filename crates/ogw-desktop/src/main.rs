@@ -1,5 +1,6 @@
 mod audio_player;
 mod gamepad;
+mod library_ui;
 mod model;
 mod pmf_player;
 mod vn_player;
@@ -10,7 +11,7 @@ use std::time::Instant;
 
 use clap::Parser;
 use egui::{Color32, RichText, TextureId, Vec2};
-use ogw_engine::{PlayerAction, PlayerOverlayMode};
+use ogw_engine::{GameLibrary, PlayerAction, PlayerOverlayMode, RuntimeBlock};
 use ogw_gfx::{
     BlendMode, CameraTransform, DrawCommand, MeshCommand, MeshTransform, SceneCompositor,
     TextureRef, ViewportRect,
@@ -26,6 +27,7 @@ use winit::window::{Window, WindowId};
 
 use crate::audio_player::AudioPlayer;
 use crate::gamepad::GamepadController;
+use crate::library_ui::{render_library_ui, LibraryAction, LibraryCoverTextures};
 use crate::model::{filter_seekmap_entries, AssetCatalog, DecodedLayer};
 use crate::vn_player::VnSession;
 
@@ -33,11 +35,11 @@ use crate::vn_player::VnSession;
 #[command(
     name = "ogw-desktop",
     version,
-    about = "OpenGuyzware cross-platform wgpu + winit Visual Novel player & UMD asset explorer"
+    about = "OpenGuyzware cross-platform wgpu + winit Visual Novel player, Game Library launcher, & UMD asset explorer"
 )]
 struct Args {
-    /// Path to a PSP UMD .iso file or extracted UMD directory (Disc 1)
-    path: PathBuf,
+    /// Optional path to a PSP UMD .iso file or extracted UMD directory (omit to open the native Game Library Launcher)
+    path: Option<PathBuf>,
 
     /// Optional path to Disc 2 .iso or extracted UMD directory for seamless multi-disc switching
     #[arg(long = "disc2")]
@@ -70,6 +72,7 @@ struct Args {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AppMode {
+    Library,
     Explorer,
     Playable,
 }
@@ -416,7 +419,7 @@ impl GpuState {
 }
 
 struct DesktopApp {
-    umd_path: PathBuf,
+    umd_path: Option<PathBuf>,
     disc2_path: Option<PathBuf>,
     override_dirs: Vec<PathBuf>,
     verify_crc: bool,
@@ -425,7 +428,14 @@ struct DesktopApp {
     custom_font: Option<PathBuf>,
 
     mode: AppMode,
-    catalog: AssetCatalog,
+    library: GameLibrary,
+    library_path: PathBuf,
+    cover_cache_dir: PathBuf,
+    library_selected: Option<String>,
+    library_filter: String,
+    cover_textures: LibraryCoverTextures,
+
+    catalog: Option<AssetCatalog>,
     vn: Option<VnSession>,
     audio: AudioPlayer,
     gamepad: GamepadController,
@@ -453,19 +463,44 @@ struct DesktopApp {
 }
 
 impl DesktopApp {
-    fn new(args: Args, catalog: AssetCatalog, vn: Option<VnSession>) -> Self {
-        let mode = if args.play {
-            AppMode::Playable
+    fn new(args: Args, catalog: Option<AssetCatalog>, vn: Option<VnSession>) -> Self {
+        let library_path = GameLibrary::default_library_path();
+        let cover_cache_dir = GameLibrary::default_cover_cache_dir();
+        let mut library = GameLibrary::load_or_default(&library_path);
+        library.sort_by_recent_then_title();
+        let library_selected = library.games.first().map(|g| g.logical_series_id.clone());
+
+        let (mode, status) = if args.path.is_none() {
+            (
+                AppMode::Library,
+                format!(
+                    "Loaded {} title(s) from {}",
+                    library.games.len(),
+                    library_path.display()
+                ),
+            )
+        } else if args.play {
+            let disc_lbl = vn
+                .as_ref()
+                .map(|v| v.core.runtime.host().disc_id().to_string())
+                .unwrap_or_else(|| "UMD".to_string());
+            (AppMode::Playable, format!("Playing {disc_lbl}"))
         } else {
-            AppMode::Explorer
+            let status = catalog
+                .as_ref()
+                .map(|c| {
+                    format!(
+                        "Mounted {} ({:?}, {:?}, {:?})",
+                        c.disc_id,
+                        c.vfs.features().generation,
+                        c.vfs.features().audio_middleware,
+                        c.vfs.features().portrait_backend,
+                    )
+                })
+                .unwrap_or_else(|| "Ready".to_string());
+            (AppMode::Explorer, status)
         };
-        let status = format!(
-            "Mounted {} ({:?}, {:?}, {:?})",
-            catalog.disc_id,
-            catalog.vfs.features().generation,
-            catalog.vfs.features().audio_middleware,
-            catalog.vfs.features().portrait_backend,
-        );
+
         Self {
             umd_path: args.path,
             disc2_path: args.disc2,
@@ -475,6 +510,12 @@ impl DesktopApp {
             save_dir: args.save_dir,
             custom_font: args.font,
             mode,
+            library,
+            library_path,
+            cover_cache_dir,
+            library_selected,
+            library_filter: String::new(),
+            cover_textures: LibraryCoverTextures::default(),
             catalog,
             vn,
             audio: AudioPlayer::new(),
@@ -499,12 +540,67 @@ impl DesktopApp {
         }
     }
 
+    fn save_library(&mut self) {
+        if let Err(err) = self.library.save(&self.library_path) {
+            self.status_message = format!("Failed to save library.json: {err}");
+        }
+    }
+
+    fn update_window_title(&self) {
+        let Some(ref gpu) = self.gpu else {
+            return;
+        };
+        let title = match self.mode {
+            AppMode::Library => "OpenGuyzware — Game Library".to_string(),
+            AppMode::Explorer => self
+                .catalog
+                .as_ref()
+                .map(|c| format!("OpenGuyzware Explorer — {}", c.disc_title))
+                .unwrap_or_else(|| "OpenGuyzware Explorer".to_string()),
+            AppMode::Playable => self
+                .vn
+                .as_ref()
+                .map(|v| format!("OpenGuyzware — {}", v.core.runtime.host().disc_id()))
+                .unwrap_or_else(|| "OpenGuyzware".to_string()),
+        };
+        gpu.window.set_title(&title);
+    }
+
+    fn ensure_catalog(&mut self) -> bool {
+        if self.catalog.is_some() {
+            return true;
+        }
+        let Some(ref path) = self.umd_path else {
+            return false;
+        };
+        match AssetCatalog::open(path.clone(), &self.override_dirs, self.verify_crc) {
+            Ok(cat) => {
+                self.status_message = format!(
+                    "Mounted {} ({:?}, {:?}, {:?})",
+                    cat.disc_id,
+                    cat.vfs.features().generation,
+                    cat.vfs.features().audio_middleware,
+                    cat.vfs.features().portrait_backend,
+                );
+                self.catalog = Some(cat);
+                true
+            }
+            Err(err) => {
+                self.status_message = format!("Failed to open Explorer: {err}");
+                false
+            }
+        }
+    }
+
     fn ensure_vn_session(&mut self) -> bool {
         if self.vn.is_some() {
             return true;
         }
+        let Some(ref path) = self.umd_path else {
+            return false;
+        };
         match VnSession::open(
-            &self.umd_path,
+            path,
             self.disc2_path.as_ref(),
             &self.override_dirs,
             self.verify_crc,
@@ -523,15 +619,66 @@ impl DesktopApp {
         }
     }
 
+    fn launch_from_library(&mut self, series_id: &str, target_mode: AppMode) {
+        let Some(entry) = self.library.find_game(series_id).cloned() else {
+            return;
+        };
+        let Some(disc1) = entry.primary_disc_path().cloned() else {
+            self.status_message = format!("No disc path configured for {}", entry.title);
+            return;
+        };
+        let disc2 = entry.disc2_path().cloned();
+
+        // Tear down any previous session cleanly
+        if let Some(ref mut vn) = self.vn {
+            vn.stop_movie(&mut self.audio);
+            vn.core.persist_system_save();
+        }
+        self.audio.stop_all();
+        self.vn = None;
+        self.catalog = None;
+        self.preview = None;
+        self.live2d_preview = None;
+        self.mp_preview = None;
+        if let Some(ref mut gpu) = self.gpu {
+            gpu.compositor.clear_texture_cache();
+            gpu.live2d_compositor.clear_texture_cache();
+            gpu.mp_compositor.clear_texture_cache();
+        }
+
+        self.umd_path = Some(disc1);
+        self.disc2_path = disc2;
+        self.override_dirs = entry.override_dirs.clone();
+        self.custom_font = entry.custom_font_path.clone();
+        self.initial_script = None;
+
+        self.library.mark_played(&entry.logical_series_id);
+        self.save_library();
+
+        self.switch_mode(target_mode);
+    }
+
     fn switch_mode(&mut self, target: AppMode) {
         if self.mode == target {
             return;
         }
         match target {
+            AppMode::Library => {
+                if let Some(ref mut vn) = self.vn {
+                    vn.stop_movie(&mut self.audio);
+                    vn.core.persist_system_save();
+                }
+                self.audio.stop_all();
+                self.vn = None;
+                self.catalog = None;
+                self.mode = AppMode::Library;
+                self.update_window_title();
+            }
             AppMode::Playable => {
                 self.audio.stop();
                 if self.ensure_vn_session() {
                     self.mode = AppMode::Playable;
+                    self.update_window_title();
                 }
             }
             AppMode::Explorer => {
@@ -540,7 +687,10 @@ impl DesktopApp {
                     vn.core.persist_system_save();
                 }
                 self.audio.stop_vn_all();
-                self.mode = AppMode::Explorer;
+                if self.ensure_catalog() {
+                    self.mode = AppMode::Explorer;
+                    self.update_window_title();
+                }
             }
         }
     }
@@ -598,14 +748,314 @@ impl DesktopApp {
 
     fn render_frame(&mut self) {
         match self.mode {
+            AppMode::Library => self.render_library_frame(),
             AppMode::Explorer => self.render_explorer_frame(),
             AppMode::Playable => self.render_playable_frame(),
         }
     }
 
+    fn render_library_frame(&mut self) {
+        let Some(gpu) = self.gpu.as_mut() else {
+            return;
+        };
+
+        let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
+        let ctx = gpu.egui_ctx.clone();
+        let mut pending_action: Option<LibraryAction> = None;
+
+        let full_output = ctx.run(raw_input, |ctx| {
+            let gpu_ref = &mut *gpu;
+            pending_action = render_library_ui(
+                ctx,
+                &self.library,
+                &mut self.library_selected,
+                &mut self.library_filter,
+                &self.status_message,
+                &mut self.cover_textures,
+                |w, h, rgba| {
+                    gpu_ref.upload_rgba_texture(w, h, rgba, wgpu::FilterMode::Linear, None)
+                },
+            );
+        });
+
+        gpu.egui_state
+            .handle_platform_output(&gpu.window, full_output.platform_output);
+        let tris = gpu
+            .egui_ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+        for (id, delta) in &full_output.textures_delta.set {
+            gpu.egui_renderer
+                .update_texture(&gpu.device, &gpu.queue, *id, delta);
+        }
+
+        let screen_desc = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [gpu.config.width, gpu.config.height],
+            pixels_per_point: full_output.pixels_per_point,
+        };
+
+        let output_frame = match gpu.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                gpu.surface.configure(&gpu.device, &gpu.config);
+                return;
+            }
+            Err(_) => return,
+        };
+        let view = output_frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ogw-desktop-library-encoder"),
+            });
+        gpu.egui_renderer.update_buffers(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &tris,
+            &screen_desc,
+        );
+        {
+            let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ogw-desktop-library-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.04,
+                            g: 0.05,
+                            b: 0.08,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+            let mut rpass = rpass.forget_lifetime();
+            gpu.egui_renderer.render(&mut rpass, &tris, &screen_desc);
+        }
+        gpu.queue.submit(Some(encoder.finish()));
+        output_frame.present();
+
+        for id in &full_output.textures_delta.free {
+            gpu.egui_renderer.free_texture(id);
+        }
+
+        if let Some(act) = pending_action {
+            self.handle_library_action(act);
+        }
+    }
+
+    fn handle_library_action(&mut self, action: LibraryAction) {
+        match action {
+            LibraryAction::LaunchPlay(sid) => {
+                self.launch_from_library(&sid, AppMode::Playable);
+            }
+            LibraryAction::LaunchExplorer(sid) => {
+                self.launch_from_library(&sid, AppMode::Explorer);
+            }
+            LibraryAction::AddIso => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Add PSP UMD .iso Image")
+                    .add_filter("PSP ISO Image", &["iso", "ISO"])
+                    .pick_file()
+                {
+                    match self.library.add_disc(&path, Some(&self.cover_cache_dir)) {
+                        Ok((entry, _)) => {
+                            if let Some(ref p) = entry.icon0_cache_path {
+                                self.cover_textures.invalidate_path(p);
+                            }
+                            if let Some(ref p) = entry.pic1_cache_path {
+                                self.cover_textures.invalidate_path(p);
+                            }
+                            self.library_selected = Some(entry.logical_series_id.clone());
+                            self.status_message = format!(
+                                "Added {} [{}] ({} disc(s))",
+                                entry.title,
+                                entry.logical_series_id,
+                                entry.discs.len()
+                            );
+                            self.save_library();
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Failed to add ISO: {err}");
+                        }
+                    }
+                }
+            }
+            LibraryAction::AddUmdFolder => {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title("Add Extracted PSP UMD Folder")
+                    .pick_folder()
+                {
+                    match self.library.add_disc(&dir, Some(&self.cover_cache_dir)) {
+                        Ok((entry, _)) => {
+                            if let Some(ref p) = entry.icon0_cache_path {
+                                self.cover_textures.invalidate_path(p);
+                            }
+                            if let Some(ref p) = entry.pic1_cache_path {
+                                self.cover_textures.invalidate_path(p);
+                            }
+                            self.library_selected = Some(entry.logical_series_id.clone());
+                            self.status_message = format!(
+                                "Added {} [{}] ({} disc(s))",
+                                entry.title,
+                                entry.logical_series_id,
+                                entry.discs.len()
+                            );
+                            self.save_library();
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Failed to add UMD folder: {err}");
+                        }
+                    }
+                }
+            }
+            LibraryAction::ScanFolder => {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title("Scan Folder for PSP ISO / UMD Dumps")
+                    .pick_folder()
+                {
+                    let report = self
+                        .library
+                        .scan_directory(&dir, Some(&self.cover_cache_dir));
+                    self.status_message = format!(
+                        "Scanned {} candidate(s): {} disc(s) indexed into {} logical game(s) ({} cover(s) extracted, {} error(s))",
+                        report.scanned_candidates,
+                        report.added_or_updated_discs,
+                        report.paired_games_count,
+                        report.covers_extracted,
+                        report.errors.len()
+                    );
+                    if self.library_selected.is_none() {
+                        self.library_selected = self
+                            .library
+                            .games
+                            .first()
+                            .map(|g| g.logical_series_id.clone());
+                    }
+                    self.save_library();
+                }
+            }
+            LibraryAction::AttachDisc2Iso(sid) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Attach Disc 2 (.iso)")
+                    .add_filter("PSP ISO Image", &["iso", "ISO"])
+                    .pick_file()
+                {
+                    match self
+                        .library
+                        .attach_disc_to_game(&sid, &path, Some(&self.cover_cache_dir))
+                    {
+                        Ok(entry) => {
+                            self.status_message = format!(
+                                "Paired Disc 2 onto {} ({} discs total)",
+                                entry.title,
+                                entry.discs.len()
+                            );
+                            self.save_library();
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Failed to attach Disc 2: {err}");
+                        }
+                    }
+                }
+            }
+            LibraryAction::AttachDisc2Folder(sid) => {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title("Attach Disc 2 Extracted UMD Folder")
+                    .pick_folder()
+                {
+                    match self
+                        .library
+                        .attach_disc_to_game(&sid, &dir, Some(&self.cover_cache_dir))
+                    {
+                        Ok(entry) => {
+                            self.status_message = format!(
+                                "Paired Disc 2 onto {} ({} discs total)",
+                                entry.title,
+                                entry.discs.len()
+                            );
+                            self.save_library();
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Failed to attach Disc 2: {err}");
+                        }
+                    }
+                }
+            }
+            LibraryAction::AddOverrideDir(sid) => {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title("Select Mod / Translation Override Folder")
+                    .pick_folder()
+                {
+                    if let Err(err) = self.library.add_override_dir(&sid, dir.clone()) {
+                        self.status_message = format!("Failed to add override folder: {err}");
+                    } else {
+                        self.status_message = format!("Added override folder: {}", dir.display());
+                        self.save_library();
+                    }
+                }
+            }
+            LibraryAction::RemoveOverrideDir(sid, idx) => {
+                if self.library.remove_override_dir(&sid, idx).is_ok() {
+                    self.status_message = "Removed override folder".to_string();
+                    self.save_library();
+                }
+            }
+            LibraryAction::PickCustomFont(sid) => {
+                if let Some(font) = rfd::FileDialog::new()
+                    .set_title("Choose Custom Font (.ttf / .otf / .ttc)")
+                    .add_filter("Fonts", &["ttf", "otf", "ttc", "TTF", "OTF", "TTC"])
+                    .pick_file()
+                {
+                    if let Err(err) = self.library.set_custom_font(&sid, Some(font.clone())) {
+                        self.status_message = format!("Failed to set font: {err}");
+                    } else {
+                        self.status_message = format!("Set custom font: {}", font.display());
+                        self.save_library();
+                    }
+                }
+            }
+            LibraryAction::ClearCustomFont(sid) => {
+                if self.library.set_custom_font(&sid, None).is_ok() {
+                    self.status_message = "Reset custom font to system default".to_string();
+                    self.save_library();
+                }
+            }
+            LibraryAction::RemoveGame(sid) => {
+                if self.library.remove_game(&sid) {
+                    self.library_selected = self
+                        .library
+                        .games
+                        .first()
+                        .map(|g| g.logical_series_id.clone());
+                    self.status_message = format!("Removed {sid} from library");
+                    self.save_library();
+                }
+            }
+        }
+    }
+
     fn render_playable_frame(&mut self) {
         if !self.ensure_vn_session() {
-            self.mode = AppMode::Explorer;
+            self.mode = AppMode::Library;
+            self.update_window_title();
+            return;
+        }
+
+        // Check if the user selected "Game Library" on the native Title Screen
+        if self
+            .vn
+            .as_mut()
+            .is_some_and(|v| v.core.take_return_to_library_request())
+        {
+            self.switch_mode(AppMode::Library);
             return;
         }
 
@@ -644,11 +1094,12 @@ impl DesktopApp {
         let ctx = gpu.egui_ctx.clone();
         let ppp = gpu.window.scale_factor() as f32;
 
+        let mut switch_to_library = false;
         let mut switch_to_explorer = false;
         let mut req_quick_save = false;
         let mut req_quick_load = false;
-        let mut req_save_slot: Option<usize> = None;
-        let mut req_load_slot: Option<usize> = None;
+        let mut req_open_slots = false;
+        let mut req_toggle_movie_pause = false;
         let mut req_jump_script: Option<usize> = None;
         let mut req_switch_disc = false;
         let mut req_overlay_action: Option<PlayerAction> = None;
@@ -670,6 +1121,13 @@ impl DesktopApp {
                 .exact_height(top_bar_logical_h)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
+                        if ui
+                            .button("Library")
+                            .on_hover_text("Return to Game Library Launcher")
+                            .clicked()
+                        {
+                            switch_to_library = true;
+                        }
                         if ui
                             .button("Explorer (F1)")
                             .on_hover_text("Switch to UMD Asset Explorer")
@@ -770,11 +1228,27 @@ impl DesktopApp {
                         if ui.button("Q.Load (F9)").clicked() {
                             req_quick_load = true;
                         }
-                        if ui
-                            .selectable_label(vn.save_modal_open, "Slots (F6)")
-                            .clicked()
-                        {
-                            vn.save_modal_open = !vn.save_modal_open;
+                        let slots_open = matches!(
+                            vn.core.overlay_mode,
+                            PlayerOverlayMode::SaveSlot | PlayerOverlayMode::LoadSlot
+                        );
+                        if ui.selectable_label(slots_open, "Slots (F6)").clicked() {
+                            req_open_slots = true;
+                        }
+                        if vn.pmf_player.is_decoding_live() {
+                            let progress_txt = vn
+                                .pmf_player
+                                .playback_progress(&self.audio)
+                                .map(|(e, d)| format!(" ({e:.0}s/{d:.0}s)"))
+                                .unwrap_or_default();
+                            let mlbl = if vn.pmf_player.is_paused() {
+                                format!("Resume Movie (P){progress_txt}")
+                            } else {
+                                format!("Pause Movie (P){progress_txt}")
+                            };
+                            if ui.button(mlbl).clicked() {
+                                req_toggle_movie_pause = true;
+                            }
                         }
                         ui.separator();
 
@@ -831,53 +1305,6 @@ impl DesktopApp {
                         });
                     });
                 vn.chapter_picker_open = open;
-            }
-
-            // Optional Save / Load Slots modal
-            if vn.save_modal_open {
-                let mut open = vn.save_modal_open;
-                let existing = vn.core.save_manager.list_slots(10);
-                egui::Window::new("Save / Load Slots (F6)")
-                    .open(&mut open)
-                    .default_width(440.0)
-                    .show(ctx, |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "Save folder: {} (system.json shared across discs)",
-                                vn.core.save_manager.save_dir().display()
-                            ))
-                            .weak(),
-                        );
-                        ui.separator();
-                        for slot in 0..8 {
-                            let info = existing.iter().find(|s| s.slot == slot);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("Slot {}", slot + 1)).strong());
-                                if ui.button("Save").clicked() {
-                                    req_save_slot = Some(slot);
-                                }
-                                if ui
-                                    .add_enabled(info.is_some(), egui::Button::new("Load"))
-                                    .clicked()
-                                {
-                                    req_load_slot = Some(slot);
-                                }
-                                if let Some(meta) = info {
-                                    let preview: String =
-                                        meta.last_dialogue.chars().take(24).collect();
-                                    ui.label(format!(
-                                        "[{}] {} — {}",
-                                        meta.disc_id,
-                                        meta.script_name,
-                                        preview.replace('\n', " ")
-                                    ));
-                                } else {
-                                    ui.label(RichText::new("(empty)").weak());
-                                }
-                            });
-                        }
-                    });
-                vn.save_modal_open = open;
             }
         });
 
@@ -964,22 +1391,43 @@ impl DesktopApp {
         }
 
         // Process deferred VN actions
+        if switch_to_library {
+            self.switch_mode(AppMode::Library);
+            return;
+        }
         if switch_to_explorer {
             self.switch_mode(AppMode::Explorer);
+            return;
         }
         if let Some(ref mut vn) = self.vn {
             if req_quick_save {
+                if let Some(ref gpu) = self.gpu {
+                    if vn.core.overlay_mode == PlayerOverlayMode::InGame {
+                        vn.refresh_gpu_thumbnail(&gpu.device, &gpu.queue, &gpu.compositor);
+                    }
+                }
                 vn.quick_save();
             }
             if req_quick_load {
                 vn.quick_load(&mut self.audio);
             }
-            if let Some(slot) = req_save_slot {
-                vn.save_slot(slot);
+            if req_open_slots {
+                if matches!(
+                    vn.core.overlay_mode,
+                    PlayerOverlayMode::SaveSlot | PlayerOverlayMode::LoadSlot
+                ) {
+                    vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
+                } else {
+                    if let Some(ref gpu) = self.gpu {
+                        if vn.core.overlay_mode == PlayerOverlayMode::InGame {
+                            vn.refresh_gpu_thumbnail(&gpu.device, &gpu.queue, &gpu.compositor);
+                        }
+                    }
+                    vn.core.open_save_slot_overlay(PlayerOverlayMode::InGame);
+                }
             }
-            if let Some(slot) = req_load_slot {
-                vn.load_slot(slot, &mut self.audio);
-                vn.save_modal_open = false;
+            if req_toggle_movie_pause {
+                vn.toggle_movie_pause(&self.audio);
             }
             if let Some(sid) = req_jump_script {
                 vn.stop_movie(&mut self.audio);
@@ -1000,17 +1448,30 @@ impl DesktopApp {
                 vn.stop_movie(&mut self.audio);
                 vn.handle_action(act, &mut self.audio);
             }
+            if vn.core.take_return_to_library_request() {
+                self.switch_mode(AppMode::Library);
+            }
         }
     }
 
     fn render_explorer_frame(&mut self) {
+        if !self.ensure_catalog() {
+            self.mode = AppMode::Library;
+            self.update_window_title();
+            return;
+        }
+        let Some(mut catalog) = self.catalog.take() else {
+            return;
+        };
         let Some(gpu) = self.gpu.as_mut() else {
+            self.catalog = Some(catalog);
             return;
         };
 
         let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
         let ctx = gpu.egui_ctx.clone();
 
+        let mut switch_to_library = false;
         let mut switch_to_playable = false;
         let mut pending_seekmap_gim: Option<ogw_vfs::SeekmapEntry> = None;
         let mut pending_resident_gim: Option<model::ResidentAsset> = None;
@@ -1103,6 +1564,13 @@ impl DesktopApp {
             egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui
+                        .button("Library")
+                        .on_hover_text("Return to Game Library Launcher")
+                        .clicked()
+                    {
+                        switch_to_library = true;
+                    }
+                    if ui
                         .button("Play Visual Novel (F1)")
                         .on_hover_text("Switch to playable Visual Novel mode")
                         .clicked()
@@ -1113,26 +1581,26 @@ impl DesktopApp {
                     ui.label(
                         RichText::new(format!(
                             "OpenGuyzware Explorer — {} [{}]",
-                            self.catalog.disc_title, self.catalog.disc_id
+                            catalog.disc_title, catalog.disc_id
                         ))
                         .strong(),
                     );
                     ui.separator();
-                    let f = self.catalog.vfs.features();
+                    let f = catalog.vfs.features();
                     ui.label(format!(
                         "{:?} | {:?} | {:?}",
                         f.generation, f.audio_middleware, f.portrait_backend
                     ));
                     ui.separator();
-                    let mut crc = self.catalog.vfs.verify_crc();
+                    let mut crc = catalog.vfs.verify_crc();
                     if ui.checkbox(&mut crc, "Verify CRC32").changed() {
-                        self.catalog.vfs.set_verify_crc(crc);
+                        catalog.vfs.set_verify_crc(crc);
                     }
-                    if !self.catalog.vfs.override_dirs().is_empty() {
+                    if !catalog.vfs.override_dirs().is_empty() {
                         ui.separator();
                         ui.colored_label(
                             Color32::from_rgb(120, 220, 140),
-                            format!("Overrides: {}", self.catalog.vfs.override_dirs().len()),
+                            format!("Overrides: {}", catalog.vfs.override_dirs().len()),
                         );
                     }
                 });
@@ -1197,14 +1665,14 @@ impl DesktopApp {
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(&mut self.tab, SidebarTab::Seekmap, "Seekmap");
-                        if !self.catalog.live2d_models.is_empty() {
+                        if !catalog.live2d_models.is_empty() {
                             ui.selectable_value(
                                 &mut self.tab,
                                 SidebarTab::Live2d,
-                                format!("Live2D ({})", self.catalog.live2d_models.len()),
+                                format!("Live2D ({})", catalog.live2d_models.len()),
                             );
                         }
-                        if self.catalog.has_motionportrait_assets() {
+                        if catalog.has_motionportrait_assets() {
                             ui.selectable_value(
                                 &mut self.tab,
                                 SidebarTab::MotionPortrait,
@@ -1223,32 +1691,32 @@ impl DesktopApp {
                                 ui.selectable_value(
                                     &mut self.mp_subtab,
                                     MpSidebarSubtab::Mp25d,
-                                    format!("MP 2.5D ({})", self.catalog.mp_bundles().len()),
+                                    format!("MP 2.5D ({})", catalog.mp_bundles().len()),
                                 );
                                 ui.selectable_value(
                                     &mut self.mp_subtab,
                                     MpSidebarSubtab::Rig3d,
-                                    format!("3D Rigs ({})", self.catalog.rig_characters.len()),
+                                    format!("3D Rigs ({})", catalog.rig_characters.len()),
                                 );
                                 ui.selectable_value(
                                     &mut self.mp_subtab,
                                     MpSidebarSubtab::Fmot,
-                                    format!(".fmot ({})", self.catalog.fmot_entries.len()),
+                                    format!(".fmot ({})", catalog.fmot_entries.len()),
                                 );
                                 ui.selectable_value(
                                     &mut self.mp_subtab,
                                     MpSidebarSubtab::Aim,
-                                    format!(".aim ({})", self.catalog.aim_entries.len()),
+                                    format!(".aim ({})", catalog.aim_entries.len()),
                                 );
                                 ui.selectable_value(
                                     &mut self.mp_subtab,
                                     MpSidebarSubtab::Fgeo2,
-                                    format!(".fgeo2 ({})", self.catalog.fgeo2_entries.len()),
+                                    format!(".fgeo2 ({})", catalog.fgeo2_entries.len()),
                                 );
                                 ui.selectable_value(
                                     &mut self.mp_subtab,
                                     MpSidebarSubtab::Fmdl,
-                                    format!(".fmdl ({})", self.catalog.fmdl_entries.len()),
+                                    format!(".fmdl ({})", catalog.fmdl_entries.len()),
                                 );
                             });
                             ui.horizontal(|ui| {
@@ -1273,7 +1741,7 @@ impl DesktopApp {
                                 .id_salt("mp_sidebar_scroll")
                                 .show(ui, |ui| match self.mp_subtab {
                                     MpSidebarSubtab::Mp25d => {
-                                        for (idx, b) in self.catalog.mp_bundles().iter().enumerate()
+                                        for (idx, b) in catalog.mp_bundles().iter().enumerate()
                                         {
                                             let label = match &b.script_stem {
                                                 Some(st) => format!(
@@ -1303,7 +1771,7 @@ impl DesktopApp {
                                     }
                                     MpSidebarSubtab::Rig3d => {
                                         for (idx, ch) in
-                                            self.catalog.rig_characters.iter().enumerate()
+                                            catalog.rig_characters.iter().enumerate()
                                         {
                                             let label = format!(
                                                 "[{idx:02}] {} ({}, {}, {} faces, {} parts)",
@@ -1335,7 +1803,7 @@ impl DesktopApp {
                                     MpSidebarSubtab::Fmot => {
                                         let mut shown = 0usize;
                                         for (idx, entry) in
-                                            self.catalog.fmot_entries.iter().enumerate()
+                                            catalog.fmot_entries.iter().enumerate()
                                         {
                                             if !q.is_empty()
                                                 && !entry
@@ -1369,7 +1837,7 @@ impl DesktopApp {
                                     }
                                     MpSidebarSubtab::Aim => {
                                         for (idx, entry) in
-                                            self.catalog.aim_entries.iter().enumerate()
+                                            catalog.aim_entries.iter().enumerate()
                                         {
                                             if !q.is_empty()
                                                 && !entry
@@ -1399,7 +1867,7 @@ impl DesktopApp {
                                     }
                                     MpSidebarSubtab::Fgeo2 => {
                                         for (idx, entry) in
-                                            self.catalog.fgeo2_entries.iter().enumerate()
+                                            catalog.fgeo2_entries.iter().enumerate()
                                         {
                                             if !q.is_empty()
                                                 && !entry
@@ -1430,7 +1898,7 @@ impl DesktopApp {
                                     MpSidebarSubtab::Fmdl => {
                                         let mut shown = 0usize;
                                         for (idx, entry) in
-                                            self.catalog.fmdl_entries.iter().enumerate()
+                                            catalog.fmdl_entries.iter().enumerate()
                                         {
                                             if !q.is_empty()
                                                 && !entry
@@ -1474,7 +1942,7 @@ impl DesktopApp {
                             ui.label(
                                 RichText::new(format!(
                                     "Models ({} .moc)",
-                                    self.catalog.live2d_models.len()
+                                    catalog.live2d_models.len()
                                 ))
                                 .strong(),
                             );
@@ -1482,7 +1950,7 @@ impl DesktopApp {
                                 .id_salt("live2d_models_scroll")
                                 .max_height(240.0)
                                 .show(ui, |ui| {
-                                    for (idx, entry) in self.catalog.live2d_models.iter().enumerate()
+                                    for (idx, entry) in catalog.live2d_models.iter().enumerate()
                                     {
                                         let selected = self
                                             .live2d_preview
@@ -1500,7 +1968,7 @@ impl DesktopApp {
                                 ui.label(
                                     RichText::new(format!(
                                         "Motions ({} .mtn)",
-                                        self.catalog.live2d_motions.len()
+                                        catalog.live2d_motions.len()
                                     ))
                                     .strong(),
                                 );
@@ -1531,7 +1999,7 @@ impl DesktopApp {
                                 .id_salt("live2d_motions_scroll")
                                 .show(ui, |ui| {
                                     for (idx, entry) in
-                                        self.catalog.live2d_motions.iter().enumerate()
+                                        catalog.live2d_motions.iter().enumerate()
                                     {
                                         if !mtn_query.is_empty()
                                             && !entry
@@ -1560,7 +2028,7 @@ impl DesktopApp {
                             ui.separator();
 
                             egui::ScrollArea::vertical().show(ui, |ui| {
-                                for group in &self.catalog.seekmap_groups {
+                                for group in &catalog.seekmap_groups {
                                     let filtered = filter_seekmap_entries(
                                         &group.entries,
                                         &self.search_query,
@@ -1603,11 +2071,11 @@ impl DesktopApp {
                             });
                         }
                         SidebarTab::Audio => {
-                            if self.catalog.audio_banks.is_empty() {
+                            if catalog.audio_banks.is_empty() {
                                 ui.label("No .afs or .awb audio banks found on disc.");
                             } else {
                                 ui.horizontal_wrapped(|ui| {
-                                    for (idx, bank) in self.catalog.audio_banks.iter().enumerate() {
+                                    for (idx, bank) in catalog.audio_banks.iter().enumerate() {
                                         let label =
                                             format!("{} ({})", bank.display_name, bank.track_count);
                                         ui.selectable_value(&mut self.selected_bank, idx, label);
@@ -1619,7 +2087,7 @@ impl DesktopApp {
                                 });
                                 ui.separator();
 
-                                if let Some(bank) = self.catalog.audio_banks.get(self.selected_bank) {
+                                if let Some(bank) = catalog.audio_banks.get(self.selected_bank) {
                                     let q = self.audio_search.trim().to_ascii_lowercase();
                                     let matching: Vec<(usize, &String)> = bank
                                         .track_names
@@ -1652,7 +2120,7 @@ impl DesktopApp {
                         }
                         SidebarTab::FirstDat => {
                             egui::ScrollArea::vertical().show(ui, |ui| {
-                                for asset in &self.catalog.resident_assets {
+                                for asset in &catalog.resident_assets {
                                     let tag = if asset.is_gim { "GIM" } else { "AUD" };
                                     let label = format!(
                                         "[{tag}] {}/{} ({} B)",
@@ -1670,7 +2138,7 @@ impl DesktopApp {
                         }
                         SidebarTab::Pmf => {
                             egui::ScrollArea::vertical().show(ui, |ui| {
-                                for pmf in &self.catalog.pmf_entries {
+                                for pmf in &catalog.pmf_entries {
                                     ui.group(|ui| {
                                         ui.label(RichText::new(&pmf.display_name).strong());
                                         if let Some(ref h) = pmf.header {
@@ -1758,7 +2226,7 @@ impl DesktopApp {
             // Optional right-hand MotionPortrait / 3D Rig controls panel
             if self.tab == SidebarTab::MotionPortrait {
                 if let Some(ref mut mp) = self.mp_preview {
-                    let mp_table = self.catalog.resolver.mp_emotion_table().cloned();
+                    let mp_table = catalog.resolver.mp_emotion_table().cloned();
                     egui::SidePanel::right("mp_controls_panel")
                         .default_width(300.0)
                         .min_width(230.0)
@@ -2190,9 +2658,13 @@ impl DesktopApp {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 gpu.surface.configure(&gpu.device, &gpu.config);
+                self.catalog = Some(catalog);
                 return;
             }
-            Err(_) => return,
+            Err(_) => {
+                self.catalog = Some(catalog);
+                return;
+            }
         };
 
         let view = output_frame
@@ -2347,12 +2819,18 @@ impl DesktopApp {
             gpu.egui_renderer.free_texture(id);
         }
 
+        if switch_to_library {
+            self.catalog = Some(catalog);
+            self.switch_mode(AppMode::Library);
+            return;
+        }
         if switch_to_playable {
+            self.catalog = Some(catalog);
             self.switch_mode(AppMode::Playable);
             return;
         }
         if let Some(entry) = pending_seekmap_gim {
-            match self.catalog.load_seekmap_gim(&entry) {
+            match catalog.load_seekmap_gim(&entry) {
                 Ok((layers, from_ov)) => {
                     self.status_message =
                         format!("Decoded {} ({} layer(s))", entry.path, layers.len());
@@ -2362,7 +2840,7 @@ impl DesktopApp {
             }
         }
         if let Some(asset) = pending_resident_gim {
-            match self.catalog.load_resident_gim(&asset) {
+            match catalog.load_resident_gim(&asset) {
                 Ok(layers) => {
                     let path = format!("first.dat/{}/{}", asset.container, asset.name);
                     self.status_message = format!("Decoded {path}");
@@ -2372,7 +2850,7 @@ impl DesktopApp {
             }
         }
         if let Some(asset) = pending_resident_audio {
-            match self.catalog.load_resident_audio(&asset) {
+            match catalog.load_resident_audio(&asset) {
                 Ok(decoded) => {
                     let label = format!("first.dat/{}/{}", asset.container, asset.name);
                     match self.audio.play(label.clone(), decoded) {
@@ -2384,13 +2862,13 @@ impl DesktopApp {
             }
         }
         if let Some((bank_idx, track_idx)) = pending_bank_track {
-            if let Some(bank) = self.catalog.audio_banks.get(bank_idx).cloned() {
+            if let Some(bank) = catalog.audio_banks.get(bank_idx).cloned() {
                 let name = bank
                     .track_names
                     .get(track_idx)
                     .cloned()
                     .unwrap_or_else(|| format!("track_{track_idx}"));
-                match self.catalog.load_bank_track(&bank, track_idx) {
+                match catalog.load_bank_track(&bank, track_idx) {
                     Ok(decoded) => {
                         let label = format!("{}/{}", bank.display_name, name);
                         match self.audio.play(label.clone(), decoded) {
@@ -2406,7 +2884,7 @@ impl DesktopApp {
             self.refresh_active_layer_texture();
         }
         if let Some(model_idx) = pending_live2d_model {
-            match self.catalog.load_live2d_model(model_idx) {
+            match catalog.load_live2d_model(model_idx) {
                 Ok(loaded) => {
                     let mut tex_keys = Vec::with_capacity(loaded.textures.len());
                     if let Some(ref mut gpu) = self.gpu {
@@ -2450,7 +2928,7 @@ impl DesktopApp {
             }
         }
         if let Some(motion_idx) = pending_live2d_motion {
-            match self.catalog.load_live2d_motion(motion_idx) {
+            match catalog.load_live2d_motion(motion_idx) {
                 Ok((mname, clip)) => {
                     if let Some(ref mut l2d) = self.live2d_preview {
                         let looping = l2d.motion_looping;
@@ -2463,7 +2941,7 @@ impl DesktopApp {
             }
         }
         if let Some(bundle_idx) = pending_mp_bundle {
-            match self.catalog.load_mp_bundle(bundle_idx) {
+            match catalog.load_mp_bundle(bundle_idx) {
                 Ok((bundle, textures)) => {
                     if let Some(ref mut gpu) = self.gpu {
                         for (key, gim) in &textures {
@@ -2521,10 +2999,7 @@ impl DesktopApp {
             }
         }
         if let Some((char_idx, face_idx, hand_idx)) = pending_rig_char {
-            match self
-                .catalog
-                .load_3d_character_rig(char_idx, face_idx, hand_idx)
-            {
+            match catalog.load_3d_character_rig(char_idx, face_idx, hand_idx) {
                 Ok((label, instance, textures)) => {
                     if let Some(ref mut gpu) = self.gpu {
                         for (key, gim) in &textures {
@@ -2538,8 +3013,7 @@ impl DesktopApp {
                             );
                         }
                     }
-                    let (face_count, hand_count) = self
-                        .catalog
+                    let (face_count, hand_count) = catalog
                         .rig_characters
                         .get(char_idx)
                         .map_or((0, 0), |c| (c.face_count, c.hand_count));
@@ -2598,7 +3072,7 @@ impl DesktopApp {
             }
         }
         if let Some(fmdl_idx) = pending_standalone_fmdl {
-            match self.catalog.load_standalone_fmdl(fmdl_idx) {
+            match catalog.load_standalone_fmdl(fmdl_idx) {
                 Ok((label, instance, textures)) => {
                     if let Some(ref mut gpu) = self.gpu {
                         for (key, gim) in &textures {
@@ -2650,7 +3124,7 @@ impl DesktopApp {
             }
         }
         if let Some(fmot_idx) = pending_fmot {
-            match self.catalog.load_fmot(fmot_idx) {
+            match catalog.load_fmot(fmot_idx) {
                 Ok((mname, clip)) => {
                     if let Some(ref mut mp) = self.mp_preview {
                         let looping = mp.fmot_looping;
@@ -2666,7 +3140,7 @@ impl DesktopApp {
             }
         }
         if let Some(aim_idx) = pending_aim {
-            match self.catalog.load_aim(aim_idx) {
+            match catalog.load_aim(aim_idx) {
                 Ok((aname, scene)) => {
                     if let Some(ref mut mp) = self.mp_preview {
                         mp.instance.apply_aim_scene(Arc::clone(&scene));
@@ -2686,7 +3160,7 @@ impl DesktopApp {
             }
         }
         if let Some(fgeo2_idx) = pending_fgeo2 {
-            match self.catalog.load_fgeo2(fgeo2_idx) {
+            match catalog.load_fgeo2(fgeo2_idx) {
                 Ok((gname, geo)) => {
                     let segs = geo.segments.len();
                     if let Some(ref mut mp) = self.mp_preview {
@@ -2697,6 +3171,7 @@ impl DesktopApp {
                 Err(err) => self.status_message = format!(".fgeo2 load error: {err}"),
             }
         }
+        self.catalog = Some(catalog);
     }
 
     fn handle_playable_key(&mut self, code: KeyCode) {
@@ -2710,6 +3185,11 @@ impl DesktopApp {
         match code {
             KeyCode::Space | KeyCode::Enter => {
                 vn.handle_action(PlayerAction::Advance, &mut self.audio);
+            }
+            KeyCode::KeyP => {
+                if *vn.core.runtime.block() == RuntimeBlock::Movie {
+                    vn.toggle_movie_pause(&self.audio);
+                }
             }
             KeyCode::ArrowUp => {
                 vn.handle_action(PlayerAction::NavigateUp, &mut self.audio);
@@ -2743,8 +3223,6 @@ impl DesktopApp {
                     vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
                 } else if vn.chapter_picker_open {
                     vn.chapter_picker_open = false;
-                } else if vn.save_modal_open {
-                    vn.save_modal_open = false;
                 } else if vn.core.inventory_open {
                     vn.core.inventory_open = false;
                 } else if vn.core.runtime.backlog_open {
@@ -2774,10 +3252,27 @@ impl DesktopApp {
                 vn.handle_action(PlayerAction::OpenTitleMenu, &mut self.audio);
             }
             KeyCode::F5 => {
+                if let Some(ref gpu) = self.gpu {
+                    if vn.core.overlay_mode == PlayerOverlayMode::InGame {
+                        vn.refresh_gpu_thumbnail(&gpu.device, &gpu.queue, &gpu.compositor);
+                    }
+                }
                 vn.quick_save();
             }
             KeyCode::F6 => {
-                vn.save_modal_open = !vn.save_modal_open;
+                if matches!(
+                    vn.core.overlay_mode,
+                    PlayerOverlayMode::SaveSlot | PlayerOverlayMode::LoadSlot
+                ) {
+                    vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
+                } else {
+                    if let Some(ref gpu) = self.gpu {
+                        if vn.core.overlay_mode == PlayerOverlayMode::InGame {
+                            vn.refresh_gpu_thumbnail(&gpu.device, &gpu.queue, &gpu.compositor);
+                        }
+                    }
+                    vn.core.open_save_slot_overlay(PlayerOverlayMode::InGame);
+                }
             }
             KeyCode::F7 => {
                 vn.handle_action(PlayerAction::OpenSettings, &mut self.audio);
@@ -2813,6 +3308,9 @@ impl DesktopApp {
             }
             _ => {}
         }
+        if vn.core.take_return_to_library_request() {
+            self.switch_mode(AppMode::Library);
+        }
     }
 }
 
@@ -2821,8 +3319,21 @@ impl ApplicationHandler for DesktopApp {
         if self.gpu.is_some() {
             return;
         }
+        let initial_title = match self.mode {
+            AppMode::Library => "OpenGuyzware — Game Library".to_string(),
+            AppMode::Explorer => self
+                .catalog
+                .as_ref()
+                .map(|c| format!("OpenGuyzware Explorer — {}", c.disc_title))
+                .unwrap_or_else(|| "OpenGuyzware Explorer".to_string()),
+            AppMode::Playable => self
+                .vn
+                .as_ref()
+                .map(|v| format!("OpenGuyzware — {}", v.core.runtime.host().disc_id()))
+                .unwrap_or_else(|| "OpenGuyzware".to_string()),
+        };
         let attrs = Window::default_attributes()
-            .with_title(format!("OpenGuyzware — {}", self.catalog.disc_title))
+            .with_title(initial_title)
             .with_inner_size(LogicalSize::new(1200.0, 760.0));
         let window = Arc::new(
             event_loop
@@ -2961,19 +3472,24 @@ impl ApplicationHandler for DesktopApp {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let catalog = AssetCatalog::open(args.path.clone(), &args.override_dirs, args.verify_crc)?;
-    let vn = if args.play {
-        Some(VnSession::open(
-            &args.path,
-            args.disc2.as_ref(),
-            &args.override_dirs,
-            args.verify_crc,
-            args.script.as_deref(),
-            args.save_dir.as_ref(),
-            args.font.as_deref(),
-        )?)
+    let (catalog, vn) = if let Some(ref path) = args.path {
+        if args.play {
+            let vn = VnSession::open(
+                path,
+                args.disc2.as_ref(),
+                &args.override_dirs,
+                args.verify_crc,
+                args.script.as_deref(),
+                args.save_dir.as_ref(),
+                args.font.as_deref(),
+            )?;
+            (None, Some(vn))
+        } else {
+            let cat = AssetCatalog::open(path.clone(), &args.override_dirs, args.verify_crc)?;
+            (Some(cat), None)
+        }
     } else {
-        None
+        (None, None)
     };
 
     let event_loop = EventLoop::new()?;

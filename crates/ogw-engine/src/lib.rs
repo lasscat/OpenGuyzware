@@ -2,6 +2,7 @@ pub mod assets;
 pub mod fingerprint;
 pub mod flowchart;
 pub mod gallery;
+pub mod library;
 pub mod player;
 pub mod portrait;
 pub mod profile;
@@ -10,6 +11,8 @@ pub mod scene;
 pub mod script_host;
 pub mod settings;
 pub mod translation;
+
+pub use library::{GameLibrary, GameLibraryEntry, LibraryDiscEntry, LibraryScanReport};
 
 pub use assets::{
     decode_gim_or_bundle, infer_live2d_textures_for_model, mp_bundle_name_for_model_id,
@@ -39,15 +42,16 @@ pub use profile::{
     PSP_VIRTUAL_HEIGHT, PSP_VIRTUAL_WIDTH,
 };
 pub use save::{
-    BacklogEntry, InventoryItem, OreimoDocumentKind, OreimoDocumentPopup, SaveManager,
-    SaveSlotInfo, SaveSnapshot, SystemSave, TownMapPin,
+    build_dialogue_preview, format_play_time, BacklogEntry, InventoryItem, OreimoDocumentKind,
+    OreimoDocumentPopup, SaveManager, SaveSlotInfo, SaveSnapshot, SystemSave, TownMapPin,
+    SAVE_THUMB_HEIGHT, SAVE_THUMB_WIDTH,
 };
 pub use scene::{
     character_key_for_mp_bundle, count_visible_chars, decode_fade_rgb, AssetResolutionStats,
-    AudioCue, CameraState, ChoiceItemView, ChoicePresentation, DialoguePresentation,
-    Live2dHitResult, MovieHandoff, MpTopicPresentation, OisChoiceItemView, OisChoicePresentation,
-    RuntimeBlock, SceneHost, SceneRuntime, SceneState, ScreenOverlayState, TsukkomiPresentation,
-    VisualLayerState,
+    AudioCue, CameraState, ChoiceItemView, ChoicePresentation, ColorGradingState,
+    DialoguePresentation, Live2dHitResult, MovieHandoff, MpTopicPresentation, OisChoiceItemView,
+    OisChoicePresentation, RuntimeBlock, SceneHost, SceneRuntime, SceneState, SceneTransitionState,
+    ScreenOverlayState, TsukkomiPresentation, VisualLayerState,
 };
 pub use script_host::{
     load_disc_text_tables, DiscTextTables, ResolvedScriptEntry, SmokeRunReport, VfsScriptHost,

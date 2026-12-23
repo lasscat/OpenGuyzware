@@ -1,27 +1,29 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ogw_audio::DecodedAudio;
 use ogw_gfx::{
     push_backlog_overlay_ui, push_banner_ui, push_cg_fullscreen_ui, push_cg_gallery_grid_ui,
     push_choice_menu_ui, push_dialogue_box_ui, push_flowchart_overlay_ui, push_gallery_header_ui,
-    push_load_slot_overlay_ui, push_mobile_touch_hud_ui, push_movie_handoff_ui,
-    push_movie_theater_ui, push_mp_topic_menu_ui, push_music_gallery_ui, push_ois_choice_ui,
-    push_ois_hit_indicator_ui, push_oreimo_document_ui, push_settings_overlay_ui,
-    push_title_screen_ui, push_toradora_clock_hud_ui, push_toradora_extras_list_ui,
-    push_toradora_hud_ui, push_tsukkomi_hud, BacklogLineView, BlendMode, CameraTransform,
-    CgCardView, CgFullscreenView, ChoiceButtonView, DialogueBoxView, DrawCommand,
-    FlowchartEdgeView, FlowchartNodeView, FlowchartOverlayView, GalleryListItemView, GlyphAtlas,
-    InventoryItemView, JapaneseFont, LoadSlotRowView, MeshCommand, MobileTouchHudView,
-    MpTopicItemView, MpTopicMenuView, MpTopicOptionView, MusicDeckView, OisChoiceButtonView,
-    OreimoDocumentView, QuadCommand, SceneCompositor, SettingsRowView, TitleMenuItemView,
-    TitleScreenView, ToradoraClockView, ToradoraHudView, TouchHudButton, TouchHudHitRect,
-    TownMapPinView, TsukkomiHudView, UiHitRect, ViewportRect, HIT_ACTION_A, HIT_ACTION_B,
-    HIT_ACTION_C, HIT_BACK, HIT_SUBTAB_BASE, HIT_TAB_BASE, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
+    push_mobile_touch_hud_ui, push_movie_handoff_ui, push_movie_theater_ui, push_mp_topic_menu_ui,
+    push_music_gallery_ui, push_ois_choice_ui, push_ois_hit_indicator_ui, push_oreimo_document_ui,
+    push_save_load_slot_overlay_ui, push_settings_overlay_ui, push_title_screen_ui,
+    push_toradora_clock_hud_ui, push_toradora_extras_list_ui, push_toradora_hud_ui,
+    push_tsukkomi_hud, BacklogLineView, BlendMode, CameraTransform, CgCardView, CgFullscreenView,
+    ChoiceButtonView, DecodedRgbaImage, DialogueBoxView, DrawCommand, FlowchartEdgeView,
+    FlowchartNodeView, FlowchartOverlayView, GalleryListItemView, GlyphAtlas, InventoryItemView,
+    JapaneseFont, LoadSlotRowView, MeshCommand, MobileTouchHudView, MpTopicItemView,
+    MpTopicMenuView, MpTopicOptionView, MusicDeckView, OisChoiceButtonView, OreimoDocumentView,
+    QuadCommand, SceneCompositor, SettingsRowView, TextureRef, TitleMenuItemView, TitleScreenView,
+    ToradoraClockView, ToradoraHudView, TouchHudButton, TouchHudHitRect, TownMapPinView,
+    TsukkomiHudView, UiHitRect, ViewportRect, HIT_ACTION_A, HIT_ACTION_B, HIT_ACTION_C,
+    HIT_ACTION_D, HIT_ACTION_E, HIT_ACTION_F, HIT_BACK, HIT_SUBTAB_BASE, HIT_TAB_BASE,
+    VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
 };
 use ogw_live2d::BlendMode as Live2dBlendMode;
-use ogw_motionportrait::MotionPortraitInstance;
+use ogw_motionportrait::{Fgeo2Geometry, MotionPortraitInstance, FGEO2_SOLID_TEXTURE_KEY};
 use ogw_script::LayerSlot;
 use ogw_vfs::MultiDiscMount;
 
@@ -31,7 +33,10 @@ use crate::flowchart::{FlowchartGraph, FlowchartNodeKind};
 use crate::gallery::GalleryCatalog;
 use crate::portrait::MotionPortraitActor;
 use crate::profile::{lookup_known_game, PortraitActor};
-use crate::save::{OreimoDocumentKind, SaveManager, SystemSave};
+use crate::save::{
+    format_play_time, OreimoDocumentKind, SaveManager, SystemSave, SAVE_THUMB_HEIGHT,
+    SAVE_THUMB_WIDTH,
+};
 use crate::scene::{AudioCue, RuntimeBlock, SceneRuntime};
 use crate::settings::UserSettings;
 
@@ -232,6 +237,7 @@ pub enum PlayerAction {
 pub enum PlayerOverlayMode {
     InGame,
     TitleMenu,
+    SaveSlot,
     LoadSlot,
     Flowchart,
     Gallery,
@@ -248,10 +254,11 @@ pub enum TitleMenuItem {
     Gallery,
     Settings,
     DiscSwitch,
+    GameLibrary,
 }
 
 impl TitleMenuItem {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::NewGame,
         Self::Continue,
         Self::LoadSlot,
@@ -259,6 +266,7 @@ impl TitleMenuItem {
         Self::Gallery,
         Self::Settings,
         Self::DiscSwitch,
+        Self::GameLibrary,
     ];
 
     pub fn label(self) -> &'static str {
@@ -270,6 +278,7 @@ impl TitleMenuItem {
             Self::Gallery => "Gallery / Extras",
             Self::Settings => "Settings",
             Self::DiscSwitch => "Disc Switch",
+            Self::GameLibrary => "Game Library",
         }
     }
 }
@@ -352,6 +361,13 @@ struct GalleryUiState {
     card_selected: usize,
     card_tex_preview: Option<(usize, ResolvedGimAsset)>,
     card_rig_preview: Option<(usize, MotionPortraitInstance, DecodedTextureMap)>,
+    card_yaw_deg: f32,
+    card_auto_spin: bool,
+    card_zoom_distance: f32,
+    card_motion_index: usize,
+    card_active_motion: Option<String>,
+    card_geo2_index: usize,
+    card_stage_geo2: Option<(String, Arc<Fgeo2Geometry>)>,
     voice_selected: usize,
     voice_playing_idx: Option<usize>,
     clock_char_index: usize,
@@ -378,6 +394,13 @@ impl Default for GalleryUiState {
             card_selected: 0,
             card_tex_preview: None,
             card_rig_preview: None,
+            card_yaw_deg: 0.0,
+            card_auto_spin: true,
+            card_zoom_distance: 3.0,
+            card_motion_index: 0,
+            card_active_motion: None,
+            card_geo2_index: 0,
+            card_stage_geo2: None,
             voice_selected: 0,
             voice_playing_idx: None,
             clock_char_index: 0,
@@ -426,6 +449,12 @@ pub struct VnPlayerCore {
     /// PMF video bridge is actively presenting decoded cutscene frames.
     pub active_video_frame_key: Option<String>,
     compositor_cache_dirty: bool,
+    /// Cached decoded `160×90` PNG thumbnails keyed by UI slot row (`0` = quicksave, `1..=11` = slots).
+    slot_thumb_cache: HashMap<usize, (u64, DecodedRgbaImage)>,
+    /// Most recently captured `160×90` in-game RGBA frame (updated from GPU when available).
+    last_ingame_thumb: Option<Vec<u8>>,
+    /// Set to `true` when the user selects "Game Library" from the native Title Screen.
+    return_to_library_requested: bool,
 }
 
 impl VnPlayerCore {
@@ -483,9 +512,43 @@ impl VnPlayerCore {
             inventory_open: false,
             active_video_frame_key: None,
             compositor_cache_dirty: false,
+            slot_thumb_cache: HashMap::new(),
+            last_ingame_thumb: None,
+            return_to_library_requested: false,
         };
         core.reload_title_assets();
         Ok(core)
+    }
+
+    /// Returns `true` once if the user chose "Game Library" on the native Title Screen.
+    pub fn take_return_to_library_request(&mut self) -> bool {
+        std::mem::take(&mut self.return_to_library_requested)
+    }
+
+    /// Captures the most recently rendered GPU scene (`scene_rt`) into a `160×90` RGBA thumbnail
+    /// for crisp Save Slot PNG persistence (capturing Live2D, MotionPortrait 3D, and post-filters).
+    pub fn refresh_gpu_thumbnail(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        compositor: &SceneCompositor,
+    ) {
+        if let Some(rgba) = compositor.capture_last_scene_thumbnail_rgba(
+            device,
+            queue,
+            self.last_viewport,
+            SAVE_THUMB_WIDTH,
+            SAVE_THUMB_HEIGHT,
+        ) {
+            self.last_ingame_thumb = Some(rgba);
+        }
+    }
+
+    /// Updates the cached `160×90` live in-game RGBA thumbnail (e.g. from GPU offscreen capture).
+    pub fn set_captured_ingame_thumbnail(&mut self, rgba_160x90: Vec<u8>) {
+        if rgba_160x90.len() == (SAVE_THUMB_WIDTH as usize * SAVE_THUMB_HEIGHT as usize * 4) {
+            self.last_ingame_thumb = Some(rgba_160x90);
+        }
     }
 
     fn reload_title_assets(&mut self) {
@@ -570,7 +633,17 @@ impl VnPlayerCore {
         self.settings_selected = 0;
     }
 
-    /// Opens the native Load Slot overlay (`Quick Save` + Slots `1..=8`).
+    /// Opens the native Save Slot overlay (`Quick Save` + Slots `1..=11` with live thumbnails).
+    pub fn open_save_slot_overlay(&mut self, return_mode: PlayerOverlayMode) {
+        if self.overlay_mode == PlayerOverlayMode::InGame && self.last_ingame_thumb.is_none() {
+            self.last_ingame_thumb = Some(self.runtime.capture_thumbnail_rgba());
+        }
+        self.return_mode = return_mode;
+        self.overlay_mode = PlayerOverlayMode::SaveSlot;
+        self.load_slot_selected = 1; // Default highlight to Slot 1 for saving
+    }
+
+    /// Opens the native Load Slot overlay (`Quick Save` + Slots `1..=11` with live thumbnails).
     pub fn open_load_slot_overlay(&mut self, return_mode: PlayerOverlayMode) {
         self.return_mode = return_mode;
         self.overlay_mode = PlayerOverlayMode::LoadSlot;
@@ -673,8 +746,13 @@ impl VnPlayerCore {
                 if self.gallery_ui.tab == GalleryTab::ToradoraExtras {
                     match self.gallery_ui.toradora_tab {
                         ToradoraExtraTab::CardAlbum => {
+                            if self.gallery_ui.card_auto_spin {
+                                self.gallery_ui.card_yaw_deg =
+                                    (self.gallery_ui.card_yaw_deg + dt * 26.0) % 360.0;
+                            }
                             if let Some((_, ref mut inst, _)) = self.gallery_ui.card_rig_preview {
-                                inst.camera.orbit_yaw_deg = (self.elapsed_secs * 22.0).sin() * 28.0;
+                                inst.camera.orbit_yaw_deg = self.gallery_ui.card_yaw_deg;
+                                inst.camera.distance = self.gallery_ui.card_zoom_distance;
                                 inst.update(dt);
                             }
                         }
@@ -690,6 +768,7 @@ impl VnPlayerCore {
                 }
             }
             PlayerOverlayMode::TitleMenu
+            | PlayerOverlayMode::SaveSlot
             | PlayerOverlayMode::LoadSlot
             | PlayerOverlayMode::Flowchart
             | PlayerOverlayMode::Settings => {}
@@ -711,8 +790,23 @@ impl VnPlayerCore {
     pub fn quick_save(&mut self) {
         self.persist_system_save();
         let snap = self.runtime.save_snapshot();
-        match self.save_manager.quick_save(&snap) {
-            Ok(_) => self.notify("Quick Saved"),
+        let thumb_rgba = if self.overlay_mode == PlayerOverlayMode::InGame {
+            self.last_ingame_thumb
+                .clone()
+                .unwrap_or_else(|| self.runtime.capture_thumbnail_rgba())
+        } else {
+            self.last_ingame_thumb
+                .clone()
+                .unwrap_or_else(|| self.runtime.capture_thumbnail_rgba())
+        };
+        match self.save_manager.quick_save_with_thumbnail(
+            &snap,
+            Some((SAVE_THUMB_WIDTH, SAVE_THUMB_HEIGHT, &thumb_rgba)),
+        ) {
+            Ok(_) => {
+                self.slot_thumb_cache.remove(&0);
+                self.notify("Quick Saved");
+            }
             Err(err) => self.notify(format!("Quick Save failed: {err}")),
         }
     }
@@ -730,8 +824,19 @@ impl VnPlayerCore {
     pub fn save_slot(&mut self, slot: usize) {
         self.persist_system_save();
         let snap = self.runtime.save_snapshot();
-        match self.save_manager.save_slot(slot, &snap) {
-            Ok(_) => self.notify(format!("Saved to Slot {}", slot + 1)),
+        let thumb_rgba = self
+            .last_ingame_thumb
+            .clone()
+            .unwrap_or_else(|| self.runtime.capture_thumbnail_rgba());
+        match self.save_manager.save_slot_with_thumbnail(
+            slot,
+            &snap,
+            Some((SAVE_THUMB_WIDTH, SAVE_THUMB_HEIGHT, &thumb_rgba)),
+        ) {
+            Ok(_) => {
+                self.slot_thumb_cache.remove(&(slot + 1));
+                self.notify(format!("Saved to Slot {}", slot + 1));
+            }
             Err(err) => self.notify(format!("Save Slot {} failed: {err}", slot + 1)),
         }
     }
@@ -879,7 +984,9 @@ impl VnPlayerCore {
 
         match self.overlay_mode {
             PlayerOverlayMode::TitleMenu => self.handle_title_action(action, audio),
-            PlayerOverlayMode::LoadSlot => self.handle_load_slot_action(action, audio),
+            PlayerOverlayMode::SaveSlot | PlayerOverlayMode::LoadSlot => {
+                self.handle_load_slot_action(action, audio)
+            }
             PlayerOverlayMode::Flowchart => self.handle_flowchart_action(action, audio),
             PlayerOverlayMode::Gallery => self.handle_gallery_action(action, audio),
             PlayerOverlayMode::Settings => self.handle_settings_action(action, audio),
@@ -988,7 +1095,8 @@ impl VnPlayerCore {
                 self.switch_next_disc(audio);
             }
             PlayerAction::ToggleSaveModal => {
-                self.quick_save();
+                self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                self.open_save_slot_overlay(PlayerOverlayMode::InGame);
             }
             PlayerAction::OpenTitleMenu
             | PlayerAction::OpenFlowchart
@@ -1035,6 +1143,7 @@ impl VnPlayerCore {
                 self.play_ui_sfx(UiSfxKind::Confirm, audio);
                 audio.stop_bgm(0);
                 audio.stop_bgm(1);
+                self.runtime.reset_play_time();
                 let sid = self.runtime.host().first_story_script_id();
                 match self.runtime.start_script_id(sid) {
                     Ok(()) => {
@@ -1046,7 +1155,7 @@ impl VnPlayerCore {
                 }
             }
             TitleMenuItem::Continue => {
-                if self.save_manager.has_any_save(10) {
+                if self.save_manager.has_any_save(12) {
                     self.play_ui_sfx(UiSfxKind::Confirm, audio);
                     self.continue_latest_save(audio);
                 } else {
@@ -1076,8 +1185,14 @@ impl VnPlayerCore {
                     self.switch_next_disc(audio);
                 } else {
                     self.play_ui_sfx(UiSfxKind::Cancel, audio);
-                    self.notify("Single disc mounted (pass --disc2 to switch)");
+                    self.notify("Single disc mounted (add Disc 2 in Library to switch)");
                 }
+            }
+            TitleMenuItem::GameLibrary => {
+                self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                self.persist_system_save();
+                audio.stop_vn_all();
+                self.return_to_library_requested = true;
             }
         }
     }
@@ -1087,14 +1202,22 @@ impl VnPlayerCore {
         action: PlayerAction,
         audio: &mut impl AudioOutputBackend,
     ) {
-        const TOTAL_ROWS: usize = 9; // 0 = Quick Save, 1..=8 = Slot 0..7
+        const TOTAL_ROWS: usize = 12; // 0 = Quick Save, 1..=11 = Slot 0..10 (2 pages of 6 cards)
         match action {
-            PlayerAction::NavigateUp | PlayerAction::NavigateLeft => {
+            PlayerAction::NavigateLeft => {
                 self.load_slot_selected = (self.load_slot_selected + TOTAL_ROWS - 1) % TOTAL_ROWS;
                 self.play_ui_sfx(UiSfxKind::Cursor, audio);
             }
-            PlayerAction::NavigateDown | PlayerAction::NavigateRight => {
+            PlayerAction::NavigateRight => {
                 self.load_slot_selected = (self.load_slot_selected + 1) % TOTAL_ROWS;
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            PlayerAction::NavigateUp => {
+                self.load_slot_selected = (self.load_slot_selected + TOTAL_ROWS - 2) % TOTAL_ROWS;
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            PlayerAction::NavigateDown => {
+                self.load_slot_selected = (self.load_slot_selected + 2) % TOTAL_ROWS;
                 self.play_ui_sfx(UiSfxKind::Cursor, audio);
             }
             PlayerAction::Advance => {
@@ -1103,6 +1226,19 @@ impl VnPlayerCore {
             PlayerAction::ChooseIndex(idx) if idx < TOTAL_ROWS => {
                 self.load_slot_selected = idx;
                 self.activate_load_slot_row(idx, audio);
+            }
+            PlayerAction::ToggleSaveModal => {
+                if self.return_mode == PlayerOverlayMode::InGame {
+                    self.overlay_mode = if self.overlay_mode == PlayerOverlayMode::SaveSlot {
+                        PlayerOverlayMode::LoadSlot
+                    } else {
+                        PlayerOverlayMode::SaveSlot
+                    };
+                    self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                } else {
+                    self.play_ui_sfx(UiSfxKind::Cancel, audio);
+                    self.overlay_mode = self.return_mode;
+                }
             }
             PlayerAction::CancelOrHideUi => {
                 self.play_ui_sfx(UiSfxKind::Cancel, audio);
@@ -1113,7 +1249,15 @@ impl VnPlayerCore {
     }
 
     fn activate_load_slot_row(&mut self, row: usize, audio: &mut impl AudioOutputBackend) {
-        if row == 0 {
+        let is_save = self.overlay_mode == PlayerOverlayMode::SaveSlot;
+        if is_save {
+            self.play_ui_sfx(UiSfxKind::Confirm, audio);
+            if row == 0 {
+                self.quick_save();
+            } else {
+                self.save_slot(row - 1);
+            }
+        } else if row == 0 {
             if self.save_manager.quicksave_path().is_file() {
                 self.play_ui_sfx(UiSfxKind::Confirm, audio);
                 self.quick_load(audio);
@@ -1383,6 +1527,13 @@ impl VnPlayerCore {
             PlayerAction::NavigateLeft => {
                 if self.gallery_ui.tab == GalleryTab::Cg {
                     self.step_gallery_selection(-1);
+                } else if self.gallery_ui.tab == GalleryTab::ToradoraExtras
+                    && self.gallery_ui.toradora_tab == ToradoraExtraTab::CardAlbum
+                    && self.gallery_ui.card_rig_preview.is_some()
+                {
+                    self.gallery_ui.card_auto_spin = false;
+                    self.gallery_ui.card_yaw_deg =
+                        (self.gallery_ui.card_yaw_deg - 18.0).rem_euclid(360.0);
                 } else {
                     self.cycle_gallery_tab(-1);
                 }
@@ -1391,6 +1542,13 @@ impl VnPlayerCore {
             PlayerAction::NavigateRight => {
                 if self.gallery_ui.tab == GalleryTab::Cg {
                     self.step_gallery_selection(1);
+                } else if self.gallery_ui.tab == GalleryTab::ToradoraExtras
+                    && self.gallery_ui.toradora_tab == ToradoraExtraTab::CardAlbum
+                    && self.gallery_ui.card_rig_preview.is_some()
+                {
+                    self.gallery_ui.card_auto_spin = false;
+                    self.gallery_ui.card_yaw_deg =
+                        (self.gallery_ui.card_yaw_deg + 18.0).rem_euclid(360.0);
                 } else {
                     self.cycle_gallery_tab(1);
                 }
@@ -1651,22 +1809,62 @@ impl VnPlayerCore {
     }
 
     fn load_selected_toradora_card(&mut self) {
-        let Some(ref cat) = self.gallery_catalog else {
+        let Some((char_count, char_id_opt, tex_entry_opt, motions, geo2_props)) =
+            self.gallery_catalog.as_ref().map(|cat| {
+                let cc = cat.toradora.card_characters.len();
+                let idx = self.gallery_ui.card_selected;
+                let cid = cat.toradora.card_characters.get(idx).cloned();
+                let tex = if idx >= cc {
+                    cat.toradora.card_textures.get(idx - cc).cloned()
+                } else {
+                    None
+                };
+                (
+                    cc,
+                    cid,
+                    tex,
+                    cat.toradora.card_motions.clone(),
+                    cat.toradora.card_geo2_props.clone(),
+                )
+            })
+        else {
             return;
         };
-        let char_count = cat.toradora.card_characters.len();
         let idx = self.gallery_ui.card_selected;
         if idx < char_count {
-            let char_id = cat.toradora.card_characters[idx].clone();
-            if let Some((mut inst, textures)) =
-                self.runtime.host_mut().assemble_toradora_card_rig(&char_id)
-            {
-                inst.set_viewport(244.0, 74.0, 224.0, 146.0);
-                inst.camera.distance = 3.1;
-                self.gallery_ui.card_rig_preview = Some((idx, inst, textures));
-                self.gallery_ui.card_tex_preview = None;
+            if let Some(char_id) = char_id_opt {
+                if let Some((mut inst, textures)) =
+                    self.runtime.host_mut().assemble_toradora_card_rig(&char_id)
+                {
+                    inst.set_viewport(244.0, 72.0, 224.0, 140.0);
+                    inst.camera.distance = self.gallery_ui.card_zoom_distance;
+                    inst.camera.orbit_yaw_deg = self.gallery_ui.card_yaw_deg;
+
+                    // Play the selected `.fmot` animation clip in a smooth loop
+                    self.gallery_ui.card_active_motion = None;
+                    if !motions.is_empty() {
+                        let m_idx = self.gallery_ui.card_motion_index % motions.len();
+                        let m_stem = &motions[m_idx];
+                        if let Some(clip) = self.runtime.host_mut().resolve_fmot_asset(m_stem) {
+                            inst.play_fmot(clip, true);
+                            self.gallery_ui.card_active_motion = Some(m_stem.clone());
+                        }
+                    }
+
+                    // Load active `.fgeo2` stage prop if available
+                    if self.gallery_ui.card_stage_geo2.is_none() && !geo2_props.is_empty() {
+                        let g_idx = self.gallery_ui.card_geo2_index % geo2_props.len();
+                        let g_stem = &geo2_props[g_idx];
+                        if let Some(geo) = self.runtime.host_mut().resolve_fgeo2_asset(g_stem) {
+                            self.gallery_ui.card_stage_geo2 = Some((g_stem.clone(), geo));
+                        }
+                    }
+
+                    self.gallery_ui.card_rig_preview = Some((idx, inst, textures));
+                    self.gallery_ui.card_tex_preview = None;
+                }
             }
-        } else if let Some(tex_entry) = cat.toradora.card_textures.get(idx - char_count).cloned() {
+        } else if let Some(tex_entry) = tex_entry_opt {
             if let Some(asset) = self
                 .runtime
                 .host_mut()
@@ -1675,6 +1873,41 @@ impl VnPlayerCore {
                 self.gallery_ui.card_tex_preview = Some((idx, asset));
                 self.gallery_ui.card_rig_preview = None;
             }
+        }
+    }
+
+    fn cycle_toradora_card_motion(&mut self) {
+        let motions = self
+            .gallery_catalog
+            .as_ref()
+            .map(|c| c.toradora.card_motions.clone())
+            .unwrap_or_default();
+        if motions.is_empty() {
+            return;
+        }
+        self.gallery_ui.card_motion_index = (self.gallery_ui.card_motion_index + 1) % motions.len();
+        let m_stem = &motions[self.gallery_ui.card_motion_index];
+        if let Some(clip) = self.runtime.host_mut().resolve_fmot_asset(m_stem) {
+            if let Some((_, ref mut inst, _)) = self.gallery_ui.card_rig_preview {
+                inst.play_fmot(clip, true);
+            }
+            self.gallery_ui.card_active_motion = Some(m_stem.clone());
+        }
+    }
+
+    fn cycle_toradora_card_geo2_prop(&mut self) {
+        let props = self
+            .gallery_catalog
+            .as_ref()
+            .map(|c| c.toradora.card_geo2_props.clone())
+            .unwrap_or_default();
+        if props.is_empty() {
+            return;
+        }
+        self.gallery_ui.card_geo2_index = (self.gallery_ui.card_geo2_index + 1) % props.len();
+        let g_stem = &props[self.gallery_ui.card_geo2_index];
+        if let Some(geo) = self.runtime.host_mut().resolve_fgeo2_asset(g_stem) {
+            self.gallery_ui.card_stage_geo2 = Some((g_stem.clone(), geo));
         }
     }
 
@@ -1842,9 +2075,9 @@ impl VnPlayerCore {
                     }
                 }
             }
-            PlayerOverlayMode::LoadSlot => {
+            PlayerOverlayMode::SaveSlot | PlayerOverlayMode::LoadSlot => {
                 if let Some(hit) = self.choice_hit_rects.iter().find(|r| r.contains(vx, vy)) {
-                    if hit.index < 9 {
+                    if hit.index < 12 {
                         self.load_slot_selected = hit.index;
                     }
                 }
@@ -1904,13 +2137,32 @@ impl VnPlayerCore {
                 }
                 return None;
             }
-            PlayerOverlayMode::LoadSlot => {
+            PlayerOverlayMode::SaveSlot | PlayerOverlayMode::LoadSlot => {
                 if let Some(hit) = self.choice_hit_rects.iter().find(|r| r.contains(vx, vy)) {
                     let idx = hit.index;
                     if idx == HIT_BACK {
                         self.play_ui_sfx(UiSfxKind::Cancel, audio);
                         self.overlay_mode = self.return_mode;
-                    } else if idx < 9 {
+                    } else if idx == HIT_ACTION_A && self.return_mode == PlayerOverlayMode::InGame {
+                        self.overlay_mode = if self.overlay_mode == PlayerOverlayMode::SaveSlot {
+                            PlayerOverlayMode::LoadSlot
+                        } else {
+                            PlayerOverlayMode::SaveSlot
+                        };
+                        self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                    } else if idx == HIT_ACTION_B {
+                        // Previous page (6 slots per page)
+                        let page = self.load_slot_selected / 6;
+                        let next_page = (page + 2 - 1) % 2;
+                        self.load_slot_selected = next_page * 6;
+                        self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                    } else if idx == HIT_ACTION_C {
+                        // Next page
+                        let page = self.load_slot_selected / 6;
+                        let next_page = (page + 1) % 2;
+                        self.load_slot_selected = next_page * 6;
+                        self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                    } else if idx < 12 {
                         self.load_slot_selected = idx;
                         self.activate_load_slot_row(idx, audio);
                     }
@@ -2139,6 +2391,43 @@ impl VnPlayerCore {
                     _ => {}
                 },
                 GalleryTab::ToradoraExtras
+                    if self.gallery_ui.toradora_tab == ToradoraExtraTab::CardAlbum =>
+                {
+                    match idx {
+                        HIT_ACTION_A => {
+                            self.gallery_ui.card_auto_spin = false;
+                            self.gallery_ui.card_yaw_deg =
+                                (self.gallery_ui.card_yaw_deg - 24.0).rem_euclid(360.0);
+                            self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                        }
+                        HIT_ACTION_B => {
+                            self.gallery_ui.card_auto_spin = false;
+                            self.gallery_ui.card_yaw_deg =
+                                (self.gallery_ui.card_yaw_deg + 24.0).rem_euclid(360.0);
+                            self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                        }
+                        HIT_ACTION_C => {
+                            self.gallery_ui.card_zoom_distance =
+                                (self.gallery_ui.card_zoom_distance - 0.35).clamp(1.4, 5.5);
+                            self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                        }
+                        HIT_ACTION_D => {
+                            self.gallery_ui.card_zoom_distance =
+                                (self.gallery_ui.card_zoom_distance + 0.35).clamp(1.4, 5.5);
+                            self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                        }
+                        HIT_ACTION_E => {
+                            self.cycle_toradora_card_motion();
+                            self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                        }
+                        HIT_ACTION_F => {
+                            self.cycle_toradora_card_geo2_prop();
+                            self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                        }
+                        _ => {}
+                    }
+                }
+                GalleryTab::ToradoraExtras
                     if self.gallery_ui.toradora_tab == ToradoraExtraTab::MpClock =>
                 {
                     match idx {
@@ -2251,8 +2540,8 @@ impl VnPlayerCore {
             PlayerOverlayMode::TitleMenu => {
                 self.render_title_overlay(device, queue, compositor, &mut ui_quads, vp.scale);
             }
-            PlayerOverlayMode::LoadSlot => {
-                self.render_load_slot_overlay(&mut ui_quads, vp.scale);
+            PlayerOverlayMode::SaveSlot | PlayerOverlayMode::LoadSlot => {
+                self.render_load_slot_overlay(device, queue, compositor, &mut ui_quads, vp.scale);
             }
             PlayerOverlayMode::Flowchart => {
                 self.render_flowchart_overlay(&mut ui_quads, vp.scale);
@@ -2293,8 +2582,6 @@ impl VnPlayerCore {
             );
         }
 
-        commands.extend(ui_quads.into_iter().map(DrawCommand::Quad));
-
         // Upload updated HiDPI glyph atlas only when new glyphs were rasterized
         if self.glyph_atlas.is_dirty() {
             let (aw, ah) = self.glyph_atlas.dimensions();
@@ -2302,33 +2589,72 @@ impl VnPlayerCore {
             self.glyph_atlas.clear_dirty();
         }
 
-        let camera = if self.overlay_mode == PlayerOverlayMode::InGame {
-            let state = self.runtime.state();
-            let cam_off = state.camera.effective_offset();
-            CameraTransform {
-                offset_x: cam_off[0],
-                offset_y: cam_off[1],
-                zoom: state.camera.zoom,
-            }
-        } else {
-            CameraTransform::default()
+        let clear_color = wgpu::Color {
+            r: 0.03,
+            g: 0.035,
+            b: 0.05,
+            a: 1.0,
         };
 
-        compositor.render_commands(
-            device,
-            queue,
-            encoder,
-            target_view,
-            vp,
-            camera,
-            &commands,
-            wgpu::Color {
-                r: 0.03,
-                g: 0.035,
-                b: 0.05,
-                a: 1.0,
-            },
-        );
+        if self.overlay_mode == PlayerOverlayMode::InGame {
+            let post_effect = self.runtime.state().build_post_effect_state();
+            let capture_prev = self
+                .runtime
+                .host_mut()
+                .state
+                .scene_transition
+                .take_snapshot_flag();
+            let state = self.runtime.state();
+            // Camera pan/zoom stay in world space; camera shake is applied uniformly in the GPU post pass.
+            let camera = CameraTransform {
+                offset_x: state.camera.offset_x,
+                offset_y: state.camera.offset_y,
+                zoom: state.camera.zoom,
+            };
+            let ui_cmds: Vec<DrawCommand> = ui_quads.into_iter().map(DrawCommand::Quad).collect();
+            compositor.render_scene_and_ui_with_effects(
+                device,
+                queue,
+                encoder,
+                target_view,
+                vp,
+                camera,
+                &commands,
+                &ui_cmds,
+                post_effect,
+                capture_prev,
+                clear_color,
+            );
+        } else {
+            // For overlay screens (such as Toradora Card Viewer 3D rig preview), render overlay UI
+            // quads first and any preview 3D meshes in `commands` cleanly on top (with depth buffer),
+            // except Clock Mode where `commands` holds the full-screen backdrop + bust behind the HUD!
+            let clock_mode = self.overlay_mode == PlayerOverlayMode::Gallery
+                && self.gallery_ui.tab == GalleryTab::ToradoraExtras
+                && self.gallery_ui.toradora_tab == ToradoraExtraTab::MpClock;
+            let ordered: Vec<DrawCommand> = if clock_mode {
+                commands
+                    .into_iter()
+                    .chain(ui_quads.into_iter().map(DrawCommand::Quad))
+                    .collect()
+            } else {
+                ui_quads
+                    .into_iter()
+                    .map(DrawCommand::Quad)
+                    .chain(commands)
+                    .collect()
+            };
+            compositor.render_commands(
+                device,
+                queue,
+                encoder,
+                target_view,
+                vp,
+                CameraTransform::default(),
+                &ordered,
+                clear_color,
+            );
+        }
     }
 
     fn render_title_overlay(
@@ -2424,58 +2750,143 @@ impl VnPlayerCore {
         );
     }
 
-    fn render_load_slot_overlay(&mut self, ui_quads: &mut Vec<QuadCommand>, vp_scale: f32) {
-        let slots = self.save_manager.list_slots(8);
-        let q_snap = self.save_manager.quick_load().ok();
+    fn render_load_slot_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        compositor: &mut SceneCompositor,
+        ui_quads: &mut Vec<QuadCommand>,
+        vp_scale: f32,
+    ) {
+        const TOTAL_ROWS: usize = 12;
+        const PER_PAGE: usize = 6;
+        let page = (self.load_slot_selected / PER_PAGE).min(1);
+        let page_start = page * PER_PAGE;
+        let page_end = (page_start + PER_PAGE).min(TOTAL_ROWS);
 
-        let mut labels: Vec<String> = Vec::with_capacity(9);
-        let mut summaries: Vec<String> = Vec::with_capacity(9);
-        let mut populated: Vec<bool> = Vec::with_capacity(9);
+        let slots = self.save_manager.list_slots(TOTAL_ROWS - 1);
+        let q_info = self.save_manager.quicksave_info();
 
-        labels.push("Quick Save".into());
-        if let Some(ref q) = q_snap {
-            let preview: String = q.last_dialogue.chars().take(24).collect();
-            summaries.push(format!(
-                "[{}] {} — {}",
-                q.disc_id,
-                q.script_name,
-                preview.replace('\n', " ")
-            ));
-            populated.push(true);
-        } else {
-            summaries.push("(empty)".into());
-            populated.push(false);
+        struct SlotRowOwned {
+            index: usize,
+            label: String,
+            summary: String,
+            disc_id: String,
+            chapter_title: String,
+            play_time: String,
+            dialogue_preview: String,
+            thumb_tex_key: Option<String>,
+            populated: bool,
         }
 
-        for slot in 0..8 {
-            labels.push(format!("Slot {}", slot + 1));
-            if let Some(info) = slots.iter().find(|s| s.slot == slot) {
-                let preview: String = info.last_dialogue.chars().take(24).collect();
-                summaries.push(format!(
-                    "[{}] {} — {}",
-                    info.disc_id,
-                    info.script_name,
-                    preview.replace('\n', " ")
-                ));
-                populated.push(true);
+        let mut owned: Vec<SlotRowOwned> = Vec::with_capacity(page_end - page_start);
+
+        for row_idx in page_start..page_end {
+            let (label, info_opt) = if row_idx == 0 {
+                ("Quick Save".to_string(), q_info.as_ref())
             } else {
-                summaries.push("(empty)".into());
-                populated.push(false);
+                let s = row_idx - 1;
+                (
+                    format!("Slot {}", s + 1),
+                    slots.iter().find(|item| item.slot == s),
+                )
+            };
+
+            if let Some(info) = info_opt {
+                let thumb_tex_key = if info.thumbnail_path.is_some() {
+                    let needs_reload = self
+                        .slot_thumb_cache
+                        .get(&row_idx)
+                        .is_none_or(|(ts, _)| *ts != info.saved_at_unix);
+                    if needs_reload {
+                        let loaded = if row_idx == 0 {
+                            self.save_manager.load_quicksave_thumbnail()
+                        } else {
+                            self.save_manager.load_slot_thumbnail(row_idx - 1)
+                        };
+                        if let Some(img) = loaded {
+                            self.slot_thumb_cache
+                                .insert(row_idx, (info.saved_at_unix, img));
+                        }
+                    }
+                    if let Some((ts, img)) = self.slot_thumb_cache.get(&row_idx) {
+                        let key = format!("save_thumb_{row_idx}_{ts}");
+                        compositor
+                            .upsert_texture(device, queue, &key, img.width, img.height, &img.rgba);
+                        Some(key)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let chapter = info
+                    .chapter_title
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&info.script_name)
+                    .to_string();
+                let play_time = format_play_time(info.play_time_secs);
+                let preview = if !info.dialogue_preview.is_empty() {
+                    info.dialogue_preview.clone()
+                } else {
+                    info.last_dialogue.replace('\n', " ")
+                };
+                owned.push(SlotRowOwned {
+                    index: row_idx,
+                    label,
+                    summary: format!("[{}] {}", info.disc_id, info.script_name),
+                    disc_id: info.disc_id.clone(),
+                    chapter_title: chapter,
+                    play_time,
+                    dialogue_preview: preview,
+                    thumb_tex_key,
+                    populated: true,
+                });
+            } else {
+                owned.push(SlotRowOwned {
+                    index: row_idx,
+                    label,
+                    summary: "(empty)".into(),
+                    disc_id: String::new(),
+                    chapter_title: String::new(),
+                    play_time: String::new(),
+                    dialogue_preview: String::new(),
+                    thumb_tex_key: None,
+                    populated: false,
+                });
             }
         }
 
-        let rows: Vec<LoadSlotRowView<'_>> = (0..9)
-            .map(|i| LoadSlotRowView {
-                index: i,
-                label: &labels[i],
-                summary: &summaries[i],
-                populated: populated[i],
-                selected: self.load_slot_selected == i,
+        let rows: Vec<LoadSlotRowView<'_>> = owned
+            .iter()
+            .map(|r| LoadSlotRowView {
+                index: r.index,
+                label: &r.label,
+                summary: &r.summary,
+                disc_id: &r.disc_id,
+                chapter_title: &r.chapter_title,
+                play_time: &r.play_time,
+                dialogue_preview: &r.dialogue_preview,
+                thumb_tex_key: r.thumb_tex_key.as_deref(),
+                populated: r.populated,
+                selected: self.load_slot_selected == r.index,
             })
             .collect();
 
-        self.choice_hit_rects =
-            push_load_slot_overlay_ui(ui_quads, &mut self.glyph_atlas, &rows, vp_scale);
+        let is_save = self.overlay_mode == PlayerOverlayMode::SaveSlot;
+        let can_toggle = self.return_mode == PlayerOverlayMode::InGame;
+        self.choice_hit_rects = push_save_load_slot_overlay_ui(
+            ui_quads,
+            &mut self.glyph_atlas,
+            is_save,
+            can_toggle,
+            &rows,
+            page,
+            TOTAL_ROWS.div_ceil(PER_PAGE),
+            vp_scale,
+        );
     }
 
     fn render_flowchart_overlay(&mut self, ui_quads: &mut Vec<QuadCommand>, vp_scale: f32) {
@@ -2997,10 +3408,29 @@ impl VnPlayerCore {
                     } else {
                         None
                     };
-                    let caption = all_labels
+                    let base_lbl = all_labels
                         .get(self.gallery_ui.card_selected)
                         .cloned()
                         .unwrap_or_else(|| "Toradora Card Album".into());
+                    let caption = if self.gallery_ui.card_rig_preview.is_some() {
+                        let mot = self
+                            .gallery_ui
+                            .card_active_motion
+                            .as_deref()
+                            .unwrap_or("bind");
+                        let prop = self
+                            .gallery_ui
+                            .card_stage_geo2
+                            .as_ref()
+                            .map(|(n, _)| n.as_str())
+                            .unwrap_or("-");
+                        format!(
+                            "Yaw:{:.0}° Z:{:.1} • {mot} • {prop}",
+                            self.gallery_ui.card_yaw_deg, self.gallery_ui.card_zoom_distance
+                        )
+                    } else {
+                        base_lbl
+                    };
 
                     push_toradora_extras_list_ui(
                         ui_quads,
@@ -3014,8 +3444,32 @@ impl VnPlayerCore {
                         &mut hits,
                     );
 
-                    // If previewing a 3D `card.res.gz` rig, append its projected 3D meshes right inside the preview card!
+                    // If previewing a 3D `card.res.gz` rig, append `.fgeo2` stage prop + animated 3D `.fmdl`+`.fskl`+`.fmot` meshes!
                     if let Some((_, ref inst, ref textures)) = self.gallery_ui.card_rig_preview {
+                        if let Some((ref prop_name, ref geo)) = self.gallery_ui.card_stage_geo2 {
+                            let prop_mesh = geo.build_stage_prop_mesh(
+                                prop_name,
+                                inst.viewport,
+                                inst.camera.orbit_yaw_deg,
+                                inst.camera.distance,
+                            );
+                            if !prop_mesh.indices.is_empty() {
+                                let mut mc = MeshCommand::projected_3d(
+                                    prop_mesh.texture_key,
+                                    prop_mesh.positions,
+                                    prop_mesh.depths,
+                                    prop_mesh.uvs,
+                                    prop_mesh.indices,
+                                    [0.85, 0.72, 0.45, prop_mesh.opacity.clamp(0.0, 1.0)],
+                                    prop_mesh.depth_test,
+                                    prop_mesh.depth_write,
+                                    prop_mesh.cull_backface,
+                                    false,
+                                );
+                                mc.texture = TextureRef::SolidWhite;
+                                commands.push(DrawCommand::Mesh(mc));
+                            }
+                        }
                         for (k, img) in textures {
                             compositor
                                 .ensure_texture(device, queue, k, img.width, img.height, &img.rgba);
@@ -3290,28 +3744,43 @@ impl VnPlayerCore {
                 }
             }
 
-            // 2b. MotionPortrait / 3D Rig actor (`OP 800..823` in Toradora! Portable!)
+            // 2b. MotionPortrait / 3D Rig actor (`OP 800..823` in Toradora! Portable!) + `.fgeo2` stage prop
             if let Some(ref actor) = self.runtime.host().state.motion_portrait {
                 if actor.instance.visible && actor.instance.alpha > 0.001 {
-                    for (key, img) in &actor.textures {
+                    for (key, img) in actor.all_textures() {
                         compositor
                             .ensure_texture(device, queue, key, img.width, img.height, &img.rgba);
                     }
                     let mut meshes = actor.evaluate_meshes_virtual();
                     meshes.sort_by_key(|m| m.draw_order);
                     for mesh in meshes {
-                        commands.push(DrawCommand::Mesh(MeshCommand::projected_3d(
+                        let is_solid = mesh.texture_key == FGEO2_SOLID_TEXTURE_KEY;
+                        let color = if is_solid {
+                            [
+                                0.86,
+                                0.74,
+                                0.48,
+                                (mesh.opacity * actor.instance.alpha).clamp(0.0, 1.0),
+                            ]
+                        } else {
+                            [1.0, 1.0, 1.0, mesh.opacity.clamp(0.0, 1.0)]
+                        };
+                        let mut mc = MeshCommand::projected_3d(
                             mesh.texture_key,
                             mesh.positions,
                             mesh.depths,
                             mesh.uvs,
                             mesh.indices,
-                            [1.0, 1.0, 1.0, mesh.opacity.clamp(0.0, 1.0)],
+                            color,
                             mesh.depth_test,
                             mesh.depth_write,
                             mesh.cull_backface,
                             true,
-                        )));
+                        );
+                        if is_solid {
+                            mc.texture = TextureRef::SolidWhite;
+                        }
+                        commands.push(DrawCommand::Mesh(mc));
                     }
                 }
             }
@@ -3397,8 +3866,11 @@ impl VnPlayerCore {
                 }
             }
 
-            // 5. Screen fade / flash color overlay (`OP 202` / `OP 203`)
-            if state.screen_overlay.alpha > 0.002 {
+            // 5. Screen fade overlay (`OP 202` mode 0; flashes `OP 203` & GPU wipe/iris/curtain transitions run in `pipeline_post`)
+            if !state.screen_overlay.is_flash
+                && !state.scene_transition.is_active()
+                && state.screen_overlay.alpha > 0.002
+            {
                 let [r, g, b] = state.screen_overlay.color_rgb;
                 commands.push(DrawCommand::Quad(QuadCommand::solid_hud(
                     [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],

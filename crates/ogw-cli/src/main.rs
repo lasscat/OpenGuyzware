@@ -8,10 +8,10 @@ use ogw_audio::{decode_audio, inspect_audio, AfsReader, AwbReader, VolEnvelope};
 use ogw_engine::{
     extract_translation_template, generate_fingerprint, infer_live2d_textures_for_model,
     lookup_known_game, mp_bundle_name_for_model_id, resolve_translation_dir,
-    verify_script_translation, FlowchartGraph, RuntimeBlock, SaveManager, SceneAssetResolver,
-    SceneRuntime, UiSfxKind, VfsScriptHost,
+    verify_script_translation, FlowchartGraph, GameLibrary, RuntimeBlock, SaveManager,
+    SceneAssetResolver, SceneRuntime, UiSfxKind, VfsScriptHost,
 };
-use ogw_gfx::decode_gim;
+use ogw_gfx::{decode_gim, decode_png_rgba};
 use ogw_live2d::{HitMask, Live2dModelInstance, MocModel, MotionClip};
 use ogw_motionportrait::{
     AimScene, Fgeo2Geometry, FmdlModel, FmotClip, FsklSkeleton, MotionPortraitInstance,
@@ -161,6 +161,14 @@ enum Commands {
         /// Translation directory (<dir>, <dir>/translations, or <dir>/<GAME_ID>/translations)
         trans_dir: PathBuf,
     },
+    /// Scan a directory of .iso / extracted UMD dumps, extract ICON0.PNG/PIC1.PNG cover art, and verify auto multi-disc pairing
+    ScanLibrary {
+        /// Directory (or single .iso / UMD folder) to scan
+        dir: PathBuf,
+        /// Optional output directory for library.json and covers/ (uses a temporary directory cleaned up afterward if omitted)
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
     /// Run non-destructive integrity verification across UMD, first.dat, seekmap, zz1-3, and GIMs
     Verify {
         /// Path to a .iso file or extracted UMD directory
@@ -222,8 +230,123 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::VerifyTranslations { path, trans_dir } => {
             cmd_verify_translations(path, trans_dir)
         }
+        Commands::ScanLibrary { dir, out_dir } => cmd_scan_library(dir, out_dir),
         Commands::Verify { path, deep } => cmd_verify(path, deep),
     }
+}
+
+fn cmd_scan_library(
+    dir: PathBuf,
+    out_dir: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cleanup_tmp = out_dir.is_none();
+    let root = match out_dir {
+        Some(p) => p,
+        None => std::env::temp_dir().join(format!(
+            "ogw_cli_scan_lib_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        )),
+    };
+
+    let result: Result<(), Box<dyn std::error::Error>> = (|| {
+        let lib_json_path = root.join("library.json");
+        let cover_dir = root.join("covers");
+        let mut lib = GameLibrary::load_or_default(&lib_json_path);
+        let report = if dir.is_dir() && !ogw_vfs::is_extracted_umd_dir(&dir) {
+            lib.scan_directory(&dir, Some(&cover_dir))
+        } else {
+            let mut r = ogw_engine::LibraryScanReport {
+                scanned_candidates: 1,
+                ..Default::default()
+            };
+            match lib.add_disc(&dir, Some(&cover_dir)) {
+                Ok((_, extracted)) => {
+                    r.added_or_updated_discs = 1;
+                    if extracted {
+                        r.covers_extracted = 1;
+                    }
+                    r.paired_games_count = lib.games.len();
+                }
+                Err(e) => r.errors.push(format!("{}: {e}", dir.display())),
+            }
+            r
+        };
+
+        lib.save(&lib_json_path)?;
+        let reloaded = GameLibrary::load(&lib_json_path)?;
+
+        println!("=== OpenGuyzware GameLibrary Scan ===");
+        println!("Source           : {}", dir.display());
+        println!("Candidates found : {}", report.scanned_candidates);
+        println!("Discs imported   : {}", report.added_or_updated_discs);
+        println!("Logical titles   : {}", reloaded.games.len());
+
+        let mut decoded_icons = 0usize;
+        let mut decoded_pics = 0usize;
+
+        for entry in &reloaded.games {
+            let icon_desc = match &entry.icon0_cache_path {
+                Some(p) => {
+                    let bytes = std::fs::read(p)?;
+                    let img = decode_png_rgba(&bytes)?;
+                    decoded_icons += 1;
+                    format!("{}x{}", img.width, img.height)
+                }
+                None => "none".to_string(),
+            };
+            let pic_desc = match &entry.pic1_cache_path {
+                Some(p) => {
+                    let bytes = std::fs::read(p)?;
+                    let img = decode_png_rgba(&bytes)?;
+                    decoded_pics += 1;
+                    format!("{}x{}", img.width, img.height)
+                }
+                None => "none".to_string(),
+            };
+            let disc_ids: Vec<String> = entry
+                .discs
+                .iter()
+                .map(|d| format!("D{}:{}", d.disc_number, d.disc_id))
+                .collect();
+            println!(
+                "  [{}] \"{}\" | Gen: {:?} | Discs ({}/{}): [{}] | ICON0: {} | PIC1: {}",
+                entry.logical_series_id,
+                entry.title,
+                entry.generation,
+                entry.discs.len(),
+                entry.disc_total,
+                disc_ids.join(", "),
+                icon_desc,
+                pic_desc
+            );
+        }
+
+        if !report.errors.is_empty() {
+            for e in &report.errors {
+                eprintln!("  ERROR: {e}");
+            }
+            return Err(format!("library scan reported {} error(s)", report.errors.len()).into());
+        }
+        if reloaded.games.is_empty() {
+            return Err("no PSP UMD games found during scan".into());
+        }
+        println!(
+            "Summary          : {} logical cards, {} ICON0 covers decoded, {} PIC1 banners decoded, library.json round-trip OK",
+            reloaded.games.len(),
+            decoded_icons,
+            decoded_pics
+        );
+        Ok(())
+    })();
+
+    if cleanup_tmp {
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    result
 }
 
 fn cmd_info(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {

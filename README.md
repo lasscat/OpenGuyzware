@@ -2,7 +2,7 @@
 
 **OpenGuyzware** is an open-source, clean-room cross-platform native reimplementation of the **Guyzware** visual novel & adventure game engine—originally used across PlayStation Portable (PSP), PS3, and PS Vita titles including *Oreimo Portable*, *Oreimo Portable ga Tsuzuku Wake ga Nai*, *Toradora! Portable!*, *Suzumiya Haruhi no Yakusoku*, *Suzumiya Haruhi no Tsuisou*, *Haganai Portable*, and more.
 
-Target platforms: **Windows**, **macOS** (Apple Silicon & Intel), **Linux** (including Steam Deck), and **Android** (`arm64-v8a` Vulkan/GLES + AAudio + `GameActivity`).
+Target platforms: **Windows**, **macOS** (Apple Silicon & Intel), **Linux** (including Steam Deck), and **Android** (`arm64-v8a` Vulkan/GLES + AAudio + `GameActivity` + native `MediaCodec` `.pmf` cutscenes).
 
 > **Clean-Room & Legal Notice:** OpenGuyzware contains **zero copyrighted game assets, ROMs, ISOs, or proprietary binaries**. You must supply your own legally dumped game files (`.iso` or extracted UMD directory) to play or inspect a title. See [LEGAL.md](LEGAL.md).
 
@@ -11,11 +11,12 @@ Target platforms: **Windows**, **macOS** (Apple Silicon & Intel), **Linux** (inc
 ## Project Goals
 
 - **Native behavioral reimplementation** (like ScummVM / OpenMW / DevilutionX), not a 100% byte-matching MIPS decompilation.
+- **Zero-CLI Game Library Launcher**: Launch `ogw-desktop` with no arguments (or use Android SAF pickers) to scan/add `.iso` images or extracted UMD folders, display real PSP `ICON0.PNG` / `PIC1.PNG` cover art and `PARAM.SFO` titles, automatically pair multi-disc titles under one logical card, and persist per-game mod/translation folders and custom fonts in `library.json`.
 - **Multi-version engine support** via clean `GameProfile` abstractions covering the evolution from Gen 1.0 (*Haruhi no Yakusoku*, 2007) through Gen 2.x (*Oreimo*, *Haganai*, *Anohana*, *Toaru*, *Henneko*, 2011–2013) and future Gen 3.0 PS3/Vita releases.
 - **Dual clean-room portrait runtimes**:
   - **Live2D 1.x** (`.moc` / `.mtn` / `hit*.txt`) for Gen 2+ titles.
-  - **MotionPortrait + 3D Rig** (`.fmdl` / `.fgeo2` / `.fskl` / `.fmot` / `.aim` / `MP_*.dat`) for Gen 1 titles.
-- **Complete native VN experience & modding**: HiDPI crisp font rendering with hybrid **English word-boundary + CJK wrapping** & custom `.ttf`/`.otf` font loading, native **Title Screen**, interactive **Route Flowchart**, **Extras / Gallery Hub** (CG Gallery, Music & Cast Commentary Player, Movie Theater, Toradora Card/Voice/MotionPortrait Clock extras), persistent **`settings.json`**, seamless Disc 1 ↔ Disc 2 switching with shared `system.json`, live `.pmf` cutscene playback, native touch/gamepad/mouse/keyboard controls, and **loose-file JSON fan-translation overrides** with `ogw-cli dump-translations` / `verify-translations`.
+  - **MotionPortrait + Interactive 3D Rig** (`.fmdl` / `.fgeo2` / `.fskl` / `.fmot` / `.aim` / `MP_*.dat`) for Gen 1 titles, including animated 3D character rigs and `.fgeo2` stage props in `OP 800..823` and the Toradora Card Viewer.
+- **Complete native VN experience & modding**: GPU scene transitions & post-filters (crossfade, horizontal/vertical wipe, iris/curtain mask, flash, camera shake, sepia/monochrome/tint color grading), `160×90` PNG save slot thumbnails with rich metadata (`play_time_secs`, `chapter_title`, `disc_id`, `dialogue_preview`), HiDPI crisp font rendering with hybrid **English word-boundary + CJK wrapping** & custom `.ttf`/`.otf` fonts, native **Title Screen**, interactive **Route Flowchart**, **Extras / Gallery Hub**, persistent **`settings.json`**, seamless Disc 1 ↔ Disc 2 switching with shared `system.json`, A/V-synced `.pmf` cutscene playback on both Desktop & Android, full touch/gamepad/mouse/keyboard controls, and **loose-file JSON fan-translation overrides** with `ogw-cli dump-translations` / `verify-translations`.
 
 ---
 
@@ -24,10 +25,10 @@ Target platforms: **Windows**, **macOS** (Apple Silicon & Intel), **Linux** (inc
 | Generation | Era | Notable Titles | Archive / Audio | Character Animation | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Gen 1.0** | 2007 | *Suzumiya Haruhi no Yakusoku* (`ULJS-00124`) | Pending dump verification | MotionPortrait (`S.O.S.`) | Documenting |
-| **Gen 1.1** | 2009 | *Toradora! Portable!* (`ULJS-00186`) | `resource.dat` (GPDA) + CRI `AFS/ADX/AHX` | MotionPortrait 2.5D (`MP_*.dat`) & 3D Rig (`.fmdl`/`.fgeo2`/`.fskl`/`.fmot`/`.aim`) | Playable + Title, Flowchart (`OP 900`–`902`), CG/BGM/Movie/Card/Voice/MP Clock Extras, `OP 803` topics, map/inventory |
-| **Gen 2.0** | 2011 | *Oreimo Portable* (`ULJS-00358`) | `INSDIR/RES.DAT` (GPDA, trailing spaces) + CRI `AWB/HCA` | Live2D 1.x (`.moc`/`.mtn`/`hit*.txt`, `O.I.S.`) | Playable + Title, Flowchart (`OP 1800`), CG (`AlbumList.txt`) + `comment.awb` + Movie Theater, Live2D `hit*.txt` O.I.S., `OP 1600`/`1700` UI |
+| **Gen 1.1** | 2009 | *Toradora! Portable!* (`ULJS-00186`) | `resource.dat` (GPDA) + CRI `AFS/ADX/AHX` | MotionPortrait 2.5D (`MP_*.dat`) & Animated 3D Rig (`.fmdl`/`.fgeo2`/`.fskl`/`.fmot`/`.aim`) | Playable + Library, Save Thumbnails, GPU FX, Title, Flowchart (`OP 900`–`902`), CG/BGM/Movie/3D Card Viewer/Voice/MP Clock, `OP 803` topics, map/inventory |
+| **Gen 2.0** | 2011 | *Oreimo Portable* (`ULJS-00358`) | `INSDIR/RES.DAT` (GPDA, trailing spaces) + CRI `AWB/HCA` | Live2D 1.x (`.moc`/`.mtn`/`hit*.txt`, `O.I.S.`) | Playable + Library, Save Thumbnails, GPU FX, Title, Flowchart (`OP 1800`), CG (`AlbumList.txt`) + `comment.awb` + Movie Theater, Live2D `hit*.txt` O.I.S., `OP 1600`/`1700` UI |
 | **Gen 2.0b** | 2011 | *Suzumiya Haruhi no Tsuisou* (`NPJH-50401`, PSP/PS3) | Pending dump verification | `S.O.S. II` | Documenting |
-| **Gen 2.1** | 2012 | *Oreimo Tsuzuku* (`NPJH-50568`/`50569`), *Haganai*, *Anohana* | `INSDIR/RES.DAT` (extension-less GPDA, un-suffixed gzip) + CRI `AWB/HCA` | Live2D 1.x (Multi-disc) | Playable + Multi-Disc hot-swap & shared `system.json`, Flowchart (`OP 1800` + `envpsp.dat`), CG + `comment.awb` + Movie Theater, Live2D/Scripts verified |
+| **Gen 2.1** | 2012 | *Oreimo Tsuzuku* (`NPJH-50568`/`50569`), *Haganai*, *Anohana* | `INSDIR/RES.DAT` (extension-less GPDA, un-suffixed gzip) + CRI `AWB/HCA` | Live2D 1.x (Auto-Paired Multi-Disc) | Playable + Auto-Paired Library Card, Multi-Disc hot-swap & shared `system.json`, Save Thumbnails, GPU FX, Flowchart (`OP 1800` + `envpsp.dat`), CG + `comment.awb` + Movie Theater |
 | **Gen 2.2** | 2013 | *Toaru Ensemble*, *Henneko* | Late PSP GPDA + CRI `AWB/HCA` | Live2D 1.x | Planned |
 | **Gen 3.0** | 2013–2016 | *Oreimo Happy End* (PS3), *Oregairu* / *Saekano* (Vita) | `GPDA64BY` + HD / GXT | Live2D 1.x–2.x | Future (Phase 7+) |
 
@@ -35,11 +36,11 @@ See [docs/engine-versions.md](docs/engine-versions.md) for the full version matr
 
 ---
 
-## Quick Start (Milestone 7 — Title Screen, Route Flowchart, Extras / Gallery Hub, Fan-Translation Pipeline, Settings, & Release CI)
+## Quick Start (Milestone 8 — Game Library Launcher, Save Thumbnails, GPU Transitions & 3D Viewer, Android Parity & APK CI)
 
 ### Prerequisites
 - Rust toolchain (`rustup` / `cargo`, stable 1.85+)
-- Optional: `ffmpeg` on `PATH` for live `.pmf` H.264 + ATRAC3plus cutscene playback in `ogw-desktop` (gracefully falls back to a skippable handoff card when absent)
+- Optional (Desktop): `ffmpeg` on `PATH` for live `.pmf` H.264 + ATRAC3plus cutscene playback in `ogw-desktop` (Android plays `.pmf` cutscenes natively via `MediaCodec` + `AudioTrack` without `ffmpeg`, and both fall back cleanly to a skippable handoff card if unavailable)
 
 ### Build & Test (No ROMs Required)
 ```bash
@@ -53,9 +54,13 @@ cargo check --target aarch64-linux-android \
   -p ogw-live2d -p ogw-motionportrait -p ogw-engine -p ogw-android
 ```
 
-### Play a Local Game Dump (ISO or Extracted UMD Directory)
+### Launch the Native Game Library or Play Directly
 ```bash
-# Launch directly onto the native Title Screen (New Game, Continue, Load Slot, Flowchart, Gallery/Extras, Settings, Disc Switch)
+# Launch the native Game Library Launcher (add ISOs/UMD folders, scan ROM folders, pair Disc 2,
+# attach mod/translation folders & custom fonts via native OS pickers — no CLI flags needed!)
+cargo run --release -p ogw-desktop
+
+# Or launch a specific game directly onto its native Title Screen
 cargo run --release -p ogw-desktop -- /path/to/game.iso --play
 
 # Launch a multi-disc title (Oreimo Tsuzuku Disc 1 + Disc 2) with seamless F8 / R2 Disc Switch & shared system.json
@@ -75,25 +80,31 @@ cargo run --release -p ogw-desktop -- /path/to/game.iso
 | Keyboard / Mouse | Gamepad | Action |
 | :--- | :--- | :--- |
 | `Space` / `Enter` / Left Click | `A` / `Cross` | Advance dialogue, confirm menu / choice / Flowchart jump / `OP 803` topic, hit Tsukkomi / O.I.S. `hit*.txt`, or skip PMF cutscene |
-| `1`–`9` / `Arrows` + `Enter` / Click | `D-Pad` / Left Stick | Navigate Title Menu, Route Flowchart, Gallery Hub, Settings sliders, choices, O.I.S. choices, or Toradora `OP 803` topics |
+| `1`–`9` / `Arrows` + `Enter` / Click | `D-Pad` / Left Stick | Navigate Title Menu, Save/Load Thumbnail Grid, Route Flowchart, Gallery Hub, Toradora 3D Card Viewer turntable, Settings sliders, choices, or `OP 803` topics |
+| `P` | — | Pause / Resume active `.pmf` cutscene playback (Desktop) |
 | `A` | `Y` / `Triangle` | Toggle **Auto** advance mode |
 | `S` / `Tab` | `R1` / `RB` | Toggle **Skip** mode (`Skip-Read` or `Skip-All` per `settings.json`) |
 | `B` / `L` / Mouse Wheel Up | `L1` / `LB` | Open/scroll **Dialogue Backlog** (`Esc` or Click to close) |
-| `H` / Right Click | `B` / `Circle` | Back / Cancel overlay / close drawer / toggle **Hide UI** |
+| `H` / Right Click | `B` / `Circle` / `Back` | Back / Cancel overlay / close drawer / toggle **Hide UI** |
 | `I` | `X` / `Square` | Toggle **Inventory Drawer** (Toradora `ItemList.csv.gz`) |
-| `F4` / `F7` | — | Open **Title / Main Menu** / **Settings (`settings.json`)** |
-| `F5` / `F9` / `F6` | `Select` / `L2` / `Start` | **Quick Save** / **Quick Load** / **Save & Load Slots** modal (with shared `system.json`) |
+| `F4` / `F7` | `Menu` | Open **Title / Main Menu** / **Settings (`settings.json`)** |
+| `F5` / `F9` / `F6` | `Select` / `L2` / `Start` | **Quick Save** (with `160×90` PNG thumbnail) / **Quick Load** / **Save & Load Slots** thumbnail grid |
 | `F8` | `R2` / `RT` | **Switch Disc** (Disc 1 ↔ Disc 2 hot-swap preserving shared `system.json`) |
 | `F2` / `F3` / `F1` | — | Jump to **Script #1** / **Chapter Select** / toggle **Asset Explorer** |
 
-#### Android Touch Controls (`crates/ogw-android` & `android/`)
-- **Single Tap**: Navigate Title Screen, Route Flowchart, Gallery / Extras Hub, Settings, choices, `OP 803` topics, O.I.S. Live2D `hit*.txt` zones, Tsukkomi, or slim top HUD pills (`MENU`, `AUTO`, `SKIP`, `LOG`, `Q.SAVE`, `Q.LOAD`, `HIDE`, `DISC`).
+#### Android Controls & Features (`crates/ogw-android` & `android/`)
+- **Single Tap**: Navigate Title Screen (including **Game Library** SAF picker for `.iso` / UMD folders / Disc 2 / Mod Override folder / Custom Font), Save & Load Slot `160×90` thumbnail grid, Route Flowchart, Gallery / Extras Hub, Settings, choices, `OP 803` topics, O.I.S. Live2D `hit*.txt` zones, Tsukkomi, or slim top HUD pills (`MENU`, `AUTO`, `SKIP`, `LOG`, `Q.SAVE`, `Q.LOAD`, `HIDE`, `DISC`).
 - **Two-Finger Tap** or **Long-Press**: Toggle **Hide UI**.
 - **Swipe Up / Down**: Open & scroll **Dialogue Backlog**.
-- **Pause / Background**: Automatically pauses AAudio playback and writes an automatic quicksave + `system.json`.
+- **Hardware Gamepad**: Full D-Pad + Left Analog Stick scrolling (with deadzone & repeat), `A` confirm, `B` / `Back` overlay navigation & Hide UI, `X` Inventory, `Y` Auto, `L1` Backlog, `R1` Skip, `L2` Quick-Load, `R2` Disc Switch, `Start` Save/Load Thumbnail Grid, `Select` Quick Save.
+- **Native `.pmf` Cutscenes**: Pure-Rust `ogw-video::PsmfDemuxer` -> Android hardware `MediaCodec` (`video/avc`) `SurfaceView` + optional `AudioTrack` with tap-to-skip and clean fallback card when unsupported.
+- **Pause / Background**: Automatically halts active cutscenes, pauses AAudio playback, and writes an automatic quicksave (+ `160×90` PNG thumbnail) & `system.json`.
 
-### Fan-Translation, Inspection & Verification CLI (`ogw-cli`)
+### Fan-Translation, Library, Inspection & Verification CLI (`ogw-cli`)
 ```bash
+# Scan a directory of .iso / extracted UMD dumps, extract ICON0.PNG/PIC1.PNG covers, and verify auto multi-disc pairing
+cargo run --release -p ogw-cli -- scan-library /path/to/roms
+
 # Export clean structured JSON translation templates (preserving ruby tags & instruction indices)
 cargo run --release -p ogw-cli -- dump-translations /path/to/game.iso ./my-patch
 

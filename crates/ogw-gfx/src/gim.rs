@@ -24,6 +24,9 @@ pub enum GfxError {
 
     #[error("PNG encoding error: {0}")]
     PngEncode(#[from] png::EncodingError),
+
+    #[error("PNG decoding error: {0}")]
+    PngDecode(#[from] png::DecodingError),
 }
 
 pub type Result<T> = std::result::Result<T, GfxError>;

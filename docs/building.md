@@ -20,9 +20,9 @@ cargo build --release -p ogw-cli -p ogw-desktop
 
 ### Platform-Specific Notes
 
-- **macOS (Apple Silicon & Intel)**: Xcode Command Line Tools (`xcode-select --install`). `wgpu` targets **Metal** natively. Optional: install `ffmpeg` (`brew install ffmpeg`) to enable live `.pmf` H.264 + ATRAC3plus cutscene playback in `ogw-desktop` (falls back gracefully to a skippable cutscene card when absent).
-- **Windows (x86_64 / ARM64)**: Visual Studio Build Tools with C++ workload (MSVC toolchain). `wgpu` targets **DirectX 12** and **Vulkan**. Optional: place `ffmpeg.exe` on `PATH` for live `.pmf` cutscene playback.
-- **Linux / Steam Deck**: `build-essential`, `pkg-config`, `libasound2-dev` (ALSA audio output), and `libudev-dev` (`gilrs` gamepad support). `wgpu` targets **Vulkan** (Wayland & X11). Optional: install `ffmpeg` for live `.pmf` cutscene playback.
+- **macOS (Apple Silicon & Intel)**: Xcode Command Line Tools (`xcode-select --install`). `wgpu` targets **Metal** natively; `rfd` uses native macOS AppKit file/folder pickers. Optional: install `ffmpeg` (`brew install ffmpeg`) to enable live `.pmf` H.264 + ATRAC3plus cutscene playback in `ogw-desktop` (falls back gracefully to a skippable cutscene card when absent).
+- **Windows (x86_64 / ARM64)**: Visual Studio Build Tools with C++ workload (MSVC toolchain). `wgpu` targets **DirectX 12** and **Vulkan**; `rfd` uses native Win32 dialogs. Optional: place `ffmpeg.exe` on `PATH` for live `.pmf` cutscene playback.
+- **Linux / Steam Deck**: `build-essential`, `pkg-config`, `libasound2-dev` (ALSA audio output), and `libudev-dev` (`gilrs` gamepad support). `wgpu` targets **Vulkan** (Wayland & X11); `rfd` uses `xdg-desktop-portal` (pure Rust D-Bus, no GTK C headers required). Optional: install `ffmpeg` for live `.pmf` cutscene playback.
 
 ## Android (`crates/ogw-android` & `android/`)
 
@@ -50,11 +50,11 @@ CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android26-cl
   cargo check --target aarch64-linux-android -p ogw-android --no-default-features --features game-activity
 ```
 
-### Full Android APK Build (`arm64-v8a` with `GameActivity`)
+### Full Android APK Build (`arm64-v8a` with `GameActivity` & Native `MediaCodec` Cutscenes)
 
 #### Additional Android Prerequisites
 - **Android SDK** (API 35) & **Android NDK** (r26+ / r27+) with `ANDROID_HOME` and `ANDROID_NDK_HOME` configured
-- **Java 17** (JDK 17)
+- **Java 17** (JDK 17) & **Gradle 8.11+**
 - **`cargo-ndk`**: `cargo install cargo-ndk`
 
 #### Build via Gradle (`android/`)
@@ -66,14 +66,15 @@ cd android
 gradle assembleDebug    # or: gradle assembleRelease
 ```
 
-Or build the Rust `.so` library directly via `cargo-ndk`:
+To build or verify Kotlin & Gradle packaging when `libogw_android.so` has already been placed in `android/app/src/main/jniLibs/arm64-v8a/` (used by CI & Release workflows):
 
 ```bash
-cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs \
-  build --release -p ogw-android --no-default-features --features game-activity
+gradle -p android assembleRelease -PskipRustBuild=true
 ```
 
-On first launch, Kotlin `MainActivity` (`GameActivity`) opens Android's Storage Access Framework (SAF) picker so you can select a legally dumped `.iso` image or extracted UMD folder (plus an optional Disc 2 `.iso` for multi-disc titles such as *Oreimo Tsuzuku*). Saves, `system.json`, and `settings.json` are stored locally under `filesDir/saves`.
+Optional release signing uses `OGW_KEYSTORE_PATH`, `OGW_KEYSTORE_PASSWORD`, `OGW_KEY_ALIAS`, and `OGW_KEY_PASSWORD`; when unset, `assembleRelease` signs with the Android debug keystore so the produced APK is immediately sideloadable.
+
+On first launch (or whenever selecting **Game Library** from the native Title Screen), Kotlin `MainActivity` (`GameActivity`) opens Android's Storage Access Framework (SAF) picker to select `.iso` images, extracted UMD folders, Disc 2 `.iso` attachments, loose-file mod/translation override folders, and custom `.ttf`/`.otf` fonts. Saves, `160×90` PNG thumbnails, `android_session.json`, `system.json`, and `settings.json` are stored locally under `filesDir/saves`. Cutscenes (`.pmf`) are demuxed in pure Rust via `ogw-video::PsmfDemuxer` and played natively through Android `MediaCodec` + `AudioTrack` without `ffmpeg`.
 
 ## Automated Release Packaging (`.github/workflows/release.yml`)
 
@@ -82,5 +83,6 @@ Pushing a version tag (`git tag v0.1.0 && git push origin v0.1.0`) or running th
 - `openguyzware-macos-x86_64.tar.gz` (`ogw-cli` + `ogw-desktop` for Intel macOS)
 - `openguyzware-linux-x86_64.tar.gz` (`ogw-cli` + `ogw-desktop` for Linux / Steam Deck)
 - `openguyzware-windows-x86_64.zip` (`ogw-cli.exe` + `ogw-desktop.exe` for Windows)
-- `libogw_android-arm64-v8a.so` & `openguyzware-android-arm64-v8a.tar.gz` (`arm64-v8a` `game-activity` library)
+- `openguyzware-android-arm64-v8a.apk` (signed, sideloadable Android `arm64-v8a` APK)
+- `libogw_android-arm64-v8a.so` & `openguyzware-android-arm64-v8a.tar.gz` (standalone `arm64-v8a` `game-activity` native library)
 - `SHA256SUMS.txt`

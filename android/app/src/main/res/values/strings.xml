@@ -1,8 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">OpenGuyzware</string>
-    <string name="picker_title">Select Game Dump (.iso or UMD Folder)</string>
-    <string name="picker_open_iso">Open .iso Image</string>
+    <string name="picker_title">OpenGuyzware Game Library &amp; Mods</string>
+    <string name="picker_open_iso">Open .iso Disc Image</string>
     <string name="picker_open_folder">Open Extracted UMD Folder</string>
     <string name="picker_open_disc2">Attach Disc 2 (.iso)</string>
+    <string name="picker_switch_disc">Switch Disc (Disc 1 / Disc 2)</string>
+    <string name="picker_select_override">Select Mod / Translation Folder</string>
+    <string name="picker_select_font">Select Custom Font (.ttf / .otf)</string>
+    <string name="picker_clear_mods">Clear Mod Overrides &amp; Custom Font</string>
+    <string name="toast_mods_cleared">Cleared mod overrides and custom font</string>
+    <string name="movie_tap_to_skip">Tap to Skip</string>
 </resources>
