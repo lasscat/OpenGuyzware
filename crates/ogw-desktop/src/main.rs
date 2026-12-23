@@ -4,10 +4,15 @@ mod vn_player;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use clap::Parser;
 use egui::{Color32, RichText, TextureId, Vec2};
-use ogw_gfx::SceneCompositor;
+use ogw_gfx::{
+    BlendMode, CameraTransform, DrawCommand, MeshCommand, MeshTransform, SceneCompositor,
+    TextureRef, ViewportRect,
+};
+use ogw_live2d::{BlendMode as Live2dBlendMode, Live2dModelInstance};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -59,9 +64,35 @@ enum AppMode {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SidebarTab {
     Seekmap,
+    Live2d,
     Audio,
     FirstDat,
     Pmf,
+}
+
+struct Live2dPreviewState {
+    model_idx: usize,
+    model_name: String,
+    instance: Live2dModelInstance,
+    texture_keys: Vec<String>,
+    playing_motion_name: Option<String>,
+    motion_looping: bool,
+    zoom: f32,
+    mouth_slider: f32,
+    blush: bool,
+    param_filter: String,
+    motion_filter: String,
+    last_tick: Instant,
+    last_mesh_count: usize,
+    desired_px: (u32, u32),
+}
+
+struct OffscreenTarget {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    egui_id: TextureId,
+    width: u32,
+    height: u32,
 }
 
 struct ActivePreview {
@@ -80,6 +111,8 @@ struct GpuState {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     compositor: SceneCompositor,
+    live2d_compositor: SceneCompositor,
+    live2d_target: Option<OffscreenTarget>,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
@@ -132,6 +165,8 @@ impl GpuState {
         surface.configure(&device, &config);
 
         let compositor = SceneCompositor::new(&device, &queue, format);
+        let live2d_compositor =
+            SceneCompositor::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
 
         let egui_ctx = egui::Context::default();
         let egui_state = egui_winit::State::new(
@@ -151,10 +186,55 @@ impl GpuState {
             queue,
             config,
             compositor,
+            live2d_compositor,
+            live2d_target: None,
             egui_ctx,
             egui_state,
             egui_renderer,
         })
+    }
+
+    fn ensure_live2d_target(&mut self, width: u32, height: u32) -> TextureId {
+        let w = width.clamp(64, 2048);
+        let h = height.clamp(64, 2048);
+        let needs_recreate = self
+            .live2d_target
+            .as_ref()
+            .is_none_or(|t| t.width != w || t.height != h);
+        if needs_recreate {
+            if let Some(old) = self.live2d_target.take() {
+                self.egui_renderer.free_texture(&old.egui_id);
+            }
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("ogw-live2d-explorer-rt"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let egui_id = self.egui_renderer.register_native_texture(
+                &self.device,
+                &view,
+                wgpu::FilterMode::Linear,
+            );
+            self.live2d_target = Some(OffscreenTarget {
+                _texture: texture,
+                view,
+                egui_id,
+                width: w,
+                height: h,
+            });
+        }
+        self.live2d_target.as_ref().unwrap().egui_id
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -237,6 +317,7 @@ struct DesktopApp {
     fit_to_window: bool,
     nearest_filter: bool,
     preview: Option<ActivePreview>,
+    live2d_preview: Option<Live2dPreviewState>,
     status_message: String,
 
     // Pointer tracking in physical pixels
@@ -277,6 +358,7 @@ impl DesktopApp {
             fit_to_window: true,
             nearest_filter: false,
             preview: None,
+            live2d_preview: None,
             status_message: status,
             cursor_physical: (0.0, 0.0),
         }
@@ -711,8 +793,29 @@ impl DesktopApp {
         let mut pending_resident_gim: Option<model::ResidentAsset> = None;
         let mut pending_resident_audio: Option<model::ResidentAsset> = None;
         let mut pending_bank_track: Option<(usize, usize)> = None;
+        let mut pending_live2d_model: Option<usize> = None;
+        let mut pending_live2d_motion: Option<usize> = None;
         let mut layer_changed = false;
         let mut filter_changed = false;
+
+        // Tick active Live2D previewer and prepare its offscreen HiDPI texture ID before egui layout.
+        let ppp = gpu.window.scale_factor() as f32;
+        let live2d_tex_id = if self.tab == SidebarTab::Live2d {
+            if let Some(ref mut l2d) = self.live2d_preview {
+                let now = Instant::now();
+                let dt = now.duration_since(l2d.last_tick).as_secs_f32().min(0.1);
+                l2d.last_tick = now;
+                l2d.instance.set_mouth_open(l2d.mouth_slider);
+                l2d.instance.set_blush(l2d.blush);
+                l2d.instance.update(dt);
+                let (rw, rh) = l2d.desired_px;
+                Some(gpu.ensure_live2d_target(rw, rh))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let full_output = ctx.run(raw_input, |ctx| {
             // Top info bar
@@ -813,6 +916,13 @@ impl DesktopApp {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.selectable_value(&mut self.tab, SidebarTab::Seekmap, "Seekmap");
+                        if !self.catalog.live2d_models.is_empty() {
+                            ui.selectable_value(
+                                &mut self.tab,
+                                SidebarTab::Live2d,
+                                format!("Live2D ({})", self.catalog.live2d_models.len()),
+                            );
+                        }
                         ui.selectable_value(&mut self.tab, SidebarTab::Audio, "Audio");
                         ui.selectable_value(&mut self.tab, SidebarTab::FirstDat, "first.dat");
                         ui.selectable_value(&mut self.tab, SidebarTab::Pmf, "PMF");
@@ -820,6 +930,87 @@ impl DesktopApp {
                     ui.separator();
 
                     match self.tab {
+                        SidebarTab::Live2d => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Models ({} .moc)",
+                                    self.catalog.live2d_models.len()
+                                ))
+                                .strong(),
+                            );
+                            egui::ScrollArea::vertical()
+                                .id_salt("live2d_models_scroll")
+                                .max_height(240.0)
+                                .show(ui, |ui| {
+                                    for (idx, entry) in self.catalog.live2d_models.iter().enumerate()
+                                    {
+                                        let selected = self
+                                            .live2d_preview
+                                            .as_ref()
+                                            .is_some_and(|p| p.model_idx == idx);
+                                        let label = format!("[{idx:02}] {}", entry.name);
+                                        if ui.selectable_label(selected, label).clicked() {
+                                            pending_live2d_model = Some(idx);
+                                        }
+                                    }
+                                });
+
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Motions ({} .mtn)",
+                                        self.catalog.live2d_motions.len()
+                                    ))
+                                    .strong(),
+                                );
+                                if let Some(ref mut l2d) = self.live2d_preview {
+                                    ui.checkbox(&mut l2d.motion_looping, "Loop");
+                                    if ui.button("Stop").clicked() {
+                                        l2d.instance.stop_motion();
+                                        l2d.playing_motion_name = None;
+                                    }
+                                }
+                            });
+
+                            let mtn_query = if let Some(ref mut l2d) = self.live2d_preview {
+                                ui.horizontal(|ui| {
+                                    ui.label("Filter:");
+                                    ui.text_edit_singleline(&mut l2d.motion_filter);
+                                });
+                                l2d.motion_filter.trim().to_ascii_lowercase()
+                            } else {
+                                ui.label(
+                                    RichText::new("Select a .moc model above to play motions.")
+                                        .weak(),
+                                );
+                                String::new()
+                            };
+
+                            egui::ScrollArea::vertical()
+                                .id_salt("live2d_motions_scroll")
+                                .show(ui, |ui| {
+                                    for (idx, entry) in
+                                        self.catalog.live2d_motions.iter().enumerate()
+                                    {
+                                        if !mtn_query.is_empty()
+                                            && !entry
+                                                .name
+                                                .to_ascii_lowercase()
+                                                .contains(&mtn_query)
+                                        {
+                                            continue;
+                                        }
+                                        let active = self.live2d_preview.as_ref().is_some_and(
+                                            |p| p.playing_motion_name.as_deref() == Some(&entry.name),
+                                        );
+                                        let label = format!("[{idx:03}] {}", entry.name);
+                                        if ui.selectable_label(active, label).clicked() {
+                                            pending_live2d_motion = Some(idx);
+                                        }
+                                    }
+                                });
+                        }
                         SidebarTab::Seekmap => {
                             ui.horizontal(|ui| {
                                 ui.label("Filter:");
@@ -968,9 +1159,113 @@ impl DesktopApp {
                     }
                 });
 
-            // Central live wgpu GIM texture preview pane
+            // Optional right-hand Live2D parameter scrubber panel
+            if self.tab == SidebarTab::Live2d {
+                if let Some(ref mut l2d) = self.live2d_preview {
+                    egui::SidePanel::right("live2d_params_panel")
+                        .default_width(290.0)
+                        .min_width(220.0)
+                        .show(ctx, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Parameters").strong());
+                                if ui.button("Reset All").clicked() {
+                                    l2d.instance.reset_params_to_default();
+                                    l2d.mouth_slider = 0.0;
+                                    l2d.blush = false;
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut l2d.instance.auto_blink, "Auto Blink");
+                                ui.checkbox(&mut l2d.instance.auto_breath, "Breath");
+                                ui.checkbox(&mut l2d.blush, "Blush");
+                            });
+                            ui.add(
+                                egui::Slider::new(&mut l2d.mouth_slider, 0.0..=1.0)
+                                    .text("Lip-Sync"),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label("Filter:");
+                                ui.text_edit_singleline(&mut l2d.param_filter);
+                            });
+                            ui.separator();
+
+                            let q = l2d.param_filter.trim().to_ascii_lowercase();
+                            let defs = l2d.instance.model().params.clone();
+                            egui::ScrollArea::vertical()
+                                .id_salt("live2d_params_scroll")
+                                .show(ui, |ui| {
+                                    for (idx, def) in defs.iter().enumerate() {
+                                        if !q.is_empty()
+                                            && !def.id.to_ascii_lowercase().contains(&q)
+                                        {
+                                            continue;
+                                        }
+                                        let mut val = l2d.instance.param_values()[idx];
+                                        let resp = ui.add(
+                                            egui::Slider::new(&mut val, def.min..=def.max)
+                                                .text(&def.id)
+                                                .step_by(0.01),
+                                        );
+                                        if resp.changed() {
+                                            l2d.instance.set_param_by_index(idx, val);
+                                        }
+                                    }
+                                });
+                        });
+                }
+            }
+
+            // Central live wgpu preview pane (Live2D mesh previewer OR GIM texture previewer)
             egui::CentralPanel::default().show(ctx, |ui| {
-                if let Some(ref mut prev) = self.preview {
+                if self.tab == SidebarTab::Live2d {
+                    if let Some(ref mut l2d) = self.live2d_preview {
+                        let model = l2d.instance.model();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(&l2d.model_name).strong());
+                            ui.separator();
+                            ui.label(format!(
+                                "moc v{} | {}x{} | {} params | {} deformers | {} drawables ({} active)",
+                                model.version,
+                                model.canvas_width,
+                                model.canvas_height,
+                                model.params.len(),
+                                model.deformers.len(),
+                                model.drawables.len(),
+                                l2d.last_mesh_count
+                            ));
+                            ui.separator();
+                            ui.add(egui::Slider::new(&mut l2d.zoom, 0.5..=2.5).text("Zoom"));
+                            if let Some(ref mname) = l2d.playing_motion_name {
+                                ui.colored_label(
+                                    Color32::from_rgb(130, 215, 255),
+                                    format!("▶ {mname}"),
+                                );
+                            }
+                        });
+                        ui.separator();
+
+                        let avail = ui.available_size();
+                        let px_w = ((avail.x * ppp).round() as u32).clamp(256, 2048);
+                        let px_h = ((avail.y * ppp).round() as u32).clamp(256, 2048);
+                        l2d.desired_px = (px_w, px_h);
+
+                        if let Some(tex_id) = live2d_tex_id {
+                            ui.centered_and_justified(|ui| {
+                                ui.image(egui::load::SizedTexture::new(tex_id, avail));
+                            });
+                        }
+                    } else {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Select a Live2D .moc model on the left to inspect its rig,\n\
+                                     scrub parameters in real time, and play .mtn motion curves at native HiDPI.",
+                                )
+                                .weak(),
+                            );
+                        });
+                    }
+                } else if let Some(ref mut prev) = self.preview {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(&prev.source_path).strong());
                         if prev.from_override {
@@ -1082,6 +1377,63 @@ impl DesktopApp {
                 label: Some("ogw-desktop-encoder"),
             });
 
+        // Pass 0 (when Live2D tab has an active model): render HiDPI indexed Live2D meshes into offscreen target
+        if self.tab == SidebarTab::Live2d {
+            if let (Some(ref mut l2d), Some(ref rt)) =
+                (&mut self.live2d_preview, &gpu.live2d_target)
+            {
+                let cw = l2d.instance.model().canvas_width as f32;
+                let ch = l2d.instance.model().canvas_height as f32;
+                let vp = ViewportRect::fit_logical(rt.width, rt.height, cw, ch);
+                let meshes = l2d.instance.evaluate_meshes();
+                l2d.last_mesh_count = meshes.len();
+
+                let mut cmds: Vec<DrawCommand> = Vec::with_capacity(meshes.len());
+                let z = l2d.zoom;
+                let transform = MeshTransform {
+                    pivot: [cw * 0.5, ch * 0.45],
+                    scale: [z, z],
+                    translate: [cw * 0.5, ch * 0.45],
+                };
+                for mesh in meshes {
+                    let Some(tex_key) = l2d.texture_keys.get(mesh.texture_index as usize) else {
+                        continue;
+                    };
+                    let blend = match mesh.blend_mode {
+                        Live2dBlendMode::Alpha => BlendMode::Alpha,
+                        Live2dBlendMode::Additive => BlendMode::Additive,
+                        Live2dBlendMode::Multiply => BlendMode::Multiply,
+                    };
+                    cmds.push(DrawCommand::Mesh(MeshCommand {
+                        texture: TextureRef::Cached(tex_key.clone()),
+                        positions: mesh.positions,
+                        uvs: mesh.uvs,
+                        indices: mesh.indices,
+                        color: [1.0, 1.0, 1.0, mesh.opacity],
+                        blend_mode: blend,
+                        transform,
+                        apply_camera: false,
+                    }));
+                }
+
+                gpu.live2d_compositor.render_commands(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    &rt.view,
+                    vp,
+                    CameraTransform::default(),
+                    &cmds,
+                    wgpu::Color {
+                        r: 0.11,
+                        g: 0.12,
+                        b: 0.15,
+                        a: 1.0,
+                    },
+                );
+            }
+        }
+
         gpu.egui_renderer.update_buffers(
             &gpu.device,
             &gpu.queue,
@@ -1178,6 +1530,63 @@ impl DesktopApp {
         }
         if layer_changed || filter_changed {
             self.refresh_active_layer_texture();
+        }
+        if let Some(model_idx) = pending_live2d_model {
+            match self.catalog.load_live2d_model(model_idx) {
+                Ok(loaded) => {
+                    let mut tex_keys = Vec::with_capacity(loaded.textures.len());
+                    if let Some(ref mut gpu) = self.gpu {
+                        for (path, gim) in &loaded.textures {
+                            gpu.live2d_compositor.ensure_texture(
+                                &gpu.device,
+                                &gpu.queue,
+                                path,
+                                gim.width,
+                                gim.height,
+                                &gim.rgba,
+                            );
+                            tex_keys.push(path.clone());
+                        }
+                    }
+                    self.status_message = format!(
+                        "Loaded Live2D {} ({}x{}, {} textures)",
+                        loaded.name,
+                        loaded.model.canvas_width,
+                        loaded.model.canvas_height,
+                        loaded.textures.len()
+                    );
+                    self.live2d_preview = Some(Live2dPreviewState {
+                        model_idx,
+                        model_name: loaded.name,
+                        instance: Live2dModelInstance::new(loaded.model),
+                        texture_keys: tex_keys,
+                        playing_motion_name: None,
+                        motion_looping: true,
+                        zoom: 1.0,
+                        mouth_slider: 0.0,
+                        blush: false,
+                        param_filter: String::new(),
+                        motion_filter: String::new(),
+                        last_tick: Instant::now(),
+                        last_mesh_count: 0,
+                        desired_px: (768, 768),
+                    });
+                }
+                Err(err) => self.status_message = format!("Live2D load error: {err}"),
+            }
+        }
+        if let Some(motion_idx) = pending_live2d_motion {
+            match self.catalog.load_live2d_motion(motion_idx) {
+                Ok((mname, clip)) => {
+                    if let Some(ref mut l2d) = self.live2d_preview {
+                        let looping = l2d.motion_looping;
+                        l2d.instance.play_motion(clip, looping);
+                        l2d.playing_motion_name = Some(mname.clone());
+                        self.status_message = format!("Playing Live2D motion {mname}");
+                    }
+                }
+                Err(err) => self.status_message = format!("Live2D motion error: {err}"),
+            }
         }
     }
 
@@ -1404,7 +1813,9 @@ impl ApplicationHandler for DesktopApp {
             }
             WindowEvent::RedrawRequested => {
                 self.render_frame();
-                if self.mode == AppMode::Playable || self.audio.is_playing() {
+                let live2d_animating =
+                    self.tab == SidebarTab::Live2d && self.live2d_preview.is_some();
+                if self.mode == AppMode::Playable || self.audio.is_playing() || live2d_animating {
                     if let Some(gpu) = self.gpu.as_ref() {
                         gpu.window.request_redraw();
                     }

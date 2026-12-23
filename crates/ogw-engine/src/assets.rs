@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use ogw_audio::{decode_audio, inspect_audio, AfsReader, AudioInfo, AwbReader, DecodedAudio};
 use ogw_gfx::{decode_gim, DecodedGim, GIM_MAGIC};
+use ogw_live2d::{MocModel, MotionClip};
 use ogw_script::{LayerSlot, SeList};
 use ogw_vfs::{maybe_gunzip, GpdaArchive, MountedVfs, SeekmapEntry};
 
@@ -47,6 +48,10 @@ struct AssetCacheKey {
 /// Tsukkomi cut-ins, UI atlases, BGM, SE, and voice tracks) across Gen 1.1 / 2.0 / 2.1 discs.
 pub struct SceneAssetResolver {
     containers: HashMap<String, Vec<SeekmapEntry>>,
+    live2d_models: Vec<SeekmapEntry>,
+    live2d_motions: Vec<SeekmapEntry>,
+    live2d_textures: Vec<SeekmapEntry>,
+    hit_masks: Vec<SeekmapEntry>,
     first_dat_sharing_names: Vec<String>,
     first_dat_systemse_names: Vec<String>,
     bgm_bank_primary: Option<AudioBankRef>,
@@ -55,27 +60,62 @@ pub struct SceneAssetResolver {
     voice_bank: Option<AudioBankRef>,
     gim_cache: HashMap<AssetCacheKey, ResolvedGimAsset>,
     ui_cache: HashMap<String, Arc<DecodedGim>>,
+    live2d_model_cache: HashMap<usize, (String, Arc<MocModel>)>,
+    live2d_motion_cache: HashMap<usize, (String, Arc<MotionClip>)>,
+    live2d_texture_cache: HashMap<usize, (String, Arc<DecodedGim>)>,
 }
 
 impl SceneAssetResolver {
-    /// Indexes all image containers, `first.dat` UI/SE sub-archives, and streaming CRI audio banks.
+    /// Indexes all image containers, Live2D model/motion/texture containers, `first.dat` UI/SE
+    /// sub-archives, and streaming CRI audio banks.
     pub fn index(vfs: &MountedVfs) -> Self {
         let mut containers: HashMap<String, Vec<SeekmapEntry>> = HashMap::new();
+        let mut live2d_models = Vec::new();
+        let mut live2d_motions = Vec::new();
+        let mut live2d_textures = Vec::new();
+        let mut hit_masks = Vec::new();
 
         if let Some(map) = vfs.seekmap() {
-            // Collect depth-2 entries directly under each depth-1 container (preserving exact order).
+            // Collect depth-2 leaf entries directly under each depth-1 container, plus depth-3
+            // Live2D asset entries (`live2d/live2d_model`, `live2d_motion`, `live2d_texture`)
+            // and `hit*.txt` interaction masks.
             let mut current_top: Option<String> = None;
+            let mut current_sub: Option<String> = None;
             for entry in &map.entries {
                 if entry.depth == 1 {
                     let norm = entry.name.trim_end_matches(' ').to_ascii_lowercase();
                     let stripped = norm.strip_suffix(".dat").unwrap_or(&norm).to_string();
                     current_top = Some(stripped);
-                } else if entry.depth == 2 && entry.child_count.is_none() {
-                    if let Some(ref top) = current_top {
-                        containers
-                            .entry(top.clone())
-                            .or_default()
-                            .push(entry.clone());
+                    current_sub = None;
+                } else if entry.depth == 2 {
+                    if entry.child_count.is_some() {
+                        let norm = entry.name.trim_end_matches(' ').to_ascii_lowercase();
+                        let stripped = norm.strip_suffix(".dat").unwrap_or(&norm).to_string();
+                        current_sub = Some(stripped);
+                    } else {
+                        current_sub = None;
+                        if let Some(ref top) = current_top {
+                            containers
+                                .entry(top.clone())
+                                .or_default()
+                                .push(entry.clone());
+                        }
+                    }
+                } else if entry.depth == 3
+                    && entry.child_count.is_none()
+                    && current_top.as_deref() == Some("live2d")
+                {
+                    match current_sub.as_deref() {
+                        Some("live2d_model") => live2d_models.push(entry.clone()),
+                        Some("live2d_motion") => live2d_motions.push(entry.clone()),
+                        Some("live2d_texture") => live2d_textures.push(entry.clone()),
+                        _ => {}
+                    }
+                }
+                if entry.child_count.is_none() {
+                    let low = entry.name.to_ascii_lowercase();
+                    if low.starts_with("hit") && low.ends_with(".txt") {
+                        hit_masks.push(entry.clone());
                     }
                 }
             }
@@ -158,6 +198,10 @@ impl SceneAssetResolver {
 
         Self {
             containers,
+            live2d_models,
+            live2d_motions,
+            live2d_textures,
+            hit_masks,
             first_dat_sharing_names,
             first_dat_systemse_names,
             bgm_bank_primary,
@@ -166,7 +210,94 @@ impl SceneAssetResolver {
             voice_bank,
             gim_cache: HashMap::new(),
             ui_cache: HashMap::new(),
+            live2d_model_cache: HashMap::new(),
+            live2d_motion_cache: HashMap::new(),
+            live2d_texture_cache: HashMap::new(),
         }
+    }
+
+    /// Lists indexed `.moc` entries from `live2d/live2d_model`.
+    pub fn live2d_model_entries(&self) -> &[SeekmapEntry] {
+        &self.live2d_models
+    }
+
+    /// Lists indexed `.mtn` entries from `live2d/live2d_motion`.
+    pub fn live2d_motion_entries(&self) -> &[SeekmapEntry] {
+        &self.live2d_motions
+    }
+
+    /// Lists indexed `.gim` texture entries from `live2d/live2d_texture`.
+    pub fn live2d_texture_entries(&self) -> &[SeekmapEntry] {
+        &self.live2d_textures
+    }
+
+    /// Lists indexed `hit*.txt` interaction mask entries.
+    pub fn hit_mask_entries(&self) -> &[SeekmapEntry] {
+        &self.hit_masks
+    }
+
+    /// Loads, parses, and caches a Live2D `.moc` model by 0-based `model_id` in `live2d/live2d_model`.
+    pub fn resolve_live2d_model(
+        &mut self,
+        vfs: &mut MountedVfs,
+        model_id: usize,
+    ) -> Result<Option<(String, Arc<MocModel>)>> {
+        if let Some(cached) = self.live2d_model_cache.get(&model_id) {
+            return Ok(Some(cached.clone()));
+        }
+        let Some(entry) = self.live2d_models.get(model_id).cloned() else {
+            return Ok(None);
+        };
+        let raw = vfs.read_seekmap_entry(&entry)?;
+        let model = Arc::new(
+            MocModel::parse(&raw)
+                .map_err(|e| EngineError::Runtime(format!("Live2D .moc {}: {e}", entry.path)))?,
+        );
+        let pair = (entry.path, model);
+        self.live2d_model_cache.insert(model_id, pair.clone());
+        Ok(Some(pair))
+    }
+
+    /// Loads, parses, and caches a Live2D `.mtn` motion clip by 0-based `motion_id` in `live2d/live2d_motion`.
+    pub fn resolve_live2d_motion(
+        &mut self,
+        vfs: &mut MountedVfs,
+        motion_id: usize,
+    ) -> Result<Option<(String, Arc<MotionClip>)>> {
+        if let Some(cached) = self.live2d_motion_cache.get(&motion_id) {
+            return Ok(Some(cached.clone()));
+        }
+        let Some(entry) = self.live2d_motions.get(motion_id).cloned() else {
+            return Ok(None);
+        };
+        let raw = vfs.read_seekmap_entry(&entry)?;
+        let clip = Arc::new(
+            MotionClip::parse(&raw)
+                .map_err(|e| EngineError::Runtime(format!("Live2D .mtn {}: {e}", entry.path)))?,
+        );
+        let pair = (entry.path, clip);
+        self.live2d_motion_cache.insert(motion_id, pair.clone());
+        Ok(Some(pair))
+    }
+
+    /// Loads, decodes, and caches a Live2D `.gim` texture atlas by 0-based `texture_id` in `live2d/live2d_texture`.
+    pub fn resolve_live2d_texture(
+        &mut self,
+        vfs: &mut MountedVfs,
+        texture_id: usize,
+    ) -> Result<Option<(String, Arc<DecodedGim>)>> {
+        if let Some(cached) = self.live2d_texture_cache.get(&texture_id) {
+            return Ok(Some(cached.clone()));
+        }
+        let Some(entry) = self.live2d_textures.get(texture_id).cloned() else {
+            return Ok(None);
+        };
+        let raw = vfs.read_seekmap_entry(&entry)?;
+        let dec = maybe_gunzip(&raw)?;
+        let gim = Arc::new(decode_gim(&dec)?);
+        let pair = (entry.path, gim);
+        self.live2d_texture_cache.insert(texture_id, pair.clone());
+        Ok(Some(pair))
     }
 
     /// Returns the number of indexed leaf entries in a normalized container (e.g. `"image_bg"`).
@@ -630,4 +761,109 @@ fn resolve_awb_index<R: std::io::Read + std::io::Seek>(
     } else {
         None
     }
+}
+
+/// Infers the ordered `live2d_texture` indices for a standalone `.moc` filename when previewing
+/// models outside of a script's explicit `OP 1500 subcmd 2` binding (e.g. Asset Explorer).
+pub fn infer_live2d_textures_for_model(
+    model_name: &str,
+    textures: &[SeekmapEntry],
+    expected_count: usize,
+) -> Vec<usize> {
+    let low = model_name.to_ascii_lowercase();
+    let stem = low
+        .strip_suffix(".moc.gz")
+        .or_else(|| low.strip_suffix(".moc"))
+        .unwrap_or(&low);
+
+    // Special prefixes observed in Oreimo 2 Disc 2 (`manami_dai*`, `saori_ojousama`).
+    let (char_prefix, outfit) = if let Some(rest) = stem.strip_prefix("manami_dai") {
+        ("manami_dai", rest.trim_start_matches('_'))
+    } else if stem == "saori_ojousama" {
+        ("ojousama", "ojousama")
+    } else if let Some((c, o)) = stem.split_once('_') {
+        (c, o)
+    } else {
+        (stem, "")
+    };
+
+    let tex_stems: Vec<(usize, String)> = textures
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let n = e.name.to_ascii_lowercase();
+            let s = n
+                .strip_suffix(".gim.gz")
+                .or_else(|| n.strip_suffix(".gim"))
+                .unwrap_or(&n)
+                .to_string();
+            (i, s)
+        })
+        .collect();
+
+    let mut chosen: Vec<usize> = Vec::new();
+
+    // 1. Collect numbered base sheets (`<prefix>_texture_00`, `_01`, `_02`, ...)
+    let base_prefix = format!("{char_prefix}_texture_");
+    for (idx, ts) in &tex_stems {
+        if let Some(tail) = ts.strip_prefix(&base_prefix) {
+            if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) && !chosen.contains(idx)
+            {
+                chosen.push(*idx);
+            }
+        }
+    }
+
+    // 2. Collect outfit sheets matching exact outfit or `<outfit>_01`/`<outfit>_02`
+    let fallback_char = char_prefix.split('_').next().unwrap_or(char_prefix);
+    let mut outfit_candidates: Vec<String> = Vec::new();
+    if !outfit.is_empty() {
+        outfit_candidates.push(outfit.to_string());
+        if let Some((head, _)) = outfit.rsplit_once('_') {
+            outfit_candidates.push(head.to_string());
+        }
+        if outfit == "yamineko" {
+            outfit_candidates.push("gothic".to_string());
+        }
+    } else if char_prefix == "manami_dai" {
+        outfit_candidates.push("dai_meganenashi".to_string());
+    }
+
+    for cand in &outfit_candidates {
+        let exact_a = format!("{char_prefix}_texture_{cand}");
+        let exact_b = format!("{fallback_char}_texture_{cand}");
+        let pref_a = format!("{exact_a}_");
+        let pref_b = format!("{exact_b}_");
+        let before = chosen.len();
+        for (idx, ts) in &tex_stems {
+            if (ts == &exact_a
+                || ts == &exact_b
+                || (ts.starts_with(&pref_a)
+                    && ts[pref_a.len()..].bytes().all(|b| b.is_ascii_digit()))
+                || (ts.starts_with(&pref_b)
+                    && ts[pref_b.len()..].bytes().all(|b| b.is_ascii_digit())))
+                && !chosen.contains(idx)
+            {
+                chosen.push(*idx);
+            }
+        }
+        if chosen.len() > before {
+            break;
+        }
+    }
+
+    // 3. Fallback: fill remaining texture slots from matching character prefix if needed.
+    if chosen.len() < expected_count {
+        let fb_prefix = format!("{fallback_char}_texture_");
+        for (idx, ts) in &tex_stems {
+            if ts.starts_with(&fb_prefix) && !chosen.contains(idx) {
+                chosen.push(*idx);
+                if chosen.len() >= expected_count {
+                    break;
+                }
+            }
+        }
+    }
+
+    chosen
 }

@@ -1,0 +1,11 @@
+[package]
+name = "ogw-live2d"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room pure-Rust Cybernoids Live2D 1.x (.moc / .mtn / hit*.txt) parser and real-time deformer runtime for OpenGuyzware."
+
+[dependencies]
+flate2.workspace = true
+serde.workspace = true
+thiserror.workspace = true

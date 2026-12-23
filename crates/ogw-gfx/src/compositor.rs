@@ -48,7 +48,30 @@ impl ViewportRect {
         }
     }
 
-    /// Maps a virtual `480×272` coordinate `(vx, vy)` to OpenGL/wgpu NDC `[-1, 1]`.
+    /// Creates a full-bleed viewport mapping a custom logical canvas `(logical_w, logical_h)`
+    /// cleanly with aspect preservation inside `(surface_w, surface_h)` physical pixels.
+    pub fn fit_logical(surface_w: u32, surface_h: u32, logical_w: f32, logical_h: f32) -> Self {
+        let sw = (surface_w.max(1)) as f32;
+        let sh = (surface_h.max(1)) as f32;
+        let lw = logical_w.max(1.0);
+        let lh = logical_h.max(1.0);
+        let scale = (sw / lw).min(sh / lh).max(0.01);
+        let width = lw * scale;
+        let height = lh * scale;
+        let offset_x = (sw - width) * 0.5;
+        let offset_y = (sh - height) * 0.5;
+        Self {
+            surface_width: sw,
+            surface_height: sh,
+            offset_x,
+            offset_y,
+            width,
+            height,
+            scale,
+        }
+    }
+
+    /// Maps a virtual coordinate `(vx, vy)` to OpenGL/wgpu NDC `[-1, 1]`.
     pub fn virtual_to_ndc(&self, vx: f32, vy: f32) -> [f32; 2] {
         let px = self.offset_x + vx * self.scale;
         let py = self.offset_y + vy * self.scale;
@@ -70,7 +93,7 @@ impl ViewportRect {
     }
 }
 
-/// Camera transform applied to world-space scene quads in virtual `480×272` coordinates.
+/// Camera transform applied to world-space scene quads and meshes in virtual `480×272` coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CameraTransform {
     pub offset_x: f32,
@@ -89,25 +112,74 @@ impl Default for CameraTransform {
 }
 
 impl CameraTransform {
-    /// Applies camera pan and center-anchored zoom to a virtual `480×272` rectangle `[x, y, w, h]`.
-    pub fn apply_rect(&self, rect: [f32; 4]) -> [f32; 4] {
+    /// Applies camera pan and center-anchored zoom to a virtual `480×272` point `[vx, vy]`.
+    pub fn apply_point(&self, pt: [f32; 2]) -> [f32; 2] {
         let cx = VIRTUAL_WIDTH * 0.5;
         let cy = VIRTUAL_HEIGHT * 0.5;
         let z = self.zoom.max(0.1);
-        let x = cx + (rect[0] - cx + self.offset_x) * z;
-        let y = cy + (rect[1] - cy + self.offset_y) * z;
-        [x, y, rect[2] * z, rect[3] * z]
+        [
+            cx + (pt[0] - cx + self.offset_x) * z,
+            cy + (pt[1] - cy + self.offset_y) * z,
+        ]
+    }
+
+    /// Applies camera pan and center-anchored zoom to a virtual `480×272` rectangle `[x, y, w, h]`.
+    pub fn apply_rect(&self, rect: [f32; 4]) -> [f32; 4] {
+        let p = self.apply_point([rect[0], rect[1]]);
+        let z = self.zoom.max(0.1);
+        [p[0], p[1], rect[2] * z, rect[3] * z]
     }
 }
 
-/// Identifier of a GPU texture bound for a draw quad.
+/// Blend mode supported by `SceneCompositor` pipelines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BlendMode {
+    /// Standard straight-alpha over compositing.
+    #[default]
+    Alpha,
+    /// Additive glow (`src * src_alpha + dst`).
+    Additive,
+    /// Straight-alpha multiply (`dst * mix(1, src, src_alpha)`).
+    Multiply,
+}
+
+/// Per-model 2D affine placement transform mapping local mesh coordinates into virtual space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshTransform {
+    pub pivot: [f32; 2],
+    pub scale: [f32; 2],
+    pub translate: [f32; 2],
+}
+
+impl Default for MeshTransform {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl MeshTransform {
+    pub const IDENTITY: Self = Self {
+        pivot: [0.0, 0.0],
+        scale: [1.0, 1.0],
+        translate: [0.0, 0.0],
+    };
+
+    pub fn apply_point(&self, pt: [f32; 2]) -> [f32; 2] {
+        [
+            self.translate[0] + (pt[0] - self.pivot[0]) * self.scale[0],
+            self.translate[1] + (pt[1] - self.pivot[1]) * self.scale[1],
+        ]
+    }
+}
+
+/// Identifier of a GPU texture bound for a draw quad or mesh.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TextureRef {
     /// Built-in 1×1 opaque white texture (for solid colored panels, borders, screen fades/flashes).
     SolidWhite,
     /// Dynamic HiDPI glyph atlas texture owned by `SceneCompositor`.
     GlyphAtlas,
-    /// Cached GIM / sprite texture uploaded via `SceneCompositor::ensure_texture`.
+    /// Cached GIM / sprite / Live2D atlas texture uploaded via `SceneCompositor::ensure_texture`.
     Cached(String),
 }
 
@@ -172,9 +244,72 @@ impl QuadCommand {
     }
 }
 
+/// Arbitrary indexed 2D textured triangle mesh (e.g. Live2D `.moc` drawables) rasterized at
+/// native HiDPI display resolution inside the `480×272` virtual coordinate space.
+#[derive(Debug, Clone)]
+pub struct MeshCommand {
+    pub texture: TextureRef,
+    /// Per-vertex 2D positions (in model local space if `transform != IDENTITY`, or virtual `480×272` space).
+    pub positions: Vec<[f32; 2]>,
+    /// Per-vertex normalized top-down texture UV coordinates `[u, v]` matching `positions`.
+    pub uvs: Vec<[f32; 2]>,
+    /// Triangle index list (`indices.len() % 3 == 0`).
+    pub indices: Vec<u16>,
+    /// Straight-alpha RGBA tint/opacity multiplier (`[r, g, b, a]`).
+    pub color: [f32; 4],
+    /// Blending mode (`Alpha`, `Additive`, `Multiply`).
+    pub blend_mode: BlendMode,
+    /// Per-model 2D transform (`pivot`, `scale`, `translate`) applied prior to `CameraTransform`.
+    pub transform: MeshTransform,
+    /// When `true`, applies the frame's `CameraTransform` (world/portrait space).
+    pub apply_camera: bool,
+}
+
+impl MeshCommand {
+    /// Creates an indexed world-space textured triangle mesh with identity model transform.
+    pub fn textured_world(
+        key: impl Into<String>,
+        positions: Vec<[f32; 2]>,
+        uvs: Vec<[f32; 2]>,
+        indices: Vec<u16>,
+        color: [f32; 4],
+        blend_mode: BlendMode,
+    ) -> Self {
+        Self {
+            texture: TextureRef::Cached(key.into()),
+            positions,
+            uvs,
+            indices,
+            color,
+            blend_mode,
+            transform: MeshTransform::IDENTITY,
+            apply_camera: true,
+        }
+    }
+}
+
+/// Ordered scene draw command interleaving 2D quads and indexed textured triangle meshes.
+#[derive(Debug, Clone)]
+pub enum DrawCommand {
+    Quad(QuadCommand),
+    Mesh(MeshCommand),
+}
+
+impl From<QuadCommand> for DrawCommand {
+    fn from(q: QuadCommand) -> Self {
+        Self::Quad(q)
+    }
+}
+
+impl From<MeshCommand> for DrawCommand {
+    fn from(m: MeshCommand) -> Self {
+        Self::Mesh(m)
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct QuadVertex {
+struct CompositorVertex {
     pos: [f32; 2],
     uv: [f32; 2],
     color: [f32; 4],
@@ -187,7 +322,15 @@ struct GpuTextureEntry {
     height: u32,
 }
 
-const QUAD_SHADER_WGSL: &str = r#"
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DrawBatch {
+    texture: TextureRef,
+    blend_mode: BlendMode,
+    index_start: u32,
+    index_count: u32,
+}
+
+const COMPOSITOR_SHADER_WGSL: &str = r#"
 struct VertexInput {
     @location(0) pos: vec2<f32>,
     @location(1) uv: vec2<f32>,
@@ -220,13 +363,22 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let texel = textureSample(t_diffuse, s_diffuse, in.uv);
     return texel * in.color;
 }
+
+@fragment
+fn fs_multiply(in: VertexOutput) -> @location(0) vec4<f32> {
+    let c = textureSample(t_diffuse, s_diffuse, in.uv) * in.color;
+    let rgb = mix(vec3<f32>(1.0, 1.0, 1.0), c.rgb, c.a);
+    return vec4<f32>(rgb, c.a);
+}
 "#;
 
 /// HiDPI `wgpu` 2D scene compositor operating in virtual `480×272` PSP coordinates
-/// with aspect-preserving letterboxing/pillarboxing, layered alpha blending,
-/// per-sprite tint/scale, screen fade/flash quads, and camera transforms.
+/// with aspect-preserving letterboxing/pillarboxing, layered alpha/additive/multiply blending,
+/// indexed 2D textured triangle meshes (Live2D `.moc`), sprite tint/scale, screen fades, and camera transforms.
 pub struct SceneCompositor {
-    pipeline: wgpu::RenderPipeline,
+    pipeline_alpha: wgpu::RenderPipeline,
+    pipeline_additive: wgpu::RenderPipeline,
+    pipeline_multiply: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler_linear: wgpu::Sampler,
     white_tex: GpuTextureEntry,
@@ -234,6 +386,8 @@ pub struct SceneCompositor {
     cached_textures: HashMap<String, GpuTextureEntry>,
     vertex_buffer: wgpu::Buffer,
     vertex_capacity: usize,
+    index_buffer: wgpu::Buffer,
+    index_capacity: usize,
 }
 
 impl SceneCompositor {
@@ -244,8 +398,8 @@ impl SceneCompositor {
         surface_format: wgpu::TextureFormat,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ogw-gfx-quad-shader"),
-            source: wgpu::ShaderSource::Wgsl(QUAD_SHADER_WGSL.into()),
+            label: Some("ogw-gfx-compositor-shader"),
+            source: wgpu::ShaderSource::Wgsl(COMPOSITOR_SHADER_WGSL.into()),
         });
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -271,64 +425,60 @@ impl SceneCompositor {
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ogw-gfx-quad-pipeline-layout"),
+            label: Some("ogw-gfx-compositor-pipeline-layout"),
             bind_group_layouts: &[&bind_group_layout],
             push_constant_ranges: &[],
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ogw-gfx-quad-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<QuadVertex>() as wgpu::BufferAddress,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 0,
-                            shader_location: 0,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 8,
-                            shader_location: 1,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x4,
-                            offset: 16,
-                            shader_location: 2,
-                        },
-                    ],
-                }],
+        let pipeline_alpha = create_blend_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            surface_format,
+            "ogw-gfx-pipeline-alpha",
+            "fs_main",
+            wgpu::BlendState::ALPHA_BLENDING,
+        );
+        let pipeline_additive = create_blend_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            surface_format,
+            "ogw-gfx-pipeline-additive",
+            "fs_main",
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::SrcAlpha,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
             },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
+        );
+        let pipeline_multiply = create_blend_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            surface_format,
+            "ogw-gfx-pipeline-multiply",
+            "fs_multiply",
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Dst,
+                    dst_factor: wgpu::BlendFactor::Zero,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
             },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
+        );
 
         let sampler_linear = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ogw-gfx-linear-sampler"),
@@ -364,23 +514,35 @@ impl SceneCompositor {
             wgpu::TextureFormat::Rgba8Unorm,
         );
 
-        let initial_cap = 2048usize;
+        let initial_vcap = 4096usize;
         let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ogw-gfx-quad-vbo"),
-            size: (initial_cap * std::mem::size_of::<QuadVertex>()) as u64,
+            label: Some("ogw-gfx-vbo"),
+            size: (initial_vcap * std::mem::size_of::<CompositorVertex>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
+        let initial_icap = 12288usize;
+        let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ogw-gfx-ibo"),
+            size: (initial_icap * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         Self {
-            pipeline,
+            pipeline_alpha,
+            pipeline_additive,
+            pipeline_multiply,
             bind_group_layout,
             sampler_linear,
             white_tex,
             glyph_tex,
             cached_textures: HashMap::new(),
             vertex_buffer,
-            vertex_capacity: initial_cap,
+            vertex_capacity: initial_vcap,
+            index_buffer,
+            index_capacity: initial_icap,
         }
     }
 
@@ -460,8 +622,7 @@ impl SceneCompositor {
         }
     }
 
-    /// Renders an ordered list of `QuadCommand`s into `target_view` with aspect-preserving
-    /// letterboxing/pillarboxing around the `480×272` virtual PSP viewport.
+    /// Renders an ordered list of `QuadCommand`s into `target_view`.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -474,81 +635,60 @@ impl SceneCompositor {
         quads: &[QuadCommand],
         clear_color: wgpu::Color,
     ) {
-        // Batch consecutive quads sharing the same texture into single draw calls.
-        let mut vertices: Vec<QuadVertex> = Vec::with_capacity(quads.len() * 6);
-        let mut batches: Vec<(TextureRef, u32, u32)> = Vec::new();
+        let commands: Vec<DrawCommand> = quads.iter().cloned().map(DrawCommand::Quad).collect();
+        self.render_commands(
+            device,
+            queue,
+            encoder,
+            target_view,
+            viewport,
+            camera,
+            &commands,
+            clear_color,
+        );
+    }
 
-        for q in quads {
-            if q.color[3] <= 0.0005 || q.rect[2] <= 0.0 || q.rect[3] <= 0.0 {
-                continue;
-            }
-            let r = if q.apply_camera {
-                camera.apply_rect(q.rect)
-            } else {
-                q.rect
-            };
-            let p0 = viewport.virtual_to_ndc(r[0], r[1]);
-            let p1 = viewport.virtual_to_ndc(r[0] + r[2], r[1]);
-            let p2 = viewport.virtual_to_ndc(r[0] + r[2], r[1] + r[3]);
-            let p3 = viewport.virtual_to_ndc(r[0], r[1] + r[3]);
-
-            let [u0, v0, u1, v1] = q.uv;
-            let c = q.color;
-            let start = vertices.len() as u32;
-            vertices.extend_from_slice(&[
-                QuadVertex {
-                    pos: p0,
-                    uv: [u0, v0],
-                    color: c,
-                },
-                QuadVertex {
-                    pos: p1,
-                    uv: [u1, v0],
-                    color: c,
-                },
-                QuadVertex {
-                    pos: p2,
-                    uv: [u1, v1],
-                    color: c,
-                },
-                QuadVertex {
-                    pos: p0,
-                    uv: [u0, v0],
-                    color: c,
-                },
-                QuadVertex {
-                    pos: p2,
-                    uv: [u1, v1],
-                    color: c,
-                },
-                QuadVertex {
-                    pos: p3,
-                    uv: [u0, v1],
-                    color: c,
-                },
-            ]);
-
-            if let Some(last) = batches.last_mut() {
-                if last.0 == q.texture {
-                    last.2 += 6;
-                    continue;
-                }
-            }
-            batches.push((q.texture.clone(), start, 6));
-        }
+    /// Renders an ordered list of interleaved `QuadCommand` and indexed `MeshCommand` primitives
+    /// (with per-mesh blend modes, transforms, tints, and native HiDPI rasterization).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_commands(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        viewport: ViewportRect,
+        camera: CameraTransform,
+        commands: &[DrawCommand],
+        clear_color: wgpu::Color,
+    ) {
+        let (vertices, indices, batches) = build_indexed_batches(viewport, camera, commands);
 
         if vertices.len() > self.vertex_capacity {
             let new_cap = vertices.len().next_power_of_two();
             self.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ogw-gfx-quad-vbo"),
-                size: (new_cap * std::mem::size_of::<QuadVertex>()) as u64,
+                label: Some("ogw-gfx-vbo"),
+                size: (new_cap * std::mem::size_of::<CompositorVertex>()) as u64,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             self.vertex_capacity = new_cap;
         }
+        if indices.len() > self.index_capacity {
+            let new_cap = indices.len().next_power_of_two();
+            self.index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ogw-gfx-ibo"),
+                size: (new_cap * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.index_capacity = new_cap;
+        }
         if !vertices.is_empty() {
             queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+        }
+        if !indices.is_empty() {
+            queue.write_buffer(&self.index_buffer, 0, bytemuck::cast_slice(&indices));
         }
 
         let scissor_x = viewport.offset_x.floor().max(0.0) as u32;
@@ -575,12 +715,23 @@ impl SceneCompositor {
             timestamp_writes: None,
         });
 
-        rpass.set_pipeline(&self.pipeline);
         rpass.set_scissor_rect(scissor_x, scissor_y, scissor_w, scissor_h);
         rpass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        rpass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
 
-        for (tex_ref, start, count) in &batches {
-            let bind_group = match tex_ref {
+        let mut active_blend: Option<BlendMode> = None;
+        for batch in &batches {
+            if active_blend != Some(batch.blend_mode) {
+                let pipeline = match batch.blend_mode {
+                    BlendMode::Alpha => &self.pipeline_alpha,
+                    BlendMode::Additive => &self.pipeline_additive,
+                    BlendMode::Multiply => &self.pipeline_multiply,
+                };
+                rpass.set_pipeline(pipeline);
+                active_blend = Some(batch.blend_mode);
+            }
+
+            let bind_group = match &batch.texture {
                 TextureRef::SolidWhite => &self.white_tex.bind_group,
                 TextureRef::GlyphAtlas => &self.glyph_tex.bind_group,
                 TextureRef::Cached(key) => self
@@ -590,9 +741,213 @@ impl SceneCompositor {
                     .unwrap_or(&self.white_tex.bind_group),
             };
             rpass.set_bind_group(0, bind_group, &[]);
-            rpass.draw(*start..(*start + *count), 0..1);
+            rpass.draw_indexed(
+                batch.index_start..(batch.index_start + batch.index_count),
+                0,
+                0..1,
+            );
         }
     }
+}
+
+fn build_indexed_batches(
+    viewport: ViewportRect,
+    camera: CameraTransform,
+    commands: &[DrawCommand],
+) -> (Vec<CompositorVertex>, Vec<u32>, Vec<DrawBatch>) {
+    let mut vertices: Vec<CompositorVertex> = Vec::with_capacity(commands.len() * 8);
+    let mut indices: Vec<u32> = Vec::with_capacity(commands.len() * 12);
+    let mut batches: Vec<DrawBatch> = Vec::new();
+
+    for cmd in commands {
+        match cmd {
+            DrawCommand::Quad(q) => {
+                if q.color[3] <= 0.0005 || q.rect[2] <= 0.0 || q.rect[3] <= 0.0 {
+                    continue;
+                }
+                let r = if q.apply_camera {
+                    camera.apply_rect(q.rect)
+                } else {
+                    q.rect
+                };
+                let p0 = viewport.virtual_to_ndc(r[0], r[1]);
+                let p1 = viewport.virtual_to_ndc(r[0] + r[2], r[1]);
+                let p2 = viewport.virtual_to_ndc(r[0] + r[2], r[1] + r[3]);
+                let p3 = viewport.virtual_to_ndc(r[0], r[1] + r[3]);
+
+                let [u0, v0, u1, v1] = q.uv;
+                let c = q.color;
+                let base_v = vertices.len() as u32;
+                let idx_start = indices.len() as u32;
+                vertices.extend_from_slice(&[
+                    CompositorVertex {
+                        pos: p0,
+                        uv: [u0, v0],
+                        color: c,
+                    },
+                    CompositorVertex {
+                        pos: p1,
+                        uv: [u1, v0],
+                        color: c,
+                    },
+                    CompositorVertex {
+                        pos: p2,
+                        uv: [u1, v1],
+                        color: c,
+                    },
+                    CompositorVertex {
+                        pos: p3,
+                        uv: [u0, v1],
+                        color: c,
+                    },
+                ]);
+                indices.extend_from_slice(&[
+                    base_v,
+                    base_v + 1,
+                    base_v + 2,
+                    base_v,
+                    base_v + 2,
+                    base_v + 3,
+                ]);
+                push_batch(&mut batches, &q.texture, BlendMode::Alpha, idx_start, 6);
+            }
+            DrawCommand::Mesh(m) => {
+                if m.color[3] <= 0.0005
+                    || m.positions.is_empty()
+                    || m.positions.len() != m.uvs.len()
+                    || m.indices.len() < 3
+                {
+                    continue;
+                }
+                let base_v = vertices.len() as u32;
+                let idx_start = indices.len() as u32;
+                let n_verts = m.positions.len();
+                let c = m.color;
+
+                for i in 0..n_verts {
+                    let mut vpt = m.transform.apply_point(m.positions[i]);
+                    if m.apply_camera {
+                        vpt = camera.apply_point(vpt);
+                    }
+                    let ndc = viewport.virtual_to_ndc(vpt[0], vpt[1]);
+                    vertices.push(CompositorVertex {
+                        pos: ndc,
+                        uv: m.uvs[i],
+                        color: c,
+                    });
+                }
+
+                let mut pushed_indices = 0u32;
+                for tri in m.indices.as_chunks::<3>().0 {
+                    let i0 = usize::from(tri[0]);
+                    let i1 = usize::from(tri[1]);
+                    let i2 = usize::from(tri[2]);
+                    if i0 < n_verts && i1 < n_verts && i2 < n_verts {
+                        indices.push(base_v + i0 as u32);
+                        indices.push(base_v + i1 as u32);
+                        indices.push(base_v + i2 as u32);
+                        pushed_indices += 3;
+                    }
+                }
+                if pushed_indices > 0 {
+                    push_batch(
+                        &mut batches,
+                        &m.texture,
+                        m.blend_mode,
+                        idx_start,
+                        pushed_indices,
+                    );
+                }
+            }
+        }
+    }
+
+    (vertices, indices, batches)
+}
+
+fn push_batch(
+    batches: &mut Vec<DrawBatch>,
+    texture: &TextureRef,
+    blend_mode: BlendMode,
+    index_start: u32,
+    index_count: u32,
+) {
+    if let Some(last) = batches.last_mut() {
+        if last.texture == *texture && last.blend_mode == blend_mode {
+            last.index_count += index_count;
+            return;
+        }
+    }
+    batches.push(DrawBatch {
+        texture: texture.clone(),
+        blend_mode,
+        index_start,
+        index_count,
+    });
+}
+
+fn create_blend_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    surface_format: wgpu::TextureFormat,
+    label: &str,
+    frag_entry: &str,
+    blend: wgpu::BlendState,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<CompositorVertex>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x2,
+                        offset: 0,
+                        shader_location: 0,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x2,
+                        offset: 8,
+                        shader_location: 1,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x4,
+                        offset: 16,
+                        shader_location: 2,
+                    },
+                ],
+            }],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(frag_entry),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: surface_format,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            unclipped_depth: false,
+            conservative: false,
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -668,7 +1023,6 @@ mod tests {
 
     #[test]
     fn viewport_preserves_psp_aspect_ratio_and_inverts_coordinates() {
-        // 1920x1080 is 16:9; 480x272 is 30:17 (~1.7647 vs 1.7778) -> tiny pillarboxing
         let vp = ViewportRect::fit_aspect(1920, 1080);
         assert!((vp.height - 1080.0).abs() < 0.01);
         assert!(vp.offset_x > 0.0);
@@ -683,7 +1037,6 @@ mod tests {
         assert!((vx - 240.0).abs() < 0.01);
         assert!((vy - 136.0).abs() < 0.01);
 
-        // Letterboxing on tall 4:3 window (800x600)
         let tall = ViewportRect::fit_aspect(800, 600);
         assert_eq!(tall.offset_x, 0.0);
         assert!(tall.offset_y > 0.0);
@@ -702,5 +1055,50 @@ mod tests {
         assert!((r[3] - 544.0).abs() < 1e-4);
         assert!((r[0] - (-220.0)).abs() < 1e-4);
         assert!((r[1] - (-146.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn batches_interleaved_quads_and_indexed_meshes_by_texture_and_blend_mode() {
+        let vp = ViewportRect::fit_aspect(960, 544);
+        let cam = CameraTransform::default();
+
+        let mesh_a = MeshCommand {
+            texture: TextureRef::Cached("tex0".into()),
+            positions: vec![[0.0, 0.0], [100.0, 0.0], [50.0, 100.0]],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
+            indices: vec![0, 1, 2],
+            color: [1.0, 1.0, 1.0, 1.0],
+            blend_mode: BlendMode::Alpha,
+            transform: MeshTransform {
+                pivot: [50.0, 50.0],
+                scale: [2.0, 2.0],
+                translate: [240.0, 136.0],
+            },
+            apply_camera: true,
+        };
+        let mut mesh_b = mesh_a.clone();
+        mesh_b.blend_mode = BlendMode::Alpha; // merges with mesh_a!
+        let mut mesh_c = mesh_a.clone();
+        mesh_c.blend_mode = BlendMode::Additive; // starts new batch!
+
+        let commands = vec![
+            DrawCommand::Quad(QuadCommand::solid_hud(
+                [0.0, 0.0, 480.0, 272.0],
+                [0.1, 0.1, 0.1, 1.0],
+            )),
+            DrawCommand::Mesh(mesh_a),
+            DrawCommand::Mesh(mesh_b),
+            DrawCommand::Mesh(mesh_c),
+        ];
+
+        let (verts, idxs, batches) = build_indexed_batches(vp, cam, &commands);
+        assert_eq!(verts.len(), 4 + 3 + 3 + 3);
+        assert_eq!(idxs.len(), 6 + 3 + 3 + 3);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].index_count, 6);
+        assert_eq!(batches[1].blend_mode, BlendMode::Alpha);
+        assert_eq!(batches[1].index_count, 6);
+        assert_eq!(batches[2].blend_mode, BlendMode::Additive);
+        assert_eq!(batches[2].index_count, 3);
     }
 }

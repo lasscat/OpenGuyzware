@@ -6,6 +6,7 @@ members = [
     "crates/ogw-audio",
     "crates/ogw-video",
     "crates/ogw-script",
+    "crates/ogw-live2d",
     "crates/ogw-engine",
     "crates/ogw-cli",
     "crates/ogw-desktop",
@@ -38,4 +39,5 @@ ogw-gfx = { path = "crates/ogw-gfx" }
 ogw-audio = { path = "crates/ogw-audio" }
 ogw-video = { path = "crates/ogw-video" }
 ogw-script = { path = "crates/ogw-script" }
+ogw-live2d = { path = "crates/ogw-live2d" }
 ogw-engine = { path = "crates/ogw-engine" }

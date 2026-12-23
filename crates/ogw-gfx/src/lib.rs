@@ -4,8 +4,8 @@ pub mod text;
 pub mod vn_ui;
 
 pub use compositor::{
-    CameraTransform, QuadCommand, SceneCompositor, TextureRef, ViewportRect, VIRTUAL_HEIGHT,
-    VIRTUAL_WIDTH,
+    BlendMode, CameraTransform, DrawCommand, MeshCommand, MeshTransform, QuadCommand,
+    SceneCompositor, TextureRef, ViewportRect, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
 };
 pub use gim::{decode_gim, DecodedGim, GfxError, GimPixelFormat, Result, GIM_MAGIC};
 pub use text::{GlyphAtlas, JapaneseFont, RasterizedGlyph};

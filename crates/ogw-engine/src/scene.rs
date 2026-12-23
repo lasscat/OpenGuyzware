@@ -14,7 +14,9 @@ use crate::assets::{
     ResolvedAudioHeader, ResolvedAudioTrack, ResolvedGimAsset, SceneAssetResolver,
 };
 use crate::fingerprint::{EngineError, Result};
-use crate::portrait::{SavedPortraitState, StaticSpritePortrait};
+use crate::portrait::{
+    Live2dPortraitActor, SavedLive2dPortraitState, SavedPortraitState, StaticSpritePortrait,
+};
 use crate::profile::{PortraitActor, PSP_VIRTUAL_HEIGHT, PSP_VIRTUAL_WIDTH};
 use crate::save::{BacklogEntry, SaveSnapshot};
 use crate::script_host::{load_disc_text_tables, DiscTextTables, ResolvedScriptEntry};
@@ -564,6 +566,11 @@ pub struct AssetResolutionStats {
     pub effect_resolved: usize,
     pub portrait_resolved: usize,
     pub tukkomi_resolved: usize,
+    pub live2d_models_loaded: usize,
+    pub live2d_motions_loaded: usize,
+    pub live2d_textures_loaded: usize,
+    pub live2d_commands_handled: usize,
+    pub live2d_meshes_evaluated: usize,
     pub bgm_headers_ok: usize,
     pub se_headers_ok: usize,
     pub voice_headers_ok: usize,
@@ -575,6 +582,7 @@ pub struct AssetResolutionStats {
 pub struct SceneState {
     pub layers: BTreeMap<LayerSlot, VisualLayerState>,
     pub portraits: BTreeMap<u16, StaticSpritePortrait>,
+    pub live2d_portraits: BTreeMap<u32, Live2dPortraitActor>,
     pub portrait_tint: [f32; 3],
     pub screen_overlay: ScreenOverlayState,
     pub camera: CameraState,
@@ -602,6 +610,7 @@ impl Default for SceneState {
         Self {
             layers: BTreeMap::new(),
             portraits: BTreeMap::new(),
+            live2d_portraits: BTreeMap::new(),
             portrait_tint: [1.0, 1.0, 1.0],
             screen_overlay: ScreenOverlayState::default(),
             camera: CameraState::default(),
@@ -843,6 +852,313 @@ impl SceneHost {
             .or_insert_with(|| StaticSpritePortrait::new(slot))
     }
 
+    /// Scans resolved scripts (skipping debug `AASTARTPOINT` index 0) to locate the first scenario
+    /// script containing an `OP 1500` Live2D command (useful for `ogw-cli scene-smoke`).
+    pub fn find_first_live2d_script(&mut self) -> Option<usize> {
+        let count = self.resolved_scripts.len();
+        for sid in 1..count {
+            if let Ok(obj) = self.parse_obj(sid) {
+                if obj.instructions.iter().any(|i| i.opcode == 1500) {
+                    return Some(sid);
+                }
+            }
+        }
+        None
+    }
+
+    fn load_live2d_actor(
+        &mut self,
+        slot: u32,
+        model_id: usize,
+        texture_ids: &[usize],
+    ) -> Option<Live2dPortraitActor> {
+        let (model_path, model) = match self.assets.resolve_live2d_model(&mut self.vfs, model_id) {
+            Ok(Some(pair)) => {
+                self.state.stats.live2d_models_loaded += 1;
+                pair
+            }
+            Ok(None) => {
+                self.state
+                    .stats
+                    .resolution_errors
+                    .push(format!("Live2D model #{model_id} not found"));
+                return None;
+            }
+            Err(err) => {
+                self.state
+                    .stats
+                    .resolution_errors
+                    .push(format!("Live2D model #{model_id}: {err}"));
+                return None;
+            }
+        };
+
+        let mut tex_paths = Vec::with_capacity(texture_ids.len());
+        let mut tex_imgs = Vec::with_capacity(texture_ids.len());
+        for &tid in texture_ids {
+            match self.assets.resolve_live2d_texture(&mut self.vfs, tid) {
+                Ok(Some((path, img))) => {
+                    self.state.stats.live2d_textures_loaded += 1;
+                    tex_paths.push(path);
+                    tex_imgs.push(img);
+                }
+                Ok(None) => {
+                    self.state
+                        .stats
+                        .resolution_errors
+                        .push(format!("Live2D texture #{tid} not found"));
+                }
+                Err(err) => {
+                    self.state
+                        .stats
+                        .resolution_errors
+                        .push(format!("Live2D texture #{tid}: {err}"));
+                }
+            }
+        }
+
+        Some(Live2dPortraitActor::new(
+            slot,
+            model_id,
+            model_path,
+            model,
+            texture_ids.to_vec(),
+            tex_paths,
+            tex_imgs,
+        ))
+    }
+
+    fn restore_live2d_actor(&mut self, saved: &SavedLive2dPortraitState) {
+        let Some(mut actor) =
+            self.load_live2d_actor(saved.slot, saved.model_id, &saved.texture_ids)
+        else {
+            return;
+        };
+        actor.apply_saved_state(saved);
+        if let Some(idle_id) = saved.idle_motion_id {
+            if let Ok(Some((_p, clip))) = self.assets.resolve_live2d_motion(&mut self.vfs, idle_id)
+            {
+                actor.set_idle_motion_clip(idle_id, clip);
+            }
+        }
+        if let Some(act_id) = saved.active_motion_id {
+            if let Ok(Some((path, clip))) = self.assets.resolve_live2d_motion(&mut self.vfs, act_id)
+            {
+                let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                actor.play_motion_clip(act_id, name, clip, false);
+            }
+        }
+        self.state.live2d_portraits.insert(saved.slot, actor);
+    }
+
+    fn handle_live2d_command(
+        &mut self,
+        subcmd: u32,
+        slot: u32,
+        args_u32: &[u32],
+        args_f32: &[f32],
+    ) {
+        self.state.stats.live2d_commands_handled += 1;
+        match subcmd {
+            // Subcmd 2: LOAD_MODELS
+            // `slot` = model_count; `args_u32` = [model_ids[mc], tex_group_count (== mc), (tex_cnt, tex_ids[tex_cnt]) * mc]
+            2 => {
+                let model_count = slot as usize;
+                if model_count == 0 || args_u32.len() <= model_count {
+                    return;
+                }
+                self.state.live2d_portraits.clear();
+                let mut cursor = model_count;
+                let _tex_group_count = args_u32[cursor] as usize;
+                cursor += 1;
+                for m_idx in 0..model_count {
+                    let model_id = args_u32[m_idx] as usize;
+                    let tex_ids: Vec<usize> = if cursor < args_u32.len() {
+                        let tc = args_u32[cursor] as usize;
+                        cursor += 1;
+                        let end = (cursor + tc).min(args_u32.len());
+                        let ids = args_u32[cursor..end].iter().map(|&v| v as usize).collect();
+                        cursor = end;
+                        ids
+                    } else {
+                        Vec::new()
+                    };
+                    if let Some(actor) = self.load_live2d_actor(m_idx as u32, model_id, &tex_ids) {
+                        self.state.live2d_portraits.insert(m_idx as u32, actor);
+                    }
+                }
+            }
+            // Subcmd 3: SET_VISIBLE (`args_u32[0] != 0`)
+            3 => {
+                let visible = args_u32.first().copied().unwrap_or(0) != 0;
+                if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    actor.set_visible(visible);
+                }
+            }
+            // Subcmd 4: PLAY_MOTION (`args_u32[0]` = index in `live2d_motion`)
+            4 => {
+                let motion_id = args_u32.first().copied().unwrap_or(0) as usize;
+                match self.assets.resolve_live2d_motion(&mut self.vfs, motion_id) {
+                    Ok(Some((path, clip))) => {
+                        self.state.stats.live2d_motions_loaded += 1;
+                        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                        if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                            let is_idle = name.to_ascii_lowercase().contains("idle");
+                            actor.play_motion_clip(motion_id, name, clip, is_idle);
+                        }
+                    }
+                    Ok(None) => {
+                        self.state
+                            .stats
+                            .resolution_errors
+                            .push(format!("Live2D motion #{motion_id} not found"));
+                    }
+                    Err(err) => {
+                        self.state
+                            .stats
+                            .resolution_errors
+                            .push(format!("Live2D motion #{motion_id}: {err}"));
+                    }
+                }
+            }
+            // Subcmd 5: SET_HINT (O.I.S. tell animation 0..=12)
+            5 => {
+                let hint_id = args_u32.first().copied().unwrap_or(0);
+                if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    actor.set_hint_id(hint_id);
+                }
+            }
+            // Subcmd 6: SET_EXPRESSION (`args_u32[0]` = expr 0..=16, `args_f32[0]` = weight)
+            6 => {
+                let expr_id = args_u32.first().copied().unwrap_or(0);
+                let weight = args_f32
+                    .first()
+                    .copied()
+                    .or_else(|| args_u32.get(1).map(|&w| f32::from_bits(w)))
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.0);
+                if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    actor.set_expression_id(expr_id, weight);
+                }
+            }
+            // Subcmd 7: SET_CHARACTER_ID (`args_u32[0]`)
+            7 => {
+                let char_id = args_u32.first().copied().unwrap_or(0);
+                if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    actor.character_id = char_id;
+                }
+            }
+            // Subcmd 8: SET_POSE (`args_u32[0]` = pose 0..=4, `args_f32[0]` = weight)
+            8 => {
+                let pose_id = args_u32.first().copied().unwrap_or(0);
+                let weight = args_f32
+                    .first()
+                    .copied()
+                    .or_else(|| args_u32.get(1).map(|&w| f32::from_bits(w)))
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.0);
+                if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    actor.set_pose_id(pose_id, weight);
+                }
+            }
+            // Subcmd 9: SET_DIRECTION (`args_u32[0]` = 0 front / 1 left / 2 right, `args_f32[0]` = weight)
+            9 => {
+                let dir_id = args_u32.first().copied().unwrap_or(0);
+                let weight = args_f32
+                    .first()
+                    .copied()
+                    .or_else(|| args_u32.get(1).map(|&w| f32::from_bits(w)))
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.0);
+                if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    actor.set_direction_id(dir_id, weight);
+                }
+            }
+            // Subcmd 10: SET_BLUSH (`PARAM_TERE`)
+            10 => {
+                let enabled = args_u32.first().copied().unwrap_or(0) != 0;
+                if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    actor.set_blush(enabled);
+                }
+            }
+            // Subcmd 11: SET_YANDERE (`PARAM_YAMI`)
+            11 => {
+                let enabled = args_u32.first().copied().unwrap_or(0) != 0;
+                if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    actor.set_yandere(enabled);
+                }
+            }
+            // Subcmd 12: SET_POSITION `(x, y)` in `480×272`, optional `duration_ms` at `args_u32[2]`
+            12 => {
+                if args_f32.len() >= 2 {
+                    let dur_ms = args_u32.get(2).copied().unwrap_or(0);
+                    if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                        actor.set_position(args_f32[0], args_f32[1], dur_ms);
+                    }
+                }
+            }
+            // Subcmd 13: SET_SCALE `(sx, sy)`, optional `duration_ms` at `args_u32[2]`
+            13 => {
+                if args_f32.len() >= 2 {
+                    let dur_ms = args_u32.get(2).copied().unwrap_or(0);
+                    if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                        actor.set_scale(args_f32[0], args_f32[1], dur_ms);
+                    }
+                }
+            }
+            // Subcmd 14: SET_PIVOT `(px, py)` in `.moc` canvas coordinates
+            14 => {
+                if args_f32.len() >= 2 {
+                    if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                        actor.set_pivot(args_f32[0], args_f32[1]);
+                    }
+                }
+            }
+            // Subcmd 16: SET_IDLE_MOTION (`args_u32[0]` = looping idle motion in `live2d_motion`)
+            16 => {
+                let motion_id = args_u32.first().copied().unwrap_or(0) as usize;
+                match self.assets.resolve_live2d_motion(&mut self.vfs, motion_id) {
+                    Ok(Some((_path, clip))) => {
+                        self.state.stats.live2d_motions_loaded += 1;
+                        if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                            actor.set_idle_motion_clip(motion_id, clip);
+                        }
+                    }
+                    Ok(None) => {
+                        self.state
+                            .stats
+                            .resolution_errors
+                            .push(format!("Live2D idle motion #{motion_id} not found"));
+                    }
+                    Err(err) => {
+                        self.state
+                            .stats
+                            .resolution_errors
+                            .push(format!("Live2D idle motion #{motion_id}: {err}"));
+                    }
+                }
+            }
+            // Subcmd 20: SET_TWO_SHOT_MODE
+            20 => {
+                let enabled = args_u32.first().copied().unwrap_or(0) != 0;
+                if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    actor.two_shot_mode = enabled;
+                }
+            }
+            // Subcmd 21: SET_TINT `(r, g, b, a)` in `0..=255`
+            21 => {
+                let r = args_u32.first().copied().unwrap_or(255);
+                let g = args_u32.get(1).copied().unwrap_or(255);
+                let b = args_u32.get(2).copied().unwrap_or(255);
+                let a = args_u32.get(3).copied().unwrap_or(255);
+                if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    actor.set_tint_rgba8(r, g, b, a);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn parse_obj(&mut self, script_id: usize) -> Result<ObjScript> {
         let entry = self
             .resolved_scripts
@@ -1075,9 +1391,15 @@ impl VmHost for SceneHost {
                     (f32::from(*b) / 255.0).clamp(0.0, 2.0),
                 ];
             }
-            PortraitOp::Sync { .. }
-            | PortraitOp::Live2d { .. }
-            | PortraitOp::MotionPortrait { .. } => {}
+            PortraitOp::Live2d {
+                subcmd,
+                slot,
+                args_u32,
+                args_f32,
+            } => {
+                self.handle_live2d_command(*subcmd, *slot, args_u32, args_f32);
+            }
+            PortraitOp::Sync { .. } | PortraitOp::MotionPortrait { .. } => {}
         }
     }
 
@@ -1278,6 +1600,7 @@ impl SceneRuntime {
     pub fn start_script_id(&mut self, script_id: usize) -> Result<()> {
         self.host.state.layers.clear();
         self.host.state.portraits.clear();
+        self.host.state.live2d_portraits.clear();
         self.host.state.portrait_tint = [1.0, 1.0, 1.0];
         self.host.state.screen_overlay = ScreenOverlayState::default();
         self.host.state.camera = CameraState::default();
@@ -1343,6 +1666,39 @@ impl SceneRuntime {
             portrait.set_mouth_open(if is_speaking { mouth_open } else { 0.0 });
             portrait.update(dt);
         }
+
+        // Update Live2D portrait actors (`OP 1500`) with audio-synced lip-sync (`PARAM_MOUTH_OPEN_Y`).
+        let visible_l2d_count = self
+            .host
+            .state
+            .live2d_portraits
+            .values()
+            .filter(|p| p.visible)
+            .count();
+        let target_l2d_slot: Option<u32> = if speaker_slot >= 200 {
+            Some((speaker_slot - 200) as u32)
+        } else if speaker_slot >= 0 {
+            Some(speaker_slot as u32)
+        } else {
+            None
+        };
+        let target_l2d_exists =
+            target_l2d_slot.is_some_and(|tgt| self.host.state.live2d_portraits.contains_key(&tgt));
+        let mut meshes_evaluated = 0usize;
+        for (&slot, actor) in self.host.state.live2d_portraits.iter_mut() {
+            let is_speaking = match target_l2d_slot {
+                Some(tgt) => {
+                    tgt == slot || (visible_l2d_count == 1 && actor.visible && !target_l2d_exists)
+                }
+                None => false,
+            };
+            actor.set_mouth_open(if is_speaking { mouth_open } else { 0.0 });
+            actor.update(dt);
+            if actor.visible && self.host.verify_audio_headers {
+                meshes_evaluated += actor.evaluate_meshes_virtual().len();
+            }
+        }
+        self.host.state.stats.live2d_meshes_evaluated += meshes_evaluated;
 
         // 3. Advance blocking timers / presentation state.
         match self.block {
@@ -1812,6 +2168,14 @@ impl SceneRuntime {
             .map(StaticSpritePortrait::to_saved)
             .collect();
 
+        let live2d_portraits: Vec<SavedLive2dPortraitState> = self
+            .host
+            .state
+            .live2d_portraits
+            .values()
+            .map(Live2dPortraitActor::to_saved)
+            .collect();
+
         SaveSnapshot {
             schema_version: 1,
             disc_id: self.host.disc_id().to_string(),
@@ -1828,6 +2192,7 @@ impl SceneRuntime {
             vm_state,
             scene_layers,
             portraits,
+            live2d_portraits,
             portrait_tint: self.host.state.portrait_tint,
             backlog: self.host.state.backlog.iter().cloned().collect(),
         }
@@ -1864,6 +2229,11 @@ impl SceneRuntime {
                 p.set_asset(asset.path, asset.layers);
             }
             self.host.state.portraits.insert(saved_p.slot, p);
+        }
+
+        self.host.state.live2d_portraits.clear();
+        for saved_l2d in &snap.live2d_portraits {
+            self.host.restore_live2d_actor(saved_l2d);
         }
 
         self.host.state.screen_overlay = ScreenOverlayState::default();
@@ -2238,6 +2608,156 @@ mod tests {
         assert_eq!(rt.state().movie.as_ref().unwrap().filename, "OP.pmf");
         rt.skip_movie().unwrap();
         assert_eq!(*rt.block(), RuntimeBlock::Halted);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn drives_synthetic_op1500_live2d_scene_with_motion_lipsync_and_save_restore() {
+        let unique = format!(
+            "ogw_live2d_scene_test_{}_{}",
+            std::process::id(),
+            SaveSnapshot::now_unix()
+        );
+        let root = std::env::temp_dir().join(&unique);
+        let save_dir = std::env::temp_dir().join(format!("{unique}_saves"));
+        std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+        std::fs::create_dir_all(root.join("PSP_GAME/INSDIR")).unwrap();
+        std::fs::write(
+            root.join("UMD_DATA.BIN"),
+            b"NPJH-50569|0000000000000000|0002|G             |",
+        )
+        .unwrap();
+        let bgm_awb = build_synthetic_afs2(&[(0, b"HCA\0")], 32);
+        std::fs::write(root.join("PSP_GAME/USRDIR/bgm.awb"), &bgm_awb).unwrap();
+
+        let moc_bytes = ogw_live2d::build_synthetic_moc(1280, 1380, ogw_live2d::BlendMode::Alpha);
+        let mtn_bytes = b"# Live2D Animator Motion Data\r\n$fps=30\r\nPARAM_ANGLE_X=0,10,20,30\r\nPARAM_ANGLE_Z=0,5,10,15\r\n";
+        let tex_gim = build_synthetic_gim(16, 16);
+
+        let build_l2d_cmd = |sub: u32, slot: u32, words: &[u32]| -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&sub.to_le_bytes());
+            v.extend_from_slice(&slot.to_le_bytes());
+            for &w in words {
+                v.extend_from_slice(&w.to_le_bytes());
+            }
+            v
+        };
+
+        let load_cmd = build_l2d_cmd(2, 1, &[0, 1, 1, 0]);
+        let pivot_cmd = build_l2d_cmd(14, 0, &[640.0f32.to_bits(), 690.0f32.to_bits()]);
+        let scale_cmd = build_l2d_cmd(13, 0, &[0.32f32.to_bits(), 0.32f32.to_bits(), 0]);
+        let pos_cmd = build_l2d_cmd(12, 0, &[240.0f32.to_bits(), 100.0f32.to_bits(), 0]);
+        let idle_cmd = build_l2d_cmd(16, 0, &[0]);
+        let expr_cmd = build_l2d_cmd(6, 0, &[1, 1.0f32.to_bits()]);
+        let tint_cmd = build_l2d_cmd(21, 0, &[255, 200, 220, 255]);
+        let show_cmd = build_l2d_cmd(3, 0, &[1]);
+        let mut msg = vec![0u8];
+        msg.extend_from_slice(&0i16.to_le_bytes());
+        msg.extend_from_slice(&200i16.to_le_bytes()); // Oreimo 2 D2 speaker 200 -> Live2D slot 0
+        msg.extend_from_slice(&utf16_prefixed("桐乃「Live2Dテスト！」"));
+
+        let obj_bytes = build_synthetic_obj(
+            "2012/05/17 00:00:00",
+            &[
+                (1500, &load_cmd),
+                (1500, &pivot_cmd),
+                (1500, &scale_cmd),
+                (1500, &pos_cmd),
+                (1500, &idle_cmd),
+                (1500, &expr_cmd),
+                (1500, &tint_cmd),
+                (1500, &show_cmd),
+                (100, &msg),
+                (705, &[0; 4]),
+            ],
+        );
+        let vp_bytes = build_synthetic_gpda(&[("L2D_0000.wav.vol", b"1000,1111")]);
+
+        let mut archive = vec![0u8; 65536];
+        archive[2048..2048 + moc_bytes.len()].copy_from_slice(&moc_bytes);
+        archive[8192..8192 + mtn_bytes.len()].copy_from_slice(mtn_bytes);
+        archive[12288..12288 + tex_gim.len()].copy_from_slice(&tex_gim);
+        archive[16384..16384 + obj_bytes.len()].copy_from_slice(&obj_bytes);
+        archive[24576..24576 + vp_bytes.len()].copy_from_slice(&vp_bytes);
+        std::fs::write(root.join("PSP_GAME/INSDIR/RES.DAT"), &archive).unwrap();
+
+        let sm_text = format!(
+            "res.dat 0 65536 0 0 2 \r\n\
+             \tlive2d 2048 14336 0 0 3 \r\n\
+             \t\tlive2d_model 2048 6144 0 0 1 \r\n\
+             \t\t\ttest.moc 2048 {} {} \r\n\
+             \t\tlive2d_motion 8192 4096 0 0 1 \r\n\
+             \t\t\tidle.mtn 8192 {} {} \r\n\
+             \t\tlive2d_texture 12288 4096 0 0 1 \r\n\
+             \t\t\ttex0.gim 12288 {} {} \r\n\
+             \tscript 16384 16384 0 0 1 \r\n\
+             \t\tAASTARTPOINT 16384 16384 0 0 1 \r\n\
+             \t\t\t000 16384 16384 0 0 2 \r\n\
+             \t\t\t\t000scriptAASTARTPOINT.obj.gz 16384 {} {} \r\n\
+             \t\t\t\t001voicepack.gz 24576 {} {} \r\n",
+            moc_bytes.len(),
+            crc32_mpeg2(&moc_bytes),
+            mtn_bytes.len(),
+            crc32_mpeg2(mtn_bytes),
+            tex_gim.len(),
+            crc32_mpeg2(&tex_gim),
+            obj_bytes.len(),
+            crc32_mpeg2(&obj_bytes),
+            vp_bytes.len(),
+            crc32_mpeg2(&vp_bytes),
+        );
+        let sm_gpda = build_synthetic_gpda(&[("res.map.gz", sm_text.as_bytes())]);
+        let text_gpda = build_synthetic_gpda(&[("scriptname.txt", b"AASTARTPOINT.txt\r\n")]);
+        let mut z1 = Vec::new();
+        z1.extend_from_slice(&1u32.to_le_bytes());
+        z1.extend_from_slice(&10u32.to_le_bytes());
+        let mut z2 = Vec::new();
+        z2.extend_from_slice(&0u32.to_le_bytes());
+        let mut z3 = Vec::new();
+        z3.extend_from_slice(&1u32.to_le_bytes());
+        z3.extend_from_slice(&0u32.to_le_bytes());
+        z3.extend_from_slice(&8u32.to_le_bytes());
+        let script_gpda =
+            build_synthetic_gpda(&[("zz1.tmp", &z1), ("zz2.tmp", &z2), ("zz3.tmp", &z3)]);
+        let first_dat = build_synthetic_gpda(&[
+            ("seekmap", &sm_gpda),
+            ("text", &text_gpda),
+            ("script", &script_gpda),
+        ]);
+        std::fs::write(root.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+
+        let vfs = MountedVfs::open(&root).unwrap();
+        let mut rt = SceneRuntime::open(vfs, None).unwrap();
+        rt.set_verify_audio_headers(true);
+
+        rt.update(0.1).unwrap();
+        assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+        assert_eq!(rt.state().stats.live2d_models_loaded, 1);
+        assert_eq!(rt.state().stats.live2d_motions_loaded, 1);
+        assert_eq!(rt.state().stats.live2d_textures_loaded, 1);
+        assert_eq!(rt.state().stats.live2d_commands_handled, 8);
+        assert!(rt.state().stats.resolution_errors.is_empty());
+
+        rt.update(0.1).unwrap();
+        assert!(rt.state().stats.live2d_meshes_evaluated >= 2);
+        let actor = rt.state().live2d_portraits.get(&0).unwrap();
+        assert!(actor.visible);
+        assert!(actor.instance.mouth_open() > 0.5);
+        assert!((actor.tint[1] - 200.0 / 255.0).abs() < 1e-3);
+
+        // Verify SaveManager JSON snapshot persists & restores Live2D actor cleanly
+        let mgr = SaveManager::new(&save_dir);
+        let snap = rt.save_snapshot();
+        assert_eq!(snap.live2d_portraits.len(), 1);
+        mgr.save_slot(0, &snap).unwrap();
+        let loaded = mgr.load_slot(0).unwrap();
+        assert_eq!(loaded, snap);
+        rt.restore_snapshot(loaded).unwrap();
+        assert!(rt.state().live2d_portraits.contains_key(&0));
+        assert!(rt.state().live2d_portraits.get(&0).unwrap().visible);
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&save_dir);

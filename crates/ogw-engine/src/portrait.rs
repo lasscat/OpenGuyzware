@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
 use ogw_gfx::DecodedGim;
+use ogw_live2d::{
+    DrawMesh, ExpressionPreset, Live2dModelInstance, MocModel, MotionClip, OisHintKind,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::profile::{PortraitActor, PSP_VIRTUAL_HEIGHT, PSP_VIRTUAL_WIDTH};
@@ -266,6 +269,376 @@ impl PortraitActor for StaticSpritePortrait {
     }
 }
 
+/// Serializable Live2D portrait snapshot for save-game persistence (`OP 1500`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SavedLive2dPortraitState {
+    pub slot: u32,
+    pub model_id: usize,
+    pub texture_ids: Vec<usize>,
+    pub visible: bool,
+    pub character_id: u32,
+    pub x: f32,
+    pub y: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub pivot_x: f32,
+    pub pivot_y: f32,
+    pub tint: [f32; 4],
+    pub mirror: bool,
+    pub expression_id: u32,
+    pub expression_weight: f32,
+    pub pose_id: u32,
+    pub pose_weight: f32,
+    pub direction_id: u32,
+    pub direction_weight: f32,
+    pub hint_id: u32,
+    pub blush: bool,
+    pub yandere: bool,
+    pub idle_motion_id: Option<usize>,
+    pub active_motion_id: Option<usize>,
+}
+
+/// Live2D 1.x `PortraitActor` backed by `ogw-live2d::Live2dModelInstance` and `.gim` texture atlases
+/// (`OP 1500` in *Oreimo Portable* Gen 2.0 and *Oreimo Tsuzuku* Gen 2.1).
+pub struct Live2dPortraitActor {
+    pub slot: u32,
+    pub model_id: usize,
+    pub model_path: String,
+    pub texture_ids: Vec<usize>,
+    pub texture_paths: Vec<String>,
+    pub textures: Vec<Arc<DecodedGim>>,
+    pub instance: Live2dModelInstance,
+    pub visible: bool,
+    pub character_id: u32,
+    /// Anchor position `(x, y)` in virtual `480×272` PSP space (`OP 1500 subcmd 12`).
+    pub x: f32,
+    pub y: f32,
+    /// Non-uniform scale `(scale_x, scale_y)` from `.moc` canvas to `480×272` (`OP 1500 subcmd 13`).
+    pub scale_x: f32,
+    pub scale_y: f32,
+    /// Pivot point `(pivot_x, pivot_y)` in `.moc` canvas coordinates (`OP 1500 subcmd 14`).
+    pub pivot_x: f32,
+    pub pivot_y: f32,
+    /// Per-model straight-alpha RGBA tint multiplier (`OP 1500 subcmd 21`).
+    pub tint: [f32; 4],
+    pub mirror: bool,
+    pub two_shot_mode: bool,
+    pub expression_id: u32,
+    pub expression_weight: f32,
+    pub pose_id: u32,
+    pub pose_weight: f32,
+    pub direction_id: u32,
+    pub direction_weight: f32,
+    pub hint_id: u32,
+    pub blush: bool,
+    pub yandere: bool,
+    pub idle_motion_id: Option<usize>,
+    pub active_motion_id: Option<usize>,
+    pub active_motion_name: Option<String>,
+    pub motion_looping: bool,
+
+    // Smooth position tween (`OP 1500 subcmd 12` when duration_ms > 0)
+    pos_from: (f32, f32),
+    pos_to: (f32, f32),
+    pos_elapsed: f32,
+    pos_duration: f32,
+
+    // Smooth scale tween (`OP 1500 subcmd 13` when duration_ms > 0)
+    scale_from: (f32, f32),
+    scale_to: (f32, f32),
+    scale_elapsed: f32,
+    scale_duration: f32,
+}
+
+impl Live2dPortraitActor {
+    pub fn new(
+        slot: u32,
+        model_id: usize,
+        model_path: String,
+        model: Arc<MocModel>,
+        texture_ids: Vec<usize>,
+        texture_paths: Vec<String>,
+        textures: Vec<Arc<DecodedGim>>,
+    ) -> Self {
+        let default_pivot_x = model.canvas_width as f32 * 0.5;
+        let default_pivot_y = model.canvas_height as f32 * 0.30;
+        let instance = Live2dModelInstance::new(model);
+        let default_x = PSP_VIRTUAL_WIDTH as f32 * 0.5;
+        let default_y = PSP_VIRTUAL_HEIGHT as f32 * 0.32;
+        Self {
+            slot,
+            model_id,
+            model_path,
+            texture_ids,
+            texture_paths,
+            textures,
+            instance,
+            visible: false,
+            character_id: 0,
+            x: default_x,
+            y: default_y,
+            scale_x: 0.32,
+            scale_y: 0.32,
+            pivot_x: default_pivot_x,
+            pivot_y: default_pivot_y,
+            tint: [1.0, 1.0, 1.0, 1.0],
+            mirror: false,
+            two_shot_mode: false,
+            expression_id: 0,
+            expression_weight: 0.0,
+            pose_id: 0,
+            pose_weight: 0.0,
+            direction_id: 0,
+            direction_weight: 0.0,
+            hint_id: 0,
+            blush: false,
+            yandere: false,
+            idle_motion_id: None,
+            active_motion_id: None,
+            active_motion_name: None,
+            motion_looping: false,
+            pos_from: (default_x, default_y),
+            pos_to: (default_x, default_y),
+            pos_elapsed: 0.0,
+            pos_duration: 0.0,
+            scale_from: (0.32, 0.32),
+            scale_to: (0.32, 0.32),
+            scale_elapsed: 0.0,
+            scale_duration: 0.0,
+        }
+    }
+
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
+    }
+
+    /// Sets or smoothly tweens virtual `480×272` position (`OP 1500 subcmd 12`).
+    pub fn set_position(&mut self, x: f32, y: f32, duration_ms: u32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        if duration_ms == 0 {
+            self.x = x;
+            self.y = y;
+            self.pos_from = (x, y);
+            self.pos_to = (x, y);
+            self.pos_elapsed = 0.0;
+            self.pos_duration = 0.0;
+        } else {
+            self.pos_from = (self.x, self.y);
+            self.pos_to = (x, y);
+            self.pos_elapsed = 0.0;
+            self.pos_duration = duration_ms as f32 / 1000.0;
+        }
+    }
+
+    /// Sets or smoothly tweens model scale (`OP 1500 subcmd 13`).
+    pub fn set_scale(&mut self, sx: f32, sy: f32, duration_ms: u32) {
+        if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 {
+            return;
+        }
+        let sx = sx.clamp(0.05, 4.0);
+        let sy = sy.clamp(0.05, 4.0);
+        if duration_ms == 0 {
+            self.scale_x = sx;
+            self.scale_y = sy;
+            self.scale_from = (sx, sy);
+            self.scale_to = (sx, sy);
+            self.scale_elapsed = 0.0;
+            self.scale_duration = 0.0;
+        } else {
+            self.scale_from = (self.scale_x, self.scale_y);
+            self.scale_to = (sx, sy);
+            self.scale_elapsed = 0.0;
+            self.scale_duration = duration_ms as f32 / 1000.0;
+        }
+    }
+
+    /// Sets the anchor pivot in `.moc` canvas coordinates (`OP 1500 subcmd 14`).
+    pub fn set_pivot(&mut self, px: f32, py: f32) {
+        if px.is_finite() && py.is_finite() {
+            self.pivot_x = px;
+            self.pivot_y = py;
+        }
+    }
+
+    /// Sets per-model RGBA tint from 0..=255 channel values (`OP 1500 subcmd 21`).
+    pub fn set_tint_rgba8(&mut self, r: u32, g: u32, b: u32, a: u32) {
+        self.tint = [
+            (r.min(255) as f32) / 255.0,
+            (g.min(255) as f32) / 255.0,
+            (b.min(255) as f32) / 255.0,
+            (a.min(255) as f32) / 255.0,
+        ];
+    }
+
+    pub fn set_expression_id(&mut self, expr_id: u32, weight: f32) {
+        self.expression_id = expr_id;
+        self.expression_weight = weight.clamp(0.0, 1.0);
+        self.instance
+            .set_expression(ExpressionPreset::from_id(expr_id), self.expression_weight);
+    }
+
+    pub fn set_pose_id(&mut self, pose_id: u32, weight: f32) {
+        self.pose_id = pose_id;
+        self.pose_weight = weight.clamp(0.0, 1.0);
+        self.instance.set_pose(pose_id, self.pose_weight);
+    }
+
+    pub fn set_direction_id(&mut self, dir_id: u32, weight: f32) {
+        self.direction_id = dir_id;
+        self.direction_weight = weight.clamp(0.0, 1.0);
+        self.instance.set_direction(dir_id, self.direction_weight);
+    }
+
+    pub fn set_hint_id(&mut self, hint_id: u32) {
+        self.hint_id = hint_id;
+        self.instance.set_hint(OisHintKind::from_id(hint_id));
+    }
+
+    pub fn set_blush(&mut self, enabled: bool) {
+        self.blush = enabled;
+        self.instance.set_blush(enabled);
+    }
+
+    pub fn set_yandere(&mut self, enabled: bool) {
+        self.yandere = enabled;
+        self.instance.set_yandere(enabled);
+    }
+
+    pub fn set_idle_motion_clip(&mut self, motion_id: usize, clip: Arc<MotionClip>) {
+        self.idle_motion_id = Some(motion_id);
+        self.instance.set_idle_motion(clip);
+    }
+
+    pub fn play_motion_clip(
+        &mut self,
+        motion_id: usize,
+        name: String,
+        clip: Arc<MotionClip>,
+        looping: bool,
+    ) {
+        self.active_motion_id = Some(motion_id);
+        self.active_motion_name = Some(name);
+        self.motion_looping = looping;
+        self.instance.play_motion(clip, looping);
+    }
+
+    /// Maps a `.moc` canvas coordinate `(cx, cy)` to virtual `480×272` PSP logical space.
+    pub fn canvas_to_virtual(&self, cx: f32, cy: f32) -> [f32; 2] {
+        let sx = if self.mirror {
+            -self.scale_x
+        } else {
+            self.scale_x
+        };
+        [
+            self.x + (cx - self.pivot_x) * sx,
+            self.y + (cy - self.pivot_y) * self.scale_y,
+        ]
+    }
+
+    /// Evaluates the deformed Live2D triangle meshes and transforms their vertices into
+    /// virtual `480×272` PSP space ready for HiDPI `wgpu` rasterization.
+    pub fn evaluate_meshes_virtual(&mut self) -> Vec<DrawMesh> {
+        let mut meshes = self.instance.evaluate_meshes();
+        for mesh in &mut meshes {
+            for pos in &mut mesh.positions {
+                *pos = self.canvas_to_virtual(pos[0], pos[1]);
+            }
+        }
+        meshes
+    }
+
+    pub fn to_saved(&self) -> SavedLive2dPortraitState {
+        SavedLive2dPortraitState {
+            slot: self.slot,
+            model_id: self.model_id,
+            texture_ids: self.texture_ids.clone(),
+            visible: self.visible,
+            character_id: self.character_id,
+            x: self.x,
+            y: self.y,
+            scale_x: self.scale_x,
+            scale_y: self.scale_y,
+            pivot_x: self.pivot_x,
+            pivot_y: self.pivot_y,
+            tint: self.tint,
+            mirror: self.mirror,
+            expression_id: self.expression_id,
+            expression_weight: self.expression_weight,
+            pose_id: self.pose_id,
+            pose_weight: self.pose_weight,
+            direction_id: self.direction_id,
+            direction_weight: self.direction_weight,
+            hint_id: self.hint_id,
+            blush: self.blush,
+            yandere: self.yandere,
+            idle_motion_id: self.idle_motion_id,
+            active_motion_id: self.active_motion_id,
+        }
+    }
+
+    pub fn apply_saved_state(&mut self, saved: &SavedLive2dPortraitState) {
+        self.visible = saved.visible;
+        self.character_id = saved.character_id;
+        self.set_position(saved.x, saved.y, 0);
+        self.set_scale(saved.scale_x, saved.scale_y, 0);
+        self.set_pivot(saved.pivot_x, saved.pivot_y);
+        self.tint = saved.tint;
+        self.mirror = saved.mirror;
+        self.set_expression_id(saved.expression_id, saved.expression_weight);
+        self.set_pose_id(saved.pose_id, saved.pose_weight);
+        self.set_direction_id(saved.direction_id, saved.direction_weight);
+        self.set_hint_id(saved.hint_id);
+        self.set_blush(saved.blush);
+        self.set_yandere(saved.yandere);
+        self.idle_motion_id = saved.idle_motion_id;
+        self.active_motion_id = saved.active_motion_id;
+    }
+}
+
+impl PortraitActor for Live2dPortraitActor {
+    fn update(&mut self, dt_seconds: f32) {
+        let dt = dt_seconds.max(0.0);
+
+        if self.pos_duration > 0.0 {
+            self.pos_elapsed += dt;
+            let t = (self.pos_elapsed / self.pos_duration).clamp(0.0, 1.0);
+            self.x = self.pos_from.0 + (self.pos_to.0 - self.pos_from.0) * t;
+            self.y = self.pos_from.1 + (self.pos_to.1 - self.pos_from.1) * t;
+            if t >= 1.0 {
+                self.pos_duration = 0.0;
+            }
+        }
+
+        if self.scale_duration > 0.0 {
+            self.scale_elapsed += dt;
+            let t = (self.scale_elapsed / self.scale_duration).clamp(0.0, 1.0);
+            self.scale_x = self.scale_from.0 + (self.scale_to.0 - self.scale_from.0) * t;
+            self.scale_y = self.scale_from.1 + (self.scale_to.1 - self.scale_from.1) * t;
+            if t >= 1.0 {
+                self.scale_duration = 0.0;
+            }
+        }
+
+        self.instance.update(dt);
+    }
+
+    fn set_mouth_open(&mut self, value: f32) {
+        self.instance.set_mouth_open(value);
+    }
+
+    fn set_expression(&mut self, expression_id: &str) {
+        let preset = ExpressionPreset::from_name_or_id(expression_id);
+        self.set_expression_id(preset as u32, 1.0);
+    }
+
+    fn play_motion(&mut self, motion_name: &str, looping: bool) {
+        self.active_motion_name = Some(motion_name.to_string());
+        self.motion_looping = looping;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,5 +675,39 @@ mod tests {
         p.update(0.25);
         assert!(!p.visible);
         assert_eq!(p.alpha, 0.0);
+    }
+
+    #[test]
+    fn live2d_portrait_actor_transforms_tweens_and_evaluates_meshes() {
+        let moc_bytes = ogw_live2d::build_synthetic_moc(1280, 1380, ogw_live2d::BlendMode::Alpha);
+        let moc = Arc::new(MocModel::parse(&moc_bytes).unwrap());
+        let mut actor = Live2dPortraitActor::new(
+            0,
+            4,
+            "live2d/live2d_model/test.moc".into(),
+            moc,
+            vec![0],
+            vec!["live2d/live2d_texture/tex0.gim".into()],
+            Vec::new(),
+        );
+        actor.set_visible(true);
+        actor.set_pivot(640.0, 690.0);
+        actor.set_position(240.0, 100.0, 0);
+        actor.set_scale(0.32, 0.32, 0);
+        actor.set_scale(0.36, 0.36, 500);
+        actor.set_tint_rgba8(255, 178, 229, 255);
+        actor.set_mouth_open(0.75);
+        actor.set_expression("HOHOEMI");
+        actor.update(0.25);
+
+        assert!((actor.scale_x - 0.34).abs() < 0.005);
+        assert!((actor.tint[1] - 178.0 / 255.0).abs() < 1e-3);
+
+        let meshes = actor.evaluate_meshes_virtual();
+        assert_eq!(meshes.len(), 2);
+        // Pivot (640, 690) maps to (240, 100); D_FACE spans [-50,+50] around center -> ~[223,257]
+        let p0 = meshes[0].positions[0];
+        assert!(p0[0] > 200.0 && p0[0] < 240.0);
+        assert!(p0[1] > 70.0 && p0[1] < 100.0);
     }
 }

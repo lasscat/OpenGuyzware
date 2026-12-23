@@ -4,10 +4,12 @@ use std::time::Instant;
 use ogw_engine::{AudioCue, RuntimeBlock, SaveManager, SceneRuntime};
 use ogw_gfx::{
     push_backlog_overlay_ui, push_banner_ui, push_choice_menu_ui, push_dialogue_box_ui,
-    push_movie_handoff_ui, push_ois_choice_ui, push_tsukkomi_hud, BacklogLineView, CameraTransform,
-    ChoiceButtonView, DialogueBoxView, GlyphAtlas, JapaneseFont, OisChoiceButtonView, QuadCommand,
-    SceneCompositor, TsukkomiHudView, UiHitRect, ViewportRect, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
+    push_movie_handoff_ui, push_ois_choice_ui, push_tsukkomi_hud, BacklogLineView, BlendMode,
+    CameraTransform, ChoiceButtonView, DialogueBoxView, DrawCommand, GlyphAtlas, JapaneseFont,
+    MeshCommand, OisChoiceButtonView, QuadCommand, SceneCompositor, TsukkomiHudView, UiHitRect,
+    ViewportRect, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
 };
+use ogw_live2d::BlendMode as Live2dBlendMode;
 use ogw_script::LayerSlot;
 use ogw_vfs::MountedVfs;
 
@@ -208,44 +210,90 @@ impl VnSession {
         vp.offset_y += top_inset_px;
         self.last_viewport = vp;
 
-        let mut quads: Vec<QuadCommand> = Vec::with_capacity(512);
-        let state = self.runtime.state();
+        let mut commands: Vec<DrawCommand> = Vec::with_capacity(512);
+        let mut ui_quads: Vec<QuadCommand> = Vec::with_capacity(256);
 
         // 1. Background & Event CG layers (world space, behind portraits)
-        let bg_slots = [
-            LayerSlot::Background,
-            LayerSlot::BackgroundOverlay,
-            LayerSlot::BackgroundSub,
-            LayerSlot::EventCg,
-            LayerSlot::EventCgDiff,
-        ];
-        for slot in bg_slots {
-            if let Some(layer) = state.layers.get(&slot) {
-                if layer.visible && layer.alpha > 0.001 {
-                    if let (Some(ref path), Some(ref textures)) =
-                        (&layer.asset_path, &layer.textures)
-                    {
-                        if let Some(img) = textures.first() {
-                            let key = format!("{path}#0");
-                            compositor.ensure_texture(
-                                device, queue, &key, img.width, img.height, &img.rgba,
-                            );
-                            let w = VIRTUAL_WIDTH * layer.scale;
-                            let h = VIRTUAL_HEIGHT * layer.scale;
-                            let x = (VIRTUAL_WIDTH - w) * 0.5;
-                            let y = (VIRTUAL_HEIGHT - h) * 0.5;
-                            quads.push(QuadCommand::textured_world(
-                                key,
-                                [x, y, w, h],
-                                [1.0, 1.0, 1.0, layer.alpha],
-                            ));
+        {
+            let state = self.runtime.state();
+            let bg_slots = [
+                LayerSlot::Background,
+                LayerSlot::BackgroundOverlay,
+                LayerSlot::BackgroundSub,
+                LayerSlot::EventCg,
+                LayerSlot::EventCgDiff,
+            ];
+            for slot in bg_slots {
+                if let Some(layer) = state.layers.get(&slot) {
+                    if layer.visible && layer.alpha > 0.001 {
+                        if let (Some(ref path), Some(ref textures)) =
+                            (&layer.asset_path, &layer.textures)
+                        {
+                            if let Some(img) = textures.first() {
+                                let key = format!("{path}#0");
+                                compositor.ensure_texture(
+                                    device, queue, &key, img.width, img.height, &img.rgba,
+                                );
+                                let w = VIRTUAL_WIDTH * layer.scale;
+                                let h = VIRTUAL_HEIGHT * layer.scale;
+                                let x = (VIRTUAL_WIDTH - w) * 0.5;
+                                let y = (VIRTUAL_HEIGHT - h) * 0.5;
+                                commands.push(DrawCommand::Quad(QuadCommand::textured_world(
+                                    key,
+                                    [x, y, w, h],
+                                    [1.0, 1.0, 1.0, layer.alpha],
+                                )));
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 2. Character portraits (`StaticSpritePortrait` slots with global RGB tint & expression/mouth layer)
+        // 2a. Live2D 1.x portrait actors (`OP 1500`) — HiDPI indexed triangle meshes in draw order
+        for actor in self.runtime.host_mut().state.live2d_portraits.values_mut() {
+            if !actor.visible || actor.tint[3] <= 0.001 {
+                continue;
+            }
+            let mut tex_keys: Vec<String> = Vec::with_capacity(actor.textures.len());
+            for (idx, img) in actor.textures.iter().enumerate() {
+                let key = actor
+                    .texture_paths
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| format!("l2d_tex_{}_{idx}", actor.model_id));
+                compositor.ensure_texture(device, queue, &key, img.width, img.height, &img.rgba);
+                tex_keys.push(key);
+            }
+            let actor_tint = actor.tint;
+            for mesh in actor.evaluate_meshes_virtual() {
+                let Some(tex_key) = tex_keys.get(mesh.texture_index as usize) else {
+                    continue;
+                };
+                let blend = match mesh.blend_mode {
+                    Live2dBlendMode::Alpha => BlendMode::Alpha,
+                    Live2dBlendMode::Additive => BlendMode::Additive,
+                    Live2dBlendMode::Multiply => BlendMode::Multiply,
+                };
+                commands.push(DrawCommand::Mesh(MeshCommand::textured_world(
+                    tex_key.clone(),
+                    mesh.positions,
+                    mesh.uvs,
+                    mesh.indices,
+                    [
+                        actor_tint[0],
+                        actor_tint[1],
+                        actor_tint[2],
+                        (actor_tint[3] * mesh.opacity).clamp(0.0, 1.0),
+                    ],
+                    blend,
+                )));
+            }
+        }
+
+        let state = self.runtime.state();
+
+        // 2b. Static 2D character portraits (`5xx` fallback sprite bundles)
         let tint = state.portrait_tint;
         for portrait in state.portraits.values() {
             if !portrait.visible || portrait.alpha <= 0.001 {
@@ -258,11 +306,11 @@ impl VnSession {
                         compositor
                             .ensure_texture(device, queue, &key, img.width, img.height, &img.rgba);
                         let rect = portrait.dest_rect_virtual(img.width, img.height);
-                        quads.push(QuadCommand::textured_world(
+                        commands.push(DrawCommand::Quad(QuadCommand::textured_world(
                             key,
                             rect,
                             [tint[0], tint[1], tint[2], portrait.alpha],
-                        ));
+                        )));
                     }
                 }
             }
@@ -290,11 +338,11 @@ impl VnSession {
                         let h = VIRTUAL_HEIGHT * layer.scale;
                         let x = (VIRTUAL_WIDTH - w) * 0.5;
                         let y = (VIRTUAL_HEIGHT - h) * 0.5;
-                        quads.push(QuadCommand::textured_world(
+                        commands.push(DrawCommand::Quad(QuadCommand::textured_world(
                             key,
                             [x, y, w, h],
                             [1.0, 1.0, 1.0, layer.alpha],
-                        ));
+                        )));
                     }
                 }
             }
@@ -311,11 +359,11 @@ impl VnSession {
                         .ensure_texture(device, queue, &key, img.width, img.height, &img.rgba);
                     let w = (img.width as f32).min(VIRTUAL_WIDTH);
                     let h = (img.height as f32).min(VIRTUAL_HEIGHT);
-                    quads.push(QuadCommand::textured_hud(
+                    commands.push(DrawCommand::Quad(QuadCommand::textured_hud(
                         key,
                         [(VIRTUAL_WIDTH - w) * 0.5, (VIRTUAL_HEIGHT - h) * 0.5, w, h],
                         [1.0, 1.0, 1.0, 1.0],
-                    ));
+                    )));
                 }
             }
         }
@@ -323,10 +371,10 @@ impl VnSession {
         // 5. Screen fade / flash color overlay (`OP 202` / `OP 203`)
         if state.screen_overlay.alpha > 0.002 {
             let [r, g, b] = state.screen_overlay.color_rgb;
-            quads.push(QuadCommand::solid_hud(
+            commands.push(DrawCommand::Quad(QuadCommand::solid_hud(
                 [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
                 [r, g, b, state.screen_overlay.alpha],
-            ));
+            )));
         }
 
         // 6. HiDPI VN UI overlays (skipped when `ui_hidden == true`)
@@ -335,7 +383,7 @@ impl VnSession {
             if let Some(ref banner) = state.banner_text {
                 let banner_alpha = (state.banner_remaining_secs).clamp(0.0, 1.0);
                 push_banner_ui(
-                    &mut quads,
+                    &mut ui_quads,
                     &mut self.glyph_atlas,
                     banner,
                     banner_alpha,
@@ -346,7 +394,7 @@ impl VnSession {
             if let Some(ref dlg) = state.dialogue {
                 let mouth = dlg.sample_mouth_open(self.runtime.external_voice_rms());
                 push_dialogue_box_ui(
-                    &mut quads,
+                    &mut ui_quads,
                     &mut self.glyph_atlas,
                     &DialogueBoxView {
                         speaker: dlg.speaker_name.as_deref(),
@@ -387,7 +435,7 @@ impl VnSession {
                     });
                 }
                 self.choice_hit_rects = push_choice_menu_ui(
-                    &mut quads,
+                    &mut ui_quads,
                     &mut self.glyph_atlas,
                     &btns,
                     ch.is_debug_menu,
@@ -407,7 +455,7 @@ impl VnSession {
                     })
                     .collect();
                 self.choice_hit_rects =
-                    push_ois_choice_ui(&mut quads, &mut self.glyph_atlas, &btns, vp.scale);
+                    push_ois_choice_ui(&mut ui_quads, &mut self.glyph_atlas, &btns, vp.scale);
             }
 
             if let Some(ref tsuk) = state.tsukkomi {
@@ -417,7 +465,7 @@ impl VnSession {
                     0.0
                 };
                 push_tsukkomi_hud(
-                    &mut quads,
+                    &mut ui_quads,
                     &mut self.glyph_atlas,
                     &TsukkomiHudView {
                         rect: tsuk.rect,
@@ -430,7 +478,7 @@ impl VnSession {
 
             if let Some(ref movie) = state.movie {
                 push_movie_handoff_ui(
-                    &mut quads,
+                    &mut ui_quads,
                     &mut self.glyph_atlas,
                     &movie.filename,
                     movie.skippable,
@@ -449,7 +497,7 @@ impl VnSession {
                     })
                     .collect();
                 push_backlog_overlay_ui(
-                    &mut quads,
+                    &mut ui_quads,
                     &mut self.glyph_atlas,
                     &views,
                     self.runtime.backlog_scroll,
@@ -459,7 +507,7 @@ impl VnSession {
 
             if let Some((ref msg, rem)) = self.toast_message {
                 push_banner_ui(
-                    &mut quads,
+                    &mut ui_quads,
                     &mut self.glyph_atlas,
                     msg,
                     rem.clamp(0.0, 1.0),
@@ -467,6 +515,8 @@ impl VnSession {
                 );
             }
         }
+
+        commands.extend(ui_quads.into_iter().map(DrawCommand::Quad));
 
         // Upload updated HiDPI glyph atlas only when new glyphs were rasterized
         if self.glyph_atlas.is_dirty() {
@@ -482,14 +532,14 @@ impl VnSession {
             zoom: state.camera.zoom,
         };
 
-        compositor.render(
+        compositor.render_commands(
             device,
             queue,
             encoder,
             target_view,
             vp,
             camera,
-            &quads,
+            &commands,
             wgpu::Color {
                 r: 0.03,
                 g: 0.035,

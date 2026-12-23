@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use ogw_audio::{decode_audio, AfsReader, AwbReader, DecodedAudio};
-use ogw_engine::lookup_known_game;
+use ogw_engine::{infer_live2d_textures_for_model, lookup_known_game};
 use ogw_gfx::{decode_gim, DecodedGim, GIM_MAGIC};
+use ogw_live2d::{MocModel, MotionClip};
 use ogw_vfs::{
     maybe_gunzip, AssetLocation, GpdaArchive, MountedVfs, ParamSfo, SeekmapEntry, UmdData,
 };
@@ -53,12 +55,22 @@ pub struct PmfEntryInfo {
     pub header: Option<PsmfHeader>,
 }
 
+/// Decoded Live2D `.moc` rig plus its inferred `.gim` texture atlas layers.
+pub struct LoadedLive2dModel {
+    pub name: String,
+    pub model: Arc<MocModel>,
+    pub textures: Vec<(String, DecodedGim)>,
+}
+
 /// Complete mounted disc catalog powering `ogw-desktop`.
 pub struct AssetCatalog {
     pub vfs: MountedVfs,
     pub disc_title: String,
     pub disc_id: String,
     pub seekmap_groups: Vec<SeekmapGroup>,
+    pub live2d_models: Vec<SeekmapEntry>,
+    pub live2d_motions: Vec<SeekmapEntry>,
+    pub live2d_textures: Vec<SeekmapEntry>,
     pub resident_assets: Vec<ResidentAsset>,
     pub audio_banks: Vec<AudioBankInfo>,
     pub pmf_entries: Vec<PmfEntryInfo>,
@@ -111,13 +123,32 @@ impl AssetCatalog {
                     .unwrap_or_else(|| "OpenGuyzware UMD".to_string())
             });
 
-        // Group seekmap leaf entries by top-level container
+        // Group seekmap leaf entries by top-level container and index Live2D assets
         let mut group_map: BTreeMap<String, Vec<SeekmapEntry>> = BTreeMap::new();
+        let mut live2d_models = Vec::new();
+        let mut live2d_motions = Vec::new();
+        let mut live2d_textures = Vec::new();
         if let Some(map) = vfs.seekmap() {
             for entry in map.leaf_entries() {
                 let rel = map.relative_path(entry);
                 let top = rel.split('/').next().unwrap_or(&map.root_name).to_string();
                 group_map.entry(top).or_default().push(entry.clone());
+
+                let path_low = entry.path.to_ascii_lowercase();
+                let name_low = entry.name.to_ascii_lowercase();
+                if path_low.contains("live2d_model")
+                    && (name_low.ends_with(".moc") || name_low.ends_with(".moc.gz"))
+                {
+                    live2d_models.push(entry.clone());
+                } else if path_low.contains("live2d_motion")
+                    && (name_low.ends_with(".mtn") || name_low.ends_with(".mtn.gz"))
+                {
+                    live2d_motions.push(entry.clone());
+                } else if path_low.contains("live2d_texture")
+                    && (name_low.ends_with(".gim") || name_low.ends_with(".gim.gz"))
+                {
+                    live2d_textures.push(entry.clone());
+                }
             }
         }
         let seekmap_groups = group_map
@@ -213,10 +244,65 @@ impl AssetCatalog {
             disc_title,
             disc_id,
             seekmap_groups,
+            live2d_models,
+            live2d_motions,
+            live2d_textures,
             resident_assets,
             audio_banks,
             pmf_entries,
         })
+    }
+
+    /// Loads a Live2D `.moc` model from `live2d_models[idx]` and auto-decodes its inferred `.gim` texture atlases.
+    pub fn load_live2d_model(&mut self, idx: usize) -> Result<LoadedLive2dModel, String> {
+        let entry = self
+            .live2d_models
+            .get(idx)
+            .cloned()
+            .ok_or_else(|| format!("Live2D model #{idx} out of range"))?;
+        let raw = self
+            .vfs
+            .read_seekmap_entry(&entry)
+            .map_err(|e| e.to_string())?;
+        let model = Arc::new(MocModel::parse(&raw).map_err(|e| e.to_string())?);
+
+        let tex_indices = infer_live2d_textures_for_model(
+            &entry.name,
+            &self.live2d_textures,
+            model.texture_count,
+        );
+        let mut textures = Vec::with_capacity(tex_indices.len());
+        for tid in tex_indices {
+            if let Some(tex_entry) = self.live2d_textures.get(tid).cloned() {
+                let traw = self
+                    .vfs
+                    .read_seekmap_entry(&tex_entry)
+                    .map_err(|e| e.to_string())?;
+                let tdec = maybe_gunzip(&traw).map_err(|e| e.to_string())?;
+                let gim = decode_gim(&tdec).map_err(|e| e.to_string())?;
+                textures.push((tex_entry.path, gim));
+            }
+        }
+        Ok(LoadedLive2dModel {
+            name: entry.name,
+            model,
+            textures,
+        })
+    }
+
+    /// Loads and parses a Live2D `.mtn` motion curve from `live2d_motions[idx]`.
+    pub fn load_live2d_motion(&mut self, idx: usize) -> Result<(String, Arc<MotionClip>), String> {
+        let entry = self
+            .live2d_motions
+            .get(idx)
+            .cloned()
+            .ok_or_else(|| format!("Live2D motion #{idx} out of range"))?;
+        let raw = self
+            .vfs
+            .read_seekmap_entry(&entry)
+            .map_err(|e| e.to_string())?;
+        let clip = Arc::new(MotionClip::parse(&raw).map_err(|e| e.to_string())?);
+        Ok((entry.name, clip))
     }
 
     /// Loads and decodes a seekmap entry as one or more GIM layers

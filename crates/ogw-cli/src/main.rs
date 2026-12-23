@@ -1,13 +1,16 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use ogw_audio::{decode_audio, inspect_audio, AfsReader, AwbReader, VolEnvelope};
 use ogw_engine::{
-    generate_fingerprint, lookup_known_game, RuntimeBlock, SaveManager, SceneRuntime, VfsScriptHost,
+    generate_fingerprint, infer_live2d_textures_for_model, lookup_known_game, RuntimeBlock,
+    SaveManager, SceneRuntime, VfsScriptHost,
 };
 use ogw_gfx::decode_gim;
+use ogw_live2d::{HitMask, Live2dModelInstance, MocModel, MotionClip};
 use ogw_script::{IrScript, ObjOperands, Zz1Table, Zz2Table, Zz3Table};
 use ogw_vfs::{
     detect_disc_features, is_gzip, load_seekmap_from_first_dat, GpdaArchive, MountedVfs, ParamSfo,
@@ -107,7 +110,12 @@ enum Commands {
         /// Path to a .iso file or extracted UMD directory
         path: PathBuf,
     },
-    /// Step SceneRuntime headlessly, verifying real BG/CG/portrait GIMs, CRI audio headers, VoicePack lip-sync, and Save/Load round-trip
+    /// Parse and evaluate 100% of Live2D .moc models, .mtn motions, hit*.txt masks, .gim texture atlases, and OP 1500 script bindings
+    VerifyLive2d {
+        /// Path to a .iso file or extracted UMD directory
+        path: PathBuf,
+    },
+    /// Step SceneRuntime headlessly, verifying real BG/CG/portrait GIMs, Live2D models/motions, CRI audio headers, VoicePack lip-sync, and Save/Load round-trip
     SceneSmoke {
         /// Path to a .iso file or extracted UMD directory
         path: PathBuf,
@@ -163,6 +171,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             limit,
         } => cmd_disasm(path, script, limit),
         Commands::VerifyScripts { path } => cmd_verify_scripts(path),
+        Commands::VerifyLive2d { path } => cmd_verify_live2d(path),
         Commands::SceneSmoke {
             path,
             script,
@@ -746,6 +755,14 @@ fn cmd_verify(path: PathBuf, deep: bool) -> Result<(), Box<dyn std::error::Error
     // 9. Deep: Verify 100% of text tables, .obj scripts, voicepacks, zz1-3 cross-refs, and headless VM smoke test
     verify_scripts_on_vfs(&mut vfs)?;
 
+    // 10. Deep: Verify 100% of Live2D .moc / .mtn / hit*.txt / texture atlases when present on disc
+    let has_live2d = map
+        .leaf_entries()
+        .any(|e| e.name.to_ascii_lowercase().ends_with(".moc"));
+    if has_live2d {
+        verify_live2d_on_vfs(&mut vfs)?;
+    }
+
     Ok(())
 }
 
@@ -795,6 +812,318 @@ fn cmd_verify_scripts(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         vfs.features().generation
     );
     verify_scripts_on_vfs(&mut vfs)?;
+    Ok(())
+}
+
+fn cmd_verify_live2d(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let mut vfs = MountedVfs::open(&path)?;
+    vfs.set_verify_crc(true);
+    println!(
+        "Verifying Live2D assets for {:?} ({:?})...",
+        path.file_name().unwrap_or_default(),
+        vfs.features().generation
+    );
+    verify_live2d_on_vfs(&mut vfs)?;
+    Ok(())
+}
+
+fn verify_live2d_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error::Error>> {
+    let map = vfs.seekmap().ok_or("disc has no seekmap")?.clone();
+
+    let moc_entries: Vec<_> = map
+        .leaf_entries()
+        .filter(|e| {
+            let low = e.name.to_ascii_lowercase();
+            low.ends_with(".moc") || low.ends_with(".moc.gz")
+        })
+        .cloned()
+        .collect();
+    let mtn_entries: Vec<_> = map
+        .leaf_entries()
+        .filter(|e| {
+            let low = e.name.to_ascii_lowercase();
+            low.ends_with(".mtn") || low.ends_with(".mtn.gz")
+        })
+        .cloned()
+        .collect();
+    let hit_entries: Vec<_> = map
+        .leaf_entries()
+        .filter(|e| {
+            let low = e.name.to_ascii_lowercase();
+            low.starts_with("hit") && low.ends_with(".txt")
+        })
+        .cloned()
+        .collect();
+    let tex_entries: Vec<_> = map
+        .leaf_entries()
+        .filter(|e| {
+            let p = e.path.to_ascii_lowercase();
+            let n = e.name.to_ascii_lowercase();
+            p.contains("live2d_texture") && (n.ends_with(".gim") || n.ends_with(".gim.gz"))
+        })
+        .cloned()
+        .collect();
+    let global_mtn_count = map
+        .leaf_entries()
+        .filter(|e| {
+            let p = e.path.to_ascii_lowercase();
+            let n = e.name.to_ascii_lowercase();
+            p.contains("live2d_motion") && (n.ends_with(".mtn") || n.ends_with(".mtn.gz"))
+        })
+        .count();
+
+    if moc_entries.is_empty() && mtn_entries.is_empty() {
+        return Err("no Live2D .moc or .mtn assets found on this disc".into());
+    }
+
+    // 1. Parse and evaluate 100% of .moc models (default pose + parameter sweeps)
+    let mut parsed_models: Vec<Arc<MocModel>> = Vec::with_capacity(moc_entries.len());
+    let mut total_deformers = 0usize;
+    let mut total_drawables = 0usize;
+    let mut total_meshes_eval = 0usize;
+    let mut versions = BTreeSet::new();
+
+    for entry in &moc_entries {
+        let raw = vfs.read_seekmap_entry(entry)?;
+        let model = Arc::new(
+            MocModel::parse(&raw)
+                .map_err(|err| format!("failed to parse .moc {}: {err}", entry.path))?,
+        );
+        versions.insert(model.version);
+        total_deformers += model.deformers.len();
+        total_drawables += model.drawables.len();
+
+        // Check Explorer texture inference finds enough sheets for standalone previewing
+        let inferred =
+            infer_live2d_textures_for_model(&entry.name, &tex_entries, model.texture_count);
+        if inferred.len() < model.texture_count {
+            return Err(format!(
+                "inferred only {} textures for {} (needs {})",
+                inferred.len(),
+                entry.name,
+                model.texture_count
+            )
+            .into());
+        }
+
+        // Evaluate default pose + extreme parameter sweeps
+        let mut inst = Live2dModelInstance::new(Arc::clone(&model));
+        for pass in 0..3 {
+            match pass {
+                0 => inst.reset_params_to_default(),
+                1 => {
+                    for pid in [
+                        "PARAM_ANGLE_X",
+                        "PARAM_ANGLE_Y",
+                        "PARAM_ANGLE_Z",
+                        "PARAM_EYE_L_OPEN",
+                        "PARAM_EYE_R_OPEN",
+                        "PARAM_MOUTH_OPEN_Y",
+                    ] {
+                        if let Some(pidx) = model.find_param_index(pid) {
+                            inst.set_param_by_index(pidx, model.params[pidx].min);
+                        }
+                    }
+                }
+                _ => {
+                    for pid in [
+                        "PARAM_ANGLE_X",
+                        "PARAM_ANGLE_Y",
+                        "PARAM_ANGLE_Z",
+                        "PARAM_EYE_L_OPEN",
+                        "PARAM_EYE_R_OPEN",
+                        "PARAM_MOUTH_OPEN_Y",
+                    ] {
+                        if let Some(pidx) = model.find_param_index(pid) {
+                            inst.set_param_by_index(pidx, model.params[pidx].max);
+                        }
+                    }
+                }
+            }
+            let meshes = inst.evaluate_meshes();
+            if meshes.is_empty() {
+                return Err(format!("model {} evaluated 0 visible meshes", entry.path).into());
+            }
+            let mut prev_order = i32::MIN;
+            for m in &meshes {
+                if m.draw_order < prev_order {
+                    return Err(format!(
+                        "model {} DrawMesh list not sorted by draw_order",
+                        entry.path
+                    )
+                    .into());
+                }
+                prev_order = m.draw_order;
+                if !m.opacity.is_finite()
+                    || m.positions
+                        .iter()
+                        .any(|p| !p[0].is_finite() || !p[1].is_finite())
+                    || m.uvs.iter().any(|u| !u[0].is_finite() || !u[1].is_finite())
+                {
+                    return Err(format!(
+                        "model {} mesh {} produced non-finite coordinates",
+                        entry.path, m.id
+                    )
+                    .into());
+                }
+            }
+            total_meshes_eval += meshes.len();
+        }
+        parsed_models.push(model);
+    }
+
+    // 2. Parse and evaluate 100% of .mtn motions (both live2d_motion and script-local .mtn)
+    let mut total_curves = 0usize;
+    let mut sample_inst = parsed_models
+        .first()
+        .map(|m| Live2dModelInstance::new(Arc::clone(m)));
+    for entry in &mtn_entries {
+        let raw = vfs.read_seekmap_entry(entry)?;
+        let clip = Arc::new(
+            MotionClip::parse(&raw)
+                .map_err(|err| format!("failed to parse .mtn {}: {err}", entry.path))?,
+        );
+        total_curves += clip.curves.len();
+        let dur = clip.duration_secs();
+        for t in [0.0f32, dur * 0.5, dur] {
+            for (_, val) in clip.sample_all(t, false) {
+                if !val.is_finite() {
+                    return Err(format!("non-finite sampled value in {}", entry.path).into());
+                }
+            }
+        }
+        if let Some(ref mut inst) = sample_inst {
+            inst.play_motion(clip, false);
+            inst.update(0.1);
+            let _ = inst.evaluate_meshes();
+        }
+    }
+
+    // 3. Parse 100% of hit*.txt interaction masks
+    let mut hit_active_cells = 0usize;
+    for entry in &hit_entries {
+        let raw = vfs.read_seekmap_entry(entry)?;
+        let mask = HitMask::parse(&raw)
+            .map_err(|err| format!("failed to parse hit file {}: {err}", entry.path))?;
+        if mask.width == 0 || mask.height == 0 {
+            return Err(format!("empty hit mask: {}", entry.path).into());
+        }
+        let _ = mask.hit_test_normalized(0.5, 0.5);
+        hit_active_cells += mask.active_count();
+    }
+
+    // 4. Decode 100% of live2d_texture .gim atlases
+    for entry in &tex_entries {
+        let raw = vfs.read_seekmap_entry(entry)?;
+        let dec = ogw_vfs::maybe_gunzip(&raw)?;
+        let img = decode_gim(&dec)
+            .map_err(|err| format!("failed to decode Live2D texture {}: {err}", entry.path))?;
+        if img.width == 0 || img.height == 0 {
+            return Err(format!("0x0 Live2D texture: {}", entry.path).into());
+        }
+    }
+
+    // 5. Cross-verify 100% of OP 1500 subcmd 2/4/16 script asset bindings across all scripts
+    let mut host = VfsScriptHost::open(vfs)?;
+    let n_scripts = host.resolved_scripts().len();
+    let mut op1500_loads = 0usize;
+    let mut op1500_motions = 0usize;
+    for sid in 0..n_scripts {
+        let stem = host.resolved_scripts()[sid].stem.clone();
+        let obj = host.parse_obj(sid)?;
+        for insn in &obj.instructions {
+            if let (
+                1500,
+                ObjOperands::Live2dCommand {
+                    subcmd,
+                    slot,
+                    args_u32,
+                    ..
+                },
+            ) = (insn.opcode, &insn.operands)
+            {
+                match *subcmd {
+                    2 => {
+                        let mc = *slot as usize;
+                        if mc == 0 || args_u32.len() <= mc {
+                            return Err(format!(
+                                "invalid OP 1500 subcmd 2 in #{sid} ({stem})[{}]",
+                                insn.index
+                            )
+                            .into());
+                        }
+                        let mut p = mc + 1;
+                        for m in 0..mc {
+                            let mid = args_u32[m] as usize;
+                            let model = parsed_models.get(mid).ok_or_else(|| {
+                                format!(
+                                    "OP 1500 subcmd 2 model_id {mid} out of range ({}) in #{sid} ({stem})[{}]",
+                                    parsed_models.len(),
+                                    insn.index
+                                )
+                            })?;
+                            let tc =
+                                *args_u32.get(p).ok_or("truncated subcmd 2 tex_count")? as usize;
+                            p += 1;
+                            if tc < model.texture_count {
+                                return Err(format!(
+                                    "OP 1500 subcmd 2 binds {tc} textures for model #{mid} (needs {}) in #{sid} ({stem})[{}]",
+                                    model.texture_count, insn.index
+                                )
+                                .into());
+                            }
+                            for t in 0..tc {
+                                let tid = *args_u32.get(p + t).ok_or("truncated subcmd 2 tex_id")?
+                                    as usize;
+                                if tid >= tex_entries.len() {
+                                    return Err(format!(
+                                        "OP 1500 subcmd 2 tex_id {tid} out of range ({}) in #{sid} ({stem})[{}]",
+                                        tex_entries.len(),
+                                        insn.index
+                                    )
+                                    .into());
+                                }
+                            }
+                            p += tc;
+                        }
+                        op1500_loads += 1;
+                    }
+                    4 | 16 => {
+                        let mid = args_u32.first().copied().unwrap_or(0) as usize;
+                        if mid >= global_mtn_count {
+                            return Err(format!(
+                                "OP 1500 subcmd {subcmd} motion_id {mid} out of range ({global_mtn_count}) in #{sid} ({stem})[{}]",
+                                insn.index
+                            )
+                            .into());
+                        }
+                        op1500_motions += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    println!(
+        "  [OK] Live2D .moc models: {}/{} parsed & evaluated (versions={versions:?}, deformers={total_deformers}, drawables={total_drawables}, eval_meshes={total_meshes_eval}, 100% pass)",
+        moc_entries.len(),
+        moc_entries.len(),
+    );
+    println!(
+        "  [OK] Live2D .mtn motions: {}/{} parsed & evaluated (global={global_mtn_count}, script_local={}, curves={total_curves}, 100% pass)",
+        mtn_entries.len(),
+        mtn_entries.len(),
+        mtn_entries.len().saturating_sub(global_mtn_count),
+    );
+    println!(
+        "  [OK] Live2D textures & hit masks: {}/{} .gim atlases decoded, {}/{} hit*.txt parsed (active_cells={hit_active_cells}), OP 1500 script bindings verified (loads={op1500_loads}, motions={op1500_motions}, errors=0)",
+        tex_entries.len(),
+        tex_entries.len(),
+        hit_entries.len(),
+        hit_entries.len(),
+    );
+
     Ok(())
 }
 
@@ -1107,6 +1436,29 @@ fn cmd_scene_smoke(
             } else {
                 save_roundtrip_ok = verify_save_roundtrip(&mut rt, &save_mgr)?;
             }
+
+            // 3. When the disc has Live2D (`OP 1500`) scripts, step through the first Live2D script
+            //    to verify live model/texture/motion resolution, mesh evaluation, lip-sync, and Save/Load round-trip.
+            if let Some(l2d_sid) = rt.host_mut().find_first_live2d_script() {
+                let l2d_name = rt.host().resolved_scripts()[l2d_sid].stem.clone();
+                rt.start_script_id(l2d_sid)?;
+                let half = (steps / 2).max(1);
+                let ly1 = step_scene_headlessly(&mut rt, half)?;
+                let l2d_save_ok = verify_save_roundtrip(&mut rt, &save_mgr)?;
+                save_roundtrip_ok = save_roundtrip_ok && l2d_save_ok;
+                let ly2 = step_scene_headlessly(&mut rt, steps.saturating_sub(half))?;
+                yields_processed += ly1 + ly2;
+                println!(
+                    "  [OK] Live2D script #{l2d_sid} ({l2d_name}): {} yields, models={}, motions={}, textures={}, cmds={}, meshes_eval={}, final={:?}",
+                    ly1 + ly2,
+                    rt.state().stats.live2d_models_loaded,
+                    rt.state().stats.live2d_motions_loaded,
+                    rt.state().stats.live2d_textures_loaded,
+                    rt.state().stats.live2d_commands_handled,
+                    rt.state().stats.live2d_meshes_evaluated,
+                    rt.block()
+                );
+            }
         }
         Ok(())
     })();
@@ -1136,6 +1488,16 @@ fn cmd_scene_smoke(
         stats.portrait_resolved,
         stats.tukkomi_resolved,
     );
+    if stats.live2d_commands_handled > 0 {
+        println!(
+            "  [OK] Live2D runtime: models={}, motions={}, textures={}, cmds={}, meshes_evaluated={}",
+            stats.live2d_models_loaded,
+            stats.live2d_motions_loaded,
+            stats.live2d_textures_loaded,
+            stats.live2d_commands_handled,
+            stats.live2d_meshes_evaluated,
+        );
+    }
     println!(
         "  [OK] Verified CRI audio headers: bgm={}, se={}, voice={}, voicepack_lipsync={}, errors=0",
         stats.bgm_headers_ok,
