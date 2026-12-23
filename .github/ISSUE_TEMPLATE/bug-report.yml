@@ -1,0 +1,37 @@
+name: Bug Report
+description: Report a bug in OpenGuyzware or ogw-cli.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Reminder:** Never attach ROMs, ISOs, or copyrighted game assets.
+  - type: dropdown
+    id: host_os
+    attributes:
+      label: Host Platform
+      options:
+        - Windows
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux
+        - Android
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: Game ID & Engine Generation
+      placeholder: "e.g. ULJS-00358 (Gen 2.0)"
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce & Expected Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Command / Crash Logs
+      render: shell

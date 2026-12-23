@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ogw-vfs",
+    "crates/ogw-gfx",
+    "crates/ogw-script",
+    "crates/ogw-engine",
+    "crates/ogw-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/lasscat/OpenGuyzware"
+authors = ["OpenGuyzware Contributors"]
+
+[workspace.dependencies]
+clap = { version = "4.5", features = ["derive"] }
+crc32fast = "1.4"
+flate2 = "1.0"
+png = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+
+ogw-vfs = { path = "crates/ogw-vfs" }
+ogw-gfx = { path = "crates/ogw-gfx" }
+ogw-script = { path = "crates/ogw-script" }
+ogw-engine = { path = "crates/ogw-engine" }

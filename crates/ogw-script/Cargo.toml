@@ -1,0 +1,10 @@
+[package]
+name = "ogw-script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Script index tables (zz1/zz2/zz3), envpsp.dat config, and future .obj bytecode VM for OpenGuyzware."
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

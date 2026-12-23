@@ -1,0 +1,38 @@
+# OpenGuyzware Architecture
+
+OpenGuyzware is structured as a layered Rust workspace designed to isolate **format parsing**, **engine-version differences**, **portrait animation backends**, **game-specific gameplay modules**, and **platform shells** (Windows, macOS, Linux, Android).
+
+## Design Principles
+
+1. **Direct Disc / Folder Mounting**: End users point OpenGuyzware at a `.iso` file or extracted UMD directory—no manual archive unpacking required. Multi-disc titles (e.g., *Oreimo Tsuzuku*) mount Disc 1 and Disc 2 under a single logical library entry.
+2. **Content-Sniffed VFS**: Never trust file extensions alone. Guyzware builds vary in whether they append `.dat` or `.gz`, and some builds add trailing spaces to GPDA names. `ogw-vfs` normalizes entry names and detects compression/container types by magic bytes (`1F 8B`, `GPDA`, `MIG.00.1PSP`, `HCA\0`, etc.).
+3. **Virtual 480×272 Coordinate Space + Native HiDPI Rendering**: All script coordinates, UI anchors, and camera moves operate in the original PSP `480×272` logical space, while vector/mesh elements (Live2D `.moc`, MotionPortrait `.fmdl`, TrueType fonts) rasterize at native display resolution (1080p/4K/mobile retina).
+4. **Unified `PortraitActor` Abstraction**: The scene graph and script VM interact with characters through a single `PortraitActor` interface, allowing Live2D 1.x, MotionPortrait, and static fallback sprites to coexist cleanly.
+5. **Versioned `GameProfile` Layer**: Per-release differences—archive paths (`USRDIR/resource.dat` vs `INSDIR/RES.DAT`), script opcode tables, text encodings, save layouts, and special mechanics (Oreimo's O.I.S./Tsukkomi, Haruhi's S.O.S. tension, Toradora's items/clock)—live in isolated profiles inside `ogw-engine`.
+
+## Crate Layout
+
+| Crate | Status | Responsibility |
+| :--- | :--- | :--- |
+| `ogw-vfs` | Active (M0) | ISO9660 reader, directory mount, `UMD_DATA.BIN` & `PARAM.SFO` parser, recursive GPDA reader, magic-byte gzip sniffer, seekmap parser, engine-generation detector |
+| `ogw-gfx` | Active (M0) | Sony PSP GIM (`MIG.00.1PSP`) decoder (RGBA5650/5551/4444/8888, INDEX4/8, PSP swizzle, CLUT); future `wgpu` renderer & PGF/TrueType text rasterizer |
+| `ogw-script` | Active (M0) | `zz1.tmp` / `zz2.tmp` / `zz3.tmp` parsers; future `.obj` bytecode disassembler, versioned opcode tables, and unified VM |
+| `ogw-engine` | Active (M0) | `EngineProfile` & `GameProfile` registry, shared engine types, future scene graph, save manager, and per-game subsystems |
+| `ogw-cli` | Active (M0) | Reverse-engineering & validation CLI (`info`, `seekmap`, `gpda-list`, `fingerprint`, `gim-to-png`) |
+| `ogw-audio` | Planned (M1) | CRI `AFS`/`AWB` container readers, `ADX`/`AHX`/`HCA` decoders, mixer, and lip-sync amplitude tap |
+| `ogw-video` | Planned (M1) | `PSMF` demuxer + LGPL FFmpeg / Android `MediaCodec` playback for `.pmf` cutscenes |
+| `ogw-live2d` | Planned (M4) | Clean-room Cybernoids Live2D 1.x (`.moc` / `.mtn` / `hit*.txt`) deformer evaluator & GPU renderer |
+| `ogw-motionportrait` | Planned (M5) | Clean-room MotionPortrait & 3D rig (`.fmdl` / `.fgeo2` / `.fskl` / `.fmot` / `.aim`) evaluator & GPU renderer |
+| `ogw-desktop` | Planned (M1/M3) | Native Windows / macOS / Linux window shell (`wgpu` + gamepad/mouse/keyboard) |
+| `android/` | Planned (M6) | Kotlin `GameActivity` + Gradle + `cargo-ndk` shell for Android (`arm64-v8a`) |
+
+## Loose-File Mod & Translation Override Layer
+
+To make fan translations and HD texture packs effortless without repacking ISOs, `ogw-vfs` will support stacking an optional host override directory on top of the mounted UMD/GPDA tree:
+
+```text
+Lookup order:
+  1. <user-mods>/<GAME_ID>/<virtual_path>   (loose override file)
+  2. Disc / INSDIR GPDA archive             (via seekmap or GPDA table)
+  3. UMD root filesystem                    (ISO9660 / extracted folder)
+```

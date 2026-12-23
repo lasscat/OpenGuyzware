@@ -1,0 +1,18 @@
+[package]
+name = "ogw-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OpenGuyzware command-line inspector, verifier, and clean-room fingerprinting tool."
+
+[[bin]]
+name = "ogw-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+ogw-engine.workspace = true
+ogw-gfx.workspace = true
+ogw-script.workspace = true
+ogw-vfs.workspace = true
+serde_json.workspace = true

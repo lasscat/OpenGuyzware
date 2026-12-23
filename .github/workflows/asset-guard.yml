@@ -1,0 +1,67 @@
+name: Asset Leak Guard
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check-no-copyrighted-assets:
+    name: Verify No ROMs or Proprietary Game Assets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan tracked files for forbidden extensions, large files, and proprietary headers
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, sys
+
+          FORBIDDEN_EXTS = {
+              ".iso", ".cso", ".chd", ".7z", ".rar", ".pbp", ".prx", ".sfo",
+              ".dat", ".awb", ".afs", ".acb", ".adx", ".ahx", ".hca", ".at3",
+              ".pmf", ".gim", ".pgf", ".ptf", ".moc", ".moc3", ".mtn",
+              ".fmdl", ".fmot", ".fgeo2", ".fskl", ".aim", ".vol", ".obj",
+          }
+          FORBIDDEN_MAGIC = [
+              b"~PSP",
+              b"GPDA",
+              b"MIG.00.1PSP",
+              b"PSMF",
+              b"AFS2",
+              b"HCA\x00",
+              b"Live2D",
+              b"moc3",
+          ]
+          MAX_BYTES = 2 * 1024 * 1024  # 2 MiB max for any tracked repo file
+
+          tracked = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\x00")
+          errors = []
+          for raw_path in tracked:
+              if not raw_path:
+                  continue
+              path = raw_path.decode("utf-8", "replace")
+              low = path.lower()
+              for ext in FORBIDDEN_EXTS:
+                  if low.endswith(ext) or low.endswith(ext + ".gz"):
+                      errors.append(f"Forbidden file extension: {path}")
+              if not os.path.isfile(path):
+                  continue
+              size = os.path.getsize(path)
+              if size > MAX_BYTES:
+                  errors.append(f"File exceeds 2 MiB limit ({size:,} bytes): {path}")
+              # Check binary files for proprietary headers (skip markdown/source text files)
+              if not low.endswith((".rs", ".md", ".toml", ".yml", ".yaml", ".txt", ".json", ".py", ".sh")):
+                  with open(path, "rb") as f:
+                      head = f.read(64)
+                  for magic in FORBIDDEN_MAGIC:
+                      if head.startswith(magic):
+                          errors.append(f"Proprietary magic header {magic!r} in binary file: {path}")
+
+          if errors:
+              print("ASSET LEAK GUARD FAILED:")
+              for e in errors:
+                  print("  -", e)
+              sys.exit(1)
+          print(f"Asset Leak Guard passed ({len(tracked) - 1} tracked files checked).")
+          PY

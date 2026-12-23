@@ -1,0 +1,157 @@
+use ogw_vfs::{AudioMiddleware, EngineGeneration, PortraitBackend};
+use serde::{Deserialize, Serialize};
+
+/// Original PSP logical viewport dimensions used as the engine's virtual coordinate system.
+pub const PSP_VIRTUAL_WIDTH: u32 = 480;
+pub const PSP_VIRTUAL_HEIGHT: u32 = 272;
+
+/// Static metadata for known Guyzware titles in the OpenGuyzware catalog.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KnownGame {
+    pub disc_id: &'static str,
+    pub title: &'static str,
+    pub year: u16,
+    pub expected_generation: EngineGeneration,
+    pub expected_audio: AudioMiddleware,
+    pub expected_portrait: PortraitBackend,
+    pub disc_count: u8,
+}
+
+/// Known PSP Guyzware game catalog (non-exhaustive; unknown titles still work via feature auto-detection).
+pub const KNOWN_GAMES: &[KnownGame] = &[
+    KnownGame {
+        disc_id: "ULJS-00124",
+        title: "Suzumiya Haruhi no Yakusoku",
+        year: 2007,
+        expected_generation: EngineGeneration::Gen1_0,
+        expected_audio: AudioMiddleware::CriAfsAdxAhx,
+        expected_portrait: PortraitBackend::MotionPortrait,
+        disc_count: 1,
+    },
+    KnownGame {
+        disc_id: "ULJS-00185",
+        title: "Toradora! Portable! (Limited Edition)",
+        year: 2009,
+        expected_generation: EngineGeneration::Gen1_1,
+        expected_audio: AudioMiddleware::CriAfsAdxAhx,
+        expected_portrait: PortraitBackend::MotionPortrait,
+        disc_count: 1,
+    },
+    KnownGame {
+        disc_id: "ULJS-00186",
+        title: "Toradora! Portable!",
+        year: 2009,
+        expected_generation: EngineGeneration::Gen1_1,
+        expected_audio: AudioMiddleware::CriAfsAdxAhx,
+        expected_portrait: PortraitBackend::MotionPortrait,
+        disc_count: 1,
+    },
+    KnownGame {
+        disc_id: "ULJS-00358",
+        title: "Ore no Imouto ga Konna ni Kawaii Wake ga Nai Portable",
+        year: 2011,
+        expected_generation: EngineGeneration::Gen2_0,
+        expected_audio: AudioMiddleware::CriAwbHca,
+        expected_portrait: PortraitBackend::Live2dV1,
+        disc_count: 1,
+    },
+    KnownGame {
+        disc_id: "NPJH-50401",
+        title: "Suzumiya Haruhi no Tsuisou",
+        year: 2011,
+        expected_generation: EngineGeneration::Unknown,
+        expected_audio: AudioMiddleware::Unknown,
+        expected_portrait: PortraitBackend::Unknown,
+        disc_count: 1,
+    },
+    KnownGame {
+        disc_id: "NPJH-50526",
+        title: "Boku wa Tomodachi ga Sukunai Portable",
+        year: 2012,
+        expected_generation: EngineGeneration::Gen2_1,
+        expected_audio: AudioMiddleware::CriAwbHca,
+        expected_portrait: PortraitBackend::Live2dV1,
+        disc_count: 1,
+    },
+    KnownGame {
+        disc_id: "NPJH-50568",
+        title: "Oreimo Portable ga Tsuzuku Wake ga Nai (Disc 1)",
+        year: 2012,
+        expected_generation: EngineGeneration::Gen2_1,
+        expected_audio: AudioMiddleware::CriAwbHca,
+        expected_portrait: PortraitBackend::Live2dV1,
+        disc_count: 2,
+    },
+    KnownGame {
+        disc_id: "NPJH-50569",
+        title: "Oreimo Portable ga Tsuzuku Wake ga Nai (Disc 2)",
+        year: 2012,
+        expected_generation: EngineGeneration::Gen2_1,
+        expected_audio: AudioMiddleware::CriAwbHca,
+        expected_portrait: PortraitBackend::Live2dV1,
+        disc_count: 2,
+    },
+    KnownGame {
+        disc_id: "NPJH-50625",
+        title: "Ano Hi Mita Hana no Namae o Bokutachi wa Mada Shiranai.",
+        year: 2012,
+        expected_generation: EngineGeneration::Gen2_1,
+        expected_audio: AudioMiddleware::CriAwbHca,
+        expected_portrait: PortraitBackend::Live2dV1,
+        disc_count: 1,
+    },
+    KnownGame {
+        disc_id: "NPJH-50694",
+        title: "Toaru Majutsu to Kagaku no Ensemble",
+        year: 2013,
+        expected_generation: EngineGeneration::Gen2_1,
+        expected_audio: AudioMiddleware::CriAwbHca,
+        expected_portrait: PortraitBackend::Live2dV1,
+        disc_count: 1,
+    },
+    KnownGame {
+        disc_id: "NPJH-50811",
+        title: "Hentai Ouji to Warawanai Neko.",
+        year: 2013,
+        expected_generation: EngineGeneration::Gen2_1,
+        expected_audio: AudioMiddleware::CriAwbHca,
+        expected_portrait: PortraitBackend::Live2dV1,
+        disc_count: 1,
+    },
+];
+
+/// Looks up a known game entry by serial (tolerates missing hyphen, e.g. `ULJS00358` == `ULJS-00358`).
+pub fn lookup_known_game(disc_id: &str) -> Option<&'static KnownGame> {
+    let norm = disc_id.replace('-', "").to_ascii_uppercase();
+    KNOWN_GAMES
+        .iter()
+        .find(|g| g.disc_id.replace('-', "").to_ascii_uppercase() == norm)
+}
+
+/// Unified portrait actor interface implemented by Live2D 1.x (M4),
+/// MotionPortrait (M5), and static sprite fallback renderers (M3).
+pub trait PortraitActor {
+    fn update(&mut self, dt_seconds: f32);
+    fn set_mouth_open(&mut self, value: f32);
+    fn set_expression(&mut self, expression_id: &str);
+    fn play_motion(&mut self, motion_name: &str, looping: bool);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn looks_up_known_games_with_or_without_hyphen() {
+        let oreimo = lookup_known_game("ULJS00358").unwrap();
+        assert_eq!(oreimo.expected_generation, EngineGeneration::Gen2_0);
+        assert_eq!(oreimo.expected_portrait, PortraitBackend::Live2dV1);
+
+        let toradora = lookup_known_game("ULJS-00186").unwrap();
+        assert_eq!(toradora.expected_generation, EngineGeneration::Gen1_1);
+        assert_eq!(toradora.expected_portrait, PortraitBackend::MotionPortrait);
+
+        let haruhi = lookup_known_game("ULJS-00124").unwrap();
+        assert_eq!(haruhi.expected_generation, EngineGeneration::Gen1_0);
+    }
+}
