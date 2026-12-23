@@ -121,6 +121,7 @@ pub struct OreimoDocumentView<'a> {
 /// Action identifier for buttons in the slim mobile touch HUD bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TouchHudButton {
+    Menu,
     Auto,
     SkipRead,
     Backlog,
@@ -1200,6 +1201,7 @@ pub fn push_mobile_touch_hud_ui(
     viewport_scale: f32,
 ) -> Vec<TouchHudHitRect> {
     let mut items: Vec<(TouchHudButton, String, bool)> = vec![
+        (TouchHudButton::Menu, "MENU".into(), false),
         (TouchHudButton::Auto, "AUTO".into(), view.auto_mode),
         (TouchHudButton::SkipRead, "SKIP".into(), view.skip_read_mode),
         (TouchHudButton::Backlog, "LOG".into(), view.backlog_open),
@@ -1426,8 +1428,9 @@ mod tests {
             },
             2.0,
         );
-        assert_eq!(hud_hits.len(), 7);
-        assert_eq!(hud_hits[0].button, TouchHudButton::Auto);
-        assert_eq!(hud_hits[6].button, TouchHudButton::SwitchDisc);
+        assert_eq!(hud_hits.len(), 8);
+        assert_eq!(hud_hits[0].button, TouchHudButton::Menu);
+        assert_eq!(hud_hits[1].button, TouchHudButton::Auto);
+        assert_eq!(hud_hits[7].button, TouchHudButton::SwitchDisc);
     }
 }

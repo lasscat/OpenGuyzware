@@ -12,6 +12,7 @@ ogw-live2d.workspace = true
 ogw-motionportrait.workspace = true
 ogw-script.workspace = true
 ogw-vfs.workspace = true
+ogw-video.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

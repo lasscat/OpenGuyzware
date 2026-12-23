@@ -1,23 +1,39 @@
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ogw_audio::DecodedAudio;
 use ogw_gfx::{
-    push_backlog_overlay_ui, push_banner_ui, push_choice_menu_ui, push_dialogue_box_ui,
-    push_mobile_touch_hud_ui, push_movie_handoff_ui, push_mp_topic_menu_ui, push_ois_choice_ui,
-    push_ois_hit_indicator_ui, push_oreimo_document_ui, push_toradora_hud_ui, push_tsukkomi_hud,
-    BacklogLineView, BlendMode, CameraTransform, ChoiceButtonView, DialogueBoxView, DrawCommand,
-    GlyphAtlas, InventoryItemView, JapaneseFont, MeshCommand, MobileTouchHudView, MpTopicItemView,
-    MpTopicMenuView, MpTopicOptionView, OisChoiceButtonView, OreimoDocumentView, QuadCommand,
-    SceneCompositor, ToradoraHudView, TouchHudButton, TouchHudHitRect, TownMapPinView,
-    TsukkomiHudView, UiHitRect, ViewportRect, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
+    push_backlog_overlay_ui, push_banner_ui, push_cg_fullscreen_ui, push_cg_gallery_grid_ui,
+    push_choice_menu_ui, push_dialogue_box_ui, push_flowchart_overlay_ui, push_gallery_header_ui,
+    push_load_slot_overlay_ui, push_mobile_touch_hud_ui, push_movie_handoff_ui,
+    push_movie_theater_ui, push_mp_topic_menu_ui, push_music_gallery_ui, push_ois_choice_ui,
+    push_ois_hit_indicator_ui, push_oreimo_document_ui, push_settings_overlay_ui,
+    push_title_screen_ui, push_toradora_clock_hud_ui, push_toradora_extras_list_ui,
+    push_toradora_hud_ui, push_tsukkomi_hud, BacklogLineView, BlendMode, CameraTransform,
+    CgCardView, CgFullscreenView, ChoiceButtonView, DialogueBoxView, DrawCommand,
+    FlowchartEdgeView, FlowchartNodeView, FlowchartOverlayView, GalleryListItemView, GlyphAtlas,
+    InventoryItemView, JapaneseFont, LoadSlotRowView, MeshCommand, MobileTouchHudView,
+    MpTopicItemView, MpTopicMenuView, MpTopicOptionView, MusicDeckView, OisChoiceButtonView,
+    OreimoDocumentView, QuadCommand, SceneCompositor, SettingsRowView, TitleMenuItemView,
+    TitleScreenView, ToradoraClockView, ToradoraHudView, TouchHudButton, TouchHudHitRect,
+    TownMapPinView, TsukkomiHudView, UiHitRect, ViewportRect, HIT_ACTION_A, HIT_ACTION_B,
+    HIT_ACTION_C, HIT_BACK, HIT_SUBTAB_BASE, HIT_TAB_BASE, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
 };
 use ogw_live2d::BlendMode as Live2dBlendMode;
+use ogw_motionportrait::MotionPortraitInstance;
 use ogw_script::LayerSlot;
 use ogw_vfs::MultiDiscMount;
 
+use crate::assets::{DecodedTextureMap, ResolvedGimAsset, UiSfxKind};
 use crate::fingerprint::Result;
+use crate::flowchart::{FlowchartGraph, FlowchartNodeKind};
+use crate::gallery::GalleryCatalog;
+use crate::portrait::MotionPortraitActor;
+use crate::profile::{lookup_known_game, PortraitActor};
 use crate::save::{OreimoDocumentKind, SaveManager, SystemSave};
 use crate::scene::{AudioCue, RuntimeBlock, SceneRuntime};
+use crate::settings::UserSettings;
 
 /// Platform-agnostic multi-channel VN audio output backend implemented by
 /// `ogw-desktop` (`rodio`) and `ogw-android` (NDK AAudio / software mixer).
@@ -36,29 +52,84 @@ pub trait AudioOutputBackend {
     fn stop_vn_all(&mut self);
     fn current_voice_rms(&self) -> f32;
     fn is_voice_playing(&self) -> bool;
+
+    /// Updates independent channel volume multipliers (`0.0..=1.0`) from `settings.json`.
+    fn set_channel_volumes(&mut self, _master: f32, _bgm: f32, _se: f32, _voice: f32) {}
+
+    /// Toggles loop mode on a BGM channel (used by the Gallery Music & Commentary Player).
+    fn set_bgm_looping(&mut self, _channel: u8, _looping: bool) {}
+    fn is_bgm_looping(&self, _channel: u8) -> bool {
+        true
+    }
+    fn is_bgm_playing(&self, _channel: u8) -> bool {
+        false
+    }
+    fn is_bgm_paused(&self, _channel: u8) -> bool {
+        false
+    }
+    fn toggle_bgm_pause(&mut self, _channel: u8) {}
+    /// Returns `(elapsed_seconds, total_duration_seconds)` for the active BGM channel, if any.
+    fn bgm_playback_progress(&self, _channel: u8) -> Option<(f64, f64)> {
+        None
+    }
 }
 
 /// Null audio backend useful for headless tests and platforms without audio output.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct NullAudioBackend {
     pub bgm_started: usize,
     pub se_started: usize,
     pub voice_started: usize,
     pub stopped_all: usize,
+    pub master_volume: f32,
+    pub bgm_volume: f32,
+    pub se_volume: f32,
+    pub voice_volume: f32,
+    pub bgm_looping: [bool; 2],
+    pub bgm_playing: [bool; 2],
+    pub bgm_paused: [bool; 2],
+    pub bgm_duration_secs: [f64; 2],
+}
+
+impl Default for NullAudioBackend {
+    fn default() -> Self {
+        Self {
+            bgm_started: 0,
+            se_started: 0,
+            voice_started: 0,
+            stopped_all: 0,
+            master_volume: 0.85,
+            bgm_volume: 0.80,
+            se_volume: 0.90,
+            voice_volume: 1.0,
+            bgm_looping: [true, true],
+            bgm_playing: [false, false],
+            bgm_paused: [false, false],
+            bgm_duration_secs: [0.0, 0.0],
+        }
+    }
 }
 
 impl AudioOutputBackend for NullAudioBackend {
     fn play_bgm(
         &mut self,
-        _channel: u8,
-        _decoded: DecodedAudio,
+        channel: u8,
+        decoded: DecodedAudio,
         _volume: f32,
     ) -> std::result::Result<(), String> {
+        let idx = usize::from(channel.min(1));
         self.bgm_started += 1;
+        self.bgm_playing[idx] = true;
+        self.bgm_paused[idx] = false;
+        self.bgm_duration_secs[idx] = decoded.info.duration_seconds();
         Ok(())
     }
 
-    fn stop_bgm(&mut self, _channel: u8) {}
+    fn stop_bgm(&mut self, channel: u8) {
+        let idx = usize::from(channel.min(1));
+        self.bgm_playing[idx] = false;
+        self.bgm_paused[idx] = false;
+    }
 
     fn play_se(&mut self, _decoded: DecodedAudio, _volume: f32) -> std::result::Result<(), String> {
         self.se_started += 1;
@@ -76,6 +147,8 @@ impl AudioOutputBackend for NullAudioBackend {
 
     fn stop_vn_all(&mut self) {
         self.stopped_all += 1;
+        self.bgm_playing = [false, false];
+        self.bgm_paused = [false, false];
     }
 
     fn current_voice_rms(&self) -> f32 {
@@ -84,6 +157,47 @@ impl AudioOutputBackend for NullAudioBackend {
 
     fn is_voice_playing(&self) -> bool {
         false
+    }
+
+    fn set_channel_volumes(&mut self, master: f32, bgm: f32, se: f32, voice: f32) {
+        self.master_volume = master;
+        self.bgm_volume = bgm;
+        self.se_volume = se;
+        self.voice_volume = voice;
+    }
+
+    fn set_bgm_looping(&mut self, channel: u8, looping: bool) {
+        self.bgm_looping[usize::from(channel.min(1))] = looping;
+    }
+
+    fn is_bgm_looping(&self, channel: u8) -> bool {
+        self.bgm_looping[usize::from(channel.min(1))]
+    }
+
+    fn is_bgm_playing(&self, channel: u8) -> bool {
+        let idx = usize::from(channel.min(1));
+        self.bgm_playing[idx] && !self.bgm_paused[idx]
+    }
+
+    fn is_bgm_paused(&self, channel: u8) -> bool {
+        let idx = usize::from(channel.min(1));
+        self.bgm_playing[idx] && self.bgm_paused[idx]
+    }
+
+    fn toggle_bgm_pause(&mut self, channel: u8) {
+        let idx = usize::from(channel.min(1));
+        if self.bgm_playing[idx] {
+            self.bgm_paused[idx] = !self.bgm_paused[idx];
+        }
+    }
+
+    fn bgm_playback_progress(&self, channel: u8) -> Option<(f64, f64)> {
+        let idx = usize::from(channel.min(1));
+        if self.bgm_playing[idx] {
+            Some((0.0, self.bgm_duration_secs[idx]))
+        } else {
+            None
+        }
     }
 }
 
@@ -107,6 +221,74 @@ pub enum PlayerAction {
     QuickLoad,
     SwitchDisc,
     ToggleSaveModal,
+    OpenTitleMenu,
+    OpenFlowchart,
+    OpenGallery,
+    OpenSettings,
+}
+
+/// Active top-level presentation screen managed by [`VnPlayerCore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerOverlayMode {
+    InGame,
+    TitleMenu,
+    LoadSlot,
+    Flowchart,
+    Gallery,
+    Settings,
+}
+
+/// Main Menu items on the native Title Screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleMenuItem {
+    NewGame,
+    Continue,
+    LoadSlot,
+    Flowchart,
+    Gallery,
+    Settings,
+    DiscSwitch,
+}
+
+impl TitleMenuItem {
+    pub const ALL: [Self; 7] = [
+        Self::NewGame,
+        Self::Continue,
+        Self::LoadSlot,
+        Self::Flowchart,
+        Self::Gallery,
+        Self::Settings,
+        Self::DiscSwitch,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NewGame => "New Game",
+            Self::Continue => "Continue",
+            Self::LoadSlot => "Load Slot",
+            Self::Flowchart => "Flowchart",
+            Self::Gallery => "Gallery / Extras",
+            Self::Settings => "Settings",
+            Self::DiscSwitch => "Disc Switch",
+        }
+    }
+}
+
+/// Active tab inside the Extras / Gallery Hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GalleryTab {
+    Cg,
+    Music,
+    Movies,
+    ToradoraExtras,
+}
+
+/// Active sub-tab inside the Toradora Extras tab (`card.dat`, `albumvoice.dat`, `clock.dat`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToradoraExtraTab {
+    CardAlbum,
+    VoiceGallery,
+    MpClock,
 }
 
 /// Dispatches all queued `AudioCue`s from `SceneRuntime` into any [`AudioOutputBackend`].
@@ -127,6 +309,7 @@ pub fn dispatch_audio_cues(runtime: &mut SceneRuntime, audio: &mut impl AudioOut
                     {
                         *slot = Some(track.track_label);
                     }
+                    audio.set_bgm_looping(channel, true);
                     let _ = audio.play_bgm(channel, track.decoded, volume);
                 }
             }
@@ -154,15 +337,84 @@ pub fn dispatch_audio_cues(runtime: &mut SceneRuntime, audio: &mut impl AudioOut
     }
 }
 
+struct GalleryUiState {
+    tab: GalleryTab,
+    cg_selected: usize,
+    cg_fullscreen: Option<(usize, usize)>,
+    cg_loaded_full: Option<(usize, usize, ResolvedGimAsset)>,
+    cg_thumbs: HashMap<String, ResolvedGimAsset>,
+    music_commentary_mode: bool,
+    music_selected: usize,
+    music_now_playing: Option<(bool, usize, String, String)>,
+    movie_selected: usize,
+    return_to_movie_theater: bool,
+    toradora_tab: ToradoraExtraTab,
+    card_selected: usize,
+    card_tex_preview: Option<(usize, ResolvedGimAsset)>,
+    card_rig_preview: Option<(usize, MotionPortraitInstance, DecodedTextureMap)>,
+    voice_selected: usize,
+    voice_playing_idx: Option<usize>,
+    clock_char_index: usize,
+    clock_voice_index: usize,
+    clock_bg: Option<ResolvedGimAsset>,
+    clock_actor: Option<MotionPortraitActor>,
+    clock_last_voice_label: Option<String>,
+}
+
+impl Default for GalleryUiState {
+    fn default() -> Self {
+        Self {
+            tab: GalleryTab::Cg,
+            cg_selected: 0,
+            cg_fullscreen: None,
+            cg_loaded_full: None,
+            cg_thumbs: HashMap::new(),
+            music_commentary_mode: false,
+            music_selected: 0,
+            music_now_playing: None,
+            movie_selected: 0,
+            return_to_movie_theater: false,
+            toradora_tab: ToradoraExtraTab::CardAlbum,
+            card_selected: 0,
+            card_tex_preview: None,
+            card_rig_preview: None,
+            voice_selected: 0,
+            voice_playing_idx: None,
+            clock_char_index: 0,
+            clock_voice_index: 0,
+            clock_bg: None,
+            clock_actor: None,
+            clock_last_voice_label: None,
+        }
+    }
+}
+
 /// Reusable Visual Novel player core shared identically by `ogw-desktop` and `ogw-android`:
-/// combines `SceneRuntime`, `SaveManager` + shared `SystemSave`, HiDPI `GlyphAtlas`,
+/// combines `SceneRuntime`, `SaveManager` + shared `SystemSave` + `UserSettings`,
+/// native Title Screen / Route Flowchart / Extras Gallery Hub / Settings overlays,
+/// HiDPI `GlyphAtlas` (with English word-boundary wrapping & custom font loading),
 /// `wgpu` `SceneCompositor` command builder, virtual `480×272` touch/pointer hit-testing,
 /// and multi-channel audio cue dispatching with zero platform duplication.
 pub struct VnPlayerCore {
     pub runtime: SceneRuntime,
     pub save_manager: SaveManager,
     pub system_save: SystemSave,
+    pub settings: UserSettings,
     pub glyph_atlas: GlyphAtlas,
+    pub overlay_mode: PlayerOverlayMode,
+    return_mode: PlayerOverlayMode,
+    pub title_selected: usize,
+    pub load_slot_selected: usize,
+    pub settings_selected: usize,
+    pub flowchart: Option<FlowchartGraph>,
+    pub flowchart_selected: usize,
+    pub flowchart_scroll: (f32, f32),
+    pub gallery_catalog: Option<GalleryCatalog>,
+    gallery_ui: GalleryUiState,
+    title_backdrop: Option<ResolvedGimAsset>,
+    title_logo: Option<ResolvedGimAsset>,
+    ui_sfx_cache: HashMap<UiSfxKind, Option<DecodedAudio>>,
+    audio_volumes_synced: bool,
     pub elapsed_secs: f32,
     pub choice_hit_rects: Vec<UiHitRect>,
     pub hud_hit_rects: Vec<TouchHudHitRect>,
@@ -178,7 +430,7 @@ pub struct VnPlayerCore {
 
 impl VnPlayerCore {
     /// Opens a shared VN player core over a [`MultiDiscMount`] (1 or more discs),
-    /// loading and applying the shared cross-disc `system.json` automatically.
+    /// loading and applying shared `system.json` and `settings.json` automatically.
     pub fn open(
         mount: MultiDiscMount,
         start_script: Option<&str>,
@@ -194,16 +446,34 @@ impl VnPlayerCore {
         let system_save = save_manager
             .load_or_init_system_save(&series_id)
             .unwrap_or_else(|_| SystemSave::new(&series_id));
+        let settings = save_manager.load_or_default_settings();
         runtime.apply_system_save(&system_save);
+        runtime.apply_settings(&settings);
 
-        let font = JapaneseFont::discover_system();
+        let font =
+            JapaneseFont::load_preferred(settings.custom_font_path.as_deref().map(Path::new));
         let glyph_atlas = GlyphAtlas::new(font);
 
-        Ok(Self {
+        let mut core = Self {
             runtime,
             save_manager,
             system_save,
+            settings,
             glyph_atlas,
+            overlay_mode: PlayerOverlayMode::InGame,
+            return_mode: PlayerOverlayMode::TitleMenu,
+            title_selected: 0,
+            load_slot_selected: 0,
+            settings_selected: 0,
+            flowchart: None,
+            flowchart_selected: 0,
+            flowchart_scroll: (0.0, 0.0),
+            gallery_catalog: None,
+            gallery_ui: GalleryUiState::default(),
+            title_backdrop: None,
+            title_logo: None,
+            ui_sfx_cache: HashMap::new(),
+            audio_volumes_synced: false,
             elapsed_secs: 0.0,
             choice_hit_rects: Vec::new(),
             hud_hit_rects: Vec::new(),
@@ -213,15 +483,153 @@ impl VnPlayerCore {
             inventory_open: false,
             active_video_frame_key: None,
             compositor_cache_dirty: false,
-        })
+        };
+        core.reload_title_assets();
+        Ok(core)
+    }
+
+    fn reload_title_assets(&mut self) {
+        self.title_backdrop = self.runtime.host_mut().resolve_title_backdrop_asset();
+        self.title_logo = self.runtime.host_mut().resolve_title_logo_asset();
+        self.ui_sfx_cache.clear();
+        self.flowchart = None;
+        self.gallery_catalog = None;
+        self.gallery_ui = GalleryUiState::default();
+    }
+
+    /// Loads or resets the active font (e.g. from `--font` CLI flag or Settings).
+    pub fn set_custom_font(
+        &mut self,
+        font_path: Option<&Path>,
+        persist: bool,
+    ) -> std::result::Result<(), String> {
+        match font_path {
+            Some(path) => {
+                let loaded = JapaneseFont::from_file(path)?;
+                self.glyph_atlas.set_font(loaded);
+                self.settings.custom_font_path = Some(path.display().to_string());
+                if persist {
+                    self.persist_settings();
+                }
+                self.notify(format!(
+                    "Loaded font: {}",
+                    path.file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string())
+                ));
+                Ok(())
+            }
+            None => {
+                self.glyph_atlas.set_font(JapaneseFont::discover_system());
+                self.settings.custom_font_path = None;
+                if persist {
+                    self.persist_settings();
+                }
+                self.notify("Font reset to system default");
+                Ok(())
+            }
+        }
+    }
+
+    /// Transitions into the native Title Screen & Main Menu overlay.
+    pub fn enter_title_screen(&mut self, audio: &mut impl AudioOutputBackend) {
+        self.persist_system_save();
+        audio.stop_vn_all();
+        self.active_video_frame_key = None;
+        self.gallery_ui.return_to_movie_theater = false;
+        self.overlay_mode = PlayerOverlayMode::TitleMenu;
+        self.title_selected = 0;
+        self.runtime.ui_hidden = false;
+        self.runtime.backlog_open = false;
+        self.inventory_open = false;
+    }
+
+    /// Opens the interactive Route Flowchart viewer (extracting the graph lazily on first open).
+    pub fn open_flowchart(&mut self, return_mode: PlayerOverlayMode) {
+        self.persist_system_save();
+        self.ensure_flowchart_loaded();
+        self.return_mode = return_mode;
+        self.overlay_mode = PlayerOverlayMode::Flowchart;
+        self.scroll_flowchart_to_selected();
+    }
+
+    /// Opens the Extras / Gallery Hub (indexing CGs, BGM, commentary, movies, & Toradora extras lazily).
+    pub fn open_gallery(&mut self, return_mode: PlayerOverlayMode) {
+        self.persist_system_save();
+        self.ensure_gallery_loaded();
+        self.return_mode = return_mode;
+        self.overlay_mode = PlayerOverlayMode::Gallery;
+        self.gallery_ui.cg_fullscreen = None;
+        self.gallery_ui.return_to_movie_theater = false;
+    }
+
+    /// Opens the native Settings overlay (`settings.json`).
+    pub fn open_settings(&mut self, return_mode: PlayerOverlayMode) {
+        self.return_mode = return_mode;
+        self.overlay_mode = PlayerOverlayMode::Settings;
+        self.settings_selected = 0;
+    }
+
+    /// Opens the native Load Slot overlay (`Quick Save` + Slots `1..=8`).
+    pub fn open_load_slot_overlay(&mut self, return_mode: PlayerOverlayMode) {
+        self.return_mode = return_mode;
+        self.overlay_mode = PlayerOverlayMode::LoadSlot;
+        self.load_slot_selected = 0;
+    }
+
+    pub fn ensure_flowchart_loaded(&mut self) -> &FlowchartGraph {
+        if self.flowchart.is_none() {
+            let graph = FlowchartGraph::extract_from_host(self.runtime.host_mut());
+            self.flowchart_selected = 0;
+            self.flowchart_scroll = (0.0, 0.0);
+            self.flowchart = Some(graph);
+        }
+        self.flowchart.as_ref().unwrap()
+    }
+
+    pub fn ensure_gallery_loaded(&mut self) -> &GalleryCatalog {
+        if self.gallery_catalog.is_none() {
+            let cat = self.runtime.host_mut().build_gallery_catalog();
+            self.gallery_catalog = Some(cat);
+        }
+        self.gallery_catalog.as_ref().unwrap()
+    }
+
+    fn play_ui_sfx(&mut self, kind: UiSfxKind, audio: &mut impl AudioOutputBackend) {
+        if !self.ui_sfx_cache.contains_key(&kind) {
+            let decoded = self.runtime.host_mut().decode_ui_sfx_asset(kind);
+            self.ui_sfx_cache.insert(kind, decoded);
+        }
+        if let Some(Some(ref decoded)) = self.ui_sfx_cache.get(&kind) {
+            let _ = audio.play_se(decoded.clone(), 0.85);
+        }
     }
 
     pub fn notify(&mut self, msg: impl Into<String>) {
         self.toast_message = Some((msg.into(), 2.5));
     }
 
-    /// Advances the scene simulation by `dt_seconds`, feeds live audio lip-sync RMS,
-    /// and dispatches newly emitted `AudioCue`s to `audio`.
+    /// Persists `settings.json` and syncs settings to `SceneRuntime` & `AudioOutputBackend`.
+    pub fn persist_settings(&mut self) {
+        self.settings = self.settings.clone().sanitized();
+        self.runtime.apply_settings(&self.settings);
+        self.audio_volumes_synced = false;
+        let _ = self.save_manager.save_settings(&self.settings);
+    }
+
+    /// Syncs `UserSettings` channel volumes into `audio` immediately.
+    pub fn sync_audio_settings(&mut self, audio: &mut impl AudioOutputBackend) {
+        audio.set_channel_volumes(
+            self.settings.master_volume,
+            self.settings.bgm_volume,
+            self.settings.se_volume,
+            self.settings.voice_volume,
+        );
+        self.audio_volumes_synced = true;
+    }
+
+    /// Advances the scene simulation (or active Gallery 3D / Clock animation) by `dt_seconds`,
+    /// feeds live audio lip-sync RMS, and dispatches newly emitted `AudioCue`s to `audio`.
     pub fn tick(
         &mut self,
         dt_seconds: f32,
@@ -230,6 +638,10 @@ impl VnPlayerCore {
         let dt = dt_seconds.clamp(0.0, 0.1);
         self.elapsed_secs += dt;
 
+        if !self.audio_volumes_synced {
+            self.sync_audio_settings(audio);
+        }
+
         if let Some((_, ref mut rem)) = self.toast_message {
             *rem -= dt;
             if *rem <= 0.0 {
@@ -237,13 +649,52 @@ impl VnPlayerCore {
             }
         }
 
-        self.runtime
-            .set_external_voice_rms(audio.current_voice_rms());
-        self.runtime
-            .set_voice_playback_active(audio.is_voice_playing());
+        // If a Movie Theater .pmf cutscene finished/skipped, return cleanly to Movie Theater!
+        if self.gallery_ui.return_to_movie_theater
+            && self.overlay_mode == PlayerOverlayMode::InGame
+            && *self.runtime.block() != RuntimeBlock::Movie
+        {
+            self.gallery_ui.return_to_movie_theater = false;
+            self.overlay_mode = PlayerOverlayMode::Gallery;
+            self.gallery_ui.tab = GalleryTab::Movies;
+            return Ok(());
+        }
 
-        self.runtime.update(dt).map_err(|e| e.to_string())?;
-        self.dispatch_audio(audio);
+        match self.overlay_mode {
+            PlayerOverlayMode::InGame => {
+                self.runtime
+                    .set_external_voice_rms(audio.current_voice_rms());
+                self.runtime
+                    .set_voice_playback_active(audio.is_voice_playing());
+                self.runtime.update(dt).map_err(|e| e.to_string())?;
+                self.dispatch_audio(audio);
+            }
+            PlayerOverlayMode::Gallery => {
+                if self.gallery_ui.tab == GalleryTab::ToradoraExtras {
+                    match self.gallery_ui.toradora_tab {
+                        ToradoraExtraTab::CardAlbum => {
+                            if let Some((_, ref mut inst, _)) = self.gallery_ui.card_rig_preview {
+                                inst.camera.orbit_yaw_deg = (self.elapsed_secs * 22.0).sin() * 28.0;
+                                inst.update(dt);
+                            }
+                        }
+                        ToradoraExtraTab::MpClock => {
+                            let rms = audio.current_voice_rms();
+                            if let Some(ref mut actor) = self.gallery_ui.clock_actor {
+                                actor.set_mouth_open((rms * 3.2).clamp(0.0, 1.0));
+                                actor.update(dt);
+                            }
+                        }
+                        ToradoraExtraTab::VoiceGallery => {}
+                    }
+                }
+            }
+            PlayerOverlayMode::TitleMenu
+            | PlayerOverlayMode::LoadSlot
+            | PlayerOverlayMode::Flowchart
+            | PlayerOverlayMode::Settings => {}
+        }
+
         Ok(())
     }
 
@@ -251,7 +702,7 @@ impl VnPlayerCore {
         dispatch_audio_cues(&mut self.runtime, audio);
     }
 
-    /// Persists the shared cross-disc `system.json` (global flags, `zz2` choices, `zz3` read text, CGs, endings).
+    /// Persists the shared cross-disc `system.json` (global flags, `zz2`, `zz3`, CGs, BGMs, flowchart nodes).
     pub fn persist_system_save(&mut self) {
         self.system_save = self.runtime.export_system_save(Some(&self.system_save));
         let _ = self.save_manager.save_system_save(&self.system_save);
@@ -268,7 +719,10 @@ impl VnPlayerCore {
 
     pub fn quick_load(&mut self, audio: &mut impl AudioOutputBackend) {
         match self.save_manager.quick_load() {
-            Ok(snap) => self.restore_loaded_snapshot(snap, "Quick Loaded", audio),
+            Ok(snap) => {
+                self.overlay_mode = PlayerOverlayMode::InGame;
+                self.restore_loaded_snapshot(snap, "Quick Loaded", audio);
+            }
             Err(err) => self.notify(format!("No Quick Save found: {err}")),
         }
     }
@@ -285,9 +739,22 @@ impl VnPlayerCore {
     pub fn load_slot(&mut self, slot: usize, audio: &mut impl AudioOutputBackend) {
         match self.save_manager.load_slot(slot) {
             Ok(snap) => {
-                self.restore_loaded_snapshot(snap, &format!("Loaded Slot {}", slot + 1), audio)
+                self.overlay_mode = PlayerOverlayMode::InGame;
+                self.restore_loaded_snapshot(snap, &format!("Loaded Slot {}", slot + 1), audio);
             }
             Err(err) => self.notify(format!("Slot {} empty: {err}", slot + 1)),
+        }
+    }
+
+    /// Loads the latest save across `quicksave.json` and `slot_00..slot_09.json` (for Title Screen `Continue`).
+    pub fn continue_latest_save(&mut self, audio: &mut impl AudioOutputBackend) -> bool {
+        if let Some((label, snap)) = self.save_manager.latest_save_snapshot(10) {
+            self.overlay_mode = PlayerOverlayMode::InGame;
+            self.restore_loaded_snapshot(snap, &format!("Continued ({label})"), audio);
+            true
+        } else {
+            self.notify("No save file found yet");
+            false
         }
     }
 
@@ -298,7 +765,7 @@ impl VnPlayerCore {
         audio: &mut impl AudioOutputBackend,
     ) {
         audio.stop_vn_all();
-        // If this save belongs to another mounted disc in our multi-disc set, auto-swap to it first!
+        // Auto-swap disc if this save belongs to another mounted disc in our multi-disc set!
         if ogw_vfs::normalize_disc_id(&snap.disc_id)
             != ogw_vfs::normalize_disc_id(self.runtime.host().disc_id())
         {
@@ -309,12 +776,14 @@ impl VnPlayerCore {
                 if self.runtime.switch_disc(target_idx, None, &mut sys).is_ok() {
                     self.system_save = sys;
                     self.compositor_cache_dirty = true;
+                    self.reload_title_assets();
                 }
             }
         }
         match self.runtime.restore_snapshot(snap) {
             Ok(()) => {
                 self.runtime.apply_system_save(&self.system_save);
+                self.runtime.apply_settings(&self.settings);
                 self.dispatch_audio(audio);
                 self.notify(ok_msg);
             }
@@ -335,7 +804,9 @@ impl VnPlayerCore {
             Ok(disc_id) => {
                 self.system_save = sys;
                 let _ = self.save_manager.save_system_save(&self.system_save);
+                self.runtime.apply_settings(&self.settings);
                 self.compositor_cache_dirty = true;
+                self.reload_title_assets();
                 let disc_num = self.runtime.active_disc_index() + 1;
                 self.notify(format!("Switched to Disc {disc_num} ({disc_id})"));
             }
@@ -344,6 +815,9 @@ impl VnPlayerCore {
     }
 
     pub fn scroll_backlog(&mut self, delta_lines: isize) {
+        if self.overlay_mode != PlayerOverlayMode::InGame {
+            return;
+        }
         if !self.runtime.backlog_open && delta_lines > 0 {
             self.runtime.backlog_open = true;
             self.runtime.backlog_scroll = 0;
@@ -359,17 +833,90 @@ impl VnPlayerCore {
 
     /// Unified high-level player action handler (keyboard, gamepad, and Android touch gestures).
     pub fn handle_action(&mut self, action: PlayerAction, audio: &mut impl AudioOutputBackend) {
+        // Global overlay shortcut actions work from any screen
+        match action {
+            PlayerAction::OpenTitleMenu => {
+                self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                if self.overlay_mode == PlayerOverlayMode::TitleMenu {
+                    self.overlay_mode = PlayerOverlayMode::InGame;
+                } else {
+                    self.enter_title_screen(audio);
+                }
+                return;
+            }
+            PlayerAction::OpenFlowchart => {
+                self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                let ret = if self.overlay_mode == PlayerOverlayMode::InGame {
+                    PlayerOverlayMode::InGame
+                } else {
+                    PlayerOverlayMode::TitleMenu
+                };
+                self.open_flowchart(ret);
+                return;
+            }
+            PlayerAction::OpenGallery => {
+                self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                let ret = if self.overlay_mode == PlayerOverlayMode::InGame {
+                    PlayerOverlayMode::InGame
+                } else {
+                    PlayerOverlayMode::TitleMenu
+                };
+                self.open_gallery(ret);
+                return;
+            }
+            PlayerAction::OpenSettings => {
+                self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                let ret = if self.overlay_mode == PlayerOverlayMode::InGame {
+                    PlayerOverlayMode::InGame
+                } else {
+                    PlayerOverlayMode::TitleMenu
+                };
+                self.open_settings(ret);
+                return;
+            }
+            _ => {}
+        }
+
+        match self.overlay_mode {
+            PlayerOverlayMode::TitleMenu => self.handle_title_action(action, audio),
+            PlayerOverlayMode::LoadSlot => self.handle_load_slot_action(action, audio),
+            PlayerOverlayMode::Flowchart => self.handle_flowchart_action(action, audio),
+            PlayerOverlayMode::Gallery => self.handle_gallery_action(action, audio),
+            PlayerOverlayMode::Settings => self.handle_settings_action(action, audio),
+            PlayerOverlayMode::InGame => self.handle_ingame_action(action, audio),
+        }
+    }
+
+    fn handle_ingame_action(&mut self, action: PlayerAction, audio: &mut impl AudioOutputBackend) {
         match action {
             PlayerAction::Advance => {
                 if self.inventory_open {
                     self.inventory_open = false;
                     return;
                 }
+                if self.gallery_ui.return_to_movie_theater
+                    && *self.runtime.block() == RuntimeBlock::Movie
+                {
+                    let _ = self.runtime.skip_movie();
+                    self.active_video_frame_key = None;
+                    self.gallery_ui.return_to_movie_theater = false;
+                    self.overlay_mode = PlayerOverlayMode::Gallery;
+                    self.gallery_ui.tab = GalleryTab::Movies;
+                    return;
+                }
                 let _ = self.runtime.advance();
                 self.dispatch_audio(audio);
             }
             PlayerAction::CancelOrHideUi => {
-                if self.inventory_open {
+                if self.gallery_ui.return_to_movie_theater
+                    && *self.runtime.block() == RuntimeBlock::Movie
+                {
+                    let _ = self.runtime.skip_movie();
+                    self.active_video_frame_key = None;
+                    self.gallery_ui.return_to_movie_theater = false;
+                    self.overlay_mode = PlayerOverlayMode::Gallery;
+                    self.gallery_ui.tab = GalleryTab::Movies;
+                } else if self.inventory_open {
                     self.inventory_open = false;
                 } else if self.runtime.backlog_open {
                     self.runtime.backlog_open = false;
@@ -408,10 +955,15 @@ impl VnPlayerCore {
             }
             PlayerAction::ToggleSkipRead => {
                 self.runtime.toggle_skip_read();
-                self.notify(if self.runtime.skip_read_mode {
-                    "Skip-Read Mode: ON"
+                let label = if self.runtime.skip_unread {
+                    "Skip-All"
                 } else {
-                    "Skip-Read Mode: OFF"
+                    "Skip-Read"
+                };
+                self.notify(if self.runtime.skip_read_mode {
+                    format!("{label} Mode: ON")
+                } else {
+                    format!("{label} Mode: OFF")
                 });
             }
             PlayerAction::ToggleBacklog => {
@@ -436,43 +988,897 @@ impl VnPlayerCore {
                 self.switch_next_disc(audio);
             }
             PlayerAction::ToggleSaveModal => {
-                // Handled by host shell (egui modal on desktop; quick-save on touch-only shells)
                 self.quick_save();
+            }
+            PlayerAction::OpenTitleMenu
+            | PlayerAction::OpenFlowchart
+            | PlayerAction::OpenGallery
+            | PlayerAction::OpenSettings => {}
+        }
+    }
+
+    fn handle_title_action(&mut self, action: PlayerAction, audio: &mut impl AudioOutputBackend) {
+        let count = TitleMenuItem::ALL.len();
+        match action {
+            PlayerAction::NavigateUp | PlayerAction::NavigateLeft => {
+                self.title_selected = (self.title_selected + count - 1) % count;
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            PlayerAction::NavigateDown | PlayerAction::NavigateRight => {
+                self.title_selected = (self.title_selected + 1) % count;
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            PlayerAction::Advance => {
+                self.activate_title_item(self.title_selected, audio);
+            }
+            PlayerAction::ChooseIndex(idx) if idx < count => {
+                self.title_selected = idx;
+                self.activate_title_item(idx, audio);
+            }
+            PlayerAction::SwitchDisc => {
+                self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                self.switch_next_disc(audio);
+            }
+            PlayerAction::CancelOrHideUi => {
+                self.play_ui_sfx(UiSfxKind::Cancel, audio);
+            }
+            _ => {}
+        }
+    }
+
+    fn activate_title_item(&mut self, idx: usize, audio: &mut impl AudioOutputBackend) {
+        let Some(&item) = TitleMenuItem::ALL.get(idx) else {
+            return;
+        };
+        match item {
+            TitleMenuItem::NewGame => {
+                self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                audio.stop_bgm(0);
+                audio.stop_bgm(1);
+                let sid = self.runtime.host().first_story_script_id();
+                match self.runtime.start_script_id(sid) {
+                    Ok(()) => {
+                        self.overlay_mode = PlayerOverlayMode::InGame;
+                        let _ = self.runtime.update(0.016);
+                        self.dispatch_audio(audio);
+                    }
+                    Err(err) => self.notify(format!("New Game failed: {err}")),
+                }
+            }
+            TitleMenuItem::Continue => {
+                if self.save_manager.has_any_save(10) {
+                    self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                    self.continue_latest_save(audio);
+                } else {
+                    self.play_ui_sfx(UiSfxKind::Cancel, audio);
+                    self.notify("No saved game to continue");
+                }
+            }
+            TitleMenuItem::LoadSlot => {
+                self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                self.open_load_slot_overlay(PlayerOverlayMode::TitleMenu);
+            }
+            TitleMenuItem::Flowchart => {
+                self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                self.open_flowchart(PlayerOverlayMode::TitleMenu);
+            }
+            TitleMenuItem::Gallery => {
+                self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                self.open_gallery(PlayerOverlayMode::TitleMenu);
+            }
+            TitleMenuItem::Settings => {
+                self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                self.open_settings(PlayerOverlayMode::TitleMenu);
+            }
+            TitleMenuItem::DiscSwitch => {
+                if self.runtime.can_switch_disc() {
+                    self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                    self.switch_next_disc(audio);
+                } else {
+                    self.play_ui_sfx(UiSfxKind::Cancel, audio);
+                    self.notify("Single disc mounted (pass --disc2 to switch)");
+                }
             }
         }
     }
 
-    /// Handles pointer hover movement in physical surface pixels (updates choice/topic highlight).
-    pub fn handle_pointer_moved(&mut self, px: f32, py: f32) {
-        if self.runtime.backlog_open || self.runtime.ui_hidden || self.inventory_open {
+    fn handle_load_slot_action(
+        &mut self,
+        action: PlayerAction,
+        audio: &mut impl AudioOutputBackend,
+    ) {
+        const TOTAL_ROWS: usize = 9; // 0 = Quick Save, 1..=8 = Slot 0..7
+        match action {
+            PlayerAction::NavigateUp | PlayerAction::NavigateLeft => {
+                self.load_slot_selected = (self.load_slot_selected + TOTAL_ROWS - 1) % TOTAL_ROWS;
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            PlayerAction::NavigateDown | PlayerAction::NavigateRight => {
+                self.load_slot_selected = (self.load_slot_selected + 1) % TOTAL_ROWS;
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            PlayerAction::Advance => {
+                self.activate_load_slot_row(self.load_slot_selected, audio);
+            }
+            PlayerAction::ChooseIndex(idx) if idx < TOTAL_ROWS => {
+                self.load_slot_selected = idx;
+                self.activate_load_slot_row(idx, audio);
+            }
+            PlayerAction::CancelOrHideUi => {
+                self.play_ui_sfx(UiSfxKind::Cancel, audio);
+                self.overlay_mode = self.return_mode;
+            }
+            _ => {}
+        }
+    }
+
+    fn activate_load_slot_row(&mut self, row: usize, audio: &mut impl AudioOutputBackend) {
+        if row == 0 {
+            if self.save_manager.quicksave_path().is_file() {
+                self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                self.quick_load(audio);
+            } else {
+                self.play_ui_sfx(UiSfxKind::Cancel, audio);
+                self.notify("Quick Save is empty");
+            }
+        } else {
+            let slot = row - 1;
+            if self.save_manager.slot_path(slot).is_file() {
+                self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                self.load_slot(slot, audio);
+            } else {
+                self.play_ui_sfx(UiSfxKind::Cancel, audio);
+                self.notify(format!("Slot {} is empty", slot + 1));
+            }
+        }
+    }
+
+    fn handle_flowchart_action(
+        &mut self,
+        action: PlayerAction,
+        audio: &mut impl AudioOutputBackend,
+    ) {
+        let len = self.ensure_flowchart_loaded().nodes.len();
+        if len == 0 {
+            if matches!(action, PlayerAction::CancelOrHideUi) {
+                self.overlay_mode = self.return_mode;
+            }
             return;
         }
+        match action {
+            PlayerAction::NavigateLeft => {
+                self.move_flowchart_selection(-1, 0);
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            PlayerAction::NavigateRight => {
+                self.move_flowchart_selection(1, 0);
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            PlayerAction::NavigateUp => {
+                self.move_flowchart_selection(0, -1);
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            PlayerAction::NavigateDown => {
+                self.move_flowchart_selection(0, 1);
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            PlayerAction::Advance => {
+                self.jump_to_selected_flowchart_node(audio);
+            }
+            PlayerAction::CancelOrHideUi => {
+                self.play_ui_sfx(UiSfxKind::Cancel, audio);
+                self.overlay_mode = self.return_mode;
+            }
+            _ => {}
+        }
+    }
+
+    fn move_flowchart_selection(&mut self, dcol: isize, drow: isize) {
+        let Some(ref graph) = self.flowchart else {
+            return;
+        };
+        if graph.nodes.is_empty() {
+            return;
+        }
+        let cur = &graph.nodes[self.flowchart_selected.min(graph.nodes.len() - 1)];
+        let cur_col = cur.column as isize;
+        let cur_row = cur.row as isize;
+
+        let next_idx = if dcol != 0 {
+            // Find nearest node in adjacent column along `dcol`, falling back to linear index
+            let target_col = cur_col + dcol;
+            graph
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.column as isize == target_col)
+                .min_by_key(|(_, n)| (n.row as isize - cur_row).abs())
+                .map(|(i, _)| i)
+                .unwrap_or_else(|| {
+                    (self.flowchart_selected as isize + dcol)
+                        .clamp(0, (graph.nodes.len() - 1) as isize) as usize
+                })
+        } else {
+            // Same column next/prev row, falling back to linear index
+            let target_row = cur_row + drow;
+            graph
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|(_, n)| n.column == cur.column && n.row as isize == target_row)
+                .map(|(i, _)| i)
+                .unwrap_or_else(|| {
+                    (self.flowchart_selected as isize + drow)
+                        .clamp(0, (graph.nodes.len() - 1) as isize) as usize
+                })
+        };
+        self.flowchart_selected = next_idx;
+        self.scroll_flowchart_to_selected();
+    }
+
+    fn scroll_flowchart_to_selected(&mut self) {
+        let Some(ref graph) = self.flowchart else {
+            return;
+        };
+        let Some(node) = graph.nodes.get(self.flowchart_selected) else {
+            return;
+        };
+        let target_x = (node.column as f32 * 124.0 - 150.0).max(0.0);
+        let target_y = (node.row as f32 * 38.0 - 70.0).max(0.0);
+        self.flowchart_scroll = (target_x, target_y);
+    }
+
+    /// Jumps `SceneRuntime` directly to the currently selected Flowchart node if unlocked.
+    pub fn jump_to_selected_flowchart_node(&mut self, audio: &mut impl AudioOutputBackend) -> bool {
+        let visited = self.current_visited_flowchart_nodes();
+        let unlock_all = self.settings.unlock_all_gallery;
+        let Some(node) = self
+            .flowchart
+            .as_ref()
+            .and_then(|g| g.nodes.get(self.flowchart_selected))
+            .cloned()
+        else {
+            return false;
+        };
+        let unlocked = self
+            .flowchart
+            .as_ref()
+            .is_some_and(|g| g.is_node_unlocked(&node, &visited, unlock_all));
+        if !unlocked {
+            self.play_ui_sfx(UiSfxKind::Cancel, audio);
+            self.notify("Node locked — visit in story or enable Unlock All in Settings");
+            return false;
+        }
+        self.play_ui_sfx(UiSfxKind::Confirm, audio);
+        audio.stop_vn_all();
+        match self
+            .runtime
+            .start_script_at_insn(node.script_id, node.insn_index)
+        {
+            Ok(()) => {
+                self.overlay_mode = PlayerOverlayMode::InGame;
+                let _ = self.runtime.update(0.016);
+                self.dispatch_audio(audio);
+                self.notify(format!("Jumped to {}", node.title));
+                true
+            }
+            Err(err) => {
+                self.notify(format!("Flowchart jump failed: {err}"));
+                false
+            }
+        }
+    }
+
+    fn current_visited_flowchart_nodes(&self) -> std::collections::BTreeSet<String> {
+        let mut set = self
+            .system_save
+            .visited_flowchart_nodes_for_disc(self.runtime.host().disc_id());
+        set.extend(self.runtime.state().visited_flowchart_nodes.iter().cloned());
+        set
+    }
+
+    fn current_unlocked_cgs(&self) -> std::collections::BTreeSet<String> {
+        let mut set = self.system_save.unlocked_cgs.clone();
+        set.extend(self.runtime.state().unlocked_cgs.iter().cloned());
+        set
+    }
+
+    fn current_unlocked_bgms(&self) -> std::collections::BTreeSet<String> {
+        let mut set = self.system_save.unlocked_bgms.clone();
+        set.extend(self.runtime.state().unlocked_bgms.iter().cloned());
+        set
+    }
+
+    fn handle_gallery_action(&mut self, action: PlayerAction, audio: &mut impl AudioOutputBackend) {
+        self.ensure_gallery_loaded();
+        // Fullscreen CG viewer takes priority
+        if let Some((group_idx, var_idx)) = self.gallery_ui.cg_fullscreen {
+            let group_opt = self
+                .gallery_catalog
+                .as_ref()
+                .and_then(|c| c.cg_groups.get(group_idx))
+                .cloned();
+            match action {
+                PlayerAction::NavigateLeft => {
+                    if let Some(g) = group_opt {
+                        let n = g.event_image_ids.len().max(1);
+                        let next = (var_idx + n - 1) % n;
+                        self.open_cg_fullscreen(group_idx, next);
+                        self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                    }
+                }
+                PlayerAction::NavigateRight => {
+                    if let Some(g) = group_opt {
+                        let n = g.event_image_ids.len().max(1);
+                        let next = (var_idx + 1) % n;
+                        self.open_cg_fullscreen(group_idx, next);
+                        self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                    }
+                }
+                PlayerAction::Advance => {
+                    if let Some(g) = group_opt {
+                        self.play_cg_linked_audio(&g, audio);
+                    }
+                }
+                PlayerAction::CancelOrHideUi => {
+                    self.gallery_ui.cg_fullscreen = None;
+                    self.play_ui_sfx(UiSfxKind::Cancel, audio);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Toradora live MotionPortrait Clock mode controls
+        if self.gallery_ui.tab == GalleryTab::ToradoraExtras
+            && self.gallery_ui.toradora_tab == ToradoraExtraTab::MpClock
+        {
+            match action {
+                PlayerAction::NavigateLeft => {
+                    self.cycle_toradora_clock_character(-1);
+                    self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                }
+                PlayerAction::NavigateRight => {
+                    self.cycle_toradora_clock_character(1);
+                    self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                }
+                PlayerAction::Advance => {
+                    self.play_toradora_clock_voice(audio);
+                }
+                PlayerAction::CancelOrHideUi => {
+                    audio.stop_voice();
+                    self.gallery_ui.toradora_tab = ToradoraExtraTab::CardAlbum;
+                    self.play_ui_sfx(UiSfxKind::Cancel, audio);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match action {
+            PlayerAction::CancelOrHideUi => {
+                audio.stop_vn_all();
+                self.gallery_ui.music_now_playing = None;
+                self.play_ui_sfx(UiSfxKind::Cancel, audio);
+                self.overlay_mode = self.return_mode;
+            }
+            PlayerAction::NavigateUp => {
+                let step = if self.gallery_ui.tab == GalleryTab::Cg {
+                    -3
+                } else {
+                    -1
+                };
+                self.step_gallery_selection(step);
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            PlayerAction::NavigateDown => {
+                let step = if self.gallery_ui.tab == GalleryTab::Cg {
+                    3
+                } else {
+                    1
+                };
+                self.step_gallery_selection(step);
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            PlayerAction::NavigateLeft => {
+                if self.gallery_ui.tab == GalleryTab::Cg {
+                    self.step_gallery_selection(-1);
+                } else {
+                    self.cycle_gallery_tab(-1);
+                }
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            PlayerAction::NavigateRight => {
+                if self.gallery_ui.tab == GalleryTab::Cg {
+                    self.step_gallery_selection(1);
+                } else {
+                    self.cycle_gallery_tab(1);
+                }
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            PlayerAction::Advance => {
+                self.activate_gallery_selection(audio);
+            }
+            _ => {}
+        }
+    }
+
+    fn available_gallery_tabs(&self) -> Vec<GalleryTab> {
+        let mut tabs = vec![GalleryTab::Cg, GalleryTab::Music, GalleryTab::Movies];
+        if self
+            .gallery_catalog
+            .as_ref()
+            .is_some_and(|c| c.toradora.has_any())
+        {
+            tabs.push(GalleryTab::ToradoraExtras);
+        }
+        tabs
+    }
+
+    fn cycle_gallery_tab(&mut self, delta: isize) {
+        let tabs = self.available_gallery_tabs();
+        let cur = tabs
+            .iter()
+            .position(|&t| t == self.gallery_ui.tab)
+            .unwrap_or(0);
+        let next = (cur as isize + delta).rem_euclid(tabs.len() as isize) as usize;
+        self.gallery_ui.tab = tabs[next];
+    }
+
+    fn step_gallery_selection(&mut self, delta: isize) {
+        let Some(ref cat) = self.gallery_catalog else {
+            return;
+        };
+        match self.gallery_ui.tab {
+            GalleryTab::Cg => {
+                let len = cat.cg_groups.len();
+                if len > 0 {
+                    self.gallery_ui.cg_selected = (self.gallery_ui.cg_selected as isize + delta)
+                        .rem_euclid(len as isize)
+                        as usize;
+                }
+            }
+            GalleryTab::Music => {
+                let len = if self.gallery_ui.music_commentary_mode {
+                    cat.commentary_tracks.len()
+                } else {
+                    cat.bgm_tracks.len()
+                };
+                if len > 0 {
+                    self.gallery_ui.music_selected =
+                        (self.gallery_ui.music_selected as isize + delta).rem_euclid(len as isize)
+                            as usize;
+                }
+            }
+            GalleryTab::Movies => {
+                let len = cat.movies.len();
+                if len > 0 {
+                    self.gallery_ui.movie_selected =
+                        (self.gallery_ui.movie_selected as isize + delta).rem_euclid(len as isize)
+                            as usize;
+                }
+            }
+            GalleryTab::ToradoraExtras => match self.gallery_ui.toradora_tab {
+                ToradoraExtraTab::CardAlbum => {
+                    let len = cat.toradora.card_characters.len() + cat.toradora.card_textures.len();
+                    if len > 0 {
+                        self.gallery_ui.card_selected =
+                            (self.gallery_ui.card_selected as isize + delta)
+                                .rem_euclid(len as isize) as usize;
+                        self.load_selected_toradora_card();
+                    }
+                }
+                ToradoraExtraTab::VoiceGallery => {
+                    let len = cat.toradora.album_voices.len();
+                    if len > 0 {
+                        self.gallery_ui.voice_selected =
+                            (self.gallery_ui.voice_selected as isize + delta)
+                                .rem_euclid(len as isize) as usize;
+                    }
+                }
+                ToradoraExtraTab::MpClock => {}
+            },
+        }
+    }
+
+    fn activate_gallery_selection(&mut self, audio: &mut impl AudioOutputBackend) {
+        match self.gallery_ui.tab {
+            GalleryTab::Cg => {
+                let idx = self.gallery_ui.cg_selected;
+                let unlocked = self.gallery_catalog.as_ref().is_some_and(|c| {
+                    c.cg_groups.get(idx).is_some_and(|g| {
+                        c.is_cg_unlocked(
+                            g,
+                            &self.current_unlocked_cgs(),
+                            self.settings.unlock_all_gallery,
+                        )
+                    })
+                });
+                if unlocked {
+                    self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                    self.open_cg_fullscreen(idx, 0);
+                } else {
+                    self.play_ui_sfx(UiSfxKind::Cancel, audio);
+                    self.notify("CG locked — view in story or enable Unlock All in Settings");
+                }
+            }
+            GalleryTab::Music => {
+                self.play_selected_gallery_music(audio);
+            }
+            GalleryTab::Movies => {
+                let movie_opt = self
+                    .gallery_catalog
+                    .as_ref()
+                    .and_then(|c| c.movies.get(self.gallery_ui.movie_selected))
+                    .cloned();
+                if let Some(movie) = movie_opt {
+                    self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                    audio.stop_vn_all();
+                    self.gallery_ui.return_to_movie_theater = true;
+                    self.runtime.launch_standalone_movie(movie.filename);
+                    self.overlay_mode = PlayerOverlayMode::InGame;
+                }
+            }
+            GalleryTab::ToradoraExtras => match self.gallery_ui.toradora_tab {
+                ToradoraExtraTab::CardAlbum => {
+                    self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                    self.load_selected_toradora_card();
+                }
+                ToradoraExtraTab::VoiceGallery => {
+                    let voice_opt = self
+                        .gallery_catalog
+                        .as_ref()
+                        .and_then(|c| c.toradora.album_voices.get(self.gallery_ui.voice_selected))
+                        .cloned();
+                    if let Some(v) = voice_opt {
+                        if let Some(dec) = self
+                            .runtime
+                            .host_mut()
+                            .decode_seekmap_audio_asset(&v.seekmap_path)
+                        {
+                            let _ = audio.play_voice(dec);
+                            self.gallery_ui.voice_playing_idx = Some(v.index);
+                            self.notify(format!("Playing {}", v.name));
+                        }
+                    }
+                }
+                ToradoraExtraTab::MpClock => {
+                    self.play_toradora_clock_voice(audio);
+                }
+            },
+        }
+    }
+
+    fn open_cg_fullscreen(&mut self, group_idx: usize, var_idx: usize) {
+        let Some(img_id) = self
+            .gallery_catalog
+            .as_ref()
+            .and_then(|c| c.cg_groups.get(group_idx))
+            .and_then(|g| g.event_image_ids.get(var_idx).copied())
+        else {
+            return;
+        };
+        if let Some(asset) = self
+            .runtime
+            .host_mut()
+            .resolve_event_cg_asset(img_id as i32)
+        {
+            self.gallery_ui.cg_loaded_full = Some((group_idx, var_idx, asset));
+            self.gallery_ui.cg_fullscreen = Some((group_idx, var_idx));
+        } else {
+            self.notify(format!("CG image #{img_id} unavailable"));
+        }
+    }
+
+    fn play_cg_linked_audio(
+        &mut self,
+        group: &crate::gallery::CgGalleryGroup,
+        audio: &mut impl AudioOutputBackend,
+    ) {
+        if let Some(ref voice_path) = group.album_voice_path {
+            if let Some(dec) = self
+                .runtime
+                .host_mut()
+                .decode_seekmap_audio_asset(voice_path)
+            {
+                let _ = audio.play_voice(dec);
+                self.notify(format!("Playing album voice for {}", group.title));
+                return;
+            }
+        }
+        if let Some(&cid) = group.commentary_ids.first() {
+            if let Some(bank) = self
+                .gallery_catalog
+                .as_ref()
+                .and_then(|c| c.commentary_tracks.first())
+                .map(|t| (t.bank_path.clone(), t.is_afs))
+            {
+                if let Ok(Some(track)) = self.runtime.host().assets().decode_bank_track(
+                    self.runtime.host().vfs(),
+                    &bank.0,
+                    bank.1,
+                    cid,
+                    Some(&group.title),
+                ) {
+                    let _ = audio.play_voice(track.decoded);
+                    self.notify(format!("Cast Commentary: {}", group.title));
+                }
+            }
+        }
+    }
+
+    fn play_selected_gallery_music(&mut self, audio: &mut impl AudioOutputBackend) {
+        let is_comm = self.gallery_ui.music_commentary_mode;
+        let idx = self.gallery_ui.music_selected;
+        let track_opt = self.gallery_catalog.as_ref().and_then(|c| {
+            if is_comm {
+                c.commentary_tracks.get(idx).cloned()
+            } else {
+                c.bgm_tracks.get(idx).cloned()
+            }
+        });
+        let Some(track) = track_opt else {
+            return;
+        };
+        let unlocked = is_comm
+            || self.gallery_catalog.as_ref().is_some_and(|c| {
+                c.is_bgm_unlocked(
+                    &track,
+                    &self.current_unlocked_bgms(),
+                    self.settings.unlock_all_gallery,
+                )
+            });
+        if !unlocked {
+            self.play_ui_sfx(UiSfxKind::Cancel, audio);
+            self.notify("Track locked — hear in story or enable Unlock All in Settings");
+            return;
+        }
+        match self.runtime.host().assets().decode_bank_track(
+            self.runtime.host().vfs(),
+            &track.bank_path,
+            track.is_afs,
+            track.track_id,
+            Some(&track.title),
+        ) {
+            Ok(Some(res)) => {
+                let _ = audio.play_bgm(0, res.decoded, 1.0);
+                self.gallery_ui.music_now_playing =
+                    Some((is_comm, idx, track.title.clone(), track.bank_label.clone()));
+            }
+            Ok(None) => self.notify("Track not found in bank"),
+            Err(err) => self.notify(format!("Audio decode error: {err}")),
+        }
+    }
+
+    fn load_selected_toradora_card(&mut self) {
+        let Some(ref cat) = self.gallery_catalog else {
+            return;
+        };
+        let char_count = cat.toradora.card_characters.len();
+        let idx = self.gallery_ui.card_selected;
+        if idx < char_count {
+            let char_id = cat.toradora.card_characters[idx].clone();
+            if let Some((mut inst, textures)) =
+                self.runtime.host_mut().assemble_toradora_card_rig(&char_id)
+            {
+                inst.set_viewport(244.0, 74.0, 224.0, 146.0);
+                inst.camera.distance = 3.1;
+                self.gallery_ui.card_rig_preview = Some((idx, inst, textures));
+                self.gallery_ui.card_tex_preview = None;
+            }
+        } else if let Some(tex_entry) = cat.toradora.card_textures.get(idx - char_count).cloned() {
+            if let Some(asset) = self
+                .runtime
+                .host_mut()
+                .decode_seekmap_gim_asset(&tex_entry.seekmap_path)
+            {
+                self.gallery_ui.card_tex_preview = Some((idx, asset));
+                self.gallery_ui.card_rig_preview = None;
+            }
+        }
+    }
+
+    fn ensure_toradora_clock_ready(&mut self) {
+        if self.gallery_ui.clock_bg.is_none() {
+            if let Some(bg_path) = self
+                .gallery_catalog
+                .as_ref()
+                .and_then(|c| c.toradora.clock_bg_path.clone())
+            {
+                self.gallery_ui.clock_bg =
+                    self.runtime.host_mut().decode_seekmap_gim_asset(&bg_path);
+            }
+        }
+        if self.gallery_ui.clock_actor.is_none() {
+            self.load_toradora_clock_character();
+        }
+    }
+
+    fn cycle_toradora_clock_character(&mut self, delta: isize) {
+        let len = self
+            .gallery_catalog
+            .as_ref()
+            .map_or(0, |c| c.toradora.clock_mp_bundles.len());
+        if len == 0 {
+            return;
+        }
+        self.gallery_ui.clock_char_index =
+            (self.gallery_ui.clock_char_index as isize + delta).rem_euclid(len as isize) as usize;
+        self.load_toradora_clock_character();
+    }
+
+    fn load_toradora_clock_character(&mut self) {
+        let Some(bundle_name) = self
+            .gallery_catalog
+            .as_ref()
+            .and_then(|c| {
+                c.toradora
+                    .clock_mp_bundles
+                    .get(self.gallery_ui.clock_char_index)
+            })
+            .cloned()
+        else {
+            return;
+        };
+        if let Some((bundle, textures)) = self
+            .runtime
+            .host_mut()
+            .load_mp_bundle_by_name_asset(&bundle_name)
+        {
+            let mut actor = MotionPortraitActor::from_mp_bundle(
+                self.gallery_ui.clock_char_index as i16,
+                None,
+                bundle,
+                textures,
+            );
+            actor.instance.set_viewport(210.0, -24.0, 268.0, 268.0);
+            actor.instance.set_sway_scale(1.0, 1.0);
+            actor.instance.set_blink_params(1800, 3800, 40);
+            self.gallery_ui.clock_actor = Some(actor);
+        }
+    }
+
+    fn play_toradora_clock_voice(&mut self, audio: &mut impl AudioOutputBackend) {
+        let voices = self
+            .gallery_catalog
+            .as_ref()
+            .map(|c| c.toradora.clock_voices.clone())
+            .unwrap_or_default();
+        if voices.is_empty() {
+            return;
+        }
+        let idx = self.gallery_ui.clock_voice_index % voices.len();
+        let v = &voices[idx];
+        self.gallery_ui.clock_voice_index = (idx + 1) % voices.len();
+        if let Some(dec) = self
+            .runtime
+            .host_mut()
+            .decode_seekmap_audio_asset(&v.seekmap_path)
+        {
+            let _ = audio.play_voice(dec);
+            self.gallery_ui.clock_last_voice_label = Some(v.name.clone());
+        }
+    }
+
+    fn handle_settings_action(
+        &mut self,
+        action: PlayerAction,
+        audio: &mut impl AudioOutputBackend,
+    ) {
+        const ROW_COUNT: usize = 9;
+        match action {
+            PlayerAction::NavigateUp => {
+                self.settings_selected = (self.settings_selected + ROW_COUNT - 1) % ROW_COUNT;
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            PlayerAction::NavigateDown => {
+                self.settings_selected = (self.settings_selected + 1) % ROW_COUNT;
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            PlayerAction::NavigateLeft => {
+                self.adjust_setting_row(self.settings_selected, -1, audio);
+            }
+            PlayerAction::NavigateRight | PlayerAction::Advance => {
+                self.adjust_setting_row(self.settings_selected, 1, audio);
+            }
+            PlayerAction::CancelOrHideUi => {
+                self.persist_settings();
+                self.play_ui_sfx(UiSfxKind::Cancel, audio);
+                self.overlay_mode = self.return_mode;
+            }
+            _ => {}
+        }
+    }
+
+    fn adjust_setting_row(&mut self, row: usize, dir: isize, audio: &mut impl AudioOutputBackend) {
+        let d = if dir < 0 { -1.0f32 } else { 1.0f32 };
+        match row {
+            0 => {
+                self.settings.master_volume =
+                    (self.settings.master_volume + d * 0.05).clamp(0.0, 1.0)
+            }
+            1 => self.settings.bgm_volume = (self.settings.bgm_volume + d * 0.05).clamp(0.0, 1.0),
+            2 => self.settings.se_volume = (self.settings.se_volume + d * 0.05).clamp(0.0, 1.0),
+            3 => {
+                self.settings.voice_volume = (self.settings.voice_volume + d * 0.05).clamp(0.0, 1.0)
+            }
+            4 => {
+                self.settings.typewriter_chars_per_sec =
+                    (self.settings.typewriter_chars_per_sec + d * 15.0).clamp(15.0, 240.0);
+            }
+            5 => {
+                self.settings.auto_advance_delay_secs =
+                    (self.settings.auto_advance_delay_secs + d * 0.2).clamp(0.2, 6.0);
+            }
+            6 => self.settings.skip_unread = !self.settings.skip_unread,
+            7 => self.settings.unlock_all_gallery = !self.settings.unlock_all_gallery,
+            8 => {
+                // Reset custom font back to system default if set
+                if self.settings.custom_font_path.is_some() {
+                    let _ = self.set_custom_font(None, true);
+                } else {
+                    self.notify(
+                        "Pass --font <path.ttf> or edit settings.json to set a custom font",
+                    );
+                }
+            }
+            _ => return,
+        }
+        self.persist_settings();
+        self.sync_audio_settings(audio);
+        self.play_ui_sfx(UiSfxKind::Cursor, audio);
+    }
+
+    /// Handles pointer hover movement in physical surface pixels.
+    pub fn handle_pointer_moved(&mut self, px: f32, py: f32) {
         let Some((vx, vy)) = self.last_viewport.physical_to_virtual(px, py) else {
             return;
         };
-        if let Some(hit) = self.choice_hit_rects.iter().find(|r| r.contains(vx, vy)) {
-            if let Some(ref mut ch) = self.runtime.host_mut().state.choice {
-                ch.selected = hit.index;
-            } else if let Some(ref mut ois) = self.runtime.host_mut().state.ois_choice {
-                ois.selected = hit.index;
-            } else if let Some(ref mut mp) = self.runtime.host_mut().state.mp_topic_menu {
-                if mp.expanded_topic.is_some() {
-                    mp.selected_option = hit.index;
-                } else {
-                    mp.selected_topic = hit.index;
+        match self.overlay_mode {
+            PlayerOverlayMode::TitleMenu => {
+                if let Some(hit) = self.choice_hit_rects.iter().find(|r| r.contains(vx, vy)) {
+                    if hit.index < TitleMenuItem::ALL.len() {
+                        self.title_selected = hit.index;
+                    }
+                }
+            }
+            PlayerOverlayMode::LoadSlot => {
+                if let Some(hit) = self.choice_hit_rects.iter().find(|r| r.contains(vx, vy)) {
+                    if hit.index < 9 {
+                        self.load_slot_selected = hit.index;
+                    }
+                }
+            }
+            PlayerOverlayMode::Settings => {
+                if let Some(hit) = self.choice_hit_rects.iter().find(|r| r.contains(vx, vy)) {
+                    if hit.index < 9 {
+                        self.settings_selected = hit.index;
+                    }
+                }
+            }
+            PlayerOverlayMode::Flowchart | PlayerOverlayMode::Gallery => {}
+            PlayerOverlayMode::InGame => {
+                if self.runtime.backlog_open || self.runtime.ui_hidden || self.inventory_open {
+                    return;
+                }
+                if let Some(hit) = self.choice_hit_rects.iter().find(|r| r.contains(vx, vy)) {
+                    if let Some(ref mut ch) = self.runtime.host_mut().state.choice {
+                        ch.selected = hit.index;
+                    } else if let Some(ref mut ois) = self.runtime.host_mut().state.ois_choice {
+                        ois.selected = hit.index;
+                    } else if let Some(ref mut mp) = self.runtime.host_mut().state.mp_topic_menu {
+                        if mp.expanded_topic.is_some() {
+                            mp.selected_option = hit.index;
+                        } else {
+                            mp.selected_topic = hit.index;
+                        }
+                    }
                 }
             }
         }
     }
 
     /// Handles a primary pointer click or touch tap in physical surface pixels.
-    ///
-    /// Hit-tests in virtual `480×272` space:
-    /// 1. Slim mobile Touch HUD bar buttons (when `show_touch_hud` is enabled and UI is visible).
-    /// 2. Choice / O.I.S. Choice / Toradora `OP 803` MotionPortrait Topic Menu cards.
-    /// 3. Oreimo Tsukkomi timed hit rectangle (`OP 1400`).
-    /// 4. Oreimo Live2D `hit*.txt` interaction mask during O.I.S. (`OP 130x`) scenes.
-    /// 5. Dialogue / Document Popup / Movie Advance.
     pub fn handle_pointer_tap(
         &mut self,
         px: f32,
@@ -480,12 +1886,82 @@ impl VnPlayerCore {
         audio: &mut impl AudioOutputBackend,
     ) -> Option<TouchHudButton> {
         let Some((vx, vy)) = self.last_viewport.physical_to_virtual(px, py) else {
-            // Allow tapping outside letterbox bars to unhide UI cleanly on mobile.
-            if self.runtime.ui_hidden {
+            if self.overlay_mode == PlayerOverlayMode::InGame && self.runtime.ui_hidden {
                 self.runtime.ui_hidden = false;
             }
             return None;
         };
+
+        // Route clicks/taps to active native overlay first
+        match self.overlay_mode {
+            PlayerOverlayMode::TitleMenu => {
+                if let Some(hit) = self.choice_hit_rects.iter().find(|r| r.contains(vx, vy)) {
+                    let idx = hit.index;
+                    if idx < TitleMenuItem::ALL.len() {
+                        self.title_selected = idx;
+                        self.activate_title_item(idx, audio);
+                    }
+                }
+                return None;
+            }
+            PlayerOverlayMode::LoadSlot => {
+                if let Some(hit) = self.choice_hit_rects.iter().find(|r| r.contains(vx, vy)) {
+                    let idx = hit.index;
+                    if idx == HIT_BACK {
+                        self.play_ui_sfx(UiSfxKind::Cancel, audio);
+                        self.overlay_mode = self.return_mode;
+                    } else if idx < 9 {
+                        self.load_slot_selected = idx;
+                        self.activate_load_slot_row(idx, audio);
+                    }
+                }
+                return None;
+            }
+            PlayerOverlayMode::Flowchart => {
+                if let Some(hit) = self.choice_hit_rects.iter().find(|r| r.contains(vx, vy)) {
+                    let idx = hit.index;
+                    if idx == HIT_BACK {
+                        self.play_ui_sfx(UiSfxKind::Cancel, audio);
+                        self.overlay_mode = self.return_mode;
+                    } else if idx == HIT_ACTION_A {
+                        self.jump_to_selected_flowchart_node(audio);
+                    } else if idx < HIT_BACK {
+                        if self.flowchart_selected == idx {
+                            self.jump_to_selected_flowchart_node(audio);
+                        } else {
+                            self.flowchart_selected = idx;
+                            self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                        }
+                    }
+                }
+                return None;
+            }
+            PlayerOverlayMode::Gallery => {
+                self.handle_gallery_tap(vx, vy, audio);
+                return None;
+            }
+            PlayerOverlayMode::Settings => {
+                if let Some(hit) = self.choice_hit_rects.iter().find(|r| r.contains(vx, vy)) {
+                    let idx = hit.index;
+                    if idx == HIT_BACK {
+                        self.persist_settings();
+                        self.play_ui_sfx(UiSfxKind::Cancel, audio);
+                        self.overlay_mode = self.return_mode;
+                    } else if idx < 9 {
+                        self.settings_selected = idx;
+                        // Clicking left half of slider decreases; right half increases/toggles
+                        let dir = if idx <= 5 && vx < hit.rect[0] + hit.rect[2] * 0.62 {
+                            -1
+                        } else {
+                            1
+                        };
+                        self.adjust_setting_row(idx, dir, audio);
+                    }
+                }
+                return None;
+            }
+            PlayerOverlayMode::InGame => {}
+        }
 
         if self.runtime.ui_hidden {
             self.runtime.ui_hidden = false;
@@ -497,6 +1973,9 @@ impl VnPlayerCore {
             if let Some(hud_hit) = self.hud_hit_rects.iter().find(|r| r.contains(vx, vy)) {
                 let btn = hud_hit.button;
                 match btn {
+                    TouchHudButton::Menu => {
+                        self.handle_action(PlayerAction::OpenTitleMenu, audio);
+                    }
                     TouchHudButton::Auto => self.handle_action(PlayerAction::ToggleAuto, audio),
                     TouchHudButton::SkipRead => {
                         self.handle_action(PlayerAction::ToggleSkipRead, audio)
@@ -535,7 +2014,6 @@ impl VnPlayerCore {
                     return None;
                 }
                 if *self.runtime.block() == RuntimeBlock::OisChoice {
-                    // Clicking directly on the Live2D portrait during O.I.S. tests `hit*.txt` masks
                     if let Some(l2d_hit) = self.runtime.hit_test_live2d_virtual(vx, vy) {
                         self.notify(format!(
                             "O.I.S. Hit: {} (Zone {})",
@@ -549,8 +2027,6 @@ impl VnPlayerCore {
                 self.dispatch_audio(audio);
             }
             _ => {
-                // During active Oreimo O.I.S. scenes, tapping the Live2D portrait tests `hit*.txt`
-                // masks (tapping the dialogue box area vy >= 184 still advances dialogue immediately).
                 if self.runtime.state().ois_active
                     && !self.runtime.state().live2d_portraits.is_empty()
                     && vy < 184.0
@@ -563,15 +2039,158 @@ impl VnPlayerCore {
                         return None;
                     }
                 }
-                let _ = self.runtime.advance();
-                self.dispatch_audio(audio);
+                self.handle_ingame_action(PlayerAction::Advance, audio);
             }
         }
         None
     }
 
-    /// Builds all world, Live2D, MotionPortrait/3D rig, video, and HiDPI UI draw commands,
-    /// uploads textures and dirty glyphs, and renders the full frame via `SceneCompositor`.
+    fn handle_gallery_tap(&mut self, vx: f32, vy: f32, audio: &mut impl AudioOutputBackend) {
+        if self.gallery_ui.cg_fullscreen.is_some() {
+            if vx < VIRTUAL_WIDTH * 0.3 {
+                self.handle_gallery_action(PlayerAction::NavigateLeft, audio);
+            } else if vx > VIRTUAL_WIDTH * 0.7 {
+                self.handle_gallery_action(PlayerAction::NavigateRight, audio);
+            } else {
+                self.gallery_ui.cg_fullscreen = None;
+                self.play_ui_sfx(UiSfxKind::Cancel, audio);
+            }
+            return;
+        }
+
+        let Some(hit) = self.choice_hit_rects.iter().find(|r| r.contains(vx, vy)) else {
+            return;
+        };
+        let idx = hit.index;
+        if idx == HIT_BACK {
+            if self.gallery_ui.tab == GalleryTab::ToradoraExtras
+                && self.gallery_ui.toradora_tab == ToradoraExtraTab::MpClock
+            {
+                audio.stop_voice();
+                self.gallery_ui.toradora_tab = ToradoraExtraTab::CardAlbum;
+                self.play_ui_sfx(UiSfxKind::Cancel, audio);
+            } else {
+                audio.stop_vn_all();
+                self.gallery_ui.music_now_playing = None;
+                self.play_ui_sfx(UiSfxKind::Cancel, audio);
+                self.overlay_mode = self.return_mode;
+            }
+            return;
+        }
+        if (HIT_TAB_BASE..HIT_SUBTAB_BASE).contains(&idx) {
+            let tab_idx = idx - HIT_TAB_BASE;
+            let tabs = self.available_gallery_tabs();
+            if let Some(&tab) = tabs.get(tab_idx) {
+                self.gallery_ui.tab = tab;
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                if tab == GalleryTab::ToradoraExtras
+                    && self.gallery_ui.toradora_tab == ToradoraExtraTab::CardAlbum
+                    && self.gallery_ui.card_rig_preview.is_none()
+                    && self.gallery_ui.card_tex_preview.is_none()
+                {
+                    self.load_selected_toradora_card();
+                }
+            }
+            return;
+        }
+        if (HIT_SUBTAB_BASE..HIT_ACTION_A).contains(&idx) {
+            let sub = idx - HIT_SUBTAB_BASE;
+            match self.gallery_ui.tab {
+                GalleryTab::Music => {
+                    self.gallery_ui.music_commentary_mode = sub == 1;
+                    self.gallery_ui.music_selected = 0;
+                    self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                }
+                GalleryTab::ToradoraExtras => {
+                    self.gallery_ui.toradora_tab = match sub {
+                        0 => ToradoraExtraTab::CardAlbum,
+                        1 => ToradoraExtraTab::VoiceGallery,
+                        _ => ToradoraExtraTab::MpClock,
+                    };
+                    self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                    match self.gallery_ui.toradora_tab {
+                        ToradoraExtraTab::CardAlbum => self.load_selected_toradora_card(),
+                        ToradoraExtraTab::MpClock => self.ensure_toradora_clock_ready(),
+                        ToradoraExtraTab::VoiceGallery => {}
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if idx >= HIT_ACTION_A {
+            match self.gallery_ui.tab {
+                GalleryTab::Music => match idx {
+                    HIT_ACTION_A => {
+                        if audio.is_bgm_playing(0) || audio.is_bgm_paused(0) {
+                            audio.toggle_bgm_pause(0);
+                        } else {
+                            self.play_selected_gallery_music(audio);
+                        }
+                    }
+                    HIT_ACTION_B => {
+                        audio.stop_bgm(0);
+                        self.gallery_ui.music_now_playing = None;
+                    }
+                    HIT_ACTION_C => {
+                        let next = !audio.is_bgm_looping(0);
+                        audio.set_bgm_looping(0, next);
+                    }
+                    _ => {}
+                },
+                GalleryTab::ToradoraExtras
+                    if self.gallery_ui.toradora_tab == ToradoraExtraTab::MpClock =>
+                {
+                    match idx {
+                        HIT_ACTION_A => {
+                            self.cycle_toradora_clock_character(-1);
+                            self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                        }
+                        HIT_ACTION_B => {
+                            self.cycle_toradora_clock_character(1);
+                            self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                        }
+                        HIT_ACTION_C => self.play_toradora_clock_voice(audio),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Normal content item click
+        match self.gallery_ui.tab {
+            GalleryTab::Cg => {
+                self.gallery_ui.cg_selected = idx;
+                self.activate_gallery_selection(audio);
+            }
+            GalleryTab::Music => {
+                self.gallery_ui.music_selected = idx;
+                self.activate_gallery_selection(audio);
+            }
+            GalleryTab::Movies => {
+                self.gallery_ui.movie_selected = idx;
+                self.activate_gallery_selection(audio);
+            }
+            GalleryTab::ToradoraExtras => match self.gallery_ui.toradora_tab {
+                ToradoraExtraTab::CardAlbum => {
+                    self.gallery_ui.card_selected = idx;
+                    self.load_selected_toradora_card();
+                    self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                }
+                ToradoraExtraTab::VoiceGallery => {
+                    self.gallery_ui.voice_selected = idx;
+                    self.activate_gallery_selection(audio);
+                }
+                ToradoraExtraTab::MpClock => {}
+            },
+        }
+    }
+
+    /// Builds all world, Live2D, MotionPortrait/3D rig, video, and HiDPI UI draw commands
+    /// (covering both in-game VN mode and all Milestone 7 native overlays), uploads textures and
+    /// dirty glyphs, and renders the full frame via `SceneCompositor`.
     #[allow(clippy::too_many_arguments)]
     pub fn render_scene(
         &mut self,
@@ -583,6 +2202,34 @@ impl VnPlayerCore {
         surface_w: u32,
         surface_h: u32,
         top_inset_px: f32,
+    ) {
+        self.render_scene_with_audio(
+            device,
+            queue,
+            encoder,
+            target_view,
+            compositor,
+            surface_w,
+            surface_h,
+            top_inset_px,
+            None,
+        );
+    }
+
+    /// Same as [`Self::render_scene`], additionally reading live BGM progress & loop status from
+    /// `audio` when rendering the Extras Music & Cast Commentary Player or Clock Mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_scene_with_audio(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        compositor: &mut SceneCompositor,
+        surface_w: u32,
+        surface_h: u32,
+        top_inset_px: f32,
+        audio: Option<&dyn AudioOutputBackend>,
     ) {
         if self.compositor_cache_dirty {
             compositor.clear_texture_cache();
@@ -597,7 +2244,965 @@ impl VnPlayerCore {
 
         let mut commands: Vec<DrawCommand> = Vec::with_capacity(512);
         let mut ui_quads: Vec<QuadCommand> = Vec::with_capacity(256);
+        self.choice_hit_rects.clear();
+        self.hud_hit_rects.clear();
 
+        match self.overlay_mode {
+            PlayerOverlayMode::TitleMenu => {
+                self.render_title_overlay(device, queue, compositor, &mut ui_quads, vp.scale);
+            }
+            PlayerOverlayMode::LoadSlot => {
+                self.render_load_slot_overlay(&mut ui_quads, vp.scale);
+            }
+            PlayerOverlayMode::Flowchart => {
+                self.render_flowchart_overlay(&mut ui_quads, vp.scale);
+            }
+            PlayerOverlayMode::Gallery => {
+                self.render_gallery_overlay(
+                    device,
+                    queue,
+                    compositor,
+                    &mut commands,
+                    &mut ui_quads,
+                    vp.scale,
+                    audio,
+                );
+            }
+            PlayerOverlayMode::Settings => {
+                self.render_settings_overlay(&mut ui_quads, vp.scale);
+            }
+            PlayerOverlayMode::InGame => {
+                self.render_ingame_scene(
+                    device,
+                    queue,
+                    compositor,
+                    &mut commands,
+                    &mut ui_quads,
+                    vp.scale,
+                );
+            }
+        }
+
+        if let Some((ref msg, rem)) = self.toast_message {
+            push_banner_ui(
+                &mut ui_quads,
+                &mut self.glyph_atlas,
+                msg,
+                rem.clamp(0.0, 1.0),
+                vp.scale,
+            );
+        }
+
+        commands.extend(ui_quads.into_iter().map(DrawCommand::Quad));
+
+        // Upload updated HiDPI glyph atlas only when new glyphs were rasterized
+        if self.glyph_atlas.is_dirty() {
+            let (aw, ah) = self.glyph_atlas.dimensions();
+            compositor.update_glyph_atlas(device, queue, aw, ah, self.glyph_atlas.rgba_bytes());
+            self.glyph_atlas.clear_dirty();
+        }
+
+        let camera = if self.overlay_mode == PlayerOverlayMode::InGame {
+            let state = self.runtime.state();
+            let cam_off = state.camera.effective_offset();
+            CameraTransform {
+                offset_x: cam_off[0],
+                offset_y: cam_off[1],
+                zoom: state.camera.zoom,
+            }
+        } else {
+            CameraTransform::default()
+        };
+
+        compositor.render_commands(
+            device,
+            queue,
+            encoder,
+            target_view,
+            vp,
+            camera,
+            &commands,
+            wgpu::Color {
+                r: 0.03,
+                g: 0.035,
+                b: 0.05,
+                a: 1.0,
+            },
+        );
+    }
+
+    fn render_title_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        compositor: &mut SceneCompositor,
+        ui_quads: &mut Vec<QuadCommand>,
+        vp_scale: f32,
+    ) {
+        let backdrop_key = if let Some(ref bg) = self.title_backdrop {
+            if let Some(img) = bg.layers.first() {
+                let key = format!("title_bg#{}", bg.path);
+                compositor.ensure_texture(device, queue, &key, img.width, img.height, &img.rgba);
+                Some(key)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (logo_key, logo_aspect) = if let Some(ref logo) = self.title_logo {
+            if let Some(img) = logo.layers.first() {
+                let key = format!("title_logo#{}", logo.path);
+                compositor.ensure_texture(device, queue, &key, img.width, img.height, &img.rgba);
+                let aspect = img.width as f32 / img.height.max(1) as f32;
+                (Some(key), aspect)
+            } else {
+                (None, 2.0)
+            }
+        } else {
+            (None, 2.0)
+        };
+
+        let disc_id = self.runtime.host().disc_id().to_string();
+        let game_title = lookup_known_game(&disc_id)
+            .map(|g| g.title.to_string())
+            .or_else(|| {
+                self.runtime
+                    .host()
+                    .tables()
+                    .envpsp
+                    .as_ref()
+                    .map(|e| e.active_title().to_string())
+            })
+            .unwrap_or_else(|| disc_id.clone());
+
+        let disc_info = if self.runtime.can_switch_disc() {
+            format!(
+                "{disc_id} • Disc {}/{} • {:?}",
+                self.runtime.active_disc_index() + 1,
+                self.runtime.disc_count(),
+                self.runtime.host().generation()
+            )
+        } else {
+            format!("{disc_id} • {:?}", self.runtime.host().generation())
+        };
+
+        let has_save = self.save_manager.has_any_save(10);
+        let can_switch = self.runtime.can_switch_disc();
+        let items: Vec<TitleMenuItemView<'_>> = TitleMenuItem::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, &it)| {
+                let enabled = match it {
+                    TitleMenuItem::Continue => has_save,
+                    TitleMenuItem::DiscSwitch => can_switch,
+                    _ => true,
+                };
+                TitleMenuItemView {
+                    index: i,
+                    label: it.label(),
+                    enabled,
+                    selected: self.title_selected == i,
+                }
+            })
+            .collect();
+
+        self.choice_hit_rects = push_title_screen_ui(
+            ui_quads,
+            &mut self.glyph_atlas,
+            &TitleScreenView {
+                game_title: &game_title,
+                subtitle: &disc_info,
+                backdrop_tex_key: backdrop_key.as_deref(),
+                logo_tex_key: logo_key.as_deref(),
+                logo_aspect,
+                items: &items,
+                footer_hint: "Up/Down/Click: Select  |  Enter/Space: Confirm  |  F8: Disc Switch",
+            },
+            vp_scale,
+        );
+    }
+
+    fn render_load_slot_overlay(&mut self, ui_quads: &mut Vec<QuadCommand>, vp_scale: f32) {
+        let slots = self.save_manager.list_slots(8);
+        let q_snap = self.save_manager.quick_load().ok();
+
+        let mut labels: Vec<String> = Vec::with_capacity(9);
+        let mut summaries: Vec<String> = Vec::with_capacity(9);
+        let mut populated: Vec<bool> = Vec::with_capacity(9);
+
+        labels.push("Quick Save".into());
+        if let Some(ref q) = q_snap {
+            let preview: String = q.last_dialogue.chars().take(24).collect();
+            summaries.push(format!(
+                "[{}] {} — {}",
+                q.disc_id,
+                q.script_name,
+                preview.replace('\n', " ")
+            ));
+            populated.push(true);
+        } else {
+            summaries.push("(empty)".into());
+            populated.push(false);
+        }
+
+        for slot in 0..8 {
+            labels.push(format!("Slot {}", slot + 1));
+            if let Some(info) = slots.iter().find(|s| s.slot == slot) {
+                let preview: String = info.last_dialogue.chars().take(24).collect();
+                summaries.push(format!(
+                    "[{}] {} — {}",
+                    info.disc_id,
+                    info.script_name,
+                    preview.replace('\n', " ")
+                ));
+                populated.push(true);
+            } else {
+                summaries.push("(empty)".into());
+                populated.push(false);
+            }
+        }
+
+        let rows: Vec<LoadSlotRowView<'_>> = (0..9)
+            .map(|i| LoadSlotRowView {
+                index: i,
+                label: &labels[i],
+                summary: &summaries[i],
+                populated: populated[i],
+                selected: self.load_slot_selected == i,
+            })
+            .collect();
+
+        self.choice_hit_rects =
+            push_load_slot_overlay_ui(ui_quads, &mut self.glyph_atlas, &rows, vp_scale);
+    }
+
+    fn render_flowchart_overlay(&mut self, ui_quads: &mut Vec<QuadCommand>, vp_scale: f32) {
+        self.ensure_flowchart_loaded();
+        let visited = self.current_visited_flowchart_nodes();
+        let unlock_all = self.settings.unlock_all_gallery;
+
+        let Some(ref graph) = self.flowchart else {
+            return;
+        };
+        let total = graph.nodes.len();
+        let visited_cnt = graph.visited_count(&visited);
+        let progress_label = if unlock_all {
+            format!("{total}/{total} unlocked (Unlock All ON)")
+        } else {
+            format!("{visited_cnt}/{total} visited")
+        };
+
+        let id_to_idx: HashMap<&str, usize> = graph
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id.as_str(), i))
+            .collect();
+        let edge_views: Vec<FlowchartEdgeView> = graph
+            .edges
+            .iter()
+            .filter_map(|e| {
+                Some(FlowchartEdgeView {
+                    from_idx: *id_to_idx.get(e.from_id.as_str())?,
+                    to_idx: *id_to_idx.get(e.to_id.as_str())?,
+                })
+            })
+            .collect();
+
+        let node_views: Vec<FlowchartNodeView<'_>> = graph
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let is_visited = graph.is_node_unlocked(n, &visited, false);
+                let is_unlocked = graph.is_node_unlocked(n, &visited, unlock_all);
+                let (kind_tag, accent_rgb) = match n.kind {
+                    FlowchartNodeKind::Start => ("START", [0.42, 0.94, 0.62]),
+                    FlowchartNodeKind::Chapter => ("CHAPTER", [0.48, 0.80, 1.0]),
+                    FlowchartNodeKind::Branch => ("BRANCH", [1.0, 0.78, 0.36]),
+                    FlowchartNodeKind::Requirement => ("REQ", [0.82, 0.56, 1.0]),
+                    FlowchartNodeKind::Ending => ("ENDING", [1.0, 0.46, 0.68]),
+                    FlowchartNodeKind::Extra => ("EXTRA", [0.52, 0.94, 0.90]),
+                };
+                FlowchartNodeView {
+                    index: i,
+                    id: &n.id,
+                    title: &n.title,
+                    script_stem: &n.script_stem,
+                    column: n.column,
+                    row: n.row,
+                    kind_tag,
+                    accent_rgb,
+                    unlocked: is_unlocked,
+                    visited: is_visited,
+                    selected: self.flowchart_selected == i,
+                }
+            })
+            .collect();
+
+        let (sel_title, sel_meta, sel_unlocked) =
+            if let Some(n) = graph.nodes.get(self.flowchart_selected) {
+                let unlocked = graph.is_node_unlocked(n, &visited, unlock_all);
+                let req_str = if n.requirements.is_empty() {
+                    String::new()
+                } else {
+                    format!("  |  Req: {}", n.requirements.join(", "))
+                };
+                let title = if unlocked {
+                    format!("{} — {}", n.id, n.title)
+                } else {
+                    format!("{} — [LOCKED]", n.id)
+                };
+                let meta = format!(
+                    "Script #{:03} ({}) @ insn {}{}",
+                    n.script_id, n.script_stem, n.insn_index, req_str
+                );
+                (title, meta, unlocked)
+            } else {
+                ("No flowchart nodes".into(), String::new(), false)
+            };
+
+        self.choice_hit_rects = push_flowchart_overlay_ui(
+            ui_quads,
+            &mut self.glyph_atlas,
+            &FlowchartOverlayView {
+                header_title: "ROUTE FLOWCHART",
+                progress_label: &progress_label,
+                nodes: &node_views,
+                edges: &edge_views,
+                scroll_x: self.flowchart_scroll.0,
+                scroll_y: self.flowchart_scroll.1,
+                selected_detail_title: &sel_title,
+                selected_detail_meta: &sel_meta,
+                selected_unlocked: sel_unlocked,
+            },
+            vp_scale,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_gallery_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        compositor: &mut SceneCompositor,
+        commands: &mut Vec<DrawCommand>,
+        ui_quads: &mut Vec<QuadCommand>,
+        vp_scale: f32,
+        audio: Option<&dyn AudioOutputBackend>,
+    ) {
+        self.ensure_gallery_loaded();
+
+        // 1. Fullscreen CG viewer mode
+        if let Some((gidx, vidx)) = self.gallery_ui.cg_fullscreen {
+            let (title, vcount, has_audio) = self
+                .gallery_catalog
+                .as_ref()
+                .and_then(|c| c.cg_groups.get(gidx))
+                .map(|g| {
+                    (
+                        g.title.clone(),
+                        g.event_image_ids.len(),
+                        !g.commentary_ids.is_empty() || g.album_voice_path.is_some(),
+                    )
+                })
+                .unwrap_or_else(|| ("Event CG".into(), 1, false));
+            let tex_key = if let Some((_, _, ref asset)) = self.gallery_ui.cg_loaded_full {
+                if let Some(img) = asset.layers.first() {
+                    let key = format!("gal_cg#{}", asset.path);
+                    compositor
+                        .ensure_texture(device, queue, &key, img.width, img.height, &img.rgba);
+                    Some(key)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            push_cg_fullscreen_ui(
+                ui_quads,
+                &mut self.glyph_atlas,
+                &CgFullscreenView {
+                    title: &title,
+                    tex_key: tex_key.as_deref(),
+                    variant_index: vidx,
+                    variant_count: vcount,
+                    has_linked_audio: has_audio,
+                },
+                vp_scale,
+            );
+            return;
+        }
+
+        // 2. Toradora Live MotionPortrait Clock Mode (full-screen backdrop + live 2.5D MP bust + clock HUD)
+        if self.gallery_ui.tab == GalleryTab::ToradoraExtras
+            && self.gallery_ui.toradora_tab == ToradoraExtraTab::MpClock
+        {
+            self.ensure_toradora_clock_ready();
+            let bg_key = if let Some(ref bg) = self.gallery_ui.clock_bg {
+                if let Some(img) = bg.layers.first() {
+                    let key = format!("clock_bg#{}", bg.path);
+                    compositor
+                        .ensure_texture(device, queue, &key, img.width, img.height, &img.rgba);
+                    commands.push(DrawCommand::Quad(QuadCommand::textured_hud(
+                        key.clone(),
+                        [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
+                        [1.0, 1.0, 1.0, 1.0],
+                    )));
+                    Some(key)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(ref actor) = self.gallery_ui.clock_actor {
+                for (key, img) in &actor.textures {
+                    compositor.ensure_texture(device, queue, key, img.width, img.height, &img.rgba);
+                }
+                let mut meshes = actor.evaluate_meshes_virtual();
+                meshes.sort_by_key(|m| m.draw_order);
+                for mesh in meshes {
+                    commands.push(DrawCommand::Mesh(MeshCommand::projected_3d(
+                        mesh.texture_key,
+                        mesh.positions,
+                        mesh.depths,
+                        mesh.uvs,
+                        mesh.indices,
+                        [1.0, 1.0, 1.0, mesh.opacity.clamp(0.0, 1.0)],
+                        mesh.depth_test,
+                        mesh.depth_write,
+                        mesh.cull_backface,
+                        false,
+                    )));
+                }
+            }
+
+            let (time_hms, date_ymd) = current_wall_clock_strings();
+            let (char_name, char_count) = self
+                .gallery_catalog
+                .as_ref()
+                .map(|c| {
+                    let name = c
+                        .toradora
+                        .clock_mp_bundles
+                        .get(self.gallery_ui.clock_char_index)
+                        .cloned()
+                        .unwrap_or_else(|| "MP_YASUKO".into());
+                    (name, c.toradora.clock_mp_bundles.len())
+                })
+                .unwrap_or_else(|| ("MP_YASUKO".into(), 1));
+            let voice_rms = audio.map_or(0.0, AudioOutputBackend::current_voice_rms);
+
+            self.choice_hit_rects = push_toradora_clock_hud_ui(
+                ui_quads,
+                &mut self.glyph_atlas,
+                &ToradoraClockView {
+                    bg_tex_key: bg_key.as_deref(),
+                    time_hms: &time_hms,
+                    date_ymd: &date_ymd,
+                    character_name: &char_name,
+                    character_index: self.gallery_ui.clock_char_index,
+                    character_count: char_count,
+                    voice_label: self.gallery_ui.clock_last_voice_label.as_deref(),
+                    voice_rms,
+                },
+                vp_scale,
+            );
+            return;
+        }
+
+        // 3. Standard tabbed Gallery Hub header
+        let has_td = self
+            .gallery_catalog
+            .as_ref()
+            .is_some_and(|c| c.toradora.has_any());
+        let mut tab_defs = vec![
+            ("CG Gallery", self.gallery_ui.tab == GalleryTab::Cg),
+            ("Music & Cast", self.gallery_ui.tab == GalleryTab::Music),
+            ("Movie Theater", self.gallery_ui.tab == GalleryTab::Movies),
+        ];
+        if has_td {
+            tab_defs.push((
+                "Toradora Extras",
+                self.gallery_ui.tab == GalleryTab::ToradoraExtras,
+            ));
+        }
+
+        let unlocked_cgs = self.current_unlocked_cgs();
+        let unlock_all = self.settings.unlock_all_gallery;
+        let status_right = self
+            .gallery_catalog
+            .as_ref()
+            .map(|c| {
+                let u = c.unlocked_cg_count(&unlocked_cgs, unlock_all);
+                format!(
+                    "CG: {u}/{}  |  Movies: {}",
+                    c.cg_groups.len(),
+                    c.movies.len()
+                )
+            })
+            .unwrap_or_default();
+
+        let mut hits = push_gallery_header_ui(
+            ui_quads,
+            &mut self.glyph_atlas,
+            &tab_defs,
+            &status_right,
+            vp_scale,
+        );
+
+        match self.gallery_ui.tab {
+            GalleryTab::Cg => {
+                let page = self.gallery_ui.cg_selected / 9;
+                let page_start = page * 9;
+                let (total_groups, page_groups) = self
+                    .gallery_catalog
+                    .as_ref()
+                    .map(|c| {
+                        let end = (page_start + 9).min(c.cg_groups.len());
+                        (c.cg_groups.len(), c.cg_groups[page_start..end].to_vec())
+                    })
+                    .unwrap_or((0, Vec::new()));
+
+                // Lazily decode thumbnails for visible page only
+                let mut thumb_keys: Vec<Option<String>> = Vec::with_capacity(page_groups.len());
+                for g in &page_groups {
+                    let is_unlocked = self
+                        .gallery_catalog
+                        .as_ref()
+                        .is_some_and(|c| c.is_cg_unlocked(g, &unlocked_cgs, unlock_all));
+                    if !is_unlocked {
+                        thumb_keys.push(None);
+                        continue;
+                    }
+                    if let Some(ref tp) = g.thumbnail_path {
+                        if !self.gallery_ui.cg_thumbs.contains_key(tp) {
+                            if let Some(asset) =
+                                self.runtime.host_mut().decode_seekmap_gim_asset(tp)
+                            {
+                                self.gallery_ui.cg_thumbs.insert(tp.clone(), asset);
+                            }
+                        }
+                        if let Some(asset) = self.gallery_ui.cg_thumbs.get(tp) {
+                            if let Some(img) = asset.layers.first() {
+                                let key = format!("gal_thumb#{tp}");
+                                compositor.ensure_texture(
+                                    device, queue, &key, img.width, img.height, &img.rgba,
+                                );
+                                thumb_keys.push(Some(key));
+                                continue;
+                            }
+                        }
+                    }
+                    thumb_keys.push(None);
+                }
+
+                let cards: Vec<CgCardView<'_>> = page_groups
+                    .iter()
+                    .enumerate()
+                    .map(|(i, g)| {
+                        let is_unlocked = self
+                            .gallery_catalog
+                            .as_ref()
+                            .is_some_and(|c| c.is_cg_unlocked(g, &unlocked_cgs, unlock_all));
+                        CgCardView {
+                            index: g.index,
+                            title: &g.title,
+                            variant_count: g.event_image_ids.len(),
+                            thumb_tex_key: thumb_keys[i].as_deref(),
+                            unlocked: is_unlocked,
+                            selected: self.gallery_ui.cg_selected == g.index,
+                        }
+                    })
+                    .collect();
+
+                let total_pages = total_groups.div_ceil(9).max(1);
+                let page_label = format!(
+                    "Page {}/{} ({} CG groups)  —  Arrows/Click: Browse  |  Enter: View Fullscreen",
+                    page + 1,
+                    total_pages,
+                    total_groups
+                );
+                push_cg_gallery_grid_ui(
+                    ui_quads,
+                    &mut self.glyph_atlas,
+                    &cards,
+                    &page_label,
+                    vp_scale,
+                    &mut hits,
+                );
+            }
+            GalleryTab::Music => {
+                let is_comm = self.gallery_ui.music_commentary_mode;
+                let unlocked_bgms = self.current_unlocked_bgms();
+                let (tracks, has_comm) = self
+                    .gallery_catalog
+                    .as_ref()
+                    .map(|c| {
+                        let list = if is_comm {
+                            c.commentary_tracks.clone()
+                        } else {
+                            c.bgm_tracks.clone()
+                        };
+                        (list, !c.commentary_tracks.is_empty())
+                    })
+                    .unwrap_or_default();
+
+                let page_start = (self.gallery_ui.music_selected / 7) * 7;
+                let page_end = (page_start + 7).min(tracks.len());
+                let slice = &tracks[page_start..page_end];
+
+                let items: Vec<GalleryListItemView<'_>> = slice
+                    .iter()
+                    .map(|t| {
+                        let unlocked = is_comm
+                            || self
+                                .gallery_catalog
+                                .as_ref()
+                                .is_some_and(|c| c.is_bgm_unlocked(t, &unlocked_bgms, unlock_all));
+                        let active = self
+                            .gallery_ui
+                            .music_now_playing
+                            .as_ref()
+                            .is_some_and(|(mc, mi, _, _)| *mc == is_comm && *mi == t.index);
+                        GalleryListItemView {
+                            index: t.index,
+                            primary: &t.title,
+                            secondary: &t.bank_label,
+                            unlocked,
+                            selected: self.gallery_ui.music_selected == t.index,
+                            active,
+                        }
+                    })
+                    .collect();
+
+                let (elapsed, dur) = audio
+                    .and_then(|a| a.bgm_playback_progress(0))
+                    .unwrap_or((0.0, 0.0));
+                let deck = MusicDeckView {
+                    showing_commentary: is_comm,
+                    has_commentary: has_comm,
+                    now_playing_title: self
+                        .gallery_ui
+                        .music_now_playing
+                        .as_ref()
+                        .map(|(_, _, t, _)| t.as_str()),
+                    now_playing_bank: self
+                        .gallery_ui
+                        .music_now_playing
+                        .as_ref()
+                        .map(|(_, _, _, b)| b.as_str()),
+                    is_playing: audio.is_some_and(|a| a.is_bgm_playing(0)),
+                    is_paused: audio.is_some_and(|a| a.is_bgm_paused(0)),
+                    loop_enabled: audio.is_none_or(|a| a.is_bgm_looping(0)),
+                    elapsed_secs: elapsed,
+                    duration_secs: dur,
+                };
+                push_music_gallery_ui(
+                    ui_quads,
+                    &mut self.glyph_atlas,
+                    &items,
+                    &deck,
+                    vp_scale,
+                    &mut hits,
+                );
+            }
+            GalleryTab::Movies => {
+                let movies = self
+                    .gallery_catalog
+                    .as_ref()
+                    .map(|c| c.movies.clone())
+                    .unwrap_or_default();
+                let page_start = (self.gallery_ui.movie_selected / 7) * 7;
+                let page_end = (page_start + 7).min(movies.len());
+                let slice = &movies[page_start..page_end];
+                let metas: Vec<String> = slice
+                    .iter()
+                    .map(|m| {
+                        format!(
+                            "{}x{} • {:.1}s • {} Hz",
+                            m.width, m.height, m.duration_secs, m.audio_sample_rate
+                        )
+                    })
+                    .collect();
+                let items: Vec<GalleryListItemView<'_>> = slice
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| GalleryListItemView {
+                        index: m.index,
+                        primary: &m.filename,
+                        secondary: &metas[i],
+                        unlocked: true,
+                        selected: self.gallery_ui.movie_selected == m.index,
+                        active: false,
+                    })
+                    .collect();
+                push_movie_theater_ui(ui_quads, &mut self.glyph_atlas, &items, vp_scale, &mut hits);
+            }
+            GalleryTab::ToradoraExtras => {
+                let sub_idx = match self.gallery_ui.toradora_tab {
+                    ToradoraExtraTab::CardAlbum => 0,
+                    ToradoraExtraTab::VoiceGallery => 1,
+                    ToradoraExtraTab::MpClock => 2,
+                };
+                if self.gallery_ui.toradora_tab == ToradoraExtraTab::CardAlbum {
+                    if self.gallery_ui.card_rig_preview.is_none()
+                        && self.gallery_ui.card_tex_preview.is_none()
+                    {
+                        self.load_selected_toradora_card();
+                    }
+                    let (chars, texs) = self
+                        .gallery_catalog
+                        .as_ref()
+                        .map(|c| {
+                            (
+                                c.toradora.card_characters.clone(),
+                                c.toradora.card_textures.clone(),
+                            )
+                        })
+                        .unwrap_or_default();
+                    let mut all_labels: Vec<String> = chars
+                        .iter()
+                        .map(|c| format!("[3D Rig] {c} (card.res)"))
+                        .collect();
+                    for t in &texs {
+                        all_labels.push(format!("[GIM] {}", t.name));
+                    }
+                    let page_start = (self.gallery_ui.card_selected / 8) * 8;
+                    let page_end = (page_start + 8).min(all_labels.len());
+                    let items: Vec<GalleryListItemView<'_>> = (page_start..page_end)
+                        .map(|idx| GalleryListItemView {
+                            index: idx,
+                            primary: &all_labels[idx],
+                            secondary: "card.dat",
+                            unlocked: true,
+                            selected: self.gallery_ui.card_selected == idx,
+                            active: false,
+                        })
+                        .collect();
+
+                    let preview_tex = if let Some((_, ref asset)) = self.gallery_ui.card_tex_preview
+                    {
+                        asset.layers.first().map(|img| {
+                            let key = format!("td_card#{}", asset.path);
+                            compositor.ensure_texture(
+                                device, queue, &key, img.width, img.height, &img.rgba,
+                            );
+                            key
+                        })
+                    } else {
+                        None
+                    };
+                    let caption = all_labels
+                        .get(self.gallery_ui.card_selected)
+                        .cloned()
+                        .unwrap_or_else(|| "Toradora Card Album".into());
+
+                    push_toradora_extras_list_ui(
+                        ui_quads,
+                        &mut self.glyph_atlas,
+                        sub_idx,
+                        &items,
+                        preview_tex.as_deref(),
+                        &caption,
+                        0.0,
+                        vp_scale,
+                        &mut hits,
+                    );
+
+                    // If previewing a 3D `card.res.gz` rig, append its projected 3D meshes right inside the preview card!
+                    if let Some((_, ref inst, ref textures)) = self.gallery_ui.card_rig_preview {
+                        for (k, img) in textures {
+                            compositor
+                                .ensure_texture(device, queue, k, img.width, img.height, &img.rgba);
+                        }
+                        let mut meshes = inst.evaluate_meshes();
+                        meshes.sort_by_key(|m| m.draw_order);
+                        for mesh in meshes {
+                            commands.push(DrawCommand::Mesh(MeshCommand::projected_3d(
+                                mesh.texture_key,
+                                mesh.positions,
+                                mesh.depths,
+                                mesh.uvs,
+                                mesh.indices,
+                                [1.0, 1.0, 1.0, mesh.opacity.clamp(0.0, 1.0)],
+                                mesh.depth_test,
+                                mesh.depth_write,
+                                mesh.cull_backface,
+                                false,
+                            )));
+                        }
+                    }
+                } else {
+                    // Voice Gallery (`albumvoice.dat`)
+                    let voices = self
+                        .gallery_catalog
+                        .as_ref()
+                        .map(|c| c.toradora.album_voices.clone())
+                        .unwrap_or_default();
+                    let page_start = (self.gallery_ui.voice_selected / 8) * 8;
+                    let page_end = (page_start + 8).min(voices.len());
+                    let slice = &voices[page_start..page_end];
+                    let items: Vec<GalleryListItemView<'_>> = slice
+                        .iter()
+                        .map(|v| GalleryListItemView {
+                            index: v.index,
+                            primary: &v.name,
+                            secondary: "albumvoice.dat",
+                            unlocked: true,
+                            selected: self.gallery_ui.voice_selected == v.index,
+                            active: self.gallery_ui.voice_playing_idx == Some(v.index),
+                        })
+                        .collect();
+                    let rms = audio.map_or(0.0, AudioOutputBackend::current_voice_rms);
+                    let cap = voices
+                        .get(self.gallery_ui.voice_selected)
+                        .map(|v| {
+                            format!(
+                                "Clip {}/{}: {} (Enter/Click: Play)",
+                                v.index + 1,
+                                voices.len(),
+                                v.name
+                            )
+                        })
+                        .unwrap_or_else(|| "Toradora Album Voice".into());
+                    push_toradora_extras_list_ui(
+                        ui_quads,
+                        &mut self.glyph_atlas,
+                        sub_idx,
+                        &items,
+                        None,
+                        &cap,
+                        rms,
+                        vp_scale,
+                        &mut hits,
+                    );
+                }
+            }
+        }
+
+        self.choice_hit_rects = hits;
+    }
+
+    fn render_settings_overlay(&mut self, ui_quads: &mut Vec<QuadCommand>, vp_scale: f32) {
+        let s = &self.settings;
+        let vals = [
+            format!("{}%", (s.master_volume * 100.0).round() as u32),
+            format!("{}%", (s.bgm_volume * 100.0).round() as u32),
+            format!("{}%", (s.se_volume * 100.0).round() as u32),
+            format!("{}%", (s.voice_volume * 100.0).round() as u32),
+            if s.typewriter_chars_per_sec >= 220.0 {
+                "Instant".to_string()
+            } else {
+                format!("{:.0} cps", s.typewriter_chars_per_sec)
+            },
+            format!("{:.1}s", s.auto_advance_delay_secs),
+            if s.skip_unread {
+                "ON (All Text)".to_string()
+            } else {
+                "OFF (Read Only)".to_string()
+            },
+            if s.unlock_all_gallery {
+                "ON (All Unlocked)".to_string()
+            } else {
+                "OFF (Progress)".to_string()
+            },
+            s.custom_font_path
+                .as_deref()
+                .map(|p| {
+                    Path::new(p)
+                        .file_name()
+                        .map(|n| format!("{} [Click: Reset]", n.to_string_lossy()))
+                        .unwrap_or_else(|| p.to_string())
+                })
+                .unwrap_or_else(|| format!("System ({})", self.glyph_atlas.font().source_label)),
+        ];
+
+        let rows = [
+            SettingsRowView {
+                index: 0,
+                label: "Master Volume",
+                value_text: &vals[0],
+                bar_fill: Some(s.master_volume),
+                selected: self.settings_selected == 0,
+            },
+            SettingsRowView {
+                index: 1,
+                label: "BGM Volume",
+                value_text: &vals[1],
+                bar_fill: Some(s.bgm_volume),
+                selected: self.settings_selected == 1,
+            },
+            SettingsRowView {
+                index: 2,
+                label: "SE / UI SFX Volume",
+                value_text: &vals[2],
+                bar_fill: Some(s.se_volume),
+                selected: self.settings_selected == 2,
+            },
+            SettingsRowView {
+                index: 3,
+                label: "Voice Volume",
+                value_text: &vals[3],
+                bar_fill: Some(s.voice_volume),
+                selected: self.settings_selected == 3,
+            },
+            SettingsRowView {
+                index: 4,
+                label: "Typewriter Speed",
+                value_text: &vals[4],
+                bar_fill: Some((s.typewriter_chars_per_sec - 10.0) / 230.0),
+                selected: self.settings_selected == 4,
+            },
+            SettingsRowView {
+                index: 5,
+                label: "Auto-Advance Delay",
+                value_text: &vals[5],
+                bar_fill: Some((s.auto_advance_delay_secs - 0.2) / 5.8),
+                selected: self.settings_selected == 5,
+            },
+            SettingsRowView {
+                index: 6,
+                label: "Skip Unread Dialogue",
+                value_text: &vals[6],
+                bar_fill: None,
+                selected: self.settings_selected == 6,
+            },
+            SettingsRowView {
+                index: 7,
+                label: "Unlock All Gallery & Flow",
+                value_text: &vals[7],
+                bar_fill: None,
+                selected: self.settings_selected == 7,
+            },
+            SettingsRowView {
+                index: 8,
+                label: "Display Font (.ttf/.otf)",
+                value_text: &vals[8],
+                bar_fill: None,
+                selected: self.settings_selected == 8,
+            },
+        ];
+
+        let footer = format!("Saved to: {}", self.save_manager.settings_path().display());
+        self.choice_hit_rects =
+            push_settings_overlay_ui(ui_quads, &mut self.glyph_atlas, &rows, &footer, vp_scale);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_ingame_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        compositor: &mut SceneCompositor,
+        commands: &mut Vec<DrawCommand>,
+        ui_quads: &mut Vec<QuadCommand>,
+        vp_scale: f32,
+    ) {
         // 0. Live PMF video frame (when external video decoder bridge is active)
         if let Some(ref video_key) = self.active_video_frame_key {
             commands.push(DrawCommand::Quad(QuadCommand::textured_hud(
@@ -804,11 +3409,7 @@ impl VnPlayerCore {
 
         // 6. HiDPI VN UI overlays (skipped when `ui_hidden == true`)
         let state = self.runtime.state();
-        self.choice_hit_rects.clear();
-        self.hud_hit_rects.clear();
-
         if !self.runtime.ui_hidden {
-            // Toradora HUD (calendar date, placename.txt.gz location, inventory, town map pins)
             let inv_views: Vec<InventoryItemView<'_>> = state
                 .inventory
                 .iter()
@@ -834,7 +3435,7 @@ impl VnPlayerCore {
                 || (state.map_overlay_active && !pin_views.is_empty())
             {
                 push_toradora_hud_ui(
-                    &mut ui_quads,
+                    ui_quads,
                     &mut self.glyph_atlas,
                     &ToradoraHudView {
                         calendar_date: state.calendar_date,
@@ -845,25 +3446,25 @@ impl VnPlayerCore {
                         map_pins: &pin_views,
                         map_event_labels: &map_labels,
                     },
-                    vp.scale,
+                    vp_scale,
                 );
             }
 
             if let Some(ref banner) = state.banner_text {
                 let banner_alpha = state.banner_remaining_secs.clamp(0.0, 1.0);
                 push_banner_ui(
-                    &mut ui_quads,
+                    ui_quads,
                     &mut self.glyph_atlas,
                     banner,
                     banner_alpha,
-                    vp.scale,
+                    vp_scale,
                 );
             }
 
             if let Some(ref dlg) = state.dialogue {
                 let mouth = dlg.sample_mouth_open(self.runtime.external_voice_rms());
                 push_dialogue_box_ui(
-                    &mut ui_quads,
+                    ui_quads,
                     &mut self.glyph_atlas,
                     &DialogueBoxView {
                         speaker: dlg.speaker_name.as_deref(),
@@ -877,7 +3478,7 @@ impl VnPlayerCore {
                         skip_read_mode: self.runtime.skip_read_mode,
                         voice_mouth_open: mouth,
                     },
-                    vp.scale,
+                    vp_scale,
                     self.elapsed_secs,
                 );
             }
@@ -904,11 +3505,11 @@ impl VnPlayerCore {
                     });
                 }
                 self.choice_hit_rects = push_choice_menu_ui(
-                    &mut ui_quads,
+                    ui_quads,
                     &mut self.glyph_atlas,
                     &btns,
                     ch.is_debug_menu,
-                    vp.scale,
+                    vp_scale,
                 );
             }
 
@@ -924,10 +3525,9 @@ impl VnPlayerCore {
                     })
                     .collect();
                 self.choice_hit_rects =
-                    push_ois_choice_ui(&mut ui_quads, &mut self.glyph_atlas, &btns, vp.scale);
+                    push_ois_choice_ui(ui_quads, &mut self.glyph_atlas, &btns, vp_scale);
             }
 
-            // Toradora `OP 803` MotionPortrait topic & intensity menu
             if let Some(ref mp_menu) = state.mp_topic_menu {
                 let topic_views: Vec<MpTopicItemView<'_>> = mp_menu
                     .slots
@@ -960,7 +3560,7 @@ impl VnPlayerCore {
                         (None, Vec::new())
                     };
                 self.choice_hit_rects = push_mp_topic_menu_ui(
-                    &mut ui_quads,
+                    ui_quads,
                     &mut self.glyph_atlas,
                     &MpTopicMenuView {
                         emotion_label: mp_menu.emotion_level.label(),
@@ -968,15 +3568,14 @@ impl VnPlayerCore {
                         expanded_topic_title: expanded_title,
                         options: &opt_views,
                     },
-                    vp.scale,
+                    vp_scale,
                 );
             }
 
-            // Oreimo `OP 1600` (Clue/Chat) & `OP 1700` (Mail/BBS) document popup
             if let Some(ref doc) = state.document_popup {
                 if doc.visible {
                     push_oreimo_document_ui(
-                        &mut ui_quads,
+                        ui_quads,
                         &mut self.glyph_atlas,
                         &OreimoDocumentView {
                             is_mail_bbs: doc.kind == OreimoDocumentKind::MailBbs,
@@ -985,7 +3584,7 @@ impl VnPlayerCore {
                             date: doc.date.as_deref(),
                             lines: &doc.lines,
                         },
-                        vp.scale,
+                        vp_scale,
                         self.elapsed_secs,
                     );
                 }
@@ -994,11 +3593,11 @@ impl VnPlayerCore {
             if let Some(ref hit) = state.last_ois_hit {
                 let lbl = format!("{} [Zone {}]", hit.mask_name, hit.zone_index);
                 push_ois_hit_indicator_ui(
-                    &mut ui_quads,
+                    ui_quads,
                     &mut self.glyph_atlas,
                     &lbl,
                     state.last_ois_hit_remaining_secs.clamp(0.0, 1.0),
-                    vp.scale,
+                    vp_scale,
                 );
             }
 
@@ -1009,26 +3608,25 @@ impl VnPlayerCore {
                     0.0
                 };
                 push_tsukkomi_hud(
-                    &mut ui_quads,
+                    ui_quads,
                     &mut self.glyph_atlas,
                     &TsukkomiHudView {
                         rect: tsuk.rect,
                         progress,
                     },
-                    vp.scale,
+                    vp_scale,
                     self.elapsed_secs,
                 );
             }
 
-            // Show graceful PMF handoff card when no live PMF video frame is being rendered
             if self.active_video_frame_key.is_none() {
                 if let Some(ref movie) = state.movie {
                     push_movie_handoff_ui(
-                        &mut ui_quads,
+                        ui_quads,
                         &mut self.glyph_atlas,
                         &movie.filename,
                         movie.skippable,
-                        vp.scale,
+                        vp_scale,
                     );
                 }
             }
@@ -1044,18 +3642,18 @@ impl VnPlayerCore {
                     })
                     .collect();
                 push_backlog_overlay_ui(
-                    &mut ui_quads,
+                    ui_quads,
                     &mut self.glyph_atlas,
                     &views,
                     self.runtime.backlog_scroll,
-                    vp.scale,
+                    vp_scale,
                 );
             }
 
             if self.show_touch_hud {
                 let disc_lbl = format!("D{}", self.runtime.active_disc_index() + 1);
                 self.hud_hit_rects = push_mobile_touch_hud_ui(
-                    &mut ui_quads,
+                    ui_quads,
                     &mut self.glyph_atlas,
                     &MobileTouchHudView {
                         auto_mode: self.runtime.auto_mode,
@@ -1064,51 +3662,222 @@ impl VnPlayerCore {
                         disc_label: Some(&disc_lbl),
                         can_switch_disc: self.runtime.can_switch_disc(),
                     },
-                    vp.scale,
-                );
-            }
-
-            if let Some((ref msg, rem)) = self.toast_message {
-                push_banner_ui(
-                    &mut ui_quads,
-                    &mut self.glyph_atlas,
-                    msg,
-                    rem.clamp(0.0, 1.0),
-                    vp.scale,
+                    vp_scale,
                 );
             }
         }
+    }
+}
 
-        commands.extend(ui_quads.into_iter().map(DrawCommand::Quad));
+/// Computes current UTC/wall-clock `("HH:MM:SS", "YYYY-MM-DD")` cleanly with zero external crates.
+fn current_wall_clock_strings() -> (String, String) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let h = rem / 3600;
+    let m = (rem % 3600) / 60;
+    let s = rem % 60;
 
-        // Upload updated HiDPI glyph atlas only when new glyphs were rasterized
-        if self.glyph_atlas.is_dirty() {
-            let (aw, ah) = self.glyph_atlas.dimensions();
-            compositor.update_glyph_atlas(device, queue, aw, ah, self.glyph_atlas.rgba_bytes());
-            self.glyph_atlas.clear_dirty();
+    // Civil date from Unix days (Howard Hinnant algorithm)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if mo <= 2 { y + 1 } else { y };
+    (
+        format!("{h:02}:{m:02}:{s:02}"),
+        format!("{yr:04}-{mo:02}-{d:02}"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ogw_script::build_synthetic_obj;
+    use ogw_vfs::{build_synthetic_gpda, crc32_mpeg2};
+
+    fn utf16_prefixed(s: &str) -> Vec<u8> {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let mut out = Vec::with_capacity(4 + units.len() * 2);
+        out.extend_from_slice(&(units.len() as u32).to_le_bytes());
+        for u in units {
+            out.extend_from_slice(&u.to_le_bytes());
         }
+        out
+    }
 
-        let cam_off = state.camera.effective_offset();
-        let camera = CameraTransform {
-            offset_x: cam_off[0],
-            offset_y: cam_off[1],
-            zoom: state.camera.zoom,
-        };
+    fn build_m7_synthetic_disc(root: &Path) {
+        std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+        std::fs::create_dir_all(root.join("PSP_GAME/INSDIR")).unwrap();
+        std::fs::write(
+            root.join("UMD_DATA.BIN"),
+            b"NPJH-50568|0000000000000000|0001|G             |",
+        )
+        .unwrap();
+        std::fs::write(root.join("PSP_GAME/USRDIR/bgm.awb"), b"AFS2").unwrap();
 
-        compositor.render_commands(
-            device,
-            queue,
-            encoder,
-            target_view,
-            vp,
-            camera,
-            &commands,
-            wgpu::Color {
-                r: 0.03,
-                g: 0.035,
-                b: 0.05,
-                a: 1.0,
-            },
+        // Script 0 (AASTARTPOINT), Script 1 (CH_000), Script 2 (CH_001)
+        let jmp1 = 1u32.to_le_bytes();
+        let obj0 = build_synthetic_obj("2012/01/01 00:00:00", &[(703, &jmp1)]);
+
+        let t1 = utf16_prefixed("俺の妹");
+        let op1800_0 = [0i32.to_le_bytes(), 0i32.to_le_bytes()].concat();
+        let mut msg1 = vec![0u8];
+        msg1.extend_from_slice(&(-1i16).to_le_bytes());
+        msg1.extend_from_slice(&(-1i16).to_le_bytes());
+        msg1.extend_from_slice(&utf16_prefixed("桐乃「最初のセリフ」"));
+        let jmp2 = 2u32.to_le_bytes();
+        let obj1 = build_synthetic_obj(
+            "2012/01/01 00:00:00",
+            &[(700, &t1), (1800, &op1800_0), (100, &msg1), (703, &jmp2)],
         );
+
+        let t2 = utf16_prefixed("バーストする部屋");
+        let op1800_1 = [1i32.to_le_bytes(), 0i32.to_le_bytes()].concat();
+        let mut msg2 = vec![0u8];
+        msg2.extend_from_slice(&(-1i16).to_le_bytes());
+        msg2.extend_from_slice(&(-1i16).to_le_bytes());
+        msg2.extend_from_slice(&utf16_prefixed("京介「次のチャプター」"));
+        let obj2 = build_synthetic_obj(
+            "2012/01/01 00:00:00",
+            &[(700, &t2), (1800, &op1800_1), (100, &msg2), (705, &[0; 4])],
+        );
+
+        let mut archive = vec![0u8; 32768];
+        archive[2048..2048 + obj0.len()].copy_from_slice(&obj0);
+        archive[8192..8192 + obj1.len()].copy_from_slice(&obj1);
+        archive[16384..16384 + obj2.len()].copy_from_slice(&obj2);
+        std::fs::write(root.join("PSP_GAME/INSDIR/RES.DAT"), &archive).unwrap();
+
+        let sm = format!(
+            "res.dat 0 32768 0 0 1 \r\n\
+             \tscript 2048 24576 0 0 3 \r\n\
+             \t\tAASTARTPOINT 2048 4096 0 0 1 \r\n\
+             \t\t\t000 2048 4096 0 0 1 \r\n\
+             \t\t\t\t000scriptAASTARTPOINT.obj.gz 2048 {} {} \r\n\
+             \t\tAKYO_0000A 8192 4096 0 0 1 \r\n\
+             \t\t\t000 8192 4096 0 0 1 \r\n\
+             \t\t\t\t000scriptAKYO_0000A.obj.gz 8192 {} {} \r\n\
+             \t\tAKYO_0010A 16384 4096 0 0 1 \r\n\
+             \t\t\t000 16384 4096 0 0 1 \r\n\
+             \t\t\t\t000scriptAKYO_0010A.obj.gz 16384 {} {} \r\n",
+            obj0.len(),
+            crc32_mpeg2(&obj0),
+            obj1.len(),
+            crc32_mpeg2(&obj1),
+            obj2.len(),
+            crc32_mpeg2(&obj2),
+        );
+        let sm_gpda = build_synthetic_gpda(&[("res.map.gz", sm.as_bytes())]);
+        let text_gpda = build_synthetic_gpda(&[(
+            "scriptname.txt",
+            b"AASTARTPOINT.txt\r\nAKYO_0000A.txt\r\nAKYO_0010A.txt\r\n",
+        )]);
+        let mut z1 = Vec::new();
+        z1.extend_from_slice(&3u32.to_le_bytes());
+        z1.extend_from_slice(&1u32.to_le_bytes());
+        z1.extend_from_slice(&4u32.to_le_bytes());
+        z1.extend_from_slice(&4u32.to_le_bytes());
+        let z2 = 0u32.to_le_bytes().to_vec();
+        let mut z3 = Vec::new();
+        z3.extend_from_slice(&2u32.to_le_bytes());
+        z3.extend_from_slice(&1u32.to_le_bytes());
+        z3.extend_from_slice(&2u32.to_le_bytes());
+        z3.extend_from_slice(&2u32.to_le_bytes());
+        z3.extend_from_slice(&2u32.to_le_bytes());
+        let script_gpda =
+            build_synthetic_gpda(&[("zz1.tmp", &z1), ("zz2.tmp", &z2), ("zz3.tmp", &z3)]);
+        let first_dat = build_synthetic_gpda(&[
+            ("seekmap", &sm_gpda),
+            ("text", &text_gpda),
+            ("script", &script_gpda),
+        ]);
+        std::fs::write(root.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+    }
+
+    #[test]
+    fn title_menu_flowchart_settings_and_loose_translation_overrides_work_end_to_end() {
+        use crate::save::SaveSnapshot;
+        let base = std::env::temp_dir().join(format!(
+            "ogw_m7_player_test_{}_{}",
+            std::process::id(),
+            SaveSnapshot::now_unix()
+        ));
+        let disc = base.join("disc1");
+        let save_dir = base.join("saves");
+        let override_dir = base.join("mods");
+        build_m7_synthetic_disc(&disc);
+
+        // Place a loose-file English translation override for AKYO_0000A!
+        std::fs::create_dir_all(override_dir.join("NPJH-50568/translations")).unwrap();
+        std::fs::write(
+            override_dir.join("NPJH-50568/translations/AKYO_0000A.json"),
+            r#"{ "2": "Kirino「First translated English line!」" }"#,
+        )
+        .unwrap();
+
+        let mount = MultiDiscMount::open_discs(&[disc], &[override_dir], false).unwrap();
+        let mut core = VnPlayerCore::open(mount, None, Some(&save_dir), false).unwrap();
+        let mut audio = NullAudioBackend::default();
+
+        // 1. Enter Title Screen & navigate to Settings -> toggle Unlock All & adjust Master Volume
+        core.enter_title_screen(&mut audio);
+        assert_eq!(core.overlay_mode, PlayerOverlayMode::TitleMenu);
+        core.handle_action(PlayerAction::ChooseIndex(5), &mut audio); // Settings
+        assert_eq!(core.overlay_mode, PlayerOverlayMode::Settings);
+        core.handle_action(PlayerAction::NavigateRight, &mut audio); // Master vol 85% -> 90%
+        assert!((core.settings.master_volume - 0.90).abs() < 1e-4);
+        assert!((audio.master_volume - 0.90).abs() < 1e-4);
+        // Navigate to row 7 (Unlock All Gallery & Flow) and enable it
+        for _ in 0..7 {
+            core.handle_action(PlayerAction::NavigateDown, &mut audio);
+        }
+        core.handle_action(PlayerAction::Advance, &mut audio);
+        assert!(core.settings.unlock_all_gallery);
+        assert!(save_dir.join("settings.json").is_file());
+        // Return to Title Menu
+        core.handle_action(PlayerAction::CancelOrHideUi, &mut audio);
+        assert_eq!(core.overlay_mode, PlayerOverlayMode::TitleMenu);
+
+        // 2. Open Flowchart -> select node #1 (CH_001, unlocked via Unlock All) and jump!
+        core.handle_action(PlayerAction::ChooseIndex(3), &mut audio); // Flowchart
+        assert_eq!(core.overlay_mode, PlayerOverlayMode::Flowchart);
+        assert_eq!(core.flowchart.as_ref().unwrap().nodes.len(), 2);
+        core.handle_action(PlayerAction::NavigateRight, &mut audio);
+        assert_eq!(core.flowchart_selected, 1);
+        core.handle_action(PlayerAction::Advance, &mut audio);
+        assert_eq!(core.overlay_mode, PlayerOverlayMode::InGame);
+        assert_eq!(core.runtime.vm().state().script_id, 2);
+
+        // 3. Return to Title Menu -> New Game -> verify loose JSON translation override took effect!
+        core.enter_title_screen(&mut audio);
+        core.handle_action(PlayerAction::ChooseIndex(0), &mut audio); // New Game -> script #1
+        assert_eq!(core.overlay_mode, PlayerOverlayMode::InGame);
+        assert_eq!(core.runtime.vm().state().script_id, 1);
+        let dlg = core.runtime.state().dialogue.as_ref().unwrap();
+        assert_eq!(dlg.speaker_name.as_deref(), Some("Kirino"));
+        assert!(dlg
+            .line
+            .plain_text()
+            .contains("First translated English line!"));
+        assert_eq!(core.runtime.state().stats.translation_overrides_applied, 1);
+
+        // 4. Quick Save -> Title Menu -> Continue restores cleanly
+        core.quick_save();
+        assert!(core.save_manager.has_any_save(10));
+        core.enter_title_screen(&mut audio);
+        core.handle_action(PlayerAction::ChooseIndex(1), &mut audio); // Continue
+        assert_eq!(core.overlay_mode, PlayerOverlayMode::InGame);
+        assert_eq!(core.runtime.vm().state().script_id, 1);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

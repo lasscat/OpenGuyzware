@@ -6,9 +6,10 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 use ogw_audio::{decode_audio, inspect_audio, AfsReader, AwbReader, VolEnvelope};
 use ogw_engine::{
-    generate_fingerprint, infer_live2d_textures_for_model, lookup_known_game,
-    mp_bundle_name_for_model_id, RuntimeBlock, SaveManager, SceneAssetResolver, SceneRuntime,
-    VfsScriptHost,
+    extract_translation_template, generate_fingerprint, infer_live2d_textures_for_model,
+    lookup_known_game, mp_bundle_name_for_model_id, resolve_translation_dir,
+    verify_script_translation, FlowchartGraph, RuntimeBlock, SaveManager, SceneAssetResolver,
+    SceneRuntime, UiSfxKind, VfsScriptHost,
 };
 use ogw_gfx::decode_gim;
 use ogw_live2d::{HitMask, Live2dModelInstance, MocModel, MotionClip};
@@ -146,6 +147,20 @@ enum Commands {
         #[arg(long, default_value_t = 40)]
         steps: usize,
     },
+    /// Export clean structured JSON translation templates (preserving ruby tags & insn indices) for every script on disc
+    DumpTranslations {
+        /// Path to a .iso file or extracted UMD directory
+        path: PathBuf,
+        /// Output directory (writes <out_dir>/<GAME_ID>/translations/<script_stem>.json)
+        out_dir: PathBuf,
+    },
+    /// Validate loose-file JSON translation overrides for coverage, instruction indices, choice counts, and inline tag syntax
+    VerifyTranslations {
+        /// Path to a .iso file or extracted UMD directory
+        path: PathBuf,
+        /// Translation directory (<dir>, <dir>/translations, or <dir>/<GAME_ID>/translations)
+        trans_dir: PathBuf,
+    },
     /// Run non-destructive integrity verification across UMD, first.dat, seekmap, zz1-3, and GIMs
     Verify {
         /// Path to a .iso file or extracted UMD directory
@@ -203,6 +218,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             disc2,
             steps,
         } => cmd_multi_disc_smoke(disc1, disc2, steps),
+        Commands::DumpTranslations { path, out_dir } => cmd_dump_translations(path, out_dir),
+        Commands::VerifyTranslations { path, trans_dir } => {
+            cmd_verify_translations(path, trans_dir)
+        }
         Commands::Verify { path, deep } => cmd_verify(path, deep),
     }
 }
@@ -2000,6 +2019,31 @@ fn cmd_scene_smoke(
     println!(
         "  [OK] SaveManager JSON slot round-trip + scene restore passed (total_yields={yields_processed})"
     );
+
+    // 5. Milestone 7 verification: Title assets + UI SFX + Route Flowchart + Extras / Gallery Hub indexing
+    let title_bg_ok = rt.host_mut().resolve_title_backdrop_asset().is_some();
+    let title_logo_ok = rt.host_mut().resolve_title_logo_asset().is_some();
+    let ui_sfx_ok = rt
+        .host_mut()
+        .decode_ui_sfx_asset(UiSfxKind::Confirm)
+        .is_some();
+    let flowchart = FlowchartGraph::extract_from_host(rt.host_mut());
+    let gallery = rt.host_mut().build_gallery_catalog();
+    if flowchart.nodes.is_empty() {
+        return Err("FlowchartGraph extracted 0 nodes".into());
+    }
+    println!(
+        "  [OK] M7 Title/Flowchart/Gallery: title_bg={title_bg_ok}, logo={title_logo_ok}, ui_sfx={ui_sfx_ok}, flowchart={} nodes/{} edges, cg_groups={}, bgms={}, commentary={}, movies={}, td_cards={}, td_voices={}, td_clock_mp={}",
+        flowchart.nodes.len(),
+        flowchart.edges.len(),
+        gallery.cg_groups.len(),
+        gallery.bgm_tracks.len(),
+        gallery.commentary_tracks.len(),
+        gallery.movies.len(),
+        gallery.toradora.card_textures.len(),
+        gallery.toradora.album_voices.len(),
+        gallery.toradora.clock_mp_bundles.len(),
+    );
     Ok(())
 }
 
@@ -2200,4 +2244,155 @@ fn cmd_multi_disc_smoke(
 
     let _ = std::fs::remove_dir_all(&save_dir);
     run_result
+}
+
+fn cmd_dump_translations(
+    path: PathBuf,
+    out_dir: PathBuf,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut vfs = MountedVfs::open(&path)?;
+    let disc_id = ogw_vfs::format_disc_id(vfs.disc_id().unwrap_or("UNKNOWN"));
+    let mut host = VfsScriptHost::open(&mut vfs)?;
+    let target_dir = out_dir.join(&disc_id).join("translations");
+    std::fs::create_dir_all(&target_dir)?;
+
+    let script_count = host.resolved_scripts().len();
+    let mut files_written = 0usize;
+    let mut total_entries = 0usize;
+    let mut total_ruby_entries = 0usize;
+
+    for sid in 0..script_count {
+        let stem = host.resolved_scripts()[sid].stem.clone();
+        let obj = host.parse_obj(sid)?;
+        let ir = IrScript::lower(&obj, Some(sid), Some(stem.clone()));
+        let tpl = extract_translation_template(&disc_id, sid, &stem, &ir);
+        if tpl.entries.is_empty() {
+            continue;
+        }
+        total_entries += tpl.entries.len();
+        total_ruby_entries += tpl
+            .entries
+            .values()
+            .filter(|e| !e.ruby_tags.is_empty())
+            .count();
+
+        let out_path = target_dir.join(format!("{stem}.json"));
+        std::fs::write(&out_path, serde_json::to_string_pretty(&tpl)?)?;
+        files_written += 1;
+    }
+
+    let manifest = serde_json::json!({
+        "schema_version": 1,
+        "disc_id": disc_id,
+        "scripts_total": script_count,
+        "translation_files": files_written,
+        "translatable_entries": total_entries,
+        "ruby_tagged_entries": total_ruby_entries,
+    });
+    std::fs::write(
+        target_dir.join("_manifest.json"),
+        serde_json::to_string_pretty(&manifest)?,
+    )?;
+
+    println!(
+        "Exported {files_written}/{script_count} script translation templates to {} ({total_entries} translatable entries, {total_ruby_entries} with ruby tags)",
+        target_dir.display()
+    );
+    Ok(())
+}
+
+fn cmd_verify_translations(
+    path: PathBuf,
+    trans_dir: PathBuf,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut vfs = MountedVfs::open(&path)?;
+    let disc_id = ogw_vfs::format_disc_id(vfs.disc_id().unwrap_or("UNKNOWN"));
+    let resolved_dir = resolve_translation_dir(&trans_dir, &disc_id);
+    if !resolved_dir.is_dir() {
+        return Err(format!(
+            "translation directory not found: {}",
+            resolved_dir.display()
+        )
+        .into());
+    }
+
+    let mut host = VfsScriptHost::open(&mut vfs)?;
+    let mut json_files: Vec<PathBuf> = std::fs::read_dir(&resolved_dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                && p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| !n.eq_ignore_ascii_case("_manifest.json"))
+        })
+        .collect();
+    json_files.sort();
+
+    if json_files.is_empty() {
+        return Err(format!(
+            "no script translation .json files found in {}",
+            resolved_dir.display()
+        )
+        .into());
+    }
+
+    let mut total_translatable_in_files = 0usize;
+    let mut total_translated = 0usize;
+    let mut total_ruby_preserved = 0usize;
+    let mut all_errors: Vec<String> = Vec::new();
+
+    for file_path in &json_files {
+        let stem = file_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let Some(entry) = host.find_script(&stem).cloned() else {
+            all_errors.push(format!(
+                "{}: unknown script stem {:?} (not in disc script list)",
+                file_path.display(),
+                stem
+            ));
+            continue;
+        };
+        let raw_json = std::fs::read_to_string(file_path)?;
+        let obj = host.parse_obj(entry.script_id)?;
+        let ir = IrScript::lower(&obj, Some(entry.script_id), Some(entry.stem.clone()));
+        let check = verify_script_translation(&ir, &raw_json);
+        total_translatable_in_files += check.total_translatable;
+        total_translated += check.translated_entries;
+        total_ruby_preserved += check.ruby_entries_preserved;
+        for err in check.errors {
+            all_errors.push(format!("{stem}.json: {err}"));
+        }
+    }
+
+    let coverage_pct = if total_translatable_in_files > 0 {
+        (total_translated as f64 / total_translatable_in_files as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    if !all_errors.is_empty() {
+        for err in all_errors.iter().take(30) {
+            eprintln!("  [ERR] {err}");
+        }
+        return Err(format!(
+            "verify-translations found {} error(s) across {} file(s)",
+            all_errors.len(),
+            json_files.len()
+        )
+        .into());
+    }
+
+    println!(
+        "  [OK] Verified {} translation file(s) for {disc_id} in {}: {total_translated}/{total_translatable_in_files} entries translated ({coverage_pct:.1}%), {total_ruby_preserved} ruby-tagged lines preserved, 0 errors",
+        json_files.len(),
+        resolved_dir.display()
+    );
+    Ok(())
 }

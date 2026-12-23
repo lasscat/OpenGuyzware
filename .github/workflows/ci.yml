@@ -50,5 +50,23 @@ jobs:
         with:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
-      - name: Check all library crates and ogw-android for Android target
+      - name: Check all library crates and ogw-android (NDK-free default feature)
         run: cargo check --target aarch64-linux-android -p ogw-vfs -p ogw-gfx -p ogw-audio -p ogw-video -p ogw-script -p ogw-live2d -p ogw-motionportrait -p ogw-engine -p ogw-android
+      - name: Check ogw-android with Android NDK game-activity feature
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [[ -z "${NDK_HOME}" || ! -d "${NDK_HOME}" ]]; then
+            echo "Android NDK not found in runner environment" >&2
+            exit 1
+          fi
+          TOOLCHAIN="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "Using Android NDK at ${NDK_HOME}"
+          export ANDROID_NDK_HOME="${NDK_HOME}"
+          export PATH="${TOOLCHAIN}:${PATH}"
+          export CC_aarch64_linux_android="${TOOLCHAIN}/aarch64-linux-android26-clang"
+          export CXX_aarch64_linux_android="${TOOLCHAIN}/aarch64-linux-android26-clang++"
+          export AR_aarch64_linux_android="${TOOLCHAIN}/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN}/aarch64-linux-android26-clang"
+          cargo check --target aarch64-linux-android -p ogw-android --no-default-features --features game-activity

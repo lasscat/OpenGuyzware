@@ -178,8 +178,9 @@ impl AndroidPlayerState {
         }
     }
 
-    /// Renders the active VN scene via the shared `SceneCompositor` pipeline (or clears the
-    /// surface while waiting for the Kotlin SAF `.iso`/folder picker).
+    /// Renders the active VN scene (or native Title / Flowchart / Gallery / Settings overlay) via
+    /// the shared `SceneCompositor` pipeline.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_frame(
         &mut self,
         device: &wgpu::Device,
@@ -187,10 +188,21 @@ impl AndroidPlayerState {
         encoder: &mut wgpu::CommandEncoder,
         target_view: &wgpu::TextureView,
         compositor: &mut SceneCompositor,
+        audio: &AndroidAudioBridge,
     ) {
         let (w, h) = self.surface_size;
         if let Some(ref mut player) = self.player {
-            player.render_scene(device, queue, encoder, target_view, compositor, w, h, 0.0);
+            player.render_scene_with_audio(
+                device,
+                queue,
+                encoder,
+                target_view,
+                compositor,
+                w,
+                h,
+                0.0,
+                Some(audio),
+            );
         } else {
             let vp = ViewportRect::fit_aspect(w, h);
             compositor.render(
@@ -208,6 +220,13 @@ impl AndroidPlayerState {
                     a: 1.0,
                 },
             );
+        }
+    }
+
+    /// Transitions the active Android player onto the shared native Title Screen & Main Menu.
+    pub fn enter_title_screen(&mut self, audio: &mut AndroidAudioBridge) {
+        if let Some(ref mut player) = self.player {
+            player.enter_title_screen(audio);
         }
     }
 }
@@ -427,6 +446,25 @@ mod tests {
         assert_eq!(
             state.player.as_ref().unwrap().runtime.host().disc_id(),
             "NPJH-50569"
+        );
+
+        // Tap MENU touch HUD button -> opens native Title Screen & Main Menu
+        let menu_rect = state
+            .player
+            .as_ref()
+            .unwrap()
+            .hud_hit_rects
+            .iter()
+            .find(|h| h.button == TouchHudButton::Menu)
+            .unwrap()
+            .rect;
+        let menu_px = (menu_rect[0] + menu_rect[2] * 0.5) * 2.0;
+        let menu_py = (menu_rect[1] + menu_rect[3] * 0.5) * 2.0;
+        state.on_touch(0, TouchPhase::Down, menu_px, menu_py, &mut audio);
+        state.on_touch(0, TouchPhase::Up, menu_px, menu_py, &mut audio);
+        assert_eq!(
+            state.player.as_ref().unwrap().overlay_mode,
+            ogw_engine::PlayerOverlayMode::TitleMenu
         );
 
         // Android Pause pauses audio AND writes auto-quicksave + system.json

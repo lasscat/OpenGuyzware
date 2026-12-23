@@ -11,6 +11,8 @@ struct TrackChannel {
     channels: usize,
     sample_rate: u32,
     loop_points: Option<LoopPoints>,
+    loop_enabled: bool,
+    paused: bool,
     volume: f32,
     /// Fractional source frame cursor for clean resampling to device output rate.
     frame_pos: f64,
@@ -19,16 +21,13 @@ struct TrackChannel {
 
 impl TrackChannel {
     fn new(decoded: DecodedAudio, volume: f32, looping: bool) -> Self {
-        let loop_points = if looping {
-            decoded.info.loop_points
-        } else {
-            None
-        };
         Self {
             samples: decoded.samples,
             channels: usize::from(decoded.info.channels.max(1)),
             sample_rate: decoded.info.sample_rate.max(1),
-            loop_points,
+            loop_points: decoded.info.loop_points,
+            loop_enabled: looping,
+            paused: false,
             volume,
             frame_pos: 0.0,
             finished: false,
@@ -39,18 +38,33 @@ impl TrackChannel {
         self.samples.len() / self.channels
     }
 
+    fn duration_seconds(&self) -> f64 {
+        self.total_frames() as f64 / f64::from(self.sample_rate.max(1))
+    }
+
+    fn elapsed_seconds(&self) -> f64 {
+        self.frame_pos / f64::from(self.sample_rate.max(1))
+    }
+
     fn sample_stereo(&mut self, output_rate: u32) -> Option<(f32, f32)> {
+        if self.paused {
+            return Some((0.0, 0.0));
+        }
         let total = self.total_frames();
         if self.finished || total == 0 {
             self.finished = true;
             return None;
         }
 
-        if let Some(lp) = self.loop_points {
-            let end = (lp.end_sample as usize).min(total);
-            let start = (lp.start_sample as usize).min(end);
-            if end > start && self.frame_pos >= end as f64 {
-                self.frame_pos = start as f64 + (self.frame_pos - end as f64);
+        if self.loop_enabled {
+            if let Some(lp) = self.loop_points {
+                let end = (lp.end_sample as usize).min(total);
+                let start = (lp.start_sample as usize).min(end);
+                if end > start && self.frame_pos >= end as f64 {
+                    self.frame_pos = start as f64 + (self.frame_pos - end as f64);
+                }
+            } else if self.frame_pos >= total as f64 {
+                self.frame_pos = 0.0;
             }
         }
 
@@ -77,6 +91,10 @@ impl TrackChannel {
 struct MixerInner {
     output_sample_rate: u32,
     master_volume: f32,
+    bgm_volume: f32,
+    se_volume: f32,
+    voice_volume: f32,
+    bgm_loop_flags: [bool; 2],
     bgm: [Option<TrackChannel>; 2],
     se: Vec<TrackChannel>,
     voice: Option<TrackChannel>,
@@ -103,7 +121,11 @@ impl AndroidAudioMixer {
         Self {
             inner: Arc::new(Mutex::new(MixerInner {
                 output_sample_rate: output_sample_rate.max(8_000),
-                master_volume: 0.9,
+                master_volume: 0.85,
+                bgm_volume: 0.80,
+                se_volume: 0.90,
+                voice_volume: 1.0,
+                bgm_loop_flags: [true, true],
                 bgm: [None, None],
                 se: Vec::new(),
                 voice: None,
@@ -145,6 +167,9 @@ impl AndroidAudioMixer {
 
         let rate = guard.output_sample_rate;
         let master = guard.master_volume;
+        let bgm_vol = guard.bgm_volume;
+        let se_vol = guard.se_volume;
+        let voice_vol = guard.voice_volume;
         let frames = out.len() / 2;
         let mut voice_sq_sum = 0.0f64;
         let mut voice_samples = 0usize;
@@ -156,23 +181,23 @@ impl AndroidAudioMixer {
             for bgm in &mut guard.bgm {
                 if let Some(ch) = bgm.as_mut() {
                     if let Some((bl, br)) = ch.sample_stereo(rate) {
-                        l += bl;
-                        r += br;
+                        l += bl * bgm_vol;
+                        r += br * bgm_vol;
                     }
                 }
             }
 
             for se in &mut guard.se {
                 if let Some((sl, sr)) = se.sample_stereo(rate) {
-                    l += sl;
-                    r += sr;
+                    l += sl * se_vol;
+                    r += sr * se_vol;
                 }
             }
 
             if let Some(ref mut v) = guard.voice {
                 if let Some((vl, vr)) = v.sample_stereo(rate) {
-                    l += vl;
-                    r += vr;
+                    l += vl * voice_vol;
+                    r += vr * voice_vol;
                     let mono = 0.5 * (f64::from(vl) + f64::from(vr));
                     voice_sq_sum += mono * mono;
                     voice_samples += 1;
@@ -209,7 +234,8 @@ impl AudioOutputBackend for AndroidAudioMixer {
     fn play_bgm(&mut self, channel: u8, decoded: DecodedAudio, volume: f32) -> Result<(), String> {
         let idx = usize::from(channel.min(1));
         let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
-        guard.bgm[idx] = Some(TrackChannel::new(decoded, volume.clamp(0.0, 1.5), true));
+        let looping = guard.bgm_loop_flags[idx];
+        guard.bgm[idx] = Some(TrackChannel::new(decoded, volume.clamp(0.0, 1.5), looping));
         Ok(())
     }
 
@@ -264,6 +290,67 @@ impl AudioOutputBackend for AndroidAudioMixer {
 
     fn is_voice_playing(&self) -> bool {
         self.voice_playing.load(Ordering::Relaxed)
+    }
+
+    fn set_channel_volumes(&mut self, master: f32, bgm: f32, se: f32, voice: f32) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.master_volume = master.clamp(0.0, 1.0);
+            guard.bgm_volume = bgm.clamp(0.0, 1.0);
+            guard.se_volume = se.clamp(0.0, 1.0);
+            guard.voice_volume = voice.clamp(0.0, 1.0);
+        }
+    }
+
+    fn set_bgm_looping(&mut self, channel: u8, looping: bool) {
+        let idx = usize::from(channel.min(1));
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.bgm_loop_flags[idx] = looping;
+            if let Some(ref mut ch) = guard.bgm[idx] {
+                ch.loop_enabled = looping;
+            }
+        }
+    }
+
+    fn is_bgm_looping(&self, channel: u8) -> bool {
+        let idx = usize::from(channel.min(1));
+        self.inner
+            .lock()
+            .map(|g| g.bgm_loop_flags[idx])
+            .unwrap_or(true)
+    }
+
+    fn is_bgm_playing(&self, channel: u8) -> bool {
+        let idx = usize::from(channel.min(1));
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.bgm[idx].as_ref().map(|c| !c.finished && !c.paused))
+            .unwrap_or(false)
+    }
+
+    fn is_bgm_paused(&self, channel: u8) -> bool {
+        let idx = usize::from(channel.min(1));
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.bgm[idx].as_ref().map(|c| !c.finished && c.paused))
+            .unwrap_or(false)
+    }
+
+    fn toggle_bgm_pause(&mut self, channel: u8) {
+        let idx = usize::from(channel.min(1));
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(ref mut ch) = guard.bgm[idx] {
+                ch.paused = !ch.paused;
+            }
+        }
+    }
+
+    fn bgm_playback_progress(&self, channel: u8) -> Option<(f64, f64)> {
+        let idx = usize::from(channel.min(1));
+        let guard = self.inner.lock().ok()?;
+        let ch = guard.bgm[idx].as_ref()?;
+        Some((ch.elapsed_seconds(), ch.duration_seconds()))
     }
 }
 
@@ -395,6 +482,34 @@ impl AudioOutputBackend for AndroidAudioBridge {
 
     fn is_voice_playing(&self) -> bool {
         self.mixer.is_voice_playing()
+    }
+
+    fn set_channel_volumes(&mut self, master: f32, bgm: f32, se: f32, voice: f32) {
+        self.mixer.set_channel_volumes(master, bgm, se, voice);
+    }
+
+    fn set_bgm_looping(&mut self, channel: u8, looping: bool) {
+        self.mixer.set_bgm_looping(channel, looping);
+    }
+
+    fn is_bgm_looping(&self, channel: u8) -> bool {
+        self.mixer.is_bgm_looping(channel)
+    }
+
+    fn is_bgm_playing(&self, channel: u8) -> bool {
+        self.mixer.is_bgm_playing(channel)
+    }
+
+    fn is_bgm_paused(&self, channel: u8) -> bool {
+        self.mixer.is_bgm_paused(channel)
+    }
+
+    fn toggle_bgm_pause(&mut self, channel: u8) {
+        self.mixer.toggle_bgm_pause(channel);
+    }
+
+    fn bgm_playback_progress(&self, channel: u8) -> Option<(f64, f64)> {
+        self.mixer.bgm_playback_progress(channel)
     }
 }
 

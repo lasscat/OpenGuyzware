@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::fingerprint::Result;
 use crate::portrait::{SavedLive2dPortraitState, SavedMotionPortraitState, SavedPortraitState};
 use crate::profile::canonical_series_save_id;
+use crate::settings::UserSettings;
 
 /// Single entry in the rolling dialogue backlog history.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -84,6 +85,9 @@ pub struct SystemSave {
     /// Unlocked BGM gallery keys (`<DISC_ID>:<track_id>`).
     #[serde(default)]
     pub unlocked_bgms: BTreeSet<String>,
+    /// Per-disc visited route flowchart node IDs keyed by canonical `disc_id -> node_ids`.
+    #[serde(default)]
+    pub visited_flowchart_nodes_by_disc: BTreeMap<String, BTreeSet<String>>,
     /// Most recently played disc ID.
     #[serde(default)]
     pub last_disc_id: Option<String>,
@@ -149,6 +153,26 @@ impl SystemSave {
     pub fn read_messages_for_disc(&self, disc_id: &str) -> BTreeSet<usize> {
         let key = format_disc_id(disc_id);
         self.read_messages_by_disc
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn merge_flowchart_nodes(&mut self, disc_id: &str, nodes: &BTreeSet<String>) {
+        if nodes.is_empty() {
+            return;
+        }
+        let key = format_disc_id(disc_id);
+        self.visited_flowchart_nodes_by_disc
+            .entry(key)
+            .or_default()
+            .extend(nodes.iter().cloned());
+        self.updated_at_unix = SaveSnapshot::now_unix();
+    }
+
+    pub fn visited_flowchart_nodes_for_disc(&self, disc_id: &str) -> BTreeSet<String> {
+        let key = format_disc_id(disc_id);
+        self.visited_flowchart_nodes_by_disc
             .get(&key)
             .cloned()
             .unwrap_or_default()
@@ -278,6 +302,63 @@ impl SaveManager {
 
     pub fn system_save_path(&self) -> PathBuf {
         self.save_dir.join("system.json")
+    }
+
+    pub fn settings_path(&self) -> PathBuf {
+        self.save_dir.join("settings.json")
+    }
+
+    /// Writes `UserSettings` to `settings.json` atomically.
+    pub fn save_settings(&self, settings: &UserSettings) -> Result<PathBuf> {
+        let path = self.settings_path();
+        write_string_atomic(&path, &settings.to_json()?)?;
+        Ok(path)
+    }
+
+    /// Loads `UserSettings` from `settings.json`, returning `None` if not yet created.
+    pub fn load_settings(&self) -> Result<Option<UserSettings>> {
+        let path = self.settings_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let json = std::fs::read_to_string(path)?;
+        Ok(Some(UserSettings::from_json(&json)?))
+    }
+
+    /// Loads `UserSettings` or returns defaults if `settings.json` does not exist or is unreadable.
+    pub fn load_or_default_settings(&self) -> UserSettings {
+        self.load_settings()
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .sanitized()
+    }
+
+    /// Returns the most recently written save across `quicksave.json` and numbered slots `0..max_slots`.
+    pub fn latest_save_snapshot(&self, max_slots: usize) -> Option<(String, SaveSnapshot)> {
+        let mut best: Option<(String, SaveSnapshot)> = None;
+        if let Ok(q) = self.quick_load() {
+            best = Some(("Quick Save".to_string(), q));
+        }
+        for slot in 0..max_slots {
+            if let Ok(snap) = self.load_slot(slot) {
+                let replace = best
+                    .as_ref()
+                    .is_none_or(|(_, cur)| snap.saved_at_unix >= cur.saved_at_unix);
+                if replace {
+                    best = Some((format!("Slot {}", slot + 1), snap));
+                }
+            }
+        }
+        best
+    }
+
+    /// Returns `true` if any save (`quicksave.json` or `slot_00..slot_XX.json`) exists.
+    pub fn has_any_save(&self, max_slots: usize) -> bool {
+        if self.quicksave_path().is_file() {
+            return true;
+        }
+        (0..max_slots).any(|slot| self.slot_path(slot).is_file())
     }
 
     /// Writes a save snapshot to numbered slot `slot` atomically (`.tmp` + rename).

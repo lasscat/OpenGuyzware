@@ -28,6 +28,10 @@ use crate::save::{
     TownMapPin,
 };
 use crate::script_host::{load_disc_text_tables, DiscTextTables, ResolvedScriptEntry};
+use crate::settings::UserSettings;
+use crate::translation::{
+    apply_translation_overrides, resolve_translation_override_file, ScriptTranslationOverrides,
+};
 
 const MAX_BACKLOG_ENTRIES: usize = 200;
 
@@ -394,12 +398,13 @@ impl DialoguePresentation {
     }
 
     /// Advances typewriter reveal, voice lip-sync clock, and auto/skip timers.
-    /// Returns `true` when Auto mode, script `mode == 2`, or Skip-Read triggers automatic advance.
+    /// Returns `true` when Auto mode, script `mode == 2`, or Skip mode triggers automatic advance.
     pub fn update(
         &mut self,
         dt_seconds: f32,
         auto_mode: bool,
         skip_read_mode: bool,
+        skip_unread: bool,
         auto_delay_secs: f32,
     ) -> bool {
         let dt = dt_seconds.max(0.0);
@@ -412,19 +417,23 @@ impl DialoguePresentation {
             }
         }
 
-        // Skip-Read immediately reveals already-read lines and advances rapidly.
-        if skip_read_mode && self.already_read {
+        // Skip mode immediately reveals already-read lines (or all lines when `skip_unread == true`).
+        if skip_read_mode && (self.already_read || skip_unread) {
             self.reveal_all();
             self.skip_elapsed_secs += dt;
             return self.skip_elapsed_secs >= 0.05;
         }
 
         if !self.is_typewriter_complete() {
-            self.char_accum += dt * self.chars_per_second;
-            let step = self.char_accum.floor() as usize;
-            if step > 0 {
-                self.char_accum -= step as f32;
-                self.revealed_chars = (self.revealed_chars + step).min(self.total_chars);
+            if self.chars_per_second >= 220.0 {
+                self.reveal_all();
+            } else {
+                self.char_accum += dt * self.chars_per_second;
+                let step = self.char_accum.floor() as usize;
+                if step > 0 {
+                    self.char_accum -= step as f32;
+                    self.revealed_chars = (self.revealed_chars + step).min(self.total_chars);
+                }
             }
             return false;
         }
@@ -619,6 +628,7 @@ pub struct AssetResolutionStats {
     pub se_headers_ok: usize,
     pub voice_headers_ok: usize,
     pub voicepack_entries_synced: usize,
+    pub translation_overrides_applied: usize,
     pub resolution_errors: Vec<String>,
 }
 
@@ -646,6 +656,7 @@ pub struct SceneState {
     pub unlocked_cgs: BTreeSet<String>,
     pub unlocked_bgms: BTreeSet<String>,
     pub cleared_endings: BTreeSet<String>,
+    pub visited_flowchart_nodes: BTreeSet<String>,
     pub portrait_tint: [f32; 3],
     pub screen_overlay: ScreenOverlayState,
     pub camera: CameraState,
@@ -693,6 +704,7 @@ impl Default for SceneState {
             unlocked_cgs: BTreeSet::new(),
             unlocked_bgms: BTreeSet::new(),
             cleared_endings: BTreeSet::new(),
+            visited_flowchart_nodes: BTreeSet::new(),
             portrait_tint: [1.0, 1.0, 1.0],
             screen_overlay: ScreenOverlayState::default(),
             camera: CameraState::default(),
@@ -844,6 +856,26 @@ impl SceneHost {
         0
     }
 
+    /// Returns the first playable story script ID (`1` when script `0` is a debug jump menu
+    /// `STARTPOINT`/`AASTARTPOINT`/`_AASTARTPOINT` and script `1` exists, else `entry_script_id()`).
+    pub fn first_story_script_id(&self) -> usize {
+        let entry = self.entry_script_id();
+        if let Some(r) = self.resolved_scripts.get(entry) {
+            let up = r.stem.to_ascii_uppercase();
+            if matches!(up.as_str(), "STARTPOINT" | "AASTARTPOINT" | "_AASTARTPOINT")
+                && self.resolved_scripts.len() > 1
+            {
+                return 1;
+            }
+        }
+        entry
+    }
+
+    /// Parses the raw `.obj` bytecode for `script_id` (used by `FlowchartGraph` and CLI tools).
+    pub fn parse_obj_public(&mut self, script_id: usize) -> Result<ObjScript> {
+        self.parse_obj(script_id)
+    }
+
     /// Looks up the companion `VoicePackEntry` synced to `(script_id, insn_index)`.
     pub fn lookup_voicepack_entry(
         &self,
@@ -873,6 +905,79 @@ impl SceneHost {
     /// Loads a resident UI atlas from `first.dat/image_sharing` (e.g. `sg_megwin.gim`).
     pub fn load_ui_atlas(&mut self, name: &str) -> Result<Option<Arc<DecodedGim>>> {
         self.assets.load_ui_atlas(&mut self.vfs, name)
+    }
+
+    pub fn resolve_title_backdrop_asset(&mut self) -> Option<ResolvedGimAsset> {
+        self.assets
+            .resolve_title_backdrop(&mut self.vfs)
+            .ok()
+            .flatten()
+    }
+
+    pub fn resolve_title_logo_asset(&mut self) -> Option<ResolvedGimAsset> {
+        self.assets.resolve_title_logo(&mut self.vfs).ok().flatten()
+    }
+
+    pub fn decode_ui_sfx_asset(
+        &mut self,
+        kind: crate::assets::UiSfxKind,
+    ) -> Option<ogw_audio::DecodedAudio> {
+        self.assets
+            .decode_ui_sfx(&mut self.vfs, kind)
+            .ok()
+            .flatten()
+    }
+
+    pub fn build_gallery_catalog(&mut self) -> crate::gallery::GalleryCatalog {
+        crate::gallery::GalleryCatalog::build(&mut self.vfs, &self.assets)
+    }
+
+    pub fn resolve_event_cg_asset(&mut self, image_id: i32) -> Option<ResolvedGimAsset> {
+        self.assets
+            .resolve_layer_gim(&mut self.vfs, LayerSlot::EventCg, image_id)
+            .ok()
+            .flatten()
+    }
+
+    pub fn decode_seekmap_gim_asset(&mut self, path: &str) -> Option<ResolvedGimAsset> {
+        self.assets
+            .decode_seekmap_gim_path(&mut self.vfs, path)
+            .ok()
+            .flatten()
+    }
+
+    pub fn decode_seekmap_audio_asset(&mut self, path: &str) -> Option<ogw_audio::DecodedAudio> {
+        self.assets
+            .decode_seekmap_audio_path(&mut self.vfs, path)
+            .ok()
+            .flatten()
+    }
+
+    pub fn assemble_toradora_card_rig(
+        &mut self,
+        char_id: &str,
+    ) -> Option<(
+        ogw_motionportrait::MotionPortraitInstance,
+        crate::assets::DecodedTextureMap,
+    )> {
+        let manifest = self.assets.card_manifest()?.clone();
+        self.assets
+            .assemble_3d_character_rig(&mut self.vfs, &manifest, char_id, 0, 0)
+            .ok()
+            .flatten()
+    }
+
+    pub fn load_mp_bundle_by_name_asset(
+        &mut self,
+        bundle_name: &str,
+    ) -> Option<(
+        ogw_motionportrait::MpBundleAssets,
+        crate::assets::DecodedTextureMap,
+    )> {
+        self.assets
+            .resolve_mp_bundle_by_name(&mut self.vfs, bundle_name)
+            .ok()
+            .flatten()
     }
 
     fn take_pending_mp_topic_yield(&mut self) -> bool {
@@ -1605,6 +1710,9 @@ impl SceneHost {
 
 impl VmHost for SceneHost {
     fn load_script(&mut self, script_id: usize) -> ogw_script::Result<IrScript> {
+        self.state
+            .visited_flowchart_nodes
+            .insert(format!("SCRIPT_{script_id:03}"));
         if let Some(entry) = self.resolved_scripts.get(script_id) {
             self.current_script_stem = Some(entry.stem.clone());
         }
@@ -1626,7 +1734,28 @@ impl VmHost for SceneHost {
             EngineError::Vfs(ve) => ScriptError::Vfs(ve),
             other => ScriptError::VmError(other.to_string()),
         })?;
-        let ir = IrScript::lower(&obj, Some(script_id), Some(stem));
+        let mut ir = IrScript::lower(&obj, Some(script_id), Some(stem.clone()));
+
+        // Apply optional loose-file script translation overrides (`<override_dir>/<GAME_ID>/translations/<stem>.json`)
+        if let Some(tr_path) =
+            resolve_translation_override_file(self.vfs.override_dirs(), &self.disc_id, &stem)
+        {
+            match std::fs::read_to_string(&tr_path)
+                .map_err(|e| EngineError::Runtime(e.to_string()))
+                .and_then(|json| ScriptTranslationOverrides::from_json_str(&json))
+            {
+                Ok(overrides) => {
+                    let count = apply_translation_overrides(&mut ir, &overrides);
+                    self.state.stats.translation_overrides_applied += count;
+                }
+                Err(err) => {
+                    self.state
+                        .stats
+                        .resolution_errors
+                        .push(format!("translation override {}: {err}", tr_path.display()));
+                }
+            }
+        }
 
         // Build O(1) mapping from `insn_index -> voicepack_entry_index` for all voiced lines.
         let mut ord_map = HashMap::new();
@@ -1941,6 +2070,38 @@ impl VmHost for SceneHost {
                 let place_idx = vals.first().copied().unwrap_or(-1);
                 self.set_location_by_place_index(place_idx);
             }
+            // OP 900: FLOW_LINK — Toradora flowchart edge visited.
+            (900, ObjOperands::DualStringTag { first, second, .. }) => {
+                if !first.trim().is_empty() {
+                    self.state
+                        .visited_flowchart_nodes
+                        .insert(first.trim().to_string());
+                }
+                if !second.trim().is_empty() {
+                    self.state
+                        .visited_flowchart_nodes
+                        .insert(second.trim().to_string());
+                }
+            }
+            // OP 901: FLOW_NODE — Toradora flowchart node reached.
+            (901, ObjOperands::SingleString { text, .. }) => {
+                if !text.trim().is_empty() {
+                    self.state
+                        .visited_flowchart_nodes
+                        .insert(text.trim().to_string());
+                }
+            }
+            // OP 902: FLOW_REQ — Toradora flowchart requirement checkpoint reached.
+            (902, ObjOperands::SingleString { text, .. }) => {
+                let t = text.trim();
+                if let Some(stripped) = t.strip_prefix("RQ_") {
+                    if !stripped.is_empty() {
+                        self.state
+                            .visited_flowchart_nodes
+                            .insert(stripped.to_string());
+                    }
+                }
+            }
             // OP 904: ITEM_EVENT — Toradora item acquisition (`D_ITM_NNN` -> `ItemList.csv.gz`).
             (904, ObjOperands::SingleString { text, .. }) => {
                 self.record_toradora_item_event(text);
@@ -2073,6 +2234,16 @@ impl VmHost for SceneHost {
                     _ => {}
                 }
             }
+            // OP 1800: OREIMO_SYS_MODE — records reached Oreimo flowchart chapter node ID.
+            (1800, ObjOperands::FixedI32(vals)) => {
+                if let Some(&cid) = vals.first() {
+                    if cid >= 0 {
+                        self.state
+                            .visited_flowchart_nodes
+                            .insert(format!("CH_{cid:03}"));
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -2091,6 +2262,8 @@ pub struct SceneRuntime {
     verify_crc: bool,
     pub auto_mode: bool,
     pub skip_read_mode: bool,
+    pub skip_unread: bool,
+    pub typewriter_chars_per_sec: f32,
     pub auto_delay_secs: f32,
     pub ui_hidden: bool,
     pub backlog_open: bool,
@@ -2181,6 +2354,8 @@ impl SceneRuntime {
             verify_crc,
             auto_mode: false,
             skip_read_mode: false,
+            skip_unread: false,
+            typewriter_chars_per_sec: 48.0,
             auto_delay_secs: 1.2,
             ui_hidden: false,
             backlog_open: false,
@@ -2274,6 +2449,20 @@ impl SceneRuntime {
             .state
             .cleared_endings
             .extend(sys.cleared_endings.iter().cloned());
+        self.host
+            .state
+            .visited_flowchart_nodes
+            .extend(sys.visited_flowchart_nodes_for_disc(&disc_id));
+    }
+
+    /// Applies [`UserSettings`] playback preferences (`typewriter_chars_per_sec`, `auto_delay_secs`, `skip_unread`).
+    pub fn apply_settings(&mut self, settings: &UserSettings) {
+        self.typewriter_chars_per_sec = settings.typewriter_chars_per_sec.clamp(10.0, 240.0);
+        self.auto_delay_secs = settings.auto_advance_delay_secs.clamp(0.2, 6.0);
+        self.skip_unread = settings.skip_unread;
+        if let Some(ref mut dlg) = self.host.state.dialogue {
+            dlg.chars_per_second = self.typewriter_chars_per_sec;
+        }
     }
 
     /// Exports an updated [`SystemSave`] merging current global flags, `zz2`/`zz3` progress,
@@ -2298,6 +2487,10 @@ impl SceneRuntime {
             .extend(self.host.state.unlocked_bgms.iter().cloned());
         sys.cleared_endings
             .extend(self.host.state.cleared_endings.iter().cloned());
+        sys.merge_flowchart_nodes(
+            self.host.disc_id(),
+            &self.host.state.visited_flowchart_nodes,
+        );
         sys
     }
 
@@ -2443,6 +2636,25 @@ impl SceneRuntime {
             .map(|r| r.script_id)
             .ok_or_else(|| EngineError::Runtime(format!("script {query:?} not found")))?;
         self.start_script_id(script_id)
+    }
+
+    /// Jumps cleanly to `(script_id, insn_index)` (used by Route Flowchart node jumps).
+    pub fn start_script_at_insn(&mut self, script_id: usize, insn_index: usize) -> Result<()> {
+        self.start_script_id(script_id)?;
+        if insn_index > 0 {
+            self.vm.state_mut().pc = insn_index;
+        }
+        Ok(())
+    }
+
+    /// Launches a standalone `.pmf` cutscene (used by the Extras Movie Theater) via the shared
+    /// `RuntimeBlock::Movie` pipeline so Desktop `PmfVideoPlayer` or fallback card handles it.
+    pub fn launch_standalone_movie(&mut self, filename: String) {
+        self.host.state.movie = Some(MovieHandoff {
+            filename,
+            skippable: true,
+        });
+        self.block = RuntimeBlock::Movie;
     }
 
     /// Jumps cleanly to `script_id`, resetting transient scene layers/dialogue/prompts.
@@ -2602,10 +2814,12 @@ impl SceneRuntime {
             }
             RuntimeBlock::Dialogue => {
                 if let Some(ref mut dlg) = self.host.state.dialogue {
+                    dlg.chars_per_second = self.typewriter_chars_per_sec;
                     let should_advance = dlg.update(
                         dt,
                         self.auto_mode,
                         self.skip_read_mode,
+                        self.skip_unread,
                         self.auto_delay_secs,
                     );
                     if should_advance {
@@ -2722,7 +2936,7 @@ impl SceneRuntime {
                         self.host.state.backlog.pop_front();
                     }
 
-                    self.host.state.dialogue = Some(DialoguePresentation::new(
+                    let mut dlg = DialoguePresentation::new(
                         script_id,
                         insn_index,
                         global_msg_id,
@@ -2734,7 +2948,12 @@ impl SceneRuntime {
                         auto_wait_ms,
                         is_notice,
                         vp_entry,
-                    ));
+                    );
+                    dlg.chars_per_second = self.typewriter_chars_per_sec;
+                    if self.typewriter_chars_per_sec >= 220.0 {
+                        dlg.reveal_all();
+                    }
+                    self.host.state.dialogue = Some(dlg);
                     self.block = RuntimeBlock::Dialogue;
                     return Ok(());
                 }

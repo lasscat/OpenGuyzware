@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use clap::Parser;
 use egui::{Color32, RichText, TextureId, Vec2};
-use ogw_engine::PlayerAction;
+use ogw_engine::{PlayerAction, PlayerOverlayMode};
 use ogw_gfx::{
     BlendMode, CameraTransform, DrawCommand, MeshCommand, MeshTransform, SceneCompositor,
     TextureRef, ViewportRect,
@@ -58,6 +58,10 @@ struct Args {
     /// Optional loose-file mod/translation override directory (can be passed multiple times)
     #[arg(long = "override-dir")]
     override_dirs: Vec<PathBuf>,
+
+    /// Optional custom .ttf / .otf / .ttc font file for HiDPI dialogue & UI rendering
+    #[arg(long = "font")]
+    font: Option<PathBuf>,
 
     /// Enable seekmap CRC-32/MPEG-2 verification on archive reads
     #[arg(long)]
@@ -418,6 +422,7 @@ struct DesktopApp {
     verify_crc: bool,
     initial_script: Option<String>,
     save_dir: Option<PathBuf>,
+    custom_font: Option<PathBuf>,
 
     mode: AppMode,
     catalog: AssetCatalog,
@@ -468,6 +473,7 @@ impl DesktopApp {
             verify_crc: args.verify_crc,
             initial_script: args.script,
             save_dir: args.save_dir,
+            custom_font: args.font,
             mode,
             catalog,
             vn,
@@ -504,6 +510,7 @@ impl DesktopApp {
             self.verify_crc,
             self.initial_script.as_deref(),
             self.save_dir.as_ref(),
+            self.custom_font.as_deref(),
         ) {
             Ok(session) => {
                 self.vn = Some(session);
@@ -644,15 +651,18 @@ impl DesktopApp {
         let mut req_load_slot: Option<usize> = None;
         let mut req_jump_script: Option<usize> = None;
         let mut req_switch_disc = false;
+        let mut req_overlay_action: Option<PlayerAction> = None;
 
-        let ui_hidden = self.vn.as_ref().is_some_and(|v| v.core.runtime.ui_hidden);
+        let ui_hidden = self.vn.as_ref().is_some_and(|v| {
+            v.core.overlay_mode == PlayerOverlayMode::InGame && v.core.runtime.ui_hidden
+        });
         let top_bar_logical_h = if ui_hidden { 0.0 } else { 30.0 };
 
         let full_output = ctx.run(raw_input, |ctx| {
             let Some(ref mut vn) = self.vn else {
                 return;
             };
-            if vn.core.runtime.ui_hidden {
+            if vn.core.overlay_mode == PlayerOverlayMode::InGame && vn.core.runtime.ui_hidden {
                 return;
             }
 
@@ -661,11 +671,36 @@ impl DesktopApp {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         if ui
-                            .button("Asset Explorer (F1)")
+                            .button("Explorer (F1)")
                             .on_hover_text("Switch to UMD Asset Explorer")
                             .clicked()
                         {
                             switch_to_explorer = true;
+                        }
+                        let mode = vn.core.overlay_mode;
+                        if ui
+                            .selectable_label(mode == PlayerOverlayMode::TitleMenu, "Title (F4)")
+                            .clicked()
+                        {
+                            req_overlay_action = Some(PlayerAction::OpenTitleMenu);
+                        }
+                        if ui
+                            .selectable_label(mode == PlayerOverlayMode::Flowchart, "Flowchart")
+                            .clicked()
+                        {
+                            req_overlay_action = Some(PlayerAction::OpenFlowchart);
+                        }
+                        if ui
+                            .selectable_label(mode == PlayerOverlayMode::Gallery, "Gallery")
+                            .clicked()
+                        {
+                            req_overlay_action = Some(PlayerAction::OpenGallery);
+                        }
+                        if ui
+                            .selectable_label(mode == PlayerOverlayMode::Settings, "Settings (F7)")
+                            .clicked()
+                        {
+                            req_overlay_action = Some(PlayerAction::OpenSettings);
                         }
                         ui.separator();
 
@@ -890,6 +925,7 @@ impl DesktopApp {
                 gpu.config.width,
                 gpu.config.height,
                 top_bar_logical_h * ppp,
+                &self.audio,
             );
         }
 
@@ -950,6 +986,7 @@ impl DesktopApp {
                 self.audio.stop_vn_all();
                 match vn.core.runtime.start_script_id(sid) {
                     Ok(()) => {
+                        vn.core.overlay_mode = PlayerOverlayMode::InGame;
                         vn.chapter_picker_open = false;
                         vn.notify(format!("Jumped to script #{sid}"));
                     }
@@ -958,6 +995,10 @@ impl DesktopApp {
             }
             if req_switch_disc {
                 vn.switch_next_disc(&mut self.audio);
+            }
+            if let Some(act) = req_overlay_action {
+                vn.stop_movie(&mut self.audio);
+                vn.handle_action(act, &mut self.audio);
             }
         }
     }
@@ -2698,7 +2739,9 @@ impl DesktopApp {
                 vn.handle_action(PlayerAction::ToggleInventory, &mut self.audio);
             }
             KeyCode::Escape => {
-                if vn.chapter_picker_open {
+                if vn.core.overlay_mode != PlayerOverlayMode::InGame {
+                    vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
+                } else if vn.chapter_picker_open {
                     vn.chapter_picker_open = false;
                 } else if vn.save_modal_open {
                     vn.save_modal_open = false;
@@ -2710,6 +2753,8 @@ impl DesktopApp {
                     // Closed OP 803 intensity submenu
                 } else if vn.core.runtime.ui_hidden {
                     vn.core.runtime.ui_hidden = false;
+                } else {
+                    vn.handle_action(PlayerAction::OpenTitleMenu, &mut self.audio);
                 }
             }
             KeyCode::F2 => {
@@ -2717,17 +2762,25 @@ impl DesktopApp {
                 self.audio.stop_vn_all();
                 if vn.core.runtime.host().resolved_scripts().len() > 1 {
                     let _ = vn.core.runtime.start_script_id(1);
+                    vn.core.overlay_mode = PlayerOverlayMode::InGame;
                     vn.notify("Jumped to Script #1");
                 }
             }
             KeyCode::F3 => {
                 vn.chapter_picker_open = !vn.chapter_picker_open;
             }
+            KeyCode::F4 => {
+                vn.stop_movie(&mut self.audio);
+                vn.handle_action(PlayerAction::OpenTitleMenu, &mut self.audio);
+            }
             KeyCode::F5 => {
                 vn.quick_save();
             }
             KeyCode::F6 => {
                 vn.save_modal_open = !vn.save_modal_open;
+            }
+            KeyCode::F7 => {
+                vn.handle_action(PlayerAction::OpenSettings, &mut self.audio);
             }
             KeyCode::F8 => {
                 vn.switch_next_disc(&mut self.audio);
@@ -2917,6 +2970,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             args.verify_crc,
             args.script.as_deref(),
             args.save_dir.as_ref(),
+            args.font.as_deref(),
         )?)
     } else {
         None

@@ -28,13 +28,26 @@ cargo build --release -p ogw-cli -p ogw-desktop
 
 ### Cross-Check (No Android NDK Required)
 
-All library crates plus `crates/ogw-android` (using its pure-Rust default feature) cross-check cleanly for `aarch64-linux-android` on any host:
+All library crates plus `crates/ogw-android` (using its pure-Rust default `native-activity` feature) cross-check cleanly for `aarch64-linux-android` on any host:
 
 ```bash
 rustup target add aarch64-linux-android
 cargo check --target aarch64-linux-android \
   -p ogw-vfs -p ogw-gfx -p ogw-audio -p ogw-video -p ogw-script \
   -p ogw-live2d -p ogw-motionportrait -p ogw-engine -p ogw-android
+```
+
+### Android NDK `game-activity` Check (Matching CI)
+
+When an Android NDK (r26+/r27+) is installed (`ANDROID_NDK_HOME`), verify the AGDK `game-activity` C++ glue compilation directly (matching `.github/workflows/ci.yml`):
+
+```bash
+TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin" # or darwin-x86_64 on macOS
+CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android26-clang" \
+CXX_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android26-clang++" \
+AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar" \
+CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android26-clang" \
+  cargo check --target aarch64-linux-android -p ogw-android --no-default-features --features game-activity
 ```
 
 ### Full Android APK Build (`arm64-v8a` with `GameActivity`)
@@ -60,4 +73,14 @@ cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs \
   build --release -p ogw-android --no-default-features --features game-activity
 ```
 
-On first launch, Kotlin `MainActivity` (`GameActivity`) opens Android's Storage Access Framework (SAF) picker so you can select a legally dumped `.iso` image or extracted UMD folder (plus an optional Disc 2 `.iso` for multi-disc titles such as *Oreimo Tsuzuku*). Saves and the shared `system.json` are stored locally under `filesDir/saves`.
+On first launch, Kotlin `MainActivity` (`GameActivity`) opens Android's Storage Access Framework (SAF) picker so you can select a legally dumped `.iso` image or extracted UMD folder (plus an optional Disc 2 `.iso` for multi-disc titles such as *Oreimo Tsuzuku*). Saves, `system.json`, and `settings.json` are stored locally under `filesDir/saves`.
+
+## Automated Release Packaging (`.github/workflows/release.yml`)
+
+Pushing a version tag (`git tag v0.1.0 && git push origin v0.1.0`) or running the `Release` workflow manually builds and publishes:
+- `openguyzware-macos-arm64.tar.gz` (`ogw-cli` + `ogw-desktop` for Apple Silicon)
+- `openguyzware-macos-x86_64.tar.gz` (`ogw-cli` + `ogw-desktop` for Intel macOS)
+- `openguyzware-linux-x86_64.tar.gz` (`ogw-cli` + `ogw-desktop` for Linux / Steam Deck)
+- `openguyzware-windows-x86_64.zip` (`ogw-cli.exe` + `ogw-desktop.exe` for Windows)
+- `libogw_android-arm64-v8a.so` & `openguyzware-android-arm64-v8a.tar.gz` (`arm64-v8a` `game-activity` library)
+- `SHA256SUMS.txt`

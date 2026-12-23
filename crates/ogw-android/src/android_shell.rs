@@ -231,9 +231,17 @@ pub fn android_main(app: AndroidApp) {
         // 1. Drain any JNI commands queued by Kotlin MainActivity (SAF disc picker / Disc 2 / switch)
         if let Ok(mut q) = jni_queue().lock() {
             if let Some(cfg) = q.launch_config.take() {
-                if let Err(err) = state.open_config(cfg) {
-                    log::error!("Failed to open UMD config: {err}");
-                    state.last_error = Some(err);
+                let show_title = cfg.start_script.is_none();
+                match state.open_config(cfg) {
+                    Ok(()) => {
+                        if show_title {
+                            state.enter_title_screen(&mut audio);
+                        }
+                    }
+                    Err(err) => {
+                        log::error!("Failed to open UMD config: {err}");
+                        state.last_error = Some(err);
+                    }
                 }
             }
             if let Some(d2) = q.disc2_path.take() {
@@ -333,6 +341,7 @@ pub fn android_main(app: AndroidApp) {
                             &mut encoder,
                             &view,
                             &mut g.compositor,
+                            &audio,
                         );
                         g.queue.submit(Some(encoder.finish()));
                         frame.present();

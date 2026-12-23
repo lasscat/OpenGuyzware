@@ -18,6 +18,19 @@ pub struct JapaneseFont {
 }
 
 impl JapaneseFont {
+    /// Loads a user-specified `.ttf`/`.otf`/`.ttc` font when provided and readable,
+    /// otherwise falls back cleanly to automatic Japanese system font discovery.
+    pub fn load_preferred(custom_path: Option<&Path>) -> Self {
+        if let Some(path) = custom_path {
+            if path.is_file() {
+                if let Ok(loaded) = Self::from_file(path) {
+                    return loaded;
+                }
+            }
+        }
+        Self::discover_system()
+    }
+
     /// Attempts automatic Japanese system font discovery across macOS, Windows, Linux, and Android,
     /// falling back cleanly to the procedural bitmap font if none is available.
     pub fn discover_system() -> Self {
@@ -221,6 +234,13 @@ impl GlyphAtlas {
         &self.font
     }
 
+    /// Replaces the active font at runtime (e.g. from `--font` or Settings), clearing the glyph
+    /// shelf packer and marking the GPU atlas dirty for upload on the next frame.
+    pub fn set_font(&mut self, font: JapaneseFont) {
+        self.font = font;
+        self.reset_atlas();
+    }
+
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -370,6 +390,7 @@ impl GlyphAtlas {
 
     /// Lays out and emits HiDPI quads for a rich `DialogueLine` supporting:
     /// - Explicit line breaks (`＿`/`_`/`\n`) + automatic wrapping at `max_width`
+    /// - Clean **word-boundary wrapping for Latin/English text** alongside CJK character wrapping
     /// - Inline ruby / furigana (`《base：reading》`) centered cleanly above base glyphs
     /// - Emphasis tags (`≪...≫`) in highlight color & inline `<color=#RRGGBB>` tags
     /// - Non-reflowing typewriter reveal (`revealed_chars`)
@@ -420,54 +441,42 @@ impl GlyphAtlas {
                     }
                 }
                 TextSegment::Text(text) => {
-                    for ch in text.chars() {
-                        let g = self.get_or_rasterize(ch, base_px);
-                        let adv_v = g.advance / scale;
-                        if cursor_x > x && (cursor_x - x) + adv_v > max_width {
-                            cursor_x = x;
-                            line_top += line_step;
-                        }
-                        if visible_index < limit && g.width > 0.0 && g.height > 0.0 {
-                            let baseline_y = line_top + ruby_headroom + base_ascent_v;
-                            let gx = cursor_x + g.offset_x / scale;
-                            let gy = baseline_y + g.offset_y / scale;
-                            let gw = g.width / scale;
-                            let gh = g.height / scale;
-                            out.push(QuadCommand::glyph(
-                                [gx + 0.6, gy + 0.6, gw, gh],
-                                g.uv,
-                                [0.0, 0.0, 0.0, active_color[3] * 0.75],
-                            ));
-                            out.push(QuadCommand::glyph([gx, gy, gw, gh], g.uv, active_color));
-                        }
-                        cursor_x += adv_v;
-                        visible_index += 1;
-                    }
+                    self.push_wrapped_run(
+                        out,
+                        text,
+                        x,
+                        &mut cursor_x,
+                        &mut line_top,
+                        max_width,
+                        line_step,
+                        ruby_headroom,
+                        base_ascent_v,
+                        base_px,
+                        scale,
+                        active_color,
+                        0.75,
+                        &mut visible_index,
+                        limit,
+                    );
                 }
                 TextSegment::Tag { content, .. } => {
-                    for ch in content.chars() {
-                        let g = self.get_or_rasterize(ch, base_px);
-                        let adv_v = g.advance / scale;
-                        if cursor_x > x && (cursor_x - x) + adv_v > max_width {
-                            cursor_x = x;
-                            line_top += line_step;
-                        }
-                        if visible_index < limit && g.width > 0.0 && g.height > 0.0 {
-                            let baseline_y = line_top + ruby_headroom + base_ascent_v;
-                            let gx = cursor_x + g.offset_x / scale;
-                            let gy = baseline_y + g.offset_y / scale;
-                            let gw = g.width / scale;
-                            let gh = g.height / scale;
-                            out.push(QuadCommand::glyph(
-                                [gx + 0.6, gy + 0.6, gw, gh],
-                                g.uv,
-                                [0.0, 0.0, 0.0, emphasis_color[3] * 0.78],
-                            ));
-                            out.push(QuadCommand::glyph([gx, gy, gw, gh], g.uv, emphasis_color));
-                        }
-                        cursor_x += adv_v;
-                        visible_index += 1;
-                    }
+                    self.push_wrapped_run(
+                        out,
+                        content,
+                        x,
+                        &mut cursor_x,
+                        &mut line_top,
+                        max_width,
+                        line_step,
+                        ruby_headroom,
+                        base_ascent_v,
+                        base_px,
+                        scale,
+                        emphasis_color,
+                        0.78,
+                        &mut visible_index,
+                        limit,
+                    );
                 }
                 TextSegment::Ruby { base, reading } => {
                     // Measure base and reading widths so ruby stays centered over its base word
@@ -542,6 +551,223 @@ impl GlyphAtlas {
 
         (line_top - y) + line_step
     }
+
+    /// Emits a text run using hybrid **Latin/English word-boundary wrapping** + **CJK character
+    /// wrapping**, preserving non-reflowing typewriter indices across all lines.
+    #[allow(clippy::too_many_arguments)]
+    fn push_wrapped_run(
+        &mut self,
+        out: &mut Vec<QuadCommand>,
+        text: &str,
+        x: f32,
+        cursor_x: &mut f32,
+        line_top: &mut f32,
+        max_width: f32,
+        line_step: f32,
+        ruby_headroom: f32,
+        base_ascent_v: f32,
+        base_px: f32,
+        scale: f32,
+        color: [f32; 4],
+        shadow_mul: f32,
+        visible_index: &mut usize,
+        limit: usize,
+    ) {
+        for atom in tokenize_wrap_atoms(text) {
+            match atom {
+                WrapAtom::Space(ch) => {
+                    let g = self.get_or_rasterize(ch, base_px);
+                    let adv_v = g.advance / scale;
+                    // Skip leading ASCII spaces right after a wrap so wrapped English lines align cleanly.
+                    if *cursor_x > x {
+                        if (*cursor_x - x) + adv_v > max_width {
+                            *cursor_x = x;
+                            *line_top += line_step;
+                        } else {
+                            *cursor_x += adv_v;
+                        }
+                    }
+                    *visible_index += 1;
+                }
+                WrapAtom::Word(word) => {
+                    let word_w: f32 = word
+                        .chars()
+                        .map(|c| self.font.advance_px(c, base_px) / scale)
+                        .sum();
+                    // Move the entire Latin/English word to the next line if it doesn't fit here
+                    // (avoiding mid-word breaks). If the single word itself exceeds `max_width`,
+                    // character-level wrapping below prevents horizontal overflow.
+                    if *cursor_x > x && (*cursor_x - x) + word_w > max_width && word_w <= max_width
+                    {
+                        *cursor_x = x;
+                        *line_top += line_step;
+                    }
+                    for ch in word.chars() {
+                        let g = self.get_or_rasterize(ch, base_px);
+                        let adv_v = g.advance / scale;
+                        if *cursor_x > x && (*cursor_x - x) + adv_v > max_width {
+                            *cursor_x = x;
+                            *line_top += line_step;
+                        }
+                        if *visible_index < limit && g.width > 0.0 && g.height > 0.0 {
+                            let baseline_y = *line_top + ruby_headroom + base_ascent_v;
+                            let gx = *cursor_x + g.offset_x / scale;
+                            let gy = baseline_y + g.offset_y / scale;
+                            let gw = g.width / scale;
+                            let gh = g.height / scale;
+                            out.push(QuadCommand::glyph(
+                                [gx + 0.6, gy + 0.6, gw, gh],
+                                g.uv,
+                                [0.0, 0.0, 0.0, color[3] * shadow_mul],
+                            ));
+                            out.push(QuadCommand::glyph([gx, gy, gw, gh], g.uv, color));
+                        }
+                        *cursor_x += adv_v;
+                        *visible_index += 1;
+                    }
+                }
+                WrapAtom::CjkChar(ch) => {
+                    let g = self.get_or_rasterize(ch, base_px);
+                    let adv_v = g.advance / scale;
+                    if *cursor_x > x && (*cursor_x - x) + adv_v > max_width {
+                        *cursor_x = x;
+                        *line_top += line_step;
+                    }
+                    if *visible_index < limit && g.width > 0.0 && g.height > 0.0 {
+                        let baseline_y = *line_top + ruby_headroom + base_ascent_v;
+                        let gx = *cursor_x + g.offset_x / scale;
+                        let gy = baseline_y + g.offset_y / scale;
+                        let gw = g.width / scale;
+                        let gh = g.height / scale;
+                        out.push(QuadCommand::glyph(
+                            [gx + 0.6, gy + 0.6, gw, gh],
+                            g.uv,
+                            [0.0, 0.0, 0.0, color[3] * shadow_mul],
+                        ));
+                        out.push(QuadCommand::glyph([gx, gy, gw, gh], g.uv, color));
+                    }
+                    *cursor_x += adv_v;
+                    *visible_index += 1;
+                }
+            }
+        }
+    }
+
+    /// Computes wrapped plain-text lines using the same hybrid Latin word-boundary + CJK character
+    /// rules as [`Self::push_dialogue_line`]. Useful for multi-line UI cards and layout verification.
+    pub fn wrap_lines(
+        &self,
+        text: &str,
+        max_width: f32,
+        virtual_size: f32,
+        viewport_scale: f32,
+    ) -> Vec<String> {
+        let scale = viewport_scale.max(0.5);
+        let px_size = virtual_size * scale;
+        let mut lines: Vec<String> = Vec::new();
+        let mut current = String::new();
+        let mut cur_w = 0.0f32;
+
+        for raw_line in text.split('\n') {
+            for atom in tokenize_wrap_atoms(raw_line) {
+                match atom {
+                    WrapAtom::Space(ch) => {
+                        let adv = self.font.advance_px(ch, px_size) / scale;
+                        if cur_w > 0.0 {
+                            if cur_w + adv > max_width {
+                                lines.push(std::mem::take(&mut current));
+                                cur_w = 0.0;
+                            } else {
+                                current.push(ch);
+                                cur_w += adv;
+                            }
+                        }
+                    }
+                    WrapAtom::Word(word) => {
+                        let word_w: f32 = word
+                            .chars()
+                            .map(|c| self.font.advance_px(c, px_size) / scale)
+                            .sum();
+                        if cur_w > 0.0 && cur_w + word_w > max_width && word_w <= max_width {
+                            lines.push(std::mem::take(&mut current).trim_end().to_string());
+                            cur_w = 0.0;
+                        }
+                        for ch in word.chars() {
+                            let adv = self.font.advance_px(ch, px_size) / scale;
+                            if cur_w > 0.0 && cur_w + adv > max_width {
+                                lines.push(std::mem::take(&mut current));
+                                cur_w = 0.0;
+                            }
+                            current.push(ch);
+                            cur_w += adv;
+                        }
+                    }
+                    WrapAtom::CjkChar(ch) => {
+                        let adv = self.font.advance_px(ch, px_size) / scale;
+                        if cur_w > 0.0 && cur_w + adv > max_width {
+                            lines.push(std::mem::take(&mut current));
+                            cur_w = 0.0;
+                        }
+                        current.push(ch);
+                        cur_w += adv;
+                    }
+                }
+            }
+            lines.push(std::mem::take(&mut current).trim_end().to_string());
+            cur_w = 0.0;
+        }
+        lines
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WrapAtom<'a> {
+    Space(char),
+    Word(&'a str),
+    CjkChar(char),
+}
+
+fn is_western_word_char(ch: char) -> bool {
+    !ch.is_whitespace() && !is_cjk_char(ch)
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x3000..=0x30FF // CJK symbols/punctuation, Hiragana, Katakana
+            | 0x3400..=0x4DBF // CJK Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFF01..=0xFF65 // Fullwidth ASCII & punctuation
+    )
+}
+
+fn tokenize_wrap_atoms(text: &str) -> Vec<WrapAtom<'_>> {
+    let mut out = Vec::new();
+    let mut word_start: Option<usize> = None;
+
+    for (idx, ch) in text.char_indices() {
+        if ch.is_ascii_whitespace() {
+            if let Some(ws) = word_start.take() {
+                out.push(WrapAtom::Word(&text[ws..idx]));
+            }
+            out.push(WrapAtom::Space(ch));
+        } else if is_western_word_char(ch) {
+            if word_start.is_none() {
+                word_start = Some(idx);
+            }
+        } else {
+            if let Some(ws) = word_start.take() {
+                out.push(WrapAtom::Word(&text[ws..idx]));
+            }
+            out.push(WrapAtom::CjkChar(ch));
+        }
+    }
+    if let Some(ws) = word_start {
+        out.push(WrapAtom::Word(&text[ws..]));
+    }
+    out
 }
 
 fn parse_hex_rgb(code: &str) -> Option<[f32; 3]> {
@@ -659,5 +885,58 @@ mod tests {
         assert!(w > 20.0);
         assert!(!quads.is_empty());
         assert!(atlas.is_dirty());
+    }
+
+    #[test]
+    fn wraps_english_at_word_boundaries_and_cjk_at_char_boundaries() {
+        let mut atlas = GlyphAtlas::new(JapaneseFont::fallback());
+        // With fallback font: ASCII char width = 0.56 * 10 = 5.6 virtual px.
+        // Max width 90.0 holds ~16 ASCII chars per line.
+        let sentence = "Kirino wants a serious consultation today.";
+        let lines = atlas.wrap_lines(sentence, 90.0, 10.0, 2.0);
+        assert!(lines.len() >= 3, "expected wrapped lines, got {lines:?}");
+        // Verify zero words were broken mid-word!
+        let rejoined = lines.join(" ");
+        assert_eq!(rejoined, sentence);
+        for line in &lines {
+            assert!(!line.starts_with(' '), "leading space after wrap: {line:?}");
+            assert!(!line.ends_with(' '), "trailing space before wrap: {line:?}");
+        }
+
+        // Also confirm push_dialogue_line produces zero reflow when typewriter advances
+        let dlg = DialogueLine::parse(sentence);
+        let mut full_quads = Vec::new();
+        let full_h = atlas.push_dialogue_line(
+            &mut full_quads,
+            &dlg,
+            12.0,
+            190.0,
+            90.0,
+            10.0,
+            2.0,
+            [1.0, 1.0, 1.0, 1.0],
+            None,
+        );
+        let mut part_quads = Vec::new();
+        let part_h = atlas.push_dialogue_line(
+            &mut part_quads,
+            &dlg,
+            12.0,
+            190.0,
+            90.0,
+            10.0,
+            2.0,
+            [1.0, 1.0, 1.0, 1.0],
+            Some(10),
+        );
+        assert!((full_h - part_h).abs() < 1e-4);
+        // First quad coordinates match identically across partial vs full reveal
+        assert_eq!(full_quads[0].rect, part_quads[0].rect);
+
+        // CJK text still wraps cleanly per character without spaces
+        let jp = "俺の妹がこんなに可愛いわけがないポータブル";
+        let jp_lines = atlas.wrap_lines(jp, 90.0, 10.0, 2.0);
+        assert!(jp_lines.len() >= 2);
+        assert_eq!(jp_lines.concat(), jp);
     }
 }

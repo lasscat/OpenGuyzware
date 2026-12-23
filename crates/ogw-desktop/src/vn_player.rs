@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use ogw_engine::{PlayerAction, RuntimeBlock, VnPlayerCore};
+use ogw_engine::{PlayerAction, PlayerOverlayMode, RuntimeBlock, VnPlayerCore};
 use ogw_gfx::SceneCompositor;
 use ogw_vfs::MultiDiscMount;
 
@@ -28,13 +28,23 @@ impl VnSession {
         verify_crc: bool,
         start_script: Option<&str>,
         save_dir: Option<&PathBuf>,
+        custom_font: Option<&Path>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut paths = vec![umd_path.to_path_buf()];
         if let Some(d2) = disc2_path {
             paths.push(d2.clone());
         }
         let mount = MultiDiscMount::open_discs(&paths, override_dirs, verify_crc)?;
-        let core = VnPlayerCore::open(mount, start_script, save_dir, false)?;
+        let mut core = VnPlayerCore::open(mount, start_script, save_dir, false)?;
+        if let Some(font_path) = custom_font {
+            if let Err(err) = core.set_custom_font(Some(font_path), false) {
+                core.notify(format!("Custom font error: {err}"));
+            }
+        }
+        // When launching `--play` without an explicit `--script`, greet the user with the native Title Screen.
+        if start_script.is_none() {
+            core.overlay_mode = PlayerOverlayMode::TitleMenu;
+        }
 
         Ok(Self {
             core,
@@ -65,7 +75,9 @@ impl VnSession {
 
         self.core.tick(dt, audio)?;
 
-        if *self.core.runtime.block() == RuntimeBlock::Movie {
+        if self.core.overlay_mode == PlayerOverlayMode::InGame
+            && *self.core.runtime.block() == RuntimeBlock::Movie
+        {
             if let Some(movie_file) = self
                 .core
                 .runtime
@@ -170,8 +182,9 @@ impl VnSession {
         surface_w: u32,
         surface_h: u32,
         top_inset_px: f32,
+        audio: &AudioPlayer,
     ) {
-        self.core.render_scene(
+        self.core.render_scene_with_audio(
             device,
             queue,
             encoder,
@@ -180,6 +193,7 @@ impl VnSession {
             surface_w,
             surface_h,
             top_inset_px,
+            Some(audio),
         );
     }
 
@@ -188,7 +202,9 @@ impl VnSession {
     }
 
     pub fn handle_left_click(&mut self, px: f32, py: f32, audio: &mut AudioPlayer) {
-        if *self.core.runtime.block() == RuntimeBlock::Movie {
+        if self.core.overlay_mode == PlayerOverlayMode::InGame
+            && *self.core.runtime.block() == RuntimeBlock::Movie
+        {
             self.stop_movie(audio);
         }
         let _ = self.core.handle_pointer_tap(px, py, audio);

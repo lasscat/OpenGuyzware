@@ -51,6 +51,14 @@ pub fn mp_bundle_name_for_model_id(model_id: i16) -> Option<&'static str> {
 /// Decoded texture lookup map (`gpu_key -> DecodedGim`) returned with resolved MotionPortrait / 3D rigs.
 pub type DecodedTextureMap = HashMap<String, Arc<DecodedGim>>;
 
+/// Resident UI sound effect semantic category backed by `first.dat/systemse`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiSfxKind {
+    Cursor,
+    Confirm,
+    Cancel,
+}
+
 /// Decoded visual asset resolved from the seekmap or resident `first.dat` archive.
 #[derive(Debug, Clone)]
 pub struct ResolvedGimAsset {
@@ -1008,6 +1016,215 @@ impl SceneAssetResolver {
     /// Lists available resident UI atlas names inside `first.dat/image_sharing`.
     pub fn ui_atlas_names(&self) -> &[String] {
         &self.first_dat_sharing_names
+    }
+
+    /// Resolves the best real Title Screen backdrop GIM from `image_title` (e.g. `tt_bgak.gim.gz`,
+    /// `tt_bgka.gim.gz`, `tt_bg.gim.gz`, `image_block_title.dat/title_chara.gim.gz`, `image_music.dat/ABG01.gim.gz`)
+    /// or `first.dat/logo` fallback.
+    pub fn resolve_title_backdrop(
+        &mut self,
+        vfs: &mut MountedVfs,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        let preferred_names = [
+            "tt_bgak.gim.gz",
+            "tt_bgka.gim.gz",
+            "tt_bgro.gim.gz",
+            "tt_bgky1.gim.gz",
+            "tt_bg.gim.gz",
+            "et_bg.gim.gz",
+            "title_chara.gim.gz",
+            "abg01.gim.gz",
+        ];
+        let found_entry: Option<SeekmapEntry> = vfs.seekmap().and_then(|map| {
+            preferred_names.iter().find_map(|want| {
+                map.leaf_entries()
+                    .find(|e| e.name.eq_ignore_ascii_case(want))
+                    .cloned()
+            })
+        });
+        if let Some(entry) = found_entry {
+            let raw = vfs.read_seekmap_entry(&entry)?;
+            let layers = decode_gim_or_bundle(&entry.path, &raw)?;
+            return Ok(Some(ResolvedGimAsset {
+                path: entry.path,
+                layers: Arc::new(layers),
+            }));
+        }
+        // Fallback: first GIM in `first.dat/logo`
+        if let Ok(first) = vfs.first_dat() {
+            if let Ok(logo) = first.open_nested("logo") {
+                for (i, e) in logo.entries().iter().enumerate() {
+                    let low = e.name.to_ascii_lowercase();
+                    if low.ends_with(".gim") || low.ends_with(".gim.gz") {
+                        let raw = logo.entry_bytes(i)?.to_vec();
+                        let layers = decode_gim_or_bundle(&e.name, &raw)?;
+                        return Ok(Some(ResolvedGimAsset {
+                            path: format!("first.dat/logo/{}", e.name),
+                            layers: Arc::new(layers),
+                        }));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves the real Title Screen logo GIM (`sg_title_logo.gim.gz`, `image_block_title.dat/logo.gim.gz`,
+    /// `first.dat/image_sharing/sg_logo.gim.gz`, or `first.dat/logo/tt_guyzware.gim`).
+    pub fn resolve_title_logo(&mut self, vfs: &mut MountedVfs) -> Result<Option<ResolvedGimAsset>> {
+        let preferred_seekmap = ["sg_title_logo.gim.gz", "logo.gim.gz"];
+        let found_entry: Option<SeekmapEntry> = vfs.seekmap().and_then(|map| {
+            preferred_seekmap.iter().find_map(|want| {
+                map.leaf_entries()
+                    .find(|e| {
+                        e.name.eq_ignore_ascii_case(want)
+                            && e.path.to_ascii_lowercase().contains("title")
+                    })
+                    .cloned()
+            })
+        });
+        if let Some(entry) = found_entry {
+            let raw = vfs.read_seekmap_entry(&entry)?;
+            let layers = decode_gim_or_bundle(&entry.path, &raw)?;
+            return Ok(Some(ResolvedGimAsset {
+                path: entry.path,
+                layers: Arc::new(layers),
+            }));
+        }
+        if let Some(img) = self.load_ui_atlas(vfs, "sg_logo")? {
+            return Ok(Some(ResolvedGimAsset {
+                path: "first.dat/image_sharing/sg_logo".into(),
+                layers: Arc::new(vec![(*img).clone()]),
+            }));
+        }
+        if let Ok(first) = vfs.first_dat() {
+            if let Ok(logo) = first.open_nested("logo") {
+                for (i, e) in logo.entries().iter().enumerate() {
+                    let low = e.name.to_ascii_lowercase();
+                    if low.contains("guyzware")
+                        && (low.ends_with(".gim") || low.ends_with(".gim.gz"))
+                    {
+                        let raw = logo.entry_bytes(i)?.to_vec();
+                        let layers = decode_gim_or_bundle(&e.name, &raw)?;
+                        return Ok(Some(ResolvedGimAsset {
+                            path: format!("first.dat/logo/{}", e.name),
+                            layers: Arc::new(layers),
+                        }));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Decodes a UI sound effect (`Cursor` / `Confirm` / `Cancel`) directly from `first.dat/systemse`.
+    pub fn decode_ui_sfx(
+        &self,
+        vfs: &mut MountedVfs,
+        kind: UiSfxKind,
+    ) -> Result<Option<DecodedAudio>> {
+        if self.first_dat_systemse_names.is_empty() {
+            return Ok(None);
+        }
+        let candidates: &[&str] = match kind {
+            UiSfxKind::Cursor => &["se200.hca", "se500.adx", "se000.adx"],
+            UiSfxKind::Confirm => &["se201.hca", "se501.adx", "se001.adx"],
+            UiSfxKind::Cancel => &["se202.hca", "se502.adx", "se002.adx"],
+        };
+        let fallback_idx = match kind {
+            UiSfxKind::Cursor => 0,
+            UiSfxKind::Confirm => 1,
+            UiSfxKind::Cancel => 2,
+        };
+        let chosen = candidates
+            .iter()
+            .find_map(|want| {
+                self.first_dat_systemse_names
+                    .iter()
+                    .find(|n| n.eq_ignore_ascii_case(want))
+            })
+            .or_else(|| self.first_dat_systemse_names.get(fallback_idx))
+            .or_else(|| self.first_dat_systemse_names.first())
+            .cloned();
+
+        let Some(entry_name) = chosen else {
+            return Ok(None);
+        };
+        let vpath = format!("first.dat/systemse/{entry_name}");
+        let raw = vfs.read_virtual(&vpath)?;
+        Ok(Some(decode_audio(&raw)?))
+    }
+
+    /// Decodes any audio track from a named UMD `.afs` or `.awb` bank (used by Music & Cast Commentary Gallery).
+    pub fn decode_bank_track(
+        &self,
+        vfs: &MountedVfs,
+        bank_path: &str,
+        is_afs: bool,
+        index: usize,
+        label: Option<&str>,
+    ) -> Result<Option<ResolvedAudioTrack>> {
+        let bank = AudioBankRef {
+            umd_path: bank_path.to_string(),
+            is_afs,
+        };
+        decode_bank_entry(vfs, &bank, index, label)
+    }
+
+    /// Decodes a GIM (or GPDA GIM bundle) by exact seekmap path (used by Gallery CG viewer, Card Album, Clock Mode).
+    pub fn decode_seekmap_gim_path(
+        &mut self,
+        vfs: &mut MountedVfs,
+        seekmap_path: &str,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        let Some(entry) = vfs
+            .seekmap()
+            .and_then(|m| m.find_flexible(seekmap_path))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let raw = vfs.read_seekmap_entry(&entry)?;
+        let layers = decode_gim_or_bundle(&entry.path, &raw)?;
+        Ok(Some(ResolvedGimAsset {
+            path: entry.path,
+            layers: Arc::new(layers),
+        }))
+    }
+
+    /// Decodes a standalone CRI `.ahx` / `.adx` / `.hca` entry inside the seekmap (e.g. `albumvoice.dat`, `clock.dat`).
+    pub fn decode_seekmap_audio_path(
+        &self,
+        vfs: &mut MountedVfs,
+        seekmap_path: &str,
+    ) -> Result<Option<DecodedAudio>> {
+        let Some(entry) = vfs
+            .seekmap()
+            .and_then(|m| m.find_flexible(seekmap_path))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let raw = vfs.read_seekmap_entry(&entry)?;
+        let dec = maybe_gunzip(&raw)?;
+        Ok(Some(decode_audio(&dec)?))
+    }
+
+    /// Loads a specific `MP_*.dat` bundle by its bundle name (e.g. `"MP_YASUKO"` for Toradora Clock Mode).
+    pub fn resolve_mp_bundle_by_name(
+        &mut self,
+        vfs: &mut MountedVfs,
+        bundle_name: &str,
+    ) -> Result<Option<(MpBundleAssets, DecodedTextureMap)>> {
+        let found = self
+            .mp_bundles
+            .iter()
+            .find(|b| b.bundle_name.eq_ignore_ascii_case(bundle_name))
+            .cloned();
+        match found {
+            Some(b) => self.load_mp_bundle_index(vfs, &b).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Inspects the CRI audio header for a BGM track (`channel 0` -> `bgm`, `channel 1` -> `bgm2`/`music`).

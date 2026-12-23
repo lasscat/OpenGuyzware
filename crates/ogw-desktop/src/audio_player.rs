@@ -119,13 +119,18 @@ pub struct AudioPlayer {
     // Multi-channel VN mixer channels
     bgm_sinks: [Option<Sink>; 2],
     bgm_telemetry: [Arc<PlaybackTelemetry>; 2],
-    se_sinks: Vec<Sink>,
+    bgm_info: [Option<AudioInfo>; 2],
+    bgm_base_volumes: [f32; 2],
+    se_sinks: Vec<(Sink, f32)>,
     voice_sink: Option<Sink>,
     voice_telemetry: Arc<PlaybackTelemetry>,
     voice_info: Option<AudioInfo>,
     voice_rms_envelope: Vec<f32>,
     movie_sink: Option<Sink>,
     pub master_volume: f32,
+    pub bgm_volume: f32,
+    pub se_volume: f32,
+    pub voice_volume: f32,
 }
 
 impl AudioPlayer {
@@ -153,6 +158,8 @@ impl AudioPlayer {
                 backend_error: None,
                 bgm_sinks: [None, None],
                 bgm_telemetry,
+                bgm_info: [None, None],
+                bgm_base_volumes: [1.0, 1.0],
                 se_sinks: Vec::new(),
                 voice_sink: None,
                 voice_telemetry,
@@ -160,6 +167,9 @@ impl AudioPlayer {
                 voice_rms_envelope: Vec::new(),
                 movie_sink: None,
                 master_volume: 0.85,
+                bgm_volume: 0.80,
+                se_volume: 0.90,
+                voice_volume: 1.0,
             },
             Err(err) => Self {
                 _stream: None,
@@ -173,6 +183,8 @@ impl AudioPlayer {
                 backend_error: Some(format!("Audio device unavailable: {err}")),
                 bgm_sinks: [None, None],
                 bgm_telemetry,
+                bgm_info: [None, None],
+                bgm_base_volumes: [1.0, 1.0],
                 se_sinks: Vec::new(),
                 voice_sink: None,
                 voice_telemetry,
@@ -180,6 +192,9 @@ impl AudioPlayer {
                 voice_rms_envelope: Vec::new(),
                 movie_sink: None,
                 master_volume: 0.85,
+                bgm_volume: 0.80,
+                se_volume: 0.90,
+                voice_volume: 1.0,
             },
         }
     }
@@ -228,6 +243,35 @@ impl AudioPlayer {
         self.telemetry.current_frame.store(0, Ordering::Relaxed);
     }
 
+    /// Updates master/BGM/SE/Voice channel multipliers live across all active sinks.
+    pub fn set_channel_volumes(&mut self, master: f32, bgm: f32, se: f32, voice: f32) {
+        self.master_volume = master.clamp(0.0, 1.0);
+        self.bgm_volume = bgm.clamp(0.0, 1.0);
+        self.se_volume = se.clamp(0.0, 1.0);
+        self.voice_volume = voice.clamp(0.0, 1.0);
+
+        if let Some(ref sink) = self.sink {
+            sink.set_volume(self.master_volume);
+        }
+        for i in 0..2 {
+            if let Some(ref sink) = self.bgm_sinks[i] {
+                sink.set_volume(
+                    (self.bgm_base_volumes[i] * self.bgm_volume * self.master_volume)
+                        .clamp(0.0, 1.5),
+                );
+            }
+        }
+        for (sink, base_vol) in &self.se_sinks {
+            sink.set_volume((*base_vol * self.se_volume * self.master_volume).clamp(0.0, 1.5));
+        }
+        if let Some(ref sink) = self.voice_sink {
+            sink.set_volume((self.voice_volume * self.master_volume).clamp(0.0, 1.5));
+        }
+        if let Some(ref sink) = self.movie_sink {
+            sink.set_volume(self.master_volume);
+        }
+    }
+
     /// Plays a looping BGM track on channel 0 or 1 in Playable VN Mode.
     pub fn play_bgm(
         &mut self,
@@ -243,13 +287,14 @@ impl AudioPlayer {
                 .unwrap_or_else(|| "No audio output".into())
         })?;
         let sink = Sink::try_new(handle).map_err(|e| e.to_string())?;
-        sink.set_volume((volume * self.master_volume).clamp(0.0, 1.5));
+        self.bgm_base_volumes[idx] = volume.clamp(0.0, 1.5);
+        sink.set_volume(
+            (self.bgm_base_volumes[idx] * self.bgm_volume * self.master_volume).clamp(0.0, 1.5),
+        );
+        self.bgm_info[idx] = Some(decoded.info.clone());
         self.bgm_telemetry[idx]
             .current_frame
             .store(0, Ordering::Relaxed);
-        self.bgm_telemetry[idx]
-            .loop_enabled
-            .store(true, Ordering::Relaxed);
         let source = LoopingPcmSource::new(
             Arc::new(decoded.samples),
             decoded.info.channels,
@@ -268,22 +313,71 @@ impl AudioPlayer {
         if let Some(sink) = self.bgm_sinks[idx].take() {
             sink.stop();
         }
+        self.bgm_info[idx] = None;
         self.bgm_telemetry[idx]
             .current_frame
             .store(0, Ordering::Relaxed);
     }
 
+    pub fn set_bgm_looping(&mut self, channel: u8, looping: bool) {
+        let idx = usize::from(channel.min(1));
+        self.bgm_telemetry[idx]
+            .loop_enabled
+            .store(looping, Ordering::Relaxed);
+    }
+
+    pub fn is_bgm_looping(&self, channel: u8) -> bool {
+        let idx = usize::from(channel.min(1));
+        self.bgm_telemetry[idx].loop_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn is_bgm_playing(&self, channel: u8) -> bool {
+        let idx = usize::from(channel.min(1));
+        self.bgm_sinks[idx]
+            .as_ref()
+            .is_some_and(|s| !s.is_paused() && !s.empty())
+    }
+
+    pub fn is_bgm_paused(&self, channel: u8) -> bool {
+        let idx = usize::from(channel.min(1));
+        self.bgm_sinks[idx]
+            .as_ref()
+            .is_some_and(|s| s.is_paused() && !s.empty())
+    }
+
+    pub fn toggle_bgm_pause(&mut self, channel: u8) {
+        let idx = usize::from(channel.min(1));
+        if let Some(ref sink) = self.bgm_sinks[idx] {
+            if sink.is_paused() {
+                sink.play();
+            } else {
+                sink.pause();
+            }
+        }
+    }
+
+    pub fn bgm_playback_progress(&self, channel: u8) -> Option<(f64, f64)> {
+        let idx = usize::from(channel.min(1));
+        let info = self.bgm_info[idx].as_ref()?;
+        let frame = self.bgm_telemetry[idx]
+            .current_frame
+            .load(Ordering::Relaxed);
+        let elapsed = frame as f64 / f64::from(info.sample_rate.max(1));
+        Some((elapsed, info.duration_seconds()))
+    }
+
     /// Plays a one-shot sound effect (allowing concurrent overlapping SE clips).
     pub fn play_se(&mut self, decoded: DecodedAudio, volume: f32) -> Result<(), String> {
         // Reap finished SE sinks
-        self.se_sinks.retain(|s| !s.empty());
+        self.se_sinks.retain(|(s, _)| !s.empty());
         let handle = self.handle.as_ref().ok_or_else(|| {
             self.backend_error
                 .clone()
                 .unwrap_or_else(|| "No audio output".into())
         })?;
         let sink = Sink::try_new(handle).map_err(|e| e.to_string())?;
-        sink.set_volume((volume * self.master_volume).clamp(0.0, 1.5));
+        let base_vol = volume.clamp(0.0, 1.5);
+        sink.set_volume((base_vol * self.se_volume * self.master_volume).clamp(0.0, 1.5));
         let tel = Arc::new(PlaybackTelemetry {
             current_frame: AtomicU64::new(0),
             loop_enabled: AtomicBool::new(false),
@@ -297,12 +391,12 @@ impl AudioPlayer {
         );
         sink.append(source);
         sink.play();
-        self.se_sinks.push(sink);
+        self.se_sinks.push((sink, base_vol));
         Ok(())
     }
 
     pub fn stop_all_se(&mut self) {
-        for sink in self.se_sinks.drain(..) {
+        for (sink, _) in self.se_sinks.drain(..) {
             sink.stop();
         }
     }
@@ -321,7 +415,7 @@ impl AudioPlayer {
                 .unwrap_or_else(|| "No audio output".into())
         })?;
         let sink = Sink::try_new(handle).map_err(|e| e.to_string())?;
-        sink.set_volume(self.master_volume);
+        sink.set_volume((self.voice_volume * self.master_volume).clamp(0.0, 1.5));
         let source = LoopingPcmSource::new(
             Arc::new(decoded.samples),
             decoded.info.channels,
@@ -487,6 +581,34 @@ impl AudioOutputBackend for AudioPlayer {
 
     fn is_voice_playing(&self) -> bool {
         AudioPlayer::is_voice_playing(self)
+    }
+
+    fn set_channel_volumes(&mut self, master: f32, bgm: f32, se: f32, voice: f32) {
+        AudioPlayer::set_channel_volumes(self, master, bgm, se, voice);
+    }
+
+    fn set_bgm_looping(&mut self, channel: u8, looping: bool) {
+        AudioPlayer::set_bgm_looping(self, channel, looping);
+    }
+
+    fn is_bgm_looping(&self, channel: u8) -> bool {
+        AudioPlayer::is_bgm_looping(self, channel)
+    }
+
+    fn is_bgm_playing(&self, channel: u8) -> bool {
+        AudioPlayer::is_bgm_playing(self, channel)
+    }
+
+    fn is_bgm_paused(&self, channel: u8) -> bool {
+        AudioPlayer::is_bgm_paused(self, channel)
+    }
+
+    fn toggle_bgm_pause(&mut self, channel: u8) {
+        AudioPlayer::toggle_bgm_pause(self, channel);
+    }
+
+    fn bgm_playback_progress(&self, channel: u8) -> Option<(f64, f64)> {
+        AudioPlayer::bgm_playback_progress(self, channel)
     }
 }
 
