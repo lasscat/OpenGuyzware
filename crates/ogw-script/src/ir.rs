@@ -1,0 +1,540 @@
+use ogw_vfs::EngineGeneration;
+use serde::{Deserialize, Serialize};
+
+use crate::dialogue::DialogueLine;
+use crate::obj::{
+    AssignOp, ChoiceOption, CondClause, ObjInstruction, ObjOperands, ObjScript, OisChoiceOption,
+    VarScope,
+};
+
+/// Logical visual layer targeted by `OP 204..220`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LayerSlot {
+    Background,
+    BackgroundOverlay,
+    BackgroundSub,
+    EventCg,
+    EventCgDiff,
+    CutIn,
+    CutInAlt,
+    EffectOverlay,
+    Auxiliary(u16),
+}
+
+impl LayerSlot {
+    pub fn from_opcode(opcode: u16) -> Self {
+        match opcode {
+            204 => Self::Background,
+            205 => Self::BackgroundOverlay,
+            206 => Self::BackgroundSub,
+            208 => Self::EventCg,
+            209 => Self::EventCgDiff,
+            212 => Self::CutIn,
+            213 => Self::CutInAlt,
+            214 => Self::EffectOverlay,
+            other => Self::Auxiliary(other),
+        }
+    }
+}
+
+/// Unified portrait animation/layout command covering 2D sprites (`5xx`),
+/// Gen 1.1 MotionPortrait (`8xx`), and Gen 2.x Live2D 1.x (`1500`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum PortraitOp {
+    Show {
+        slot: u16,
+        alpha_from: u32,
+        alpha_to: u32,
+        duration_ms: u32,
+        mode: u32,
+    },
+    Position {
+        slot: u16,
+        x: i16,
+        y: i16,
+    },
+    Move {
+        slot: u16,
+        x: i16,
+        y: i16,
+        duration_ms: u32,
+    },
+    Scale {
+        slot: u16,
+        scale_pct: u16,
+    },
+    Expression {
+        slot: u16,
+        expression_id: u32,
+    },
+    Pose {
+        slot: u16,
+        pose_id: u32,
+    },
+    Hide {
+        slot: u16,
+    },
+    FadeOut {
+        slot: u16,
+        duration_ms: u32,
+        wait: bool,
+    },
+    Sync {
+        slot: u16,
+        wait_ms: u32,
+        mode: u16,
+    },
+    Tint {
+        r: u16,
+        g: u16,
+        b: u16,
+    },
+    Live2d {
+        subcmd: u32,
+        slot: u32,
+        args_u32: Vec<u32>,
+        args_f32: Vec<f32>,
+    },
+    MotionPortrait {
+        opcode: u16,
+        mnemonic: String,
+        operands: ObjOperands,
+    },
+}
+
+/// Version-independent Intermediate Representation (IR) instruction lowered from `.obj` bytecode.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum IrOp {
+    SetVar {
+        scope: VarScope,
+        var_id: u32,
+        op: AssignOp,
+        value: i32,
+    },
+    /// Evaluates `clauses` (logical AND); if false, skips the immediately following IR instruction.
+    CondGuard {
+        clauses: Vec<CondClause>,
+    },
+    Jump {
+        target_insn: usize,
+    },
+    JumpScript {
+        target_script_id: usize,
+    },
+    CallScript {
+        target_script_id: usize,
+    },
+    Return,
+    Wait {
+        duration_ms: u32,
+    },
+    ShowDialogue {
+        voice_id: i16,
+        speaker_id: i16,
+        line: DialogueLine,
+        auto_wait_ms: Option<u32>,
+        is_notice: bool,
+    },
+    ClearMessage,
+    WindowTransition {
+        open: bool,
+        duration_ms: u32,
+    },
+    ShowBanner {
+        text: String,
+    },
+    SetChapterTitle {
+        title: String,
+    },
+    Choice {
+        options: Vec<ChoiceOption>,
+        cancel_option: Option<ChoiceOption>,
+        is_debug_menu: bool,
+    },
+    OisChoice {
+        options: Vec<OisChoiceOption>,
+    },
+    OisTsukkomi {
+        kind: u32,
+        cutin_id: u32,
+        target_hit: usize,
+        target_miss: usize,
+        timeout_ms: u32,
+        rect: [i32; 4],
+    },
+    ScreenFade {
+        color_idx: i32,
+        alpha_from: i32,
+        alpha_to: i32,
+        duration_ms: u32,
+        mode: i32,
+        is_flash: bool,
+    },
+    SetLayerImage {
+        layer: LayerSlot,
+        image_id: i32,
+        alpha_from: i32,
+        alpha_to: i32,
+        duration_ms: u32,
+        mode: i32,
+        scale_pct: i32,
+    },
+    CameraEffect {
+        opcode: u16,
+        mnemonic: String,
+        words: Vec<u32>,
+    },
+    Portrait(PortraitOp),
+    PlayBgm {
+        channel: u8,
+        track_id: u32,
+        volume_pct: u32,
+    },
+    StopBgm {
+        channel: u8,
+        fade_ms: u32,
+    },
+    PlaySe {
+        se_id: u32,
+        volume_pct: u32,
+    },
+    StopSe {
+        fade_ms: u32,
+    },
+    PlayMovie {
+        filename: String,
+        skippable: bool,
+    },
+    ScriptHeader {
+        tag: u32,
+    },
+    GameCommand {
+        opcode: u16,
+        mnemonic: String,
+        operands: ObjOperands,
+    },
+}
+
+/// A lowered IR instruction preserving its exact 1:1 source instruction index.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct IrInstruction {
+    pub source_index: usize,
+    pub opcode: u16,
+    pub op: IrOp,
+}
+
+/// Complete lowered IR script ready for deterministic execution by `ScriptVm`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct IrScript {
+    pub script_id: Option<usize>,
+    pub name: Option<String>,
+    pub generation: EngineGeneration,
+    pub compile_timestamp: String,
+    pub instructions: Vec<IrInstruction>,
+}
+
+impl IrScript {
+    /// Lowers a parsed `ObjScript` 1:1 into unified IR instructions, preserving instruction indices
+    /// so all jump targets (`OP 702`, `OP 103`, `OP 105`, `OP 1301`, `OP 1400`) and `zz2`/`zz3`
+    /// indices match identically.
+    pub fn lower(obj: &ObjScript, script_id: Option<usize>, name: Option<String>) -> Self {
+        let instructions = obj
+            .instructions
+            .iter()
+            .map(|insn| IrInstruction {
+                source_index: insn.index,
+                opcode: insn.opcode,
+                op: lower_instruction(insn),
+            })
+            .collect();
+
+        Self {
+            script_id,
+            name,
+            generation: obj.generation,
+            compile_timestamp: obj.header.compile_timestamp.clone(),
+            instructions,
+        }
+    }
+}
+
+fn first_u32(v: &[i32], idx: usize) -> u32 {
+    v.get(idx).copied().unwrap_or(0).max(0) as u32
+}
+
+fn lower_instruction(insn: &ObjInstruction) -> IrOp {
+    match (insn.opcode, &insn.operands) {
+        (
+            0,
+            ObjOperands::VarAssign {
+                scope,
+                var_id,
+                op,
+                value,
+            },
+        ) => IrOp::SetVar {
+            scope: *scope,
+            var_id: *var_id,
+            op: *op,
+            value: *value,
+        },
+        (1, ObjOperands::CondGuard { clauses }) => IrOp::CondGuard {
+            clauses: clauses.clone(),
+        },
+        (
+            100 | 104,
+            ObjOperands::Dialogue {
+                voice_id,
+                speaker_id,
+                parsed,
+                auto_wait_ms,
+                ..
+            },
+        ) => IrOp::ShowDialogue {
+            voice_id: *voice_id,
+            speaker_id: *speaker_id,
+            line: parsed.clone(),
+            auto_wait_ms: *auto_wait_ms,
+            is_notice: insn.opcode == 104,
+        },
+        (
+            103 | 105,
+            ObjOperands::ChoiceMenu {
+                options,
+                cancel_option,
+            },
+        ) => IrOp::Choice {
+            options: options.clone(),
+            cancel_option: cancel_option.clone(),
+            is_debug_menu: insn.opcode == 105,
+        },
+        (106, _) => IrOp::ClearMessage,
+        (200 | 201, ObjOperands::FixedI32(v)) => IrOp::Wait {
+            duration_ms: first_u32(v, 0),
+        },
+        (202 | 203, ObjOperands::FixedI32(v)) => IrOp::ScreenFade {
+            color_idx: v.first().copied().unwrap_or(0),
+            alpha_from: v.get(1).copied().unwrap_or(0),
+            alpha_to: v.get(2).copied().unwrap_or(0),
+            duration_ms: first_u32(v, 3),
+            mode: v.get(4).copied().unwrap_or(0),
+            is_flash: insn.opcode == 203,
+        },
+        (
+            204..=220,
+            ObjOperands::ImageLayer {
+                image_id,
+                alpha_from,
+                alpha_to,
+                duration_ms,
+                mode,
+                scale_pct,
+            },
+        ) => IrOp::SetLayerImage {
+            layer: LayerSlot::from_opcode(insn.opcode),
+            image_id: *image_id,
+            alpha_from: *alpha_from,
+            alpha_to: *alpha_to,
+            duration_ms: (*duration_ms).max(0) as u32,
+            mode: *mode,
+            scale_pct: *scale_pct,
+        },
+        (300, ObjOperands::FixedI32(v)) => IrOp::WindowTransition {
+            open: true,
+            duration_ms: first_u32(v, 0),
+        },
+        (301, ObjOperands::FixedI32(v)) => IrOp::WindowTransition {
+            open: false,
+            duration_ms: first_u32(v, 0),
+        },
+        (302, ObjOperands::SingleString { text, .. }) => IrOp::ShowBanner { text: text.clone() },
+        (400..=407, ObjOperands::FixedI32(v)) => IrOp::CameraEffect {
+            opcode: insn.opcode,
+            mnemonic: insn.mnemonic.clone(),
+            words: v.iter().map(|&x| x as u32).collect(),
+        },
+        (400..=407, ObjOperands::MixedWords { words }) => IrOp::CameraEffect {
+            opcode: insn.opcode,
+            mnemonic: insn.mnemonic.clone(),
+            words: words.clone(),
+        },
+        (
+            500,
+            ObjOperands::PortraitShow {
+                slot,
+                alpha_from,
+                alpha_to,
+                duration_ms,
+                mode,
+            },
+        ) => IrOp::Portrait(PortraitOp::Show {
+            slot: *slot,
+            alpha_from: *alpha_from,
+            alpha_to: *alpha_to,
+            duration_ms: *duration_ms,
+            mode: *mode,
+        }),
+        (501, ObjOperands::PortraitPos { slot, x, y }) => IrOp::Portrait(PortraitOp::Position {
+            slot: *slot,
+            x: *x,
+            y: *y,
+        }),
+        (
+            502,
+            ObjOperands::PortraitMove {
+                slot,
+                x,
+                y,
+                duration_ms,
+            },
+        ) => IrOp::Portrait(PortraitOp::Move {
+            slot: *slot,
+            x: *x,
+            y: *y,
+            duration_ms: *duration_ms,
+        }),
+        (503, ObjOperands::PortraitScale { slot, scale_pct }) => {
+            IrOp::Portrait(PortraitOp::Scale {
+                slot: *slot,
+                scale_pct: *scale_pct,
+            })
+        }
+        (504, ObjOperands::PortraitParam { slot, param_a, .. }) => {
+            IrOp::Portrait(PortraitOp::Expression {
+                slot: *slot,
+                expression_id: *param_a,
+            })
+        }
+        (505, ObjOperands::PortraitParam { slot, param_a, .. }) => {
+            IrOp::Portrait(PortraitOp::Pose {
+                slot: *slot,
+                pose_id: *param_a,
+            })
+        }
+        (506, ObjOperands::PortraitParam { slot, .. }) => {
+            IrOp::Portrait(PortraitOp::Hide { slot: *slot })
+        }
+        (
+            507,
+            ObjOperands::PortraitParam {
+                slot,
+                param_a,
+                param_b,
+            },
+        ) => IrOp::Portrait(PortraitOp::FadeOut {
+            slot: *slot,
+            duration_ms: *param_a,
+            wait: *param_b != 0,
+        }),
+        (
+            508,
+            ObjOperands::PortraitParam {
+                slot,
+                param_a,
+                param_b,
+            },
+        ) => IrOp::Portrait(PortraitOp::Sync {
+            slot: *slot,
+            wait_ms: *param_a,
+            mode: *param_b,
+        }),
+        (511, ObjOperands::PortraitTint { r, g, b }) => IrOp::Portrait(PortraitOp::Tint {
+            r: *r,
+            g: *g,
+            b: *b,
+        }),
+        (600, ObjOperands::FixedI32(v)) => IrOp::PlayBgm {
+            channel: 0,
+            track_id: first_u32(v, 0),
+            volume_pct: v.get(1).copied().unwrap_or(100).max(0) as u32,
+        },
+        (601, ObjOperands::FixedI32(v)) => IrOp::StopBgm {
+            channel: 0,
+            fade_ms: first_u32(v, 0),
+        },
+        (602, ObjOperands::FixedI32(v)) => IrOp::PlayBgm {
+            channel: 1,
+            track_id: first_u32(v, 0),
+            volume_pct: v.get(1).copied().unwrap_or(100).max(0) as u32,
+        },
+        (603, ObjOperands::FixedI32(v)) => IrOp::StopBgm {
+            channel: 1,
+            fade_ms: first_u32(v, 0),
+        },
+        (604, ObjOperands::FixedI32(v)) => IrOp::PlaySe {
+            se_id: first_u32(v, 0),
+            volume_pct: v.get(1).copied().unwrap_or(100).max(0) as u32,
+        },
+        (605, ObjOperands::FixedI32(v)) => IrOp::StopSe {
+            fade_ms: first_u32(v, 0),
+        },
+        (700, ObjOperands::SingleString { text, .. }) => IrOp::SetChapterTitle {
+            title: text.clone(),
+        },
+        (701, ObjOperands::SingleU32(tag)) => IrOp::ScriptHeader { tag: *tag },
+        (702, ObjOperands::SingleU32(target)) => IrOp::Jump {
+            target_insn: *target as usize,
+        },
+        (703, ObjOperands::SingleU32(target_script_id)) => IrOp::JumpScript {
+            target_script_id: *target_script_id as usize,
+        },
+        (704, ObjOperands::SingleU32(ms)) => IrOp::Wait { duration_ms: *ms },
+        (705 | 707, _) => IrOp::Return,
+        (
+            706,
+            ObjOperands::MovieCall {
+                filename,
+                skippable,
+            },
+        ) => IrOp::PlayMovie {
+            filename: filename.clone(),
+            skippable: *skippable,
+        },
+        (800..=823, _) => IrOp::Portrait(PortraitOp::MotionPortrait {
+            opcode: insn.opcode,
+            mnemonic: insn.mnemonic.clone(),
+            operands: insn.operands.clone(),
+        }),
+        (1301, ObjOperands::OisChoice { options }) => IrOp::OisChoice {
+            options: options.clone(),
+        },
+        (
+            1400,
+            ObjOperands::OisTsukkomi {
+                kind,
+                cutin_id,
+                target_hit,
+                target_miss,
+                timeout_ms,
+                rect,
+                ..
+            },
+        ) => IrOp::OisTsukkomi {
+            kind: *kind,
+            cutin_id: *cutin_id,
+            target_hit: *target_hit as usize,
+            target_miss: *target_miss as usize,
+            timeout_ms: *timeout_ms,
+            rect: *rect,
+        },
+        (
+            1500,
+            ObjOperands::Live2dCommand {
+                subcmd,
+                slot,
+                args_u32,
+                args_f32,
+            },
+        ) => IrOp::Portrait(PortraitOp::Live2d {
+            subcmd: *subcmd,
+            slot: *slot,
+            args_u32: args_u32.clone(),
+            args_f32: args_f32.clone(),
+        }),
+        _ => IrOp::GameCommand {
+            opcode: insn.opcode,
+            mnemonic: insn.mnemonic.clone(),
+            operands: insn.operands.clone(),
+        },
+    }
+}

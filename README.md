@@ -35,7 +35,7 @@ See [docs/engine-versions.md](docs/engine-versions.md) for the full version matr
 
 ---
 
-## Quick Start (Milestone 1 — `ogw-cli` & `ogw-desktop`)
+## Quick Start (Milestone 2 — `ogw-cli`, `ogw-script` VM, & `ogw-desktop`)
 
 ### Prerequisites
 - Rust toolchain (`rustup` / `cargo`, stable 1.85+)
@@ -46,7 +46,7 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-### Inspect & Explore a Local Game Dump (ISO or Extracted UMD Directory)
+### Inspect, Disassemble & Verify a Local Game Dump (ISO or Extracted UMD Directory)
 ```bash
 # Launch the native wgpu + winit desktop asset explorer (browse seekmap, preview GIMs, play CRI audio)
 cargo run --release -p ogw-desktop -- /path/to/game.iso
@@ -57,7 +57,13 @@ cargo run -p ogw-cli -- info /path/to/game.iso
 # Parse seekmap.dat / seekmap/res.map.gz and print container tree + extension histogram
 cargo run -p ogw-cli -- seekmap /path/to/game.iso
 
-# Deep-verify 100% of archive GIMs (CRC32 verified), CRI audio banks, and PSMF cutscenes
+# Disassemble a scenario .obj script (with decoded dialogue text & companion voicepack info)
+cargo run -p ogw-cli -- disasm /path/to/game.iso --script AASTARTPOINT --limit 40
+
+# Verify 100% of text tables, .obj.gz bytecode (0 unknown opcodes), voicepacks, zz1-3, & headless VM smoke test
+cargo run --release -p ogw-cli -- verify-scripts /path/to/game.iso
+
+# Deep-verify 100% of archive GIMs (CRC32), CRI audio banks, PSMF cutscenes, and all scripts/voicepacks
 cargo run --release -p ogw-cli -- verify --deep /path/to/game.iso
 
 # Export a CRI ADX / AHX / HCA track (standalone or inside an AFS/AWB bank) to WAV

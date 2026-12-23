@@ -1,0 +1,827 @@
+use ogw_vfs::EngineGeneration;
+use serde::{Deserialize, Serialize};
+
+/// High-level semantic category of a Guyzware `.obj` opcode.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum OpcodeCategory {
+    ControlFlow,
+    Dialogue,
+    VisualLayer,
+    TextWindow,
+    CameraEffect,
+    Portrait,
+    Audio,
+    ScriptSystem,
+    MotionPortrait,
+    EventFlow,
+    CalendarSystem,
+    MapNavigation,
+    OreimoOis,
+    Live2D,
+    GameUi,
+}
+
+/// Binary operand encoding schema for an opcode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperandFormat {
+    /// `OP 0`: `(var_scope: u32, var_id: u32, assign_op: u32, value: i32)`
+    VarAssign,
+    /// `OP 1`: `(clause_count: u32, [(scope, id, cmp, rhs_type, rhs_val); clause_count])`
+    CondGuard,
+    /// `OP 100` / `OP 104`: Gen 1.1 `(i16 voice, i16 speaker, u32 len, utf16[len])`
+    /// vs Gen 2.x `(u8 mode, i16 voice, i16 speaker, u32 len, utf16[len], [mode==2: u32 wait_ms])`
+    DialogueText,
+    /// `OP 103` / `OP 105`: `(count: u32, [ChoiceOption; count], [optional trailing cancel option])`
+    ChoiceMenu,
+    /// `OP 106`, `OP 705`, `OP 707`, `OP 805`, `OP 806`, `OP 818`, `OP 1001`, `OP 1100`: no args or 1-2 `i32`s
+    FixedI32,
+    /// `OP 204..220`: 6 `i32` layer image params `(image_id, alpha_from, alpha_to, duration_ms, mode, scale_pct)`
+    ImageLayer,
+    /// `OP 302`, `OP 700`, `OP 901`, `OP 902`, `OP 904`, `OP 1101`: `u32 len + utf16[len]` (+ optional trailing u32s)
+    SingleString,
+    /// `OP 706`: `u32 len + utf16[len] + u32 skippable_flag`
+    MovieCall,
+    /// `OP 500`: `u16 slot, u32 alpha_from, u32 alpha_to, u32 duration_ms, u32 mode`
+    PortraitShow,
+    /// `OP 501`: `u16 slot, i16 x, i16 y`
+    PortraitPos,
+    /// `OP 502`: `u16 slot, i16 x, i16 y, u32 duration_ms`
+    PortraitMove,
+    /// `OP 503`: `u16 slot, u16 scale_pct`
+    PortraitScale,
+    /// `OP 504`, `OP 505`, `OP 506`, `OP 507`, `OP 508`: `u16 slot` + params
+    PortraitParam,
+    /// `OP 511`: `u16 r, u16 g, u16 b`
+    PortraitTint,
+    /// `OP 702`, `OP 703`, `OP 704`, `OP 701`: single `u32` operand
+    SingleU32,
+    /// `OP 712`: 6 `i16` values (sub-window / slot mask)
+    FixedI16,
+    /// `OP 803`: Toradora MotionPortrait eye-contact/topic menu (complex binary + UTF-16LE strings)
+    ToradoraTopicMenu,
+    /// `OP 900`: two UTF-16LE strings (`node_a`, `node_b`) + `u32` param
+    DualStringTag,
+    /// `OP 1102`: UTF-16LE location label + `i32 x, i32 y`
+    MapLocation,
+    /// `OP 1301`: Oreimo O.I.S. choice (`u32 count`, `[(u32 icon, u32 target_insn, u32 style); count]`)
+    OisChoice,
+    /// `OP 1400`: Oreimo O.I.S. Tsukkomi timed cut-in (Gen 2.0 vs Gen 2.1 layout)
+    OisTsukkomi,
+    /// `OP 1500`: Live2D subcommand dispatch
+    Live2dCommand,
+    /// `OP 1600` / `OP 1700`: Oreimo Topic Clue / Mail-BBS viewer (`u32 subcmd`, optional UTF-16LE strings)
+    OreimoDocumentUi,
+    /// Fixed float/int mixed records (`OP 407`, `OP 811`, `OP 813`, `OP 815`, `OP 821`, Gen 2.x `OP 1000`/`OP 1003`)
+    MixedWords,
+}
+
+/// Complete metadata for a single `.obj` opcode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpcodeSpec {
+    pub code: u16,
+    pub mnemonic: &'static str,
+    pub category: OpcodeCategory,
+    pub format: OperandFormat,
+    pub description: &'static str,
+}
+
+/// Version-aware opcode lookup table covering 100% of verified Guyzware PSP opcodes
+/// across Gen 1.1 (*Toradora!*), Gen 2.0 (*Oreimo 1*), and Gen 2.1 (*Oreimo 2* Disc 1 & 2).
+#[derive(Debug, Clone, Copy)]
+pub struct OpcodeTable {
+    pub generation: EngineGeneration,
+}
+
+impl OpcodeTable {
+    pub const fn for_generation(generation: EngineGeneration) -> Self {
+        Self { generation }
+    }
+
+    /// Returns true if this engine generation uses the Gen 2.x dialogue header
+    /// (`u8 mode` prefix before `i16 voice_id, i16 speaker_id, u32 char_len`).
+    pub const fn has_gen2_dialogue_header(&self) -> bool {
+        matches!(
+            self.generation,
+            EngineGeneration::Gen2_0 | EngineGeneration::Gen2_1
+        )
+    }
+
+    /// Returns true if this engine generation uses the Gen 2.1 `OP 1400` Tsukkomi layout
+    /// (with 2 extra `u32` words inserted after `timeout_ms`).
+    pub const fn has_gen21_tsukkomi_layout(&self) -> bool {
+        matches!(self.generation, EngineGeneration::Gen2_1)
+    }
+
+    /// Looks up the specification for `code`. Returns `None` only for genuinely unmapped opcodes.
+    pub fn lookup(&self, code: u16) -> Option<&'static OpcodeSpec> {
+        ALL_OPCODES.iter().find(|spec| spec.code == code)
+    }
+
+    /// Returns all 95 registered opcode specifications.
+    pub fn all_specs() -> &'static [OpcodeSpec] {
+        ALL_OPCODES
+    }
+}
+
+/// Complete table of all 95 unique opcodes empirically verified across all 1,232 `.obj.gz`
+/// scripts (286,832 instructions) from *Toradora! Portable!* (Gen 1.1),
+/// *Oreimo Portable* (Gen 2.0), and *Oreimo Tsuzuku* Disc 1 & 2 (Gen 2.1).
+pub const ALL_OPCODES: &[OpcodeSpec] = &[
+    // --- 0xx: Variables & Conditional Control Flow ---
+    OpcodeSpec {
+        code: 0,
+        mnemonic: "VAR_SET",
+        category: OpcodeCategory::ControlFlow,
+        format: OperandFormat::VarAssign,
+        description: "Assign or arithmetic-update a local/global script variable",
+    },
+    OpcodeSpec {
+        code: 1,
+        mnemonic: "IF_GUARD",
+        category: OpcodeCategory::ControlFlow,
+        format: OperandFormat::CondGuard,
+        description: "Evaluate AND-ed comparison clauses; skip next instruction if false",
+    },
+    // --- 1xx: Dialogue, Choices & Notices ---
+    OpcodeSpec {
+        code: 100,
+        mnemonic: "MSG",
+        category: OpcodeCategory::Dialogue,
+        format: OperandFormat::DialogueText,
+        description: "Display dialogue line (indexed in zz3.tmp) with optional voice & speaker",
+    },
+    OpcodeSpec {
+        code: 103,
+        mnemonic: "CHOICE",
+        category: OpcodeCategory::Dialogue,
+        format: OperandFormat::ChoiceMenu,
+        description: "Present player branching choice menu (indexed in zz2.tmp)",
+    },
+    OpcodeSpec {
+        code: 104,
+        mnemonic: "NOTICE_MSG",
+        category: OpcodeCategory::Dialogue,
+        format: OperandFormat::DialogueText,
+        description: "Display debug/system/status message text",
+    },
+    OpcodeSpec {
+        code: 105,
+        mnemonic: "JUMP_MENU",
+        category: OpcodeCategory::Dialogue,
+        format: OperandFormat::ChoiceMenu,
+        description: "Present debug/scenario page-jump selector menu",
+    },
+    OpcodeSpec {
+        code: 106,
+        mnemonic: "MSG_CLEAR",
+        category: OpcodeCategory::Dialogue,
+        format: OperandFormat::FixedI32,
+        description: "Clear dialogue box / reset page state",
+    },
+    // --- 2xx: Screen Fades, Backgrounds, Event CGs & Image Layers ---
+    OpcodeSpec {
+        code: 200,
+        mnemonic: "SCREEN_WAIT",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::FixedI32,
+        description: "Wait/sync screen transition timer (ms)",
+    },
+    OpcodeSpec {
+        code: 201,
+        mnemonic: "SCREEN_FADE_WAIT",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::FixedI32,
+        description: "Wait for fade/crossfade transition (ms)",
+    },
+    OpcodeSpec {
+        code: 202,
+        mnemonic: "SCREEN_FADE",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::FixedI32,
+        description: "Fade screen overlay (color_idx, alpha_from, alpha_to, duration_ms, mode)",
+    },
+    OpcodeSpec {
+        code: 203,
+        mnemonic: "SCREEN_FLASH",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::FixedI32,
+        description: "Flash / secondary screen fade transition",
+    },
+    OpcodeSpec {
+        code: 204,
+        mnemonic: "BG_SET",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::ImageLayer,
+        description: "Set or clear primary background layer image",
+    },
+    OpcodeSpec {
+        code: 205,
+        mnemonic: "BG_OVERLAY_SET",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::ImageLayer,
+        description: "Set or clear secondary background / transition layer",
+    },
+    OpcodeSpec {
+        code: 206,
+        mnemonic: "BG_SUB_SET",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::ImageLayer,
+        description: "Set or clear auxiliary background layer",
+    },
+    OpcodeSpec {
+        code: 208,
+        mnemonic: "EVENT_CG_SET",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::ImageLayer,
+        description: "Set or clear event CG illustration layer",
+    },
+    OpcodeSpec {
+        code: 209,
+        mnemonic: "EVENT_CG_DIFF",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::ImageLayer,
+        description: "Set or clear event CG differential overlay",
+    },
+    OpcodeSpec {
+        code: 212,
+        mnemonic: "CUTIN_SET",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::ImageLayer,
+        description: "Set or clear cut-in / inset image layer",
+    },
+    OpcodeSpec {
+        code: 213,
+        mnemonic: "CUTIN_ALT_SET",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::ImageLayer,
+        description: "Set or clear secondary cut-in / overlay layer",
+    },
+    OpcodeSpec {
+        code: 214,
+        mnemonic: "EFFECT_IMG_SET",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::ImageLayer,
+        description: "Set or clear foreground effect image layer",
+    },
+    OpcodeSpec {
+        code: 215,
+        mnemonic: "BG_EXTRA_TD",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::ImageLayer,
+        description: "Toradora auxiliary scene image layer",
+    },
+    OpcodeSpec {
+        code: 216,
+        mnemonic: "LAYER_216_SET",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::ImageLayer,
+        description: "Oreimo auxiliary image layer (slot 216)",
+    },
+    OpcodeSpec {
+        code: 218,
+        mnemonic: "LAYER_218_SET",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::ImageLayer,
+        description: "Oreimo auxiliary cut-in/CG image layer (slot 218)",
+    },
+    OpcodeSpec {
+        code: 219,
+        mnemonic: "LAYER_219_SET",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::ImageLayer,
+        description: "Oreimo Tsuzuku Disc 2 auxiliary image layer (slot 219)",
+    },
+    OpcodeSpec {
+        code: 220,
+        mnemonic: "LAYER_220_SET",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::ImageLayer,
+        description: "Oreimo auxiliary image layer (slot 220)",
+    },
+    // --- 3xx: Text Window & Unlock Banners ---
+    OpcodeSpec {
+        code: 300,
+        mnemonic: "WIN_OPEN",
+        category: OpcodeCategory::TextWindow,
+        format: OperandFormat::FixedI32,
+        description: "Show / fade-in dialogue window (duration_ms)",
+    },
+    OpcodeSpec {
+        code: 301,
+        mnemonic: "WIN_CLOSE",
+        category: OpcodeCategory::TextWindow,
+        format: OperandFormat::FixedI32,
+        description: "Hide / fade-out dialogue window (duration_ms)",
+    },
+    OpcodeSpec {
+        code: 302,
+        mnemonic: "UNLOCK_BANNER",
+        category: OpcodeCategory::TextWindow,
+        format: OperandFormat::SingleString,
+        description: "Display system unlock/gallery notification banner",
+    },
+    // --- 4xx: Camera Pan / Zoom & Screen Effects ---
+    OpcodeSpec {
+        code: 400,
+        mnemonic: "CAMERA_PAN",
+        category: OpcodeCategory::CameraEffect,
+        format: OperandFormat::FixedI32,
+        description: "Pan/zoom scene viewport rectangle over duration",
+    },
+    OpcodeSpec {
+        code: 401,
+        mnemonic: "SCREEN_EFFECT_START",
+        category: OpcodeCategory::CameraEffect,
+        format: OperandFormat::FixedI32,
+        description: "Start screen shake / visual effect",
+    },
+    OpcodeSpec {
+        code: 402,
+        mnemonic: "SCREEN_EFFECT_STOP",
+        category: OpcodeCategory::CameraEffect,
+        format: OperandFormat::FixedI32,
+        description: "Stop / blend-out screen visual effect",
+    },
+    OpcodeSpec {
+        code: 406,
+        mnemonic: "SCREEN_BLUR",
+        category: OpcodeCategory::CameraEffect,
+        format: OperandFormat::FixedI32,
+        description: "Oreimo 2 screen blur / post-process effect",
+    },
+    OpcodeSpec {
+        code: 407,
+        mnemonic: "CAMERA_SHAKE_F",
+        category: OpcodeCategory::CameraEffect,
+        format: OperandFormat::MixedWords,
+        description: "Oreimo parametric camera shake (int params + float amplitude/speed)",
+    },
+    // --- 5xx: Character Portraits / Sprites ---
+    OpcodeSpec {
+        code: 500,
+        mnemonic: "CHARA_SHOW",
+        category: OpcodeCategory::Portrait,
+        format: OperandFormat::PortraitShow,
+        description: "Show or fade character portrait slot",
+    },
+    OpcodeSpec {
+        code: 501,
+        mnemonic: "CHARA_POS",
+        category: OpcodeCategory::Portrait,
+        format: OperandFormat::PortraitPos,
+        description: "Set character portrait (x, y) position in 480x272 space",
+    },
+    OpcodeSpec {
+        code: 502,
+        mnemonic: "CHARA_MOVE",
+        category: OpcodeCategory::Portrait,
+        format: OperandFormat::PortraitMove,
+        description: "Animate character portrait to (x, y) over duration_ms",
+    },
+    OpcodeSpec {
+        code: 503,
+        mnemonic: "CHARA_SCALE",
+        category: OpcodeCategory::Portrait,
+        format: OperandFormat::PortraitScale,
+        description: "Set character portrait scale percentage",
+    },
+    OpcodeSpec {
+        code: 504,
+        mnemonic: "CHARA_EXPR",
+        category: OpcodeCategory::Portrait,
+        format: OperandFormat::PortraitParam,
+        description: "Set character portrait facial expression ID",
+    },
+    OpcodeSpec {
+        code: 505,
+        mnemonic: "CHARA_POSE",
+        category: OpcodeCategory::Portrait,
+        format: OperandFormat::PortraitParam,
+        description: "Set character portrait pose/layer mode",
+    },
+    OpcodeSpec {
+        code: 506,
+        mnemonic: "CHARA_HIDE",
+        category: OpcodeCategory::Portrait,
+        format: OperandFormat::PortraitParam,
+        description: "Hide character portrait slot immediately",
+    },
+    OpcodeSpec {
+        code: 507,
+        mnemonic: "CHARA_FADEOUT",
+        category: OpcodeCategory::Portrait,
+        format: OperandFormat::PortraitParam,
+        description: "Fade out character portrait slot over duration_ms",
+    },
+    OpcodeSpec {
+        code: 508,
+        mnemonic: "CHARA_SYNC",
+        category: OpcodeCategory::Portrait,
+        format: OperandFormat::PortraitParam,
+        description: "Synchronize / wait on character portrait animation",
+    },
+    OpcodeSpec {
+        code: 511,
+        mnemonic: "CHARA_TINT",
+        category: OpcodeCategory::Portrait,
+        format: OperandFormat::PortraitTint,
+        description: "Set global character lighting tint (R, G, B)",
+    },
+    // --- 6xx: Audio (BGM, BGM2, SE) ---
+    OpcodeSpec {
+        code: 600,
+        mnemonic: "BGM_PLAY",
+        category: OpcodeCategory::Audio,
+        format: OperandFormat::FixedI32,
+        description: "Play BGM track (track_id, volume_pct)",
+    },
+    OpcodeSpec {
+        code: 601,
+        mnemonic: "BGM_STOP",
+        category: OpcodeCategory::Audio,
+        format: OperandFormat::FixedI32,
+        description: "Stop / fade-out BGM track (fade_ms)",
+    },
+    OpcodeSpec {
+        code: 602,
+        mnemonic: "BGM2_PLAY",
+        category: OpcodeCategory::Audio,
+        format: OperandFormat::FixedI32,
+        description: "Play secondary BGM2 track in Toradora (track_id, volume_pct)",
+    },
+    OpcodeSpec {
+        code: 603,
+        mnemonic: "BGM2_STOP",
+        category: OpcodeCategory::Audio,
+        format: OperandFormat::FixedI32,
+        description: "Stop / fade-out secondary BGM2 track in Toradora (fade_ms)",
+    },
+    OpcodeSpec {
+        code: 604,
+        mnemonic: "SE_PLAY",
+        category: OpcodeCategory::Audio,
+        format: OperandFormat::FixedI32,
+        description: "Play sound effect (se_id, volume_pct)",
+    },
+    OpcodeSpec {
+        code: 605,
+        mnemonic: "SE_STOP",
+        category: OpcodeCategory::Audio,
+        format: OperandFormat::FixedI32,
+        description: "Stop / fade-out sound effect (fade_ms)",
+    },
+    // --- 7xx: Script Flow, Jumps, Calls, Waits & Movies ---
+    OpcodeSpec {
+        code: 700,
+        mnemonic: "CHAPTER_TITLE",
+        category: OpcodeCategory::ScriptSystem,
+        format: OperandFormat::SingleString,
+        description: "Set scenario/chapter title string",
+    },
+    OpcodeSpec {
+        code: 701,
+        mnemonic: "SCRIPT_HEADER",
+        category: OpcodeCategory::ScriptSystem,
+        format: OperandFormat::SingleU32,
+        description: "Script prologue/header marker (chapter/script tag)",
+    },
+    OpcodeSpec {
+        code: 702,
+        mnemonic: "JMP",
+        category: OpcodeCategory::ControlFlow,
+        format: OperandFormat::SingleU32,
+        description: "Unconditional intra-script jump to instruction index",
+    },
+    OpcodeSpec {
+        code: 703,
+        mnemonic: "JMP_SCRIPT",
+        category: OpcodeCategory::ControlFlow,
+        format: OperandFormat::SingleU32,
+        description: "Transition to another scenario script by 0-based script_id",
+    },
+    OpcodeSpec {
+        code: 704,
+        mnemonic: "WAIT",
+        category: OpcodeCategory::ControlFlow,
+        format: OperandFormat::SingleU32,
+        description: "Pause script execution for duration_ms",
+    },
+    OpcodeSpec {
+        code: 705,
+        mnemonic: "RETURN",
+        category: OpcodeCategory::ControlFlow,
+        format: OperandFormat::FixedI32,
+        description: "End/return from current script or subroutine",
+    },
+    OpcodeSpec {
+        code: 706,
+        mnemonic: "MOVIE_PLAY",
+        category: OpcodeCategory::ScriptSystem,
+        format: OperandFormat::MovieCall,
+        description: "Play Sony PSP .pmf cutscene movie (filename, skippable_flag)",
+    },
+    OpcodeSpec {
+        code: 707,
+        mnemonic: "SCRIPT_END_MARK",
+        category: OpcodeCategory::ScriptSystem,
+        format: OperandFormat::FixedI32,
+        description: "Oreimo 2 Disc 2 script section terminator / checkpoint",
+    },
+    OpcodeSpec {
+        code: 712,
+        mnemonic: "SLOT_MASK",
+        category: OpcodeCategory::ScriptSystem,
+        format: OperandFormat::FixedI16,
+        description: "Configure active slot / UI mask (6 i16 parameters)",
+    },
+    // --- 8xx: Toradora MotionPortrait 3D Rig & Eye-Contact ---
+    OpcodeSpec {
+        code: 800,
+        mnemonic: "MP_INIT",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::FixedI16,
+        description: "Initialize MotionPortrait 3D scene/viewport",
+    },
+    OpcodeSpec {
+        code: 803,
+        mnemonic: "MP_TOPIC_MENU",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::ToradoraTopicMenu,
+        description: "Configure MotionPortrait eye-contact / conversation topic menu",
+    },
+    OpcodeSpec {
+        code: 804,
+        mnemonic: "MP_SLOT_LIST",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::FixedI32,
+        description: "Set active MotionPortrait actor/topic slot list",
+    },
+    OpcodeSpec {
+        code: 805,
+        mnemonic: "MP_BEGIN",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::FixedI32,
+        description: "Begin MotionPortrait interactive block",
+    },
+    OpcodeSpec {
+        code: 806,
+        mnemonic: "MP_END",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::FixedI32,
+        description: "End MotionPortrait interactive block",
+    },
+    OpcodeSpec {
+        code: 807,
+        mnemonic: "MP_MODEL_SET",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::FixedI32,
+        description: "Select MotionPortrait character model/rig ID",
+    },
+    OpcodeSpec {
+        code: 811,
+        mnemonic: "MP_GAZE_TARGET",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::MixedWords,
+        description: "Set MotionPortrait eye gaze vector (f32s + duration_ms + wait)",
+    },
+    OpcodeSpec {
+        code: 812,
+        mnemonic: "MP_EXPR_WAIT",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::FixedI32,
+        description: "Wait/blend MotionPortrait expression (duration_ms, wait_flag)",
+    },
+    OpcodeSpec {
+        code: 813,
+        mnemonic: "MP_HEAD_POSE",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::MixedWords,
+        description: "Set MotionPortrait 3D head orientation (f32 x/y/z + duration_ms + wait)",
+    },
+    OpcodeSpec {
+        code: 814,
+        mnemonic: "MP_MOTION_WAIT",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::FixedI32,
+        description: "Wait on MotionPortrait rig motion (duration_ms, wait_flag)",
+    },
+    OpcodeSpec {
+        code: 815,
+        mnemonic: "MP_CAMERA_SET",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::MixedWords,
+        description: "Set MotionPortrait 3D camera transform floats",
+    },
+    OpcodeSpec {
+        code: 816,
+        mnemonic: "MP_BLINK_PARAM",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::FixedI32,
+        description: "Configure MotionPortrait blink timing (min_ms, max_ms, rate)",
+    },
+    OpcodeSpec {
+        code: 818,
+        mnemonic: "MP_RESET",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::FixedI32,
+        description: "Reset MotionPortrait rig state",
+    },
+    OpcodeSpec {
+        code: 820,
+        mnemonic: "MP_VISIBILITY",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::FixedI32,
+        description: "Toggle MotionPortrait rendering visibility",
+    },
+    OpcodeSpec {
+        code: 821,
+        mnemonic: "MP_SCALE_F",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::MixedWords,
+        description: "Set MotionPortrait 2D/3D scale factors (f32 sx, f32 sy)",
+    },
+    OpcodeSpec {
+        code: 822,
+        mnemonic: "MP_ALPHA",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::FixedI32,
+        description: "Set MotionPortrait opacity alpha (0..255)",
+    },
+    OpcodeSpec {
+        code: 823,
+        mnemonic: "MP_FADE",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::FixedI32,
+        description: "Fade MotionPortrait in/out (mode, duration_ms)",
+    },
+    // --- 9xx: Toradora Flowchart / Item Event Tags ---
+    OpcodeSpec {
+        code: 900,
+        mnemonic: "FLOW_LINK",
+        category: OpcodeCategory::EventFlow,
+        format: OperandFormat::DualStringTag,
+        description: "Register Toradora flowchart branch link (src_node, dst_node, weight)",
+    },
+    OpcodeSpec {
+        code: 901,
+        mnemonic: "FLOW_NODE",
+        category: OpcodeCategory::EventFlow,
+        format: OperandFormat::SingleString,
+        description: "Mark Toradora flowchart node ID (BRN/NOD)",
+    },
+    OpcodeSpec {
+        code: 902,
+        mnemonic: "FLOW_REQ",
+        category: OpcodeCategory::EventFlow,
+        format: OperandFormat::SingleString,
+        description: "Mark Toradora flowchart requirement / checkpoint tag (RQ_*)",
+    },
+    OpcodeSpec {
+        code: 904,
+        mnemonic: "ITEM_EVENT",
+        category: OpcodeCategory::EventFlow,
+        format: OperandFormat::SingleString,
+        description: "Trigger Toradora item discovery/acquisition event (D_ITM_*)",
+    },
+    // --- 10xx: Calendar, Clock, Save & System Modes ---
+    OpcodeSpec {
+        code: 1000,
+        mnemonic: "SYS_TRANSITION",
+        category: OpcodeCategory::CalendarSystem,
+        format: OperandFormat::MixedWords,
+        description: "Gen 1.1 time/period marker; Gen 2.x screen/UI transition parameters",
+    },
+    OpcodeSpec {
+        code: 1001,
+        mnemonic: "SYS_CLOCK_END",
+        category: OpcodeCategory::CalendarSystem,
+        format: OperandFormat::FixedI32,
+        description: "Toradora clock/schedule step completion",
+    },
+    OpcodeSpec {
+        code: 1002,
+        mnemonic: "SYS_SAVE_ALLOW",
+        category: OpcodeCategory::CalendarSystem,
+        format: OperandFormat::FixedI32,
+        description: "Configure save/backlog/skip permission flags",
+    },
+    OpcodeSpec {
+        code: 1003,
+        mnemonic: "SYS_MODE",
+        category: OpcodeCategory::CalendarSystem,
+        format: OperandFormat::MixedWords,
+        description: "Gen 1.1 scenario mode flag; Gen 2.x float speed/timing parameter",
+    },
+    OpcodeSpec {
+        code: 1004,
+        mnemonic: "SYS_CALENDAR",
+        category: OpcodeCategory::CalendarSystem,
+        format: OperandFormat::FixedI32,
+        description: "Toradora calendar date set (slot, month, day)",
+    },
+    OpcodeSpec {
+        code: 1005,
+        mnemonic: "SYS_ROUTE_FLAG",
+        category: OpcodeCategory::CalendarSystem,
+        format: OperandFormat::FixedI32,
+        description: "Toradora route/ending system trigger",
+    },
+    // --- 11xx: Toradora Map & Room Navigation ---
+    OpcodeSpec {
+        code: 1100,
+        mnemonic: "MAP_COMMIT",
+        category: OpcodeCategory::MapNavigation,
+        format: OperandFormat::FixedI32,
+        description: "Commit/launch Toradora map screen selection",
+    },
+    OpcodeSpec {
+        code: 1101,
+        mnemonic: "MAP_EVENT_LABEL",
+        category: OpcodeCategory::MapNavigation,
+        format: OperandFormat::SingleString,
+        description: "Register Toradora map character/transition event label",
+    },
+    OpcodeSpec {
+        code: 1102,
+        mnemonic: "MAP_PIN",
+        category: OpcodeCategory::MapNavigation,
+        format: OperandFormat::MapLocation,
+        description: "Place Toradora map location pin (name, x, y)",
+    },
+    // --- 13xx–19xx: Oreimo Gen 2.x O.I.S., Tsukkomi, Live2D & UI ---
+    OpcodeSpec {
+        code: 1300,
+        mnemonic: "OIS_MODE",
+        category: OpcodeCategory::OreimoOis,
+        format: OperandFormat::FixedI32,
+        description: "Configure Oreimo Interactive System (O.I.S.) state/topic bar",
+    },
+    OpcodeSpec {
+        code: 1301,
+        mnemonic: "OIS_CHOICE",
+        category: OpcodeCategory::OreimoOis,
+        format: OperandFormat::OisChoice,
+        description: "Present Oreimo O.I.S. icon choice prompt (indexed in zz2.tmp)",
+    },
+    OpcodeSpec {
+        code: 1400,
+        mnemonic: "OIS_TSUKKOMI",
+        category: OpcodeCategory::OreimoOis,
+        format: OperandFormat::OisTsukkomi,
+        description: "Launch Oreimo timed Tsukkomi cut-in interactive prompt",
+    },
+    OpcodeSpec {
+        code: 1500,
+        mnemonic: "LIVE2D_CMD",
+        category: OpcodeCategory::Live2D,
+        format: OperandFormat::Live2dCommand,
+        description: "Live2D 1.x portrait command dispatch (load/motion/pos/scale/tint)",
+    },
+    OpcodeSpec {
+        code: 1600,
+        mnemonic: "OREIMO_CLUE_UI",
+        category: OpcodeCategory::GameUi,
+        format: OperandFormat::OreimoDocumentUi,
+        description: "Oreimo 1 deduction/clue topic overlay text",
+    },
+    OpcodeSpec {
+        code: 1700,
+        mnemonic: "OREIMO_MAIL_UI",
+        category: OpcodeCategory::GameUi,
+        format: OperandFormat::OreimoDocumentUi,
+        description: "Oreimo 1 mail/blog/BBS article viewer",
+    },
+    OpcodeSpec {
+        code: 1800,
+        mnemonic: "OREIMO_SYS_MODE",
+        category: OpcodeCategory::GameUi,
+        format: OperandFormat::FixedI32,
+        description: "Oreimo system/gallery/eyecatch/O.I.S. mode switch",
+    },
+    OpcodeSpec {
+        code: 1900,
+        mnemonic: "OREIMO2_EXT",
+        category: OpcodeCategory::GameUi,
+        format: OperandFormat::FixedI32,
+        description: "Oreimo Tsuzuku Disc 2 extension command",
+    },
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn opcode_table_has_95_unique_entries() {
+        let mut codes = BTreeSet::new();
+        for spec in ALL_OPCODES {
+            assert!(codes.insert(spec.code), "duplicate opcode {}", spec.code);
+        }
+        assert_eq!(codes.len(), 95);
+        let tbl = OpcodeTable::for_generation(EngineGeneration::Gen2_1);
+        assert_eq!(tbl.lookup(100).unwrap().mnemonic, "MSG");
+        assert_eq!(tbl.lookup(1500).unwrap().mnemonic, "LIVE2D_CMD");
+        assert!(tbl.lookup(9999).is_none());
+    }
+}

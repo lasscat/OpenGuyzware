@@ -1,11 +1,12 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use ogw_audio::{decode_audio, inspect_audio, AfsReader, AwbReader, VolEnvelope};
-use ogw_engine::{generate_fingerprint, lookup_known_game};
+use ogw_engine::{generate_fingerprint, lookup_known_game, VfsScriptHost};
 use ogw_gfx::decode_gim;
-use ogw_script::{Zz1Table, Zz2Table, Zz3Table};
+use ogw_script::{IrScript, ObjOperands, Zz1Table, Zz2Table, Zz3Table};
 use ogw_vfs::{
     detect_disc_features, is_gzip, load_seekmap_from_first_dat, GpdaArchive, MountedVfs, ParamSfo,
     UmdData, UmdSource,
@@ -88,11 +89,27 @@ enum Commands {
         #[arg(long)]
         full: bool,
     },
+    /// Disassemble a compiled .obj script (and show companion voicepack summary) from an ISO or UMD directory
+    Disasm {
+        /// Path to a .iso file or extracted UMD directory
+        path: PathBuf,
+        /// Script stem, filename, or numeric script_id (e.g. STARTPOINT, AASTARTPOINT, AKYO_0000A, 0)
+        #[arg(long)]
+        script: String,
+        /// Optional maximum number of instructions to print
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Parse & verify 100% of text tables, .obj.gz scripts, companion voicepacks, zz1-3 cross-refs, and run a headless VM smoke test
+    VerifyScripts {
+        /// Path to a .iso file or extracted UMD directory
+        path: PathBuf,
+    },
     /// Run non-destructive integrity verification across UMD, first.dat, seekmap, zz1-3, and GIMs
     Verify {
         /// Path to a .iso file or extracted UMD directory
         path: PathBuf,
-        /// Also decode 100% of GIM textures in resource.dat / RES.DAT, verify CRC32, and check all audio/PMF headers
+        /// Also decode 100% of GIM textures, verify CRC32, check all audio/PMF headers, and run verify-scripts
         #[arg(long)]
         deep: bool,
     },
@@ -127,6 +144,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             index,
         } => cmd_audio_to_wav(input, output, bank, index),
         Commands::PmfInfo { path, file, full } => cmd_pmf_info(path, file, full),
+        Commands::Disasm {
+            path,
+            script,
+            limit,
+        } => cmd_disasm(path, script, limit),
+        Commands::VerifyScripts { path } => cmd_verify_scripts(path),
         Commands::Verify { path, deep } => cmd_verify(path, deep),
     }
 }
@@ -700,6 +723,281 @@ fn cmd_verify(path: PathBuf, deep: bool) -> Result<(), Box<dyn std::error::Error
     println!(
         "  [OK] Verified & demuxed {pmf_ok}/{} PSMF (.pmf) cutscenes (100% pass)",
         pmf_files.len()
+    );
+
+    // 9. Deep: Verify 100% of text tables, .obj scripts, voicepacks, zz1-3 cross-refs, and headless VM smoke test
+    verify_scripts_on_vfs(&mut vfs)?;
+
+    Ok(())
+}
+
+fn cmd_disasm(
+    path: PathBuf,
+    script_query: String,
+    limit: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut vfs = MountedVfs::open(&path)?;
+    let mut host = VfsScriptHost::open(&mut vfs)?;
+
+    let resolved = host
+        .find_script(&script_query)
+        .ok_or_else(|| {
+            format!(
+                "script {script_query:?} not found (total scripts: {})",
+                host.resolved_scripts().len()
+            )
+        })?
+        .clone();
+
+    let obj = host.parse_obj(resolved.script_id)?;
+    let vp = host.parse_voicepack(resolved.script_id)?;
+
+    println!(
+        "; Script #{} ({}) | obj={} | voicepack={} ({} lip-sync entries)",
+        resolved.script_id,
+        resolved.stem,
+        resolved.obj_entry.path,
+        resolved
+            .voicepack_entry
+            .as_ref()
+            .map(|e| e.name.as_str())
+            .unwrap_or("(none)"),
+        vp.as_ref().map(|v| v.len()).unwrap_or(0)
+    );
+    print!("{}", obj.disassemble(limit));
+    Ok(())
+}
+
+fn cmd_verify_scripts(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let mut vfs = MountedVfs::open(&path)?;
+    vfs.set_verify_crc(true);
+    println!(
+        "Verifying scripts for {:?} ({:?})...",
+        path.file_name().unwrap_or_default(),
+        vfs.features().generation
+    );
+    verify_scripts_on_vfs(&mut vfs)?;
+    Ok(())
+}
+
+fn verify_scripts_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error::Error>> {
+    let mut host = VfsScriptHost::open(vfs)?;
+    let script_count = host.resolved_scripts().len();
+    let tables = host.tables().clone();
+
+    // 1. Report environment config & text tables
+    if let Some(ref env) = tables.envpsp {
+        println!(
+            "  [OK] envpsp.dat parsed (ver={}, active_id={}, disc_flags={:?}, install_msgs={}, ui_strings={})",
+            env.version,
+            env.active_disc_id(),
+            env.disc_flags,
+            env.install_messages.len(),
+            env.ui_strings.len()
+        );
+    } else if let Some(ref f1) = tables.flist_umd {
+        println!(
+            "  [OK] Gen 1.1 flist parsed (1flist={}, 3flist={}, utf8={}, utf16={}, charas={}, places={}, items={})",
+            f1.paths.len(),
+            tables.flist_install.as_ref().map(|f| f.paths.len()).unwrap_or(0),
+            tables.utf8_table.as_ref().map(|t| t.lines.len()).unwrap_or(0),
+            tables.utf16_table.as_ref().map(|t| t.lines.len()).unwrap_or(0),
+            tables.chara_names.as_ref().map(|t| t.entries.len()).unwrap_or(0),
+            tables.place_names.as_ref().map(|t| t.entries.len()).unwrap_or(0),
+            tables.item_list.as_ref().map(|t| t.entries.len()).unwrap_or(0),
+        );
+    }
+    println!(
+        "  [OK] first.dat/text tables (scripts={}, selist={}, loadscriptimage={})",
+        tables.script_list.entries.len(),
+        tables
+            .se_list
+            .as_ref()
+            .map(|s| s.entries.len())
+            .unwrap_or(0),
+        tables
+            .load_script_image
+            .as_ref()
+            .map(|l| l.entries.len())
+            .unwrap_or(0),
+    );
+
+    // 2. Parse, disassemble, lower to IR, and cross-reference 100% of .obj.gz + voicepacks
+    let zz1 = host.zz1().clone();
+    let zz2 = host.zz2().clone();
+    let zz3 = host.zz3().clone();
+
+    if zz1.entries.len() != script_count {
+        return Err(format!(
+            "zz1.tmp count ({}) != resolved script count ({script_count})",
+            zz1.entries.len()
+        )
+        .into());
+    }
+
+    let mut total_insns = 0usize;
+    let mut total_dialogues = 0usize;
+    let mut total_ruby = 0usize;
+    let mut total_vp_files = 0usize;
+    let mut total_vp_entries = 0usize;
+    let mut unique_opcodes = BTreeSet::new();
+    let mut observed_zz2_positions: Vec<(u32, u32)> = Vec::new();
+    let mut observed_zz3: Vec<(u32, u32)> = Vec::new();
+
+    for sid in 0..script_count {
+        let stem = host.resolved_scripts()[sid].stem.clone();
+        let obj = host
+            .parse_obj(sid)
+            .map_err(|e| format!("failed to parse script #{sid} ({stem}): {e}"))?;
+
+        let expected_cnt = zz1.entries[sid] as usize;
+        if obj.instructions.len() != expected_cnt {
+            return Err(format!(
+                "zz1 mismatch on script #{sid} ({stem}): expected {expected_cnt} insns, got {}",
+                obj.instructions.len()
+            )
+            .into());
+        }
+
+        // Verify jump targets & cross-reference zz2/zz3
+        let n = obj.instructions.len();
+        for insn in &obj.instructions {
+            unique_opcodes.insert(insn.opcode);
+            match (insn.opcode, &insn.operands) {
+                (100, ObjOperands::Dialogue { parsed, .. }) => {
+                    total_dialogues += 1;
+                    if parsed.has_ruby() {
+                        total_ruby += 1;
+                    }
+                    observed_zz3.push((sid as u32, insn.index as u32));
+                }
+                (103, ObjOperands::ChoiceMenu { options, .. }) => {
+                    observed_zz2_positions.push((sid as u32, insn.index as u32));
+                    for opt in options {
+                        if (opt.target_insn as usize) >= n {
+                            return Err(format!(
+                                "OOB OP 103 jump target {} >= {n} in #{sid} ({stem})[{}]",
+                                opt.target_insn, insn.index
+                            )
+                            .into());
+                        }
+                    }
+                }
+                (105, ObjOperands::ChoiceMenu { options, .. }) => {
+                    for opt in options {
+                        if (opt.target_insn as usize) >= n {
+                            return Err(format!(
+                                "OOB OP 105 jump target {} >= {n} in #{sid} ({stem})[{}]",
+                                opt.target_insn, insn.index
+                            )
+                            .into());
+                        }
+                    }
+                }
+                (702, ObjOperands::SingleU32(tgt)) => {
+                    if (*tgt as usize) >= n {
+                        return Err(format!(
+                            "OOB OP 702 jump target {tgt} >= {n} in #{sid} ({stem})[{}]",
+                            insn.index
+                        )
+                        .into());
+                    }
+                }
+                (703, ObjOperands::SingleU32(tgt_script)) => {
+                    if (*tgt_script as usize) >= script_count {
+                        return Err(format!(
+                            "OOB OP 703 script target {tgt_script} >= {script_count} in #{sid} ({stem})[{}]",
+                            insn.index
+                        )
+                        .into());
+                    }
+                }
+                (1301, ObjOperands::OisChoice { options }) => {
+                    observed_zz2_positions.push((sid as u32, insn.index as u32));
+                    for opt in options {
+                        if (opt.target_insn as usize) >= n {
+                            return Err(format!(
+                                "OOB OP 1301 jump target {} >= {n} in #{sid} ({stem})[{}]",
+                                opt.target_insn, insn.index
+                            )
+                            .into());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Lower to unified IR and verify 1:1 instruction count preservation
+        let ir = IrScript::lower(&obj, Some(sid), Some(stem.clone()));
+        if ir.instructions.len() != obj.instructions.len() {
+            return Err(format!("IR lowering length mismatch in #{sid} ({stem})").into());
+        }
+        total_insns += obj.instructions.len();
+
+        // Parse companion voicepack
+        let vp = host
+            .parse_voicepack(sid)
+            .map_err(|e| format!("failed to parse voicepack for #{sid} ({stem}): {e}"))?;
+        match vp {
+            Some(pack) => {
+                total_vp_files += 1;
+                total_vp_entries += pack.len();
+            }
+            None => {
+                return Err(format!("missing companion voicepack for #{sid} ({stem})").into());
+            }
+        }
+    }
+
+    let expected_zz2_positions: Vec<(u32, u32)> =
+        zz2.records.iter().map(|r| (r[0], r[1])).collect();
+    if observed_zz2_positions != expected_zz2_positions {
+        return Err(format!(
+            "zz2.tmp cross-reference mismatch: observed {} choice positions vs {} in zz2.tmp",
+            observed_zz2_positions.len(),
+            expected_zz2_positions.len()
+        )
+        .into());
+    }
+    if observed_zz3 != zz3.records {
+        return Err(format!(
+            "zz3.tmp cross-reference mismatch: observed {} dialogue lines vs {} in zz3.tmp",
+            observed_zz3.len(),
+            zz3.records.len()
+        )
+        .into());
+    }
+
+    println!(
+        "  [OK] Parsed & lowered {script_count}/{script_count} .obj.gz scripts ({total_insns} insns, {} unique opcodes, 0 unknown, 0 errors)",
+        unique_opcodes.len()
+    );
+    println!(
+        "  [OK] Cross-referenced zz1 ({script_count}), zz2 ({} choices), zz3 ({total_dialogues} dialogues, {total_ruby} with ruby) — 100% exact",
+        zz2.records.len()
+    );
+    println!(
+        "  [OK] Parsed {total_vp_files}/{script_count} companion voicepacks ({total_vp_entries} .wav.vol lip-sync entries, 100% pass)"
+    );
+
+    // 3. Headless ScriptVm dry-run smoke test starting from STARTPOINT / AASTARTPOINT
+    let smoke = host.run_headless_smoke_test(32)?;
+    if !smoke.save_state_roundtrip_ok {
+        return Err("headless ScriptVm save-state JSON round-trip check failed".into());
+    }
+    println!(
+        "  [OK] Headless VM smoke test from {} (#{}): {} steps, scripts_visited={:?}, dialogues={}, choices={}, bgm={}, layers={}, read_tracked={}, save_roundtrip=ok, final={}",
+        smoke.start_script_name,
+        smoke.start_script_id,
+        smoke.steps_executed,
+        smoke.scripts_visited,
+        smoke.dialogues_seen,
+        smoke.choices_seen,
+        smoke.bgm_events,
+        smoke.layer_events,
+        smoke.read_messages_recorded,
+        smoke.final_yield
     );
 
     Ok(())

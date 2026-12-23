@@ -1,0 +1,916 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use serde::{Deserialize, Serialize};
+
+use crate::dialogue::DialogueLine;
+use crate::error::{Result, ScriptError};
+use crate::ir::{IrOp, IrScript, LayerSlot, PortraitOp};
+use crate::obj::{AssignOp, ChoiceOption, CondClause, ObjOperands, OisChoiceOption, VarScope};
+use crate::zz::{Zz2Table, Zz3Table};
+
+/// Call stack frame for `CallScript` / `Return`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CallFrame {
+    pub script_id: usize,
+    pub return_pc: usize,
+}
+
+/// Pending interactive branch awaiting player/host input.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PendingBranch {
+    Choice {
+        script_id: usize,
+        insn_index: usize,
+        global_choice_id: Option<usize>,
+        options: Vec<ChoiceOption>,
+        cancel_option: Option<ChoiceOption>,
+        is_debug_menu: bool,
+    },
+    OisChoice {
+        script_id: usize,
+        insn_index: usize,
+        global_choice_id: Option<usize>,
+        options: Vec<OisChoiceOption>,
+        fallthrough_pc: usize,
+    },
+    OisTsukkomi {
+        target_hit: usize,
+        target_miss: usize,
+    },
+}
+
+/// Layer image update passed to `VmHost::on_layer_image`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LayerImageCmd {
+    pub layer: LayerSlot,
+    pub image_id: i32,
+    pub alpha_from: i32,
+    pub alpha_to: i32,
+    pub duration_ms: u32,
+    pub mode: i32,
+    pub scale_pct: i32,
+}
+
+/// Serializable VM save-state snapshot.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VmState {
+    pub script_id: usize,
+    pub pc: usize,
+    pub local_vars: BTreeMap<u32, i32>,
+    pub global_vars: BTreeMap<u32, i32>,
+    pub call_stack: Vec<CallFrame>,
+    /// Global read-text flags indexed by `zz3.tmp` record index.
+    pub read_messages: BTreeSet<usize>,
+    /// Global visited-choice tracking indexed by `zz2.tmp` record index -> chosen option indices.
+    pub visited_choices: BTreeMap<usize, BTreeSet<usize>>,
+    pub chapter_title: Option<String>,
+    pub active_bgm: [Option<u32>; 2],
+    pub active_layers: BTreeMap<LayerSlot, i32>,
+    pub window_open: bool,
+    pub pending_branch: Option<PendingBranch>,
+    pub halted: bool,
+    pub steps_executed: u64,
+}
+
+impl VmState {
+    pub fn to_json(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    pub fn from_json(json: &str) -> Result<Self> {
+        Ok(serde_json::from_str(json)?)
+    }
+}
+
+/// Yield reason returned when stepping or running `ScriptVm`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VmYield {
+    /// Non-blocking instruction executed; caller may continue stepping immediately.
+    Continue,
+    /// Dialogue or notice line ready for presentation / user confirmation.
+    Dialogue {
+        script_id: usize,
+        insn_index: usize,
+        global_msg_id: Option<usize>,
+        already_read: bool,
+        voice_id: i16,
+        speaker_id: i16,
+        line: DialogueLine,
+        auto_wait_ms: Option<u32>,
+        is_notice: bool,
+    },
+    /// Player choice prompt ready (call `ScriptVm::choose` to continue).
+    Choice {
+        script_id: usize,
+        insn_index: usize,
+        global_choice_id: Option<usize>,
+        options: Vec<ChoiceOption>,
+        cancel_option: Option<ChoiceOption>,
+        is_debug_menu: bool,
+    },
+    /// Oreimo O.I.S. choice prompt ready (call `ScriptVm::choose` or `choose_ois_timeout`).
+    OisChoice {
+        script_id: usize,
+        insn_index: usize,
+        global_choice_id: Option<usize>,
+        options: Vec<OisChoiceOption>,
+    },
+    /// Oreimo O.I.S. Tsukkomi timed prompt ready (call `ScriptVm::resolve_tsukkomi`).
+    OisTsukkomi {
+        kind: u32,
+        cutin_id: u32,
+        target_hit: usize,
+        target_miss: usize,
+        timeout_ms: u32,
+        rect: [i32; 4],
+    },
+    /// Timed pause requested by script (`WAIT` / `SCREEN_WAIT`).
+    Wait { duration_ms: u32 },
+    /// Full-screen Sony PSP `.pmf` movie playback requested.
+    Movie { filename: String, skippable: bool },
+    /// Script reached end / `Return` with empty call stack.
+    Halted,
+    /// `run_until_yield` reached its caller-specified step budget.
+    StepLimitReached,
+}
+
+/// Host interface allowing Milestone 3's renderer/UI or headless test harnesses to drive `ScriptVm`.
+pub trait VmHost {
+    /// Loads and returns the lowered `IrScript` for `script_id`.
+    fn load_script(&mut self, script_id: usize) -> Result<IrScript>;
+
+    fn on_dialogue(
+        &mut self,
+        _script_id: usize,
+        _insn_index: usize,
+        _voice_id: i16,
+        _speaker_id: i16,
+        _line: &DialogueLine,
+        _is_notice: bool,
+    ) {
+    }
+    fn on_clear_message(&mut self) {}
+    fn on_window_transition(&mut self, _open: bool, _duration_ms: u32) {}
+    fn on_banner(&mut self, _text: &str) {}
+    fn on_chapter_title(&mut self, _title: &str) {}
+    fn on_screen_fade(
+        &mut self,
+        _color_idx: i32,
+        _alpha_from: i32,
+        _alpha_to: i32,
+        _duration_ms: u32,
+        _mode: i32,
+        _is_flash: bool,
+    ) {
+    }
+    fn on_layer_image(&mut self, _cmd: &LayerImageCmd) {}
+    fn on_camera_effect(&mut self, _opcode: u16, _mnemonic: &str, _words: &[u32]) {}
+    fn on_portrait(&mut self, _op: &PortraitOp) {}
+    fn on_play_bgm(&mut self, _channel: u8, _track_id: u32, _volume_pct: u32) {}
+    fn on_stop_bgm(&mut self, _channel: u8, _fade_ms: u32) {}
+    fn on_play_se(&mut self, _se_id: u32, _volume_pct: u32) {}
+    fn on_stop_se(&mut self, _fade_ms: u32) {}
+    fn on_play_movie(&mut self, _filename: &str, _skippable: bool) {}
+    fn on_game_command(&mut self, _opcode: u16, _mnemonic: &str, _operands: &ObjOperands) {}
+}
+
+/// Deterministic headless Virtual Machine executing Guyzware Unified IR (`IrScript`).
+pub struct ScriptVm {
+    state: VmState,
+    current_script: Option<IrScript>,
+    zz2_index: HashMap<(u32, u32), usize>,
+    zz3_index: HashMap<(u32, u32), usize>,
+}
+
+impl ScriptVm {
+    /// Creates a new headless `ScriptVm`, optionally wiring `zz2.tmp` (visited choices)
+    /// and `zz3.tmp` (global read-text tracking).
+    pub fn new(zz2: Option<&Zz2Table>, zz3: Option<&Zz3Table>) -> Self {
+        Self {
+            state: VmState::default(),
+            current_script: None,
+            zz2_index: zz2.map(Zz2Table::build_lookup_map).unwrap_or_default(),
+            zz3_index: zz3.map(Zz3Table::build_lookup_map).unwrap_or_default(),
+        }
+    }
+
+    pub fn state(&self) -> &VmState {
+        &self.state
+    }
+
+    pub fn state_mut(&mut self) -> &mut VmState {
+        &mut self.state
+    }
+
+    /// Captures a serializable save-state snapshot.
+    pub fn snapshot(&self) -> VmState {
+        self.state.clone()
+    }
+
+    /// Restores a previously captured `VmState` and reloads its active script via `host`.
+    pub fn restore(&mut self, host: &mut impl VmHost, state: VmState) -> Result<()> {
+        let script = host.load_script(state.script_id)?;
+        self.state = state;
+        self.current_script = Some(script);
+        Ok(())
+    }
+
+    /// Loads `script_id` and resets `pc` to 0 without clearing persistent `global_vars` or `read_messages`.
+    pub fn start_script(&mut self, host: &mut impl VmHost, script_id: usize) -> Result<()> {
+        let script = host.load_script(script_id)?;
+        self.state.script_id = script_id;
+        self.state.pc = 0;
+        self.state.pending_branch = None;
+        self.state.halted = false;
+        self.current_script = Some(script);
+        Ok(())
+    }
+
+    pub fn get_var(&self, scope: VarScope, var_id: u32) -> i32 {
+        match scope {
+            VarScope::Local => self.state.local_vars.get(&var_id).copied().unwrap_or(0),
+            VarScope::Global => self.state.global_vars.get(&var_id).copied().unwrap_or(0),
+            VarScope::Other(_) => 0,
+        }
+    }
+
+    pub fn set_var(&mut self, scope: VarScope, var_id: u32, value: i32) {
+        match scope {
+            VarScope::Local => {
+                self.state.local_vars.insert(var_id, value);
+            }
+            VarScope::Global => {
+                self.state.global_vars.insert(var_id, value);
+            }
+            VarScope::Other(_) => {}
+        }
+    }
+
+    /// Evaluates an optional choice condition expression (e.g. `"?L1"` -> `L[1] != 0`, `"?G5"` -> `G[5] != 0`).
+    pub fn eval_choice_condition(&self, cond: &str) -> bool {
+        let trimmed = cond.trim();
+        let body = trimmed.strip_prefix('?').unwrap_or(trimmed);
+        if let Some(rest) = body.strip_prefix('L').or_else(|| body.strip_prefix('l')) {
+            if let Ok(id) = rest.parse::<u32>() {
+                return self.get_var(VarScope::Local, id) != 0;
+            }
+        }
+        if let Some(rest) = body.strip_prefix('G').or_else(|| body.strip_prefix('g')) {
+            if let Ok(id) = rest.parse::<u32>() {
+                return self.get_var(VarScope::Global, id) != 0;
+            }
+        }
+        true
+    }
+
+    fn eval_clause(&self, clause: &CondClause) -> bool {
+        let lhs = self.get_var(clause.scope, clause.var_id);
+        let rhs = match clause.rhs_type {
+            0 => self.get_var(VarScope::Local, clause.rhs_value as u32),
+            1 => self.get_var(VarScope::Global, clause.rhs_value as u32),
+            _ => clause.rhs_value,
+        };
+        clause.cmp.eval(lhs, rhs)
+    }
+
+    /// Resolves a pending `Choice` or `OisChoice` by selecting `option_index`.
+    pub fn choose(&mut self, option_index: usize) -> Result<()> {
+        let pending = self
+            .state
+            .pending_branch
+            .take()
+            .ok_or_else(|| ScriptError::VmError("no pending choice to resolve".into()))?;
+        match pending {
+            PendingBranch::Choice {
+                global_choice_id,
+                options,
+                cancel_option,
+                ..
+            } => {
+                let target = if let Some(opt) = options.get(option_index) {
+                    opt.target_insn as usize
+                } else if option_index == options.len() {
+                    cancel_option
+                        .map(|c| c.target_insn as usize)
+                        .ok_or_else(|| {
+                            ScriptError::VmError(format!(
+                                "choice option {option_index} out of bounds (len={})",
+                                options.len()
+                            ))
+                        })?
+                } else {
+                    return Err(ScriptError::VmError(format!(
+                        "choice option {option_index} out of bounds (len={})",
+                        options.len()
+                    )));
+                };
+                if let Some(cid) = global_choice_id {
+                    self.state
+                        .visited_choices
+                        .entry(cid)
+                        .or_default()
+                        .insert(option_index);
+                }
+                self.state.pc = target;
+                Ok(())
+            }
+            PendingBranch::OisChoice {
+                global_choice_id,
+                options,
+                fallthrough_pc,
+                ..
+            } => {
+                let target = if let Some(opt) = options.get(option_index) {
+                    opt.target_insn as usize
+                } else {
+                    fallthrough_pc
+                };
+                if let Some(cid) = global_choice_id {
+                    self.state
+                        .visited_choices
+                        .entry(cid)
+                        .or_default()
+                        .insert(option_index);
+                }
+                self.state.pc = target;
+                Ok(())
+            }
+            PendingBranch::OisTsukkomi { .. } => {
+                self.state.pending_branch = Some(pending);
+                Err(ScriptError::VmError(
+                    "pending branch is OisTsukkomi; call resolve_tsukkomi()".into(),
+                ))
+            }
+        }
+    }
+
+    /// Resolves a pending `OisTsukkomi` interactive cut-in (true = player hit, false = timed out).
+    pub fn resolve_tsukkomi(&mut self, hit: bool) -> Result<()> {
+        let pending =
+            self.state.pending_branch.take().ok_or_else(|| {
+                ScriptError::VmError("no pending Tsukkomi prompt to resolve".into())
+            })?;
+        match pending {
+            PendingBranch::OisTsukkomi {
+                target_hit,
+                target_miss,
+            } => {
+                self.state.pc = if hit { target_hit } else { target_miss };
+                Ok(())
+            }
+            other => {
+                self.state.pending_branch = Some(other);
+                Err(ScriptError::VmError(
+                    "pending branch is not OisTsukkomi".into(),
+                ))
+            }
+        }
+    }
+
+    /// Executes a single IR instruction and returns its `VmYield`.
+    pub fn step(&mut self, host: &mut impl VmHost) -> Result<VmYield> {
+        if self.state.halted {
+            return Ok(VmYield::Halted);
+        }
+        if let Some(ref pending) = self.state.pending_branch {
+            return Ok(match pending.clone() {
+                PendingBranch::Choice {
+                    script_id,
+                    insn_index,
+                    global_choice_id,
+                    options,
+                    cancel_option,
+                    is_debug_menu,
+                } => VmYield::Choice {
+                    script_id,
+                    insn_index,
+                    global_choice_id,
+                    options,
+                    cancel_option,
+                    is_debug_menu,
+                },
+                PendingBranch::OisChoice {
+                    script_id,
+                    insn_index,
+                    global_choice_id,
+                    options,
+                    ..
+                } => VmYield::OisChoice {
+                    script_id,
+                    insn_index,
+                    global_choice_id,
+                    options,
+                },
+                PendingBranch::OisTsukkomi {
+                    target_hit,
+                    target_miss,
+                } => VmYield::OisTsukkomi {
+                    kind: 0,
+                    cutin_id: 0,
+                    target_hit,
+                    target_miss,
+                    timeout_ms: 0,
+                    rect: [0; 4],
+                },
+            });
+        }
+
+        let script = self
+            .current_script
+            .as_ref()
+            .ok_or_else(|| ScriptError::VmError("no script loaded; call start_script()".into()))?;
+
+        if self.state.pc >= script.instructions.len() {
+            if let Some(frame) = self.state.call_stack.pop() {
+                let caller = host.load_script(frame.script_id)?;
+                self.state.script_id = frame.script_id;
+                self.state.pc = frame.return_pc;
+                self.current_script = Some(caller);
+                return Ok(VmYield::Continue);
+            }
+            self.state.halted = true;
+            return Ok(VmYield::Halted);
+        }
+
+        let insn = script.instructions[self.state.pc].clone();
+        let cur_script_id = self.state.script_id;
+        let cur_pc = self.state.pc;
+        self.state.steps_executed += 1;
+
+        match insn.op {
+            IrOp::SetVar {
+                scope,
+                var_id,
+                op,
+                value,
+            } => {
+                let cur = self.get_var(scope, var_id);
+                let next = match op {
+                    AssignOp::Set => value,
+                    AssignOp::Add => cur.saturating_add(value),
+                    AssignOp::Sub => cur.saturating_sub(value),
+                    AssignOp::Unknown(_) => cur,
+                };
+                self.set_var(scope, var_id, next);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::CondGuard { clauses } => {
+                let passed = clauses.iter().all(|c| self.eval_clause(c));
+                self.state.pc = if passed { cur_pc + 1 } else { cur_pc + 2 };
+                Ok(VmYield::Continue)
+            }
+            IrOp::Jump { target_insn } => {
+                self.state.pc = target_insn;
+                Ok(VmYield::Continue)
+            }
+            IrOp::JumpScript { target_script_id } => {
+                let next_script = host.load_script(target_script_id)?;
+                self.state.script_id = target_script_id;
+                self.state.pc = 0;
+                self.current_script = Some(next_script);
+                Ok(VmYield::Continue)
+            }
+            IrOp::CallScript { target_script_id } => {
+                let next_script = host.load_script(target_script_id)?;
+                self.state.call_stack.push(CallFrame {
+                    script_id: cur_script_id,
+                    return_pc: cur_pc + 1,
+                });
+                self.state.script_id = target_script_id;
+                self.state.pc = 0;
+                self.current_script = Some(next_script);
+                Ok(VmYield::Continue)
+            }
+            IrOp::Return => {
+                if let Some(frame) = self.state.call_stack.pop() {
+                    let caller = host.load_script(frame.script_id)?;
+                    self.state.script_id = frame.script_id;
+                    self.state.pc = frame.return_pc;
+                    self.current_script = Some(caller);
+                    Ok(VmYield::Continue)
+                } else {
+                    self.state.halted = true;
+                    Ok(VmYield::Halted)
+                }
+            }
+            IrOp::Wait { duration_ms } => {
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Wait { duration_ms })
+            }
+            IrOp::ShowDialogue {
+                voice_id,
+                speaker_id,
+                line,
+                auto_wait_ms,
+                is_notice,
+            } => {
+                let global_msg_id = if !is_notice {
+                    self.zz3_index
+                        .get(&(cur_script_id as u32, insn.source_index as u32))
+                        .copied()
+                } else {
+                    None
+                };
+                let already_read = global_msg_id
+                    .map(|gid| !self.state.read_messages.insert(gid))
+                    .unwrap_or(false);
+                host.on_dialogue(
+                    cur_script_id,
+                    insn.source_index,
+                    voice_id,
+                    speaker_id,
+                    &line,
+                    is_notice,
+                );
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Dialogue {
+                    script_id: cur_script_id,
+                    insn_index: insn.source_index,
+                    global_msg_id,
+                    already_read,
+                    voice_id,
+                    speaker_id,
+                    line,
+                    auto_wait_ms,
+                    is_notice,
+                })
+            }
+            IrOp::ClearMessage => {
+                host.on_clear_message();
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::WindowTransition { open, duration_ms } => {
+                self.state.window_open = open;
+                host.on_window_transition(open, duration_ms);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::ShowBanner { text } => {
+                host.on_banner(&text);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::SetChapterTitle { title } => {
+                self.state.chapter_title = Some(title.clone());
+                host.on_chapter_title(&title);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::Choice {
+                options,
+                cancel_option,
+                is_debug_menu,
+            } => {
+                let global_choice_id = if !is_debug_menu {
+                    self.zz2_index
+                        .get(&(cur_script_id as u32, insn.source_index as u32))
+                        .copied()
+                } else {
+                    None
+                };
+                self.state.pending_branch = Some(PendingBranch::Choice {
+                    script_id: cur_script_id,
+                    insn_index: insn.source_index,
+                    global_choice_id,
+                    options: options.clone(),
+                    cancel_option: cancel_option.clone(),
+                    is_debug_menu,
+                });
+                Ok(VmYield::Choice {
+                    script_id: cur_script_id,
+                    insn_index: insn.source_index,
+                    global_choice_id,
+                    options,
+                    cancel_option,
+                    is_debug_menu,
+                })
+            }
+            IrOp::OisChoice { options } => {
+                let global_choice_id = self
+                    .zz2_index
+                    .get(&(cur_script_id as u32, insn.source_index as u32))
+                    .copied();
+                self.state.pending_branch = Some(PendingBranch::OisChoice {
+                    script_id: cur_script_id,
+                    insn_index: insn.source_index,
+                    global_choice_id,
+                    options: options.clone(),
+                    fallthrough_pc: cur_pc + 1,
+                });
+                Ok(VmYield::OisChoice {
+                    script_id: cur_script_id,
+                    insn_index: insn.source_index,
+                    global_choice_id,
+                    options,
+                })
+            }
+            IrOp::OisTsukkomi {
+                kind,
+                cutin_id,
+                target_hit,
+                target_miss,
+                timeout_ms,
+                rect,
+            } => {
+                self.state.pending_branch = Some(PendingBranch::OisTsukkomi {
+                    target_hit,
+                    target_miss,
+                });
+                Ok(VmYield::OisTsukkomi {
+                    kind,
+                    cutin_id,
+                    target_hit,
+                    target_miss,
+                    timeout_ms,
+                    rect,
+                })
+            }
+            IrOp::ScreenFade {
+                color_idx,
+                alpha_from,
+                alpha_to,
+                duration_ms,
+                mode,
+                is_flash,
+            } => {
+                host.on_screen_fade(color_idx, alpha_from, alpha_to, duration_ms, mode, is_flash);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::SetLayerImage {
+                layer,
+                image_id,
+                alpha_from,
+                alpha_to,
+                duration_ms,
+                mode,
+                scale_pct,
+            } => {
+                if image_id < 0 {
+                    self.state.active_layers.remove(&layer);
+                } else {
+                    self.state.active_layers.insert(layer, image_id);
+                }
+                host.on_layer_image(&LayerImageCmd {
+                    layer,
+                    image_id,
+                    alpha_from,
+                    alpha_to,
+                    duration_ms,
+                    mode,
+                    scale_pct,
+                });
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::CameraEffect {
+                opcode,
+                mnemonic,
+                words,
+            } => {
+                host.on_camera_effect(opcode, &mnemonic, &words);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::Portrait(pop) => {
+                host.on_portrait(&pop);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::PlayBgm {
+                channel,
+                track_id,
+                volume_pct,
+            } => {
+                if let Some(slot) = self.state.active_bgm.get_mut(channel as usize) {
+                    *slot = Some(track_id);
+                }
+                host.on_play_bgm(channel, track_id, volume_pct);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::StopBgm { channel, fade_ms } => {
+                if let Some(slot) = self.state.active_bgm.get_mut(channel as usize) {
+                    *slot = None;
+                }
+                host.on_stop_bgm(channel, fade_ms);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::PlaySe { se_id, volume_pct } => {
+                host.on_play_se(se_id, volume_pct);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::StopSe { fade_ms } => {
+                host.on_stop_se(fade_ms);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::PlayMovie {
+                filename,
+                skippable,
+            } => {
+                host.on_play_movie(&filename, skippable);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Movie {
+                    filename,
+                    skippable,
+                })
+            }
+            IrOp::ScriptHeader { .. } => {
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::GameCommand {
+                opcode,
+                mnemonic,
+                operands,
+            } => {
+                host.on_game_command(opcode, &mnemonic, &operands);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+        }
+    }
+
+    /// Runs instructions until the VM yields (dialogue, choice, wait, movie, halt) or hits `max_steps`.
+    pub fn run_until_yield(&mut self, host: &mut impl VmHost, max_steps: usize) -> Result<VmYield> {
+        for _ in 0..max_steps {
+            match self.step(host)? {
+                VmYield::Continue => continue,
+                other => return Ok(other),
+            }
+        }
+        Ok(VmYield::StepLimitReached)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::obj::{build_synthetic_obj, ObjScript};
+    use ogw_vfs::EngineGeneration;
+
+    struct MapHost {
+        scripts: HashMap<usize, IrScript>,
+        bgm_events: Vec<(u8, u32)>,
+        movie_events: Vec<String>,
+    }
+
+    impl VmHost for MapHost {
+        fn load_script(&mut self, script_id: usize) -> Result<IrScript> {
+            self.scripts
+                .get(&script_id)
+                .cloned()
+                .ok_or_else(|| ScriptError::VmError(format!("missing script {script_id}")))
+        }
+
+        fn on_play_bgm(&mut self, channel: u8, track_id: u32, _volume_pct: u32) {
+            self.bgm_events.push((channel, track_id));
+        }
+
+        fn on_play_movie(&mut self, filename: &str, _skippable: bool) {
+            self.movie_events.push(filename.to_string());
+        }
+    }
+
+    fn utf16_prefixed(s: &str) -> Vec<u8> {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let mut b = Vec::new();
+        b.extend_from_slice(&(units.len() as u32).to_le_bytes());
+        for u in units {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn executes_ir_with_vars_guards_choices_read_tracking_and_save_restore() {
+        // Script 0:
+        // [0] L[1] = 10
+        // [1] IF L[1] >= 10 -> next (true)
+        // [2] BGM_PLAY(3, 80)
+        // [3] IF L[1] < 5 -> next (false -> skip [4])
+        // [4] BGM_PLAY(99, 100)  (skipped!)
+        // [5] MSG "Hello" (zz3 global id = 0)
+        // [6] CHOICE ("Go" -> @7, "Skip" -> @8) (zz2 global id = 0)
+        // [7] MOVIE "OP.pmf"
+        // [8] RETURN
+        let mut s0_set = Vec::new();
+        for w in [0i32, 1, 0, 10] {
+            s0_set.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut s0_if_true = Vec::new();
+        for w in [1i32, 0, 1, 4, 2, 10] {
+            s0_if_true.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut s0_bgm = Vec::new();
+        for w in [3i32, 80] {
+            s0_bgm.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut s0_if_false = Vec::new();
+        for w in [1i32, 0, 1, 5, 2, 5] {
+            s0_if_false.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut s0_bgm_skip = Vec::new();
+        for w in [99i32, 100] {
+            s0_bgm_skip.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut s0_msg = vec![0u8];
+        s0_msg.extend_from_slice(&(-1i16).to_le_bytes());
+        s0_msg.extend_from_slice(&(-1i16).to_le_bytes());
+        s0_msg.extend_from_slice(&utf16_prefixed("Hello"));
+
+        let mut s0_choice = Vec::new();
+        s0_choice.extend_from_slice(&2u32.to_le_bytes());
+        s0_choice.extend_from_slice(&7u32.to_le_bytes());
+        s0_choice.extend_from_slice(&utf16_prefixed("Go"));
+        s0_choice.extend_from_slice(&0u32.to_le_bytes());
+        s0_choice.extend_from_slice(&8u32.to_le_bytes());
+        s0_choice.extend_from_slice(&utf16_prefixed("Skip"));
+        s0_choice.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut s0_movie = utf16_prefixed("OP.pmf");
+        s0_movie.extend_from_slice(&1u32.to_le_bytes());
+
+        let raw = build_synthetic_obj(
+            "2012/01/01",
+            &[
+                (0, &s0_set),
+                (1, &s0_if_true),
+                (600, &s0_bgm),
+                (1, &s0_if_false),
+                (600, &s0_bgm_skip),
+                (100, &s0_msg),
+                (103, &s0_choice),
+                (706, &s0_movie),
+                (705, &[0; 4]),
+            ],
+        );
+        let obj = ObjScript::parse(&raw, EngineGeneration::Gen2_1).unwrap();
+        let ir = IrScript::lower(&obj, Some(0), Some("START".into()));
+
+        let zz2 = Zz2Table {
+            records: vec![[0, 6, 2]],
+        };
+        let zz3 = Zz3Table {
+            records: vec![(0, 5)],
+        };
+
+        let mut host = MapHost {
+            scripts: HashMap::from([(0, ir)]),
+            bgm_events: Vec::new(),
+            movie_events: Vec::new(),
+        };
+
+        let mut vm = ScriptVm::new(Some(&zz2), Some(&zz3));
+        vm.start_script(&mut host, 0).unwrap();
+
+        let y1 = vm.run_until_yield(&mut host, 100).unwrap();
+        assert!(matches!(
+            y1,
+            VmYield::Dialogue {
+                global_msg_id: Some(0),
+                already_read: false,
+                ..
+            }
+        ));
+        assert_eq!(host.bgm_events, vec![(0, 3)]); // bgm 99 was skipped!
+
+        let y2 = vm.run_until_yield(&mut host, 100).unwrap();
+        assert!(matches!(
+            y2,
+            VmYield::Choice {
+                global_choice_id: Some(0),
+                ..
+            }
+        ));
+
+        // Save-state JSON round-trip right at the choice prompt
+        let json = vm.snapshot().to_json().unwrap();
+        let restored_state = VmState::from_json(&json).unwrap();
+        let mut vm2 = ScriptVm::new(Some(&zz2), Some(&zz3));
+        vm2.restore(&mut host, restored_state).unwrap();
+        assert!(vm2.state().read_messages.contains(&0));
+
+        // Choose option 0 ("Go" -> @7 MOVIE)
+        vm2.choose(0).unwrap();
+        assert!(vm2.state().visited_choices.get(&0).unwrap().contains(&0));
+
+        let y3 = vm2.run_until_yield(&mut host, 100).unwrap();
+        assert!(matches!(
+            y3,
+            VmYield::Movie {
+                ref filename,
+                skippable: true
+            } if filename == "OP.pmf"
+        ));
+        assert_eq!(host.movie_events, vec!["OP.pmf"]);
+
+        let y4 = vm2.run_until_yield(&mut host, 100).unwrap();
+        assert_eq!(y4, VmYield::Halted);
+    }
+}

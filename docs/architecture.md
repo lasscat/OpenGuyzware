@@ -18,9 +18,9 @@ OpenGuyzware is structured as a layered Rust workspace designed to isolate **for
 | `ogw-gfx` | Active (M1) | Sony PSP GIM (`MIG.00.1PSP`) decoder (RGBA5650/5551/4444/8888, INDEX4/8/16/32, PSP swizzle, CLUT, PSP DXT1/3/5); future `wgpu` scene renderer & PGF/TrueType text rasterizer |
 | `ogw-audio` | Active (M1) | Pure-Rust CRI `AFS` & `AWB` (`AFS2` + Gen 2.0 `CPK ` ITOC) container readers, clean-room `ADX`/`AHX`/`HCA` decoders with loop points, encryption flag detection, PCM RMS lip-sync envelope, `.wav.vol` parser, and WAV export |
 | `ogw-video` | Active (M1) | Pure-Rust Sony `PSMF` (`.pmf`) header parser & MPEG-PS stream demuxer (H.264 video + ATRAC3plus audio elementary packets with 90 kHz PTS timestamps) |
-| `ogw-script` | Active (M0) | `zz1.tmp` / `zz2.tmp` / `zz3.tmp` parsers; future `.obj` bytecode disassembler, versioned opcode tables, and unified VM |
-| `ogw-engine` | Active (M0) | `EngineProfile` & `GameProfile` registry, shared engine types, future scene graph, save manager, and per-game subsystems |
-| `ogw-cli` | Active (M1) | Reverse-engineering & validation CLI (`info`, `seekmap`, `gpda-list`, `fingerprint`, `gim-to-png`, `audio-to-wav`, `pmf-info`, `verify --deep`) |
+| `ogw-script` | Active (M2) | `zz1/2/3.tmp` tables, `envpsp.dat` & `first.dat/text/*` parsers (Shift-JIS/UTF-16LE/UTF-8), pure-Rust `.obj` bytecode parser/disassembler (95 opcodes, 0 unknown across 1,232 scripts), companion GPDA `.wav.vol` voicepack parser, inline dialogue control-code parser, Unified Script IR, and deterministic headless `ScriptVm` (`VmHost` + save-state snapshots) |
+| `ogw-engine` | Active (M2) | `EngineProfile` & `GameProfile` registry, shared engine types, `VfsScriptHost` (script/table/voicepack loader & `VmHost` bridge), clean-room fingerprinting, future scene graph & per-game subsystems |
+| `ogw-cli` | Active (M2) | Reverse-engineering & validation CLI (`info`, `seekmap`, `gpda-list`, `fingerprint`, `gim-to-png`, `audio-to-wav`, `pmf-info`, `disasm`, `verify-scripts`, `verify --deep`) |
 | `ogw-desktop` | Active (M1) | Native Windows / macOS / Linux `wgpu` + `winit` asset explorer (seekmap tree browser, live GPU GIM background/sprite preview, CRI audio playback with BGM looping & RMS meter) |
 | `ogw-live2d` | Planned (M4) | Clean-room Cybernoids Live2D 1.x (`.moc` / `.mtn` / `hit*.txt`) deformer evaluator & GPU renderer |
 | `ogw-motionportrait` | Planned (M5) | Clean-room MotionPortrait & 3D rig (`.fmdl` / `.fgeo2` / `.fskl` / `.fmot` / `.aim`) evaluator & GPU renderer |

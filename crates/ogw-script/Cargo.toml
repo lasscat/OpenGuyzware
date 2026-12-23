@@ -3,8 +3,11 @@ name = "ogw-script"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Script index tables (zz1/zz2/zz3), envpsp.dat config, and future .obj bytecode VM for OpenGuyzware."
+description = "Script index tables (zz1/zz2/zz3), envpsp.dat/text config parsers, .obj bytecode disassembler, unified IR, and headless VM for OpenGuyzware."
 
 [dependencies]
+encoding_rs.workspace = true
+ogw-vfs.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
