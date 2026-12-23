@@ -1,0 +1,25 @@
+[package]
+name = "ogw-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform wgpu + winit desktop asset explorer for OpenGuyzware."
+
+[[bin]]
+name = "ogw-desktop"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+egui = "0.31"
+egui-wgpu = "0.31"
+egui-winit = "0.31"
+ogw-audio.workspace = true
+ogw-engine.workspace = true
+ogw-gfx.workspace = true
+ogw-vfs.workspace = true
+ogw-video.workspace = true
+pollster = "0.4"
+rodio = { version = "0.20", default-features = false }
+wgpu = "24"
+winit = "0.30"

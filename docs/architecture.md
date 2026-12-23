@@ -14,16 +14,16 @@ OpenGuyzware is structured as a layered Rust workspace designed to isolate **for
 
 | Crate | Status | Responsibility |
 | :--- | :--- | :--- |
-| `ogw-vfs` | Active (M0) | ISO9660 reader, directory mount, `UMD_DATA.BIN` & `PARAM.SFO` parser, recursive GPDA reader, magic-byte gzip sniffer, seekmap parser, engine-generation detector |
-| `ogw-gfx` | Active (M0) | Sony PSP GIM (`MIG.00.1PSP`) decoder (RGBA5650/5551/4444/8888, INDEX4/8, PSP swizzle, CLUT); future `wgpu` renderer & PGF/TrueType text rasterizer |
+| `ogw-vfs` | Active (M1) | ISO9660 reader, directory mount, `UmdRangeReader` streaming, `MountedVfs` seekmap random-access reads with CRC-32/MPEG-2 & loose-file override stacking, `UMD_DATA.BIN` & `PARAM.SFO` parser, recursive GPDA reader (including anonymous sprite bundles), magic-byte gzip sniffer, engine-generation detector |
+| `ogw-gfx` | Active (M1) | Sony PSP GIM (`MIG.00.1PSP`) decoder (RGBA5650/5551/4444/8888, INDEX4/8/16/32, PSP swizzle, CLUT, PSP DXT1/3/5); future `wgpu` scene renderer & PGF/TrueType text rasterizer |
+| `ogw-audio` | Active (M1) | Pure-Rust CRI `AFS` & `AWB` (`AFS2` + Gen 2.0 `CPK ` ITOC) container readers, clean-room `ADX`/`AHX`/`HCA` decoders with loop points, encryption flag detection, PCM RMS lip-sync envelope, `.wav.vol` parser, and WAV export |
+| `ogw-video` | Active (M1) | Pure-Rust Sony `PSMF` (`.pmf`) header parser & MPEG-PS stream demuxer (H.264 video + ATRAC3plus audio elementary packets with 90 kHz PTS timestamps) |
 | `ogw-script` | Active (M0) | `zz1.tmp` / `zz2.tmp` / `zz3.tmp` parsers; future `.obj` bytecode disassembler, versioned opcode tables, and unified VM |
 | `ogw-engine` | Active (M0) | `EngineProfile` & `GameProfile` registry, shared engine types, future scene graph, save manager, and per-game subsystems |
-| `ogw-cli` | Active (M0) | Reverse-engineering & validation CLI (`info`, `seekmap`, `gpda-list`, `fingerprint`, `gim-to-png`) |
-| `ogw-audio` | Planned (M1) | CRI `AFS`/`AWB` container readers, `ADX`/`AHX`/`HCA` decoders, mixer, and lip-sync amplitude tap |
-| `ogw-video` | Planned (M1) | `PSMF` demuxer + LGPL FFmpeg / Android `MediaCodec` playback for `.pmf` cutscenes |
+| `ogw-cli` | Active (M1) | Reverse-engineering & validation CLI (`info`, `seekmap`, `gpda-list`, `fingerprint`, `gim-to-png`, `audio-to-wav`, `pmf-info`, `verify --deep`) |
+| `ogw-desktop` | Active (M1) | Native Windows / macOS / Linux `wgpu` + `winit` asset explorer (seekmap tree browser, live GPU GIM background/sprite preview, CRI audio playback with BGM looping & RMS meter) |
 | `ogw-live2d` | Planned (M4) | Clean-room Cybernoids Live2D 1.x (`.moc` / `.mtn` / `hit*.txt`) deformer evaluator & GPU renderer |
 | `ogw-motionportrait` | Planned (M5) | Clean-room MotionPortrait & 3D rig (`.fmdl` / `.fgeo2` / `.fskl` / `.fmot` / `.aim`) evaluator & GPU renderer |
-| `ogw-desktop` | Planned (M1/M3) | Native Windows / macOS / Linux window shell (`wgpu` + gamepad/mouse/keyboard) |
 | `android/` | Planned (M6) | Kotlin `GameActivity` + Gradle + `cargo-ndk` shell for Android (`arm64-v8a`) |
 
 ## Loose-File Mod & Translation Override Layer

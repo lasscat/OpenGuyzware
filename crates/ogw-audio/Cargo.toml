@@ -1,0 +1,10 @@
+[package]
+name = "ogw-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room CRI AFS/AWB container readers and ADX/AHX/HCA audio decoders for OpenGuyzware."
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

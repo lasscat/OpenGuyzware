@@ -36,6 +36,11 @@ pub enum GimPixelFormat {
     Rgba8888,
     Index4,
     Index8,
+    Index16,
+    Index32,
+    Dxt1,
+    Dxt3,
+    Dxt5,
 }
 
 impl GimPixelFormat {
@@ -47,16 +52,21 @@ impl GimPixelFormat {
             3 => Ok(Self::Rgba8888),
             4 => Ok(Self::Index4),
             5 => Ok(Self::Index8),
+            6 => Ok(Self::Index16),
+            7 => Ok(Self::Index32),
+            8 | 11 => Ok(Self::Dxt1),
+            9 | 12 => Ok(Self::Dxt3),
+            10 | 13 => Ok(Self::Dxt5),
             other => Err(GfxError::UnsupportedFormat(other)),
         }
     }
 
     pub fn bpp(self) -> u16 {
         match self {
-            Self::Index4 => 4,
-            Self::Index8 => 8,
-            Self::Rgba5650 | Self::Rgba5551 | Self::Rgba4444 => 16,
-            Self::Rgba8888 => 32,
+            Self::Index4 | Self::Dxt1 => 4,
+            Self::Index8 | Self::Dxt3 | Self::Dxt5 => 8,
+            Self::Rgba5650 | Self::Rgba5551 | Self::Rgba4444 | Self::Index16 => 16,
+            Self::Rgba8888 | Self::Index32 => 32,
         }
     }
 }
@@ -118,6 +128,23 @@ pub fn decode_gim(input: &[u8]) -> Result<DecodedGim> {
     )?;
 
     let img = image.ok_or_else(|| GfxError::InvalidGim("no image chunk (0x0004) found".into()))?;
+    let mut rgba = vec![0u8; img.width * img.height * 4];
+
+    if matches!(
+        img.format,
+        GimPixelFormat::Dxt1 | GimPixelFormat::Dxt3 | GimPixelFormat::Dxt5
+    ) {
+        decode_psp_dxt(&img, &mut rgba)?;
+        return Ok(DecodedGim {
+            width: img.width as u32,
+            height: img.height as u32,
+            rgba,
+            pixel_format: img.format,
+            swizzled: img.swizzled,
+            file_info,
+        });
+    }
+
     let linear_img = linearize_surface(&img)?;
 
     let clut: Vec<[u8; 4]> = if let Some(pal) = palette {
@@ -137,7 +164,6 @@ pub fn decode_gim(input: &[u8]) -> Result<DecodedGim> {
         img.width.saturating_mul(img.bpp).div_ceil(8),
         img.pitch_align.max(1),
     );
-    let mut rgba = vec![0u8; img.width * img.height * 4];
 
     match img.format {
         GimPixelFormat::Rgba5650
@@ -186,6 +212,40 @@ pub fn decode_gim(input: &[u8]) -> Result<DecodedGim> {
                 }
             }
         }
+        GimPixelFormat::Index16 => {
+            if clut.is_empty() {
+                return Err(GfxError::InvalidGim(
+                    "INDEX16 image missing palette chunk (0x0005)".into(),
+                ));
+            }
+            for y in 0..img.height {
+                for x in 0..img.width {
+                    let off = y * row_stride + x * 2;
+                    let idx = u16::from_le_bytes([linear_img[off], linear_img[off + 1]]) as usize;
+                    let px = clut.get(idx).copied().unwrap_or([0, 0, 0, 255]);
+                    let dst = (y * img.width + x) * 4;
+                    rgba[dst..dst + 4].copy_from_slice(&px);
+                }
+            }
+        }
+        GimPixelFormat::Index32 => {
+            if clut.is_empty() {
+                return Err(GfxError::InvalidGim(
+                    "INDEX32 image missing palette chunk (0x0005)".into(),
+                ));
+            }
+            for y in 0..img.height {
+                for x in 0..img.width {
+                    let off = y * row_stride + x * 4;
+                    let idx =
+                        u32::from_le_bytes(linear_img[off..off + 4].try_into().unwrap()) as usize;
+                    let px = clut.get(idx).copied().unwrap_or([0, 0, 0, 255]);
+                    let dst = (y * img.width + x) * 4;
+                    rgba[dst..dst + 4].copy_from_slice(&px);
+                }
+            }
+        }
+        GimPixelFormat::Dxt1 | GimPixelFormat::Dxt3 | GimPixelFormat::Dxt5 => unreachable!(),
     }
 
     Ok(DecodedGim {
@@ -408,6 +468,142 @@ fn decode_direct_colors(
     Ok(out)
 }
 
+fn decode_rgb565_dxt(c: u16) -> [u8; 3] {
+    let r = ((((c >> 11) & 0x1F) as u32 * 255 + 15) / 31) as u8;
+    let g = ((((c >> 5) & 0x3F) as u32 * 255 + 31) / 63) as u8;
+    let b = (((c & 0x1F) as u32 * 255 + 15) / 31) as u8;
+    [r, g, b]
+}
+
+/// Decodes Sony PSP GE hardware DXT1/DXT3/DXT5 textures (4x4 blocks).
+///
+/// Note: Sony PSP GE reverses the sub-block order relative to PC S3TC/BC1-3:
+/// - DXT1 (8 bytes): `[color_indices: u32 LE, color0: u16 LE, color1: u16 LE]`
+/// - DXT3 (16 bytes): `[color_indices: u32, color0: u16, color1: u16, alpha_4bit: 8 bytes]`
+/// - DXT5 (16 bytes): `[color_indices: u32, color0: u16, color1: u16, alpha_indices: 6 bytes, alpha0: u8, alpha1: u8]`
+fn decode_psp_dxt(s: &RawSurface<'_>, rgba: &mut [u8]) -> Result<()> {
+    let bx_count = s.width.div_ceil(4);
+    let by_count = s.height.div_ceil(4);
+    let block_bytes = if s.format == GimPixelFormat::Dxt1 {
+        8
+    } else {
+        16
+    };
+    let needed = bx_count
+        .saturating_mul(by_count)
+        .saturating_mul(block_bytes);
+    if s.pixels.len() < needed {
+        return Err(GfxError::InvalidGim(format!(
+            "DXT buffer too small: need {needed}, have {}",
+            s.pixels.len()
+        )));
+    }
+
+    for by in 0..by_count {
+        for bx in 0..bx_count {
+            let blk = &s.pixels[(by * bx_count + bx) * block_bytes..];
+            let c_indices = u32::from_le_bytes(blk[0..4].try_into().unwrap());
+            let c0_raw = u16::from_le_bytes([blk[4], blk[5]]);
+            let c1_raw = u16::from_le_bytes([blk[6], blk[7]]);
+            let c0 = decode_rgb565_dxt(c0_raw);
+            let c1 = decode_rgb565_dxt(c1_raw);
+
+            let mut pal = [[0u8; 4]; 4];
+            pal[0] = [c0[0], c0[1], c0[2], 255];
+            pal[1] = [c1[0], c1[1], c1[2], 255];
+            if s.format != GimPixelFormat::Dxt1 || c0_raw > c1_raw {
+                pal[2] = [
+                    ((2 * u16::from(c0[0]) + u16::from(c1[0]) + 1) / 3) as u8,
+                    ((2 * u16::from(c0[1]) + u16::from(c1[1]) + 1) / 3) as u8,
+                    ((2 * u16::from(c0[2]) + u16::from(c1[2]) + 1) / 3) as u8,
+                    255,
+                ];
+                pal[3] = [
+                    ((u16::from(c0[0]) + 2 * u16::from(c1[0]) + 1) / 3) as u8,
+                    ((u16::from(c0[1]) + 2 * u16::from(c1[1]) + 1) / 3) as u8,
+                    ((u16::from(c0[2]) + 2 * u16::from(c1[2]) + 1) / 3) as u8,
+                    255,
+                ];
+            } else {
+                pal[2] = [
+                    ((u16::from(c0[0]) + u16::from(c1[0])) / 2) as u8,
+                    ((u16::from(c0[1]) + u16::from(c1[1])) / 2) as u8,
+                    ((u16::from(c0[2]) + u16::from(c1[2])) / 2) as u8,
+                    255,
+                ];
+                pal[3] = [0, 0, 0, 0];
+            }
+
+            let dxt5_alphas: [u8; 8] = if s.format == GimPixelFormat::Dxt5 {
+                let a0 = blk[14];
+                let a1 = blk[15];
+                let mut a = [0u8; 8];
+                a[0] = a0;
+                a[1] = a1;
+                if a0 > a1 {
+                    for k in 1..=6 {
+                        a[k + 1] =
+                            (((7 - k as u16) * u16::from(a0) + (k as u16) * u16::from(a1) + 3) / 7)
+                                as u8;
+                    }
+                } else {
+                    for k in 1..=4 {
+                        a[k + 1] =
+                            (((5 - k as u16) * u16::from(a0) + (k as u16) * u16::from(a1) + 2) / 5)
+                                as u8;
+                    }
+                    a[6] = 0;
+                    a[7] = 255;
+                }
+                a
+            } else {
+                [255; 8]
+            };
+            let dxt5_bits: u64 = if s.format == GimPixelFormat::Dxt5 {
+                u64::from(blk[8])
+                    | (u64::from(blk[9]) << 8)
+                    | (u64::from(blk[10]) << 16)
+                    | (u64::from(blk[11]) << 24)
+                    | (u64::from(blk[12]) << 32)
+                    | (u64::from(blk[13]) << 40)
+            } else {
+                0
+            };
+
+            for py in 0..4 {
+                let y = by * 4 + py;
+                if y >= s.height {
+                    continue;
+                }
+                for px in 0..4 {
+                    let x = bx * 4 + px;
+                    if x >= s.width {
+                        continue;
+                    }
+                    let pi = py * 4 + px;
+                    let ci = ((c_indices >> (pi * 2)) & 0x03) as usize;
+                    let mut col = pal[ci];
+                    match s.format {
+                        GimPixelFormat::Dxt3 => {
+                            let ab = blk[8 + pi / 2];
+                            let nib = if pi % 2 == 0 { ab & 0x0F } else { ab >> 4 };
+                            col[3] = nib * 17;
+                        }
+                        GimPixelFormat::Dxt5 => {
+                            let ai = ((dxt5_bits >> (pi * 3)) & 0x07) as usize;
+                            col[3] = dxt5_alphas[ai];
+                        }
+                        _ => {}
+                    }
+                    let dst = (y * s.width + x) * 4;
+                    rgba[dst..dst + 4].copy_from_slice(&col);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,5 +691,27 @@ mod tests {
         assert!(decoded.swizzled);
         assert_eq!(&decoded.rgba[0..4], &[255, 0, 0, 255]);
         assert_eq!(&decoded.rgba[4..8], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn decodes_synthetic_psp_dxt1_and_index16() {
+        // PSP DXT1 4x4 block: indices first (all 0 -> color0), then color0=pure red (0xF800), color1=0
+        let dxt_pixels = [0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x00, 0x00];
+        let img_chunk = make_chunk(
+            0x0004,
+            (16 + 64 + dxt_pixels.len()) as u32,
+            &make_surface_payload(8, 0, 4, 4, 4, 4, &dxt_pixels),
+        );
+        let pic_chunk = make_chunk(0x0003, 16, &img_chunk);
+        let root_chunk = make_chunk(0x0002, 16, &pic_chunk);
+        let mut gim = Vec::new();
+        gim.extend_from_slice(b"MIG.00.1PSP\0\0\0\0\0");
+        gim.extend_from_slice(&root_chunk);
+
+        let decoded = decode_gim(&gim).unwrap();
+        assert_eq!(decoded.pixel_format, GimPixelFormat::Dxt1);
+        assert_eq!(decoded.width, 4);
+        assert_eq!(decoded.height, 4);
+        assert_eq!(&decoded.rgba[0..4], &[255, 0, 0, 255]);
     }
 }

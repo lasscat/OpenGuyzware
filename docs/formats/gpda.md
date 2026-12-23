@@ -51,6 +51,8 @@ Offset  Size  Type       Field
    - **Rule**: Always inspect the first 2 bytes (`[0x1F, 0x8B]`) to transparently gunzip payload streams.
 4. **Recursive Nesting**:
    - Entries whose payload starts with `GPDA` are nested child archives (offsets inside a nested GPDA are **relative to the start of that nested GPDA**, whereas offsets in `seekmap` are **absolute from the start of the root `resource.dat`/`RES.DAT`**).
+5. **Anonymous Index-Only GPDAs (`name_offset == 0`)**:
+   - Character sprite bundles stored under `image_charactor/*.gim` (in *Toradora*, *Oreimo 1*, and *Oreimo 2*) decompress to nested `GPDA` containers whose entries have `name_offset == 0` (no filename table). These pack multiple `MIG.00.1PSP` body/face layers alongside small layout blobs indexed purely by slot number.
 
 ---
 

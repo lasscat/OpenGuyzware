@@ -35,7 +35,7 @@ See [docs/engine-versions.md](docs/engine-versions.md) for the full version matr
 
 ---
 
-## Quick Start (Milestone 0 — `ogw-cli`)
+## Quick Start (Milestone 1 — `ogw-cli` & `ogw-desktop`)
 
 ### Prerequisites
 - Rust toolchain (`rustup` / `cargo`, stable 1.85+)
@@ -46,13 +46,25 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-### Inspect a Local Game Dump (ISO or Extracted UMD Directory)
+### Inspect & Explore a Local Game Dump (ISO or Extracted UMD Directory)
 ```bash
+# Launch the native wgpu + winit desktop asset explorer (browse seekmap, preview GIMs, play CRI audio)
+cargo run --release -p ogw-desktop -- /path/to/game.iso
+
 # Show Game ID, PARAM.SFO metadata, detected engine generation, and UMD file tree
 cargo run -p ogw-cli -- info /path/to/game.iso
 
 # Parse seekmap.dat / seekmap/res.map.gz and print container tree + extension histogram
 cargo run -p ogw-cli -- seekmap /path/to/game.iso
+
+# Deep-verify 100% of archive GIMs (CRC32 verified), CRI audio banks, and PSMF cutscenes
+cargo run --release -p ogw-cli -- verify --deep /path/to/game.iso
+
+# Export a CRI ADX / AHX / HCA track (standalone or inside an AFS/AWB bank) to WAV
+cargo run -p ogw-cli -- audio-to-wav /path/to/game.iso out.wav --bank PSP_GAME/USRDIR/bgm.awb --index 0
+
+# Inspect and demux a Sony PSP .pmf cutscene
+cargo run -p ogw-cli -- pmf-info /path/to/game.iso --file PSP_GAME/USRDIR/OIP_OP.pmf
 
 # Generate a clean, copyright-free JSON fingerprint for compatibility tracking
 cargo run -p ogw-cli -- fingerprint /path/to/game.iso

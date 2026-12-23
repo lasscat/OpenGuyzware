@@ -1,27 +1,47 @@
 # CRI Audio Middleware (`AFS`/`ADX`/`AHX` vs. `AWB`/`HCA`)
 
-Guyzware transitioned between two major generations of **CRI Middleware** audio between 2009 and 2011.
+Guyzware transitioned between two major generations of **CRI Middleware** audio between 2009 and 2012, with an important container transition between Gen 2.0 and Gen 2.1 discovered during Milestone 1 ROM verification.
 
-## Gen 1.x — CRI ADX / AFS (2007–2009, e.g., *Toradora! Portable!*)
+---
 
-- **Streaming Banks (`USRDIR/*.afs`)**: `bgm.afs`, `bgm2.afs`, `se.afs`, `voice.afs`.
-  - Standard CRI **AFS** (`AFS\0`) container storing offset/length table + optional filename directory.
-- **Resident / Archive Audio**:
-  - **CRI ADX (`.adx`)**: Magic `0x80 0x00`, type `0x03`/`0x04` — 4-bit ADPCM with sample-accurate BGM loop points. Used for BGM and UI sound effects (`systemse.dat/se*.adx`).
-  - **CRI AHX (`.ahx`)**: Magic `0x80 0x00`, encoding `0x11` — CRI's MPEG-2 Layer II mono voice codec. Used for dialogue voices (`voice.dat/*.ahx`).
+## Gen 1.x — CRI ADX / AHX / AFS (2007–2009, e.g., *Toradora! Portable!*)
+
+- **Streaming Banks (`USRDIR/*.afs`)**:
+  - `bgm.afs` (17 tracks), `bgm2.afs` (27 tracks), `se.afs` (197 tracks), `voice.afs` (21,343 tracks).
+  - Standard CRI **`AFS\0`** container with `(offset: u32, size: u32)` table starting at `0x08` and a 48-byte-per-entry filename/timestamp directory appended at EOF (pointed to by the 8-byte `(offset, size)` pair immediately following the entry table).
+- **CRI ADX (`.adx`)** — BGM & UI/Scene Sound Effects (`bgm*.afs`, `se.afs`, `first.dat/systemse.dat`):
+  - Magic `0x80 0x00`, `encoding = 0x03` (standard 4-bit ADPCM, 18-byte blocks = 2-byte scale + 32 nibbles), `sample_rate = 44100 Hz`, `highpass_freq = 500 Hz`, `version = 4`, `flags = 0x00` (**unencrypted** across all verified files).
+  - Stereo (`channels = 2`) for BGM; mono (`channels = 1`) for SE.
+  - Version 4 BGM loop metadata starts at offset `0x24`: `loop_enabled: u32`, `loop_start_sample: u32`, `loop_start_byte: u32`, `loop_end_sample: u32`, `loop_end_byte: u32` (big-endian).
+- **CRI AHX (`.ahx`)** — Character Voice Dialogue (`voice.afs`, `first.dat/voice.dat`):
+  - Magic `0x80 0x00`, `copyright_offset = 0x0020` (payload at `0x24`), `encoding = 0x11`, `channels = 1` (mono), `sample_rate = 22050 Hz`, `version = 6`, `flags = 0x00` (**unencrypted**).
+  - Payload consists of **variable-length, byte-aligned ISO/IEC 13818-3 MPEG-2 Layer II LSF mono frames** (`0xFF 0xF5 0xE0 0xC0`, no CRC, Table B.1 `sblimit = 30`: 4-bit alloc with 7-level class on subbands `0..4`, 3-bit alloc without 7-level class on subbands `4..11`, 2-bit alloc without 7-level class on subbands `11..30`) packed back-to-back without bitrate padding, terminated by `0x80 0x01 0x00 0x0C "AHXE(c)CRI\0\0"`.
 - **Lip-Sync Volume Envelopes (`.wav.vol`)**:
-  - Precomputed amplitude curves paired with voice clips (126 `.vol` files observed in Toradora's seekmap) to drive MotionPortrait mouth movement without runtime FFT/envelope overhead on PSP.
+  - Verified across all 126 `.wav.vol` files in *Toradora! Portable!*'s `resource.dat`: plain ASCII text formatted as `<duration_ms>,<binary_digits>` (e.g., `745,111111111` or `7579,1111111111110000111...`).
+  - Only `'0'` (mouth closed) and `'1'` (mouth open) characters occur, sampled at ~**83.3 ms per step** (~12 Hz, or 5 PSP frames at 60 fps).
 
-## Gen 2.x — CRI ADX2 / AWB + HCA (2011–2013, e.g., *Oreimo 1 & 2*)
+---
 
-- **Streaming Banks (`USRDIR/*.awb`)**: `bgm.awb`, `comment.awb` (audio commentary), `music.awb`, `se.awb`, `voice.awb`.
-  - Standard CRI **AFS2** (`AFS2` magic) container mapping integer cue IDs to aligned audio streams.
+## Gen 2.0 — Early CRI ADX2 (`CPK `-Wrapped `.awb` + HCA v1.02, *Oreimo Portable*, 2011)
+
+- **Streaming Banks (`USRDIR/*.awb`)**: `bgm.awb` (17), `comment.awb` (381), `music.awb` (17), `se.awb` (164), `voice.awb` (14,147).
+- **Container Format (Observed Quirk!)**: Unlike Gen 2.1+, *Oreimo Portable*'s `.awb` files do **not** use the `AFS2` header. Built with early CRI ADX2 (`awb for ADX2.1.07.00` / `awb for PSP.1.07.00`), they are **CRI `CPK ` containers**:
+  - `0x00`: `"CPK "` chunk containing a `@UTF` `CpkHeader` table (`ContentOffset`, `ItocOffset`, `ItocSize`, `Align = 32`, `Version = 7`).
+  - `ItocOffset`: `"ITOC"` chunk containing a `@UTF` `CpkItocInfo` table with nested `DataL` (`u16` sizes) and `DataH` (`u32` sizes) `@UTF` tables of `(ID, FileSize, ExtractSize)`.
+  - Combining `DataL` + `DataH`, sorting ascending by `ID`, and advancing from `ContentOffset` with 32-byte alignment yields exact byte offsets for every embedded HCA stream.
+- **Resident Audio (`first.dat/systemse.dat`, `first.dat/voice.dat`)**: Raw `.hca` files inside GPDA.
+- **Encryption**: Verified **`ciph = 0` (unencrypted)** across 100% of verified `.awb` and `first.dat` streams.
+
+---
+
+## Gen 2.1 — Standard CRI ADX2 (`AFS2` `.awb` + HCA v1.02/v1.03, *Oreimo Tsuzuku* D1/D2, 2012)
+
+- **Streaming Banks (`USRDIR/*.awb`)**:
+  - Disc 1: `bgm.awb` (17), `comment.awb` (174), `music.awb` (17), `se.awb` (166), `voice.awb` (18,198).
+  - Disc 2: `bgm.awb` (29), `comment.awb` (142), `music.awb` (26), `se.awb` (276), `voice.awb` (17,717).
+  - Standard CRI **`AFS2`** container (`version = 1`, `offset_size = 4`, `id_size = 2`, `alignment = 32`, `subkey = 0x0000`). Each entry's actual byte offset is `align_up(raw_offset[i], alignment)` and byte size is `raw_offset[i + 1] - aligned_start`.
 - **Audio Codec — CRI HCA (`.hca`)**:
-  - Magic `HCA\0` (`48 43 41 00`, version `0x0102` / `0x0103` observed in `systemse` & `voice`).
-  - Chunked header: `fmt` (sample rate, channels, block count), `comp`/`dec`, optional `loop` (loop start/end block + sample padding), optional `ciph` (encryption type: `0` = none, `1` = static key, `56` = 64-bit key), `vbr`, `rva`.
-  - MDCT-based perceptual audio codec cleanly implementable in pure Rust (~1,000 LOC).
-- **Lip-Sync**: Computed dynamically from decoded PCM RMS envelope in real time and passed to Live2D's mouth-open parameter.
-
-## Open Research (Milestone 1)
-- Verify whether any `.awb` streams in Oreimo 1 / Oreimo 2 use `ciph` encryption keys (and document key type if non-zero — never commit proprietary keys if game-unique, or verify standard unencrypted/type-1 flags).
-- Document `.wav.vol` binary sample rate and amplitude scaling in Toradora.
+  - Magic `HCA\0` (`48 43 41 00`), observed versions **`0x0102`** and **`0x0103`**, header + per-frame CRC-16 (`0x8005`, MSB-first, init `0x0000`).
+  - Observed chunks: `fmt\0` (`44100 Hz` stereo for BGM/music, `44100 Hz` mono for SE/commentary, `22050 Hz` mono for voice), `dec\0` (`min_res = 1`, `max_res = 15`, `total_bands = 128`, `stereo_type = 0`), `ath\0` (`ath_type = 0`), optional `loop` (sample-accurate loop frames + pre/post padding), `ciph`, and `pad\0`.
+  - **Encryption**: Verified **`ciph = 0` (unencrypted)** across 100% of verified streams in both Disc 1 and Disc 2 (and `ogw-audio` detects `ciph = 1` / `56` cleanly for future titles).
+- **Lip-Sync**: Computed dynamically from decoded PCM RMS amplitude envelopes (`DecodedAudio::rms_envelope`) in real time for Live2D mouth-open parameters.

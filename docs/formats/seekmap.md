@@ -39,5 +39,5 @@ Example:
 - **`name`**: Entry filename. Note that in Gen 2.0 (*Oreimo 1*), container names may have a trailing space inside the line (`\timage_bg.dat  2048 ...` — producing two spaces before the offset!). Parsers must split whitespace robustly rather than assuming a single space separator.
 - **`abs_offset`**: **Absolute byte offset** from byte 0 of `resource.dat` / `INSDIR/RES.DAT`. Reading `size` bytes directly from `abs_offset` yields the exact payload without walking parent GPDA headers!
 - **`size`**: Byte length of the entry.
-- **`crc32`**: Unsigned 32-bit decimal checksum (`u32`) of the entry payload (verified useful for integrity validation and change detection).
+- **`crc32`**: Unsigned 32-bit decimal checksum (`u32`) of the raw entry payload using **CRC-32/MPEG-2** (polynomial `0x04C11DB7`, init `0xFFFFFFFF`, MSB-first, no final XOR — verified 100% across *Toradora*, *Oreimo 1*, and *Oreimo 2* Discs 1 & 2).
 - **`child_count`** (containers only): Number of immediate children at `depth + 1`.

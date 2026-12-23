@@ -1,0 +1,10 @@
+[package]
+name = "ogw-video"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room Sony PSP PSMF (.pmf) header parser and MPEG-PS H.264/ATRAC3plus demuxer for OpenGuyzware."
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

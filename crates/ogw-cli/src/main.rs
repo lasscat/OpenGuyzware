@@ -2,13 +2,15 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use ogw_audio::{decode_audio, inspect_audio, AfsReader, AwbReader, VolEnvelope};
 use ogw_engine::{generate_fingerprint, lookup_known_game};
 use ogw_gfx::decode_gim;
 use ogw_script::{Zz1Table, Zz2Table, Zz3Table};
 use ogw_vfs::{
-    detect_disc_features, is_gzip, load_seekmap_from_first_dat, GpdaArchive, ParamSfo, UmdData,
-    UmdSource,
+    detect_disc_features, is_gzip, load_seekmap_from_first_dat, GpdaArchive, MountedVfs, ParamSfo,
+    UmdData, UmdSource,
 };
+use ogw_video::PsmfDemuxer;
 
 #[derive(Parser)]
 #[command(
@@ -62,10 +64,37 @@ enum Commands {
         /// Output .png path
         output: PathBuf,
     },
+    /// Decode a CRI audio file (.adx / .ahx / .hca, or an entry from an .afs / .awb bank) to WAV
+    AudioToWav {
+        /// Input audio file (.adx, .ahx, .hca, .afs, or .awb), or a .iso when --bank is passed
+        input: PathBuf,
+        /// Output .wav file path
+        output: PathBuf,
+        /// Optional UMD path to an .afs or .awb bank inside an ISO/UMD folder (e.g. PSP_GAME/USRDIR/bgm.awb)
+        #[arg(long)]
+        bank: Option<String>,
+        /// Entry index inside an .afs or .awb container (defaults to 0 when reading a bank)
+        #[arg(long)]
+        index: Option<usize>,
+    },
+    /// Inspect and demux a Sony PSP .pmf (PSMF) cutscene file (standalone or inside an ISO)
+    PmfInfo {
+        /// Path to a standalone .pmf file, or a .iso/UMD folder when --file is passed
+        path: PathBuf,
+        /// Optional UMD path to a .pmf inside an ISO/UMD folder (e.g. PSP_GAME/USRDIR/OIP_OP.pmf)
+        #[arg(long)]
+        file: Option<String>,
+        /// Scan full MPEG-PS stream instead of stopping after 500 packets
+        #[arg(long)]
+        full: bool,
+    },
     /// Run non-destructive integrity verification across UMD, first.dat, seekmap, zz1-3, and GIMs
     Verify {
         /// Path to a .iso file or extracted UMD directory
         path: PathBuf,
+        /// Also decode 100% of GIM textures in resource.dat / RES.DAT, verify CRC32, and check all audio/PMF headers
+        #[arg(long)]
+        deep: bool,
     },
 }
 
@@ -91,7 +120,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         } => cmd_gpda_list(path, first_dat, recursive),
         Commands::Fingerprint { path } => cmd_fingerprint(path),
         Commands::GimToPng { input, output } => cmd_gim_to_png(input, output),
-        Commands::Verify { path } => cmd_verify(path),
+        Commands::AudioToWav {
+            input,
+            output,
+            bank,
+            index,
+        } => cmd_audio_to_wav(input, output, bank, index),
+        Commands::PmfInfo { path, file, full } => cmd_pmf_info(path, file, full),
+        Commands::Verify { path, deep } => cmd_verify(path, deep),
     }
 }
 
@@ -265,18 +301,137 @@ fn cmd_gim_to_png(input: PathBuf, output: PathBuf) -> Result<(), Box<dyn std::er
     Ok(())
 }
 
-fn cmd_verify(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
-    let mut umd = UmdSource::open(&path)?;
-    let features = detect_disc_features(&mut umd)?;
+fn cmd_audio_to_wav(
+    input: PathBuf,
+    output: PathBuf,
+    bank: Option<String>,
+    index: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let raw = if let Some(bank_path) = bank {
+        let umd = UmdSource::open(&input)?;
+        let reader = umd.open_file_reader(&bank_path)?;
+        let idx = index.unwrap_or(0);
+        if bank_path.to_ascii_lowercase().ends_with(".afs") {
+            let mut afs = AfsReader::open(reader)?;
+            afs.read_entry(idx)?
+        } else {
+            let mut awb = AwbReader::open(reader)?;
+            awb.read_entry(idx)?
+        }
+    } else {
+        let low = input
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if low == "afs" {
+            let mut afs = AfsReader::open(std::fs::File::open(&input)?)?;
+            afs.read_entry(index.unwrap_or(0))?
+        } else if low == "awb" {
+            let mut awb = AwbReader::open(std::fs::File::open(&input)?)?;
+            awb.read_entry(index.unwrap_or(0))?
+        } else {
+            std::fs::read(&input)?
+        }
+    };
+
+    let decoded = decode_audio(&raw)?;
+    decoded.save_wav(&output)?;
+    let env = decoded.rms_envelope(33.33);
+    let peak_rms = env.iter().copied().fold(0.0f32, f32::max);
     println!(
-        "Verifying {:?} ({:?})...",
+        "Decoded {:?} -> {} ({} Hz, {} ch, {:.2}s, loop={:?}, peak_rms={:.3})",
+        decoded.info.codec,
+        output.display(),
+        decoded.info.sample_rate,
+        decoded.info.channels,
+        decoded.info.duration_seconds(),
+        decoded.info.loop_points,
+        peak_rms
+    );
+    Ok(())
+}
+
+fn cmd_pmf_info(
+    path: PathBuf,
+    file: Option<String>,
+    full: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let limit = if full { None } else { Some(500) };
+    if let Some(umd_path) = file {
+        let umd = UmdSource::open(&path)?;
+        let reader = umd.open_file_reader(&umd_path)?;
+        let mut demux = PsmfDemuxer::open(reader)?;
+        let hdr = demux.header().clone();
+        let stats = demux.scan_stats(limit)?;
+        print_pmf_report(&umd_path, &hdr, &stats, full);
+    } else {
+        let f = std::fs::File::open(&path)?;
+        let mut demux = PsmfDemuxer::open(f)?;
+        let hdr = demux.header().clone();
+        let stats = demux.scan_stats(limit)?;
+        print_pmf_report(&path.display().to_string(), &hdr, &stats, full);
+    }
+    Ok(())
+}
+
+fn print_pmf_report(
+    label: &str,
+    hdr: &ogw_video::PsmfHeader,
+    stats: &ogw_video::PsmfDemuxStats,
+    full: bool,
+) {
+    println!("=== PSMF Info: {label} ===");
+    println!(
+        "Version:      PSMF {} (stream_off=0x{:x}, stream_size={} bytes)",
+        hdr.version, hdr.stream_offset, hdr.stream_size
+    );
+    println!(
+        "Video:        {}x{} (H.264 / AVC)",
+        hdr.video_width, hdr.video_height
+    );
+    println!(
+        "Audio:        {} ch @ {} Hz (ATRAC3plus)",
+        hdr.audio_channels, hdr.audio_sample_rate
+    );
+    println!(
+        "Duration:     {:.2}s (start_pts={}, end_pts={})",
+        hdr.duration_seconds(),
+        hdr.start_pts,
+        hdr.end_pts
+    );
+    let scope = if full {
+        "full stream"
+    } else {
+        "first 500 packets"
+    };
+    println!(
+        "Demux ({scope}): video_pkts={} ({} B, {} NALs, pts={:?}..{:?}), audio_pkts={} ({} B, {} AT3+ syncs, pts={:?}..{:?})",
+        stats.video_packets,
+        stats.video_bytes,
+        stats.h264_nal_starts,
+        stats.first_video_pts,
+        stats.last_video_pts,
+        stats.audio_packets,
+        stats.audio_bytes,
+        stats.atrac3plus_syncs,
+        stats.first_audio_pts,
+        stats.last_audio_pts
+    );
+}
+
+fn cmd_verify(path: PathBuf, deep: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let mut vfs = MountedVfs::open(&path)?;
+    let features = vfs.features().clone();
+    println!(
+        "Verifying {:?} ({:?}{})...",
         path.file_name().unwrap_or_default(),
-        features.generation
+        features.generation,
+        if deep { ", deep" } else { "" }
     );
 
     // 1. Verify first.dat GPDA + nested GPDAs
-    let first_bytes = umd.read_file("PSP_GAME/USRDIR/first.dat")?;
-    let first_gpda = GpdaArchive::parse(&first_bytes)?;
+    let first_gpda = vfs.first_dat()?;
     println!(
         "  [OK] first.dat GPDA ({} top entries)",
         first_gpda.entries().len()
@@ -285,7 +440,7 @@ fn cmd_verify(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     // 2. Verify seekmap bounds against main archive file size
     let (map, nested_sm) = load_seekmap_from_first_dat(&first_gpda)?;
     if let Some(res_path) = &features.resource_archive_path {
-        let res_size = umd.find(res_path).map(|e| e.size).unwrap_or(0);
+        let res_size = vfs.umd().find(res_path).map(|e| e.size).unwrap_or(0);
         let mut out_of_bounds = 0usize;
         for entry in &map.entries {
             if entry.offset.saturating_add(entry.size) > res_size {
@@ -347,5 +502,205 @@ fn cmd_verify(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     println!("  [OK] Decoded {gim_ok} resident GIM images from first.dat (100% pass)");
+
+    if !deep {
+        return Ok(());
+    }
+
+    // 5. Deep: Stream & decode 100% of .gim / .gim.gz in resource.dat / INSDIR/RES.DAT with CRC32
+    // Content-sniffs each entry: standalone GIMs decode directly; GPDA-wrapped character sprite
+    // bundles (e.g. `image_charactor/*.gim`) are opened recursively and every embedded GIM is decoded.
+    vfs.set_verify_crc(true);
+    let gim_entries: Vec<_> = map
+        .leaf_entries()
+        .filter(|e| {
+            let low = e.name.to_ascii_lowercase();
+            low.ends_with(".gim") || low.ends_with(".gim.gz")
+        })
+        .cloned()
+        .collect();
+    let mut res_gim_ok = 0usize;
+    let mut gpda_sprite_bundles = 0usize;
+    for entry in &gim_entries {
+        let raw = vfs.read_seekmap_entry(entry)?;
+        let decompressed = ogw_vfs::maybe_gunzip(&raw)?;
+        if GpdaArchive::is_gpda(&decompressed) {
+            let bundle = GpdaArchive::parse(&decompressed).map_err(|err| {
+                format!("failed to parse GPDA sprite bundle {}: {err}", entry.path)
+            })?;
+            let mut decoded_any = false;
+            for idx in 0..bundle.entries().len() {
+                let sub_raw = bundle.entry_bytes(idx)?;
+                let sub_dec = ogw_vfs::maybe_gunzip(sub_raw)?;
+                if sub_dec.len() >= 11 && &sub_dec[0..11] == ogw_gfx::GIM_MAGIC {
+                    let img = decode_gim(&sub_dec).map_err(|err| {
+                        format!("failed to decode GIM inside {}[#{idx}]: {err}", entry.path)
+                    })?;
+                    if img.width == 0 || img.height == 0 {
+                        return Err(format!("decoded 0x0 GIM: {}[#{idx}]", entry.path).into());
+                    }
+                    res_gim_ok += 1;
+                    decoded_any = true;
+                }
+            }
+            if !decoded_any {
+                return Err(format!("GPDA sprite bundle {} contained 0 GIMs", entry.path).into());
+            }
+            gpda_sprite_bundles += 1;
+        } else {
+            let img = decode_gim(&decompressed).map_err(|err| {
+                format!(
+                    "failed to decode GIM {} (off=0x{:x}, size={}): {err}",
+                    entry.path, entry.offset, entry.size
+                )
+            })?;
+            if img.width == 0 || img.height == 0 {
+                return Err(format!("decoded 0x0 GIM: {}", entry.path).into());
+            }
+            res_gim_ok += 1;
+        }
+    }
+    println!(
+        "  [OK] Streamed & decoded {res_gim_ok} archive GIM images across {} seekmap entries ({gpda_sprite_bundles} GPDA sprite bundles, CRC32 verified, 100% pass)",
+        gim_entries.len()
+    );
+
+    // 6. Deep: Verify all .wav.vol lip-sync files in resource archive (Gen 1.1)
+    let vol_entries: Vec<_> = map
+        .leaf_entries()
+        .filter(|e| e.name.to_ascii_lowercase().ends_with(".vol"))
+        .cloned()
+        .collect();
+    if !vol_entries.is_empty() {
+        for entry in &vol_entries {
+            let raw = vfs.read_seekmap_entry(entry)?;
+            let env = VolEnvelope::parse(&raw)
+                .map_err(|err| format!("failed to parse .vol {}: {err}", entry.path))?;
+            if env.steps.is_empty() {
+                return Err(format!("empty .vol envelope: {}", entry.path).into());
+            }
+        }
+        println!(
+            "  [OK] Parsed {}/{} .wav.vol lip-sync envelopes (100% pass)",
+            vol_entries.len(),
+            vol_entries.len()
+        );
+    }
+
+    // 7. Deep: Verify resident audio in first.dat (systemse / voice) + 100% of .afs/.awb banks
+    let mut audio_headers_ok = 0usize;
+    let mut audio_encrypted = 0usize;
+    let mut audio_decoded_samples = 0usize;
+    {
+        let first_gpda = vfs.first_dat()?;
+        for group in ["systemse", "voice"] {
+            if let Ok(sub) = first_gpda.open_nested(group) {
+                for (idx, e) in sub.entries().iter().enumerate() {
+                    let payload = sub.entry_bytes(idx)?;
+                    let info = inspect_audio(payload)
+                        .map_err(|err| format!("first.dat/{group}/{}: {err}", e.name))?;
+                    if info.encrypted {
+                        audio_encrypted += 1;
+                    }
+                    audio_headers_ok += 1;
+                    if idx == 0 && !info.encrypted {
+                        let dec = decode_audio(payload)?;
+                        if dec.samples.is_empty() {
+                            return Err(format!(
+                                "decoded 0 PCM samples: first.dat/{group}/{}",
+                                e.name
+                            )
+                            .into());
+                        }
+                        audio_decoded_samples += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let umd_files = vfs.umd().list_files();
+    let mut banks_ok = 0usize;
+    for f in &umd_files {
+        let low = f.path.to_ascii_lowercase();
+        if low.ends_with(".afs") {
+            let reader = vfs.open_umd_reader(&f.path)?;
+            let mut afs = AfsReader::open(reader)?;
+            for i in 0..afs.len() {
+                let prefix = afs.read_entry_prefix(i, 2048)?;
+                let info =
+                    inspect_audio(&prefix).map_err(|err| format!("{}[{i}]: {err}", f.path))?;
+                if info.encrypted {
+                    audio_encrypted += 1;
+                }
+                audio_headers_ok += 1;
+            }
+            if !afs.is_empty() {
+                let raw0 = afs.read_entry(0)?;
+                let dec = decode_audio(&raw0)?;
+                if dec.samples.is_empty() {
+                    return Err(format!("decoded 0 PCM samples: {}[0]", f.path).into());
+                }
+                audio_decoded_samples += 1;
+            }
+            banks_ok += 1;
+        } else if low.ends_with(".awb") {
+            let reader = vfs.open_umd_reader(&f.path)?;
+            let mut awb = AwbReader::open(reader)?;
+            for i in 0..awb.len() {
+                let prefix = awb.read_entry_prefix(i, 2048)?;
+                let info =
+                    inspect_audio(&prefix).map_err(|err| format!("{}[{i}]: {err}", f.path))?;
+                if info.encrypted {
+                    audio_encrypted += 1;
+                }
+                audio_headers_ok += 1;
+            }
+            if !awb.is_empty() {
+                let raw0 = awb.read_entry(0)?;
+                let dec = decode_audio(&raw0)?;
+                if dec.samples.is_empty() {
+                    return Err(format!("decoded 0 PCM samples: {}[0]", f.path).into());
+                }
+                audio_decoded_samples += 1;
+            }
+            banks_ok += 1;
+        }
+    }
+    println!(
+        "  [OK] Verified {audio_headers_ok} CRI audio stream headers across {banks_ok} banks + first.dat (encrypted={audio_encrypted}, sample_decodes_ok={audio_decoded_samples}, 100% pass)"
+    );
+
+    // 8. Deep: Validate 100% of .pmf cutscenes (header + MPEG-PS H.264/ATRAC3+ packet demux)
+    let pmf_files: Vec<_> = umd_files
+        .iter()
+        .filter(|f| f.path.to_ascii_lowercase().ends_with(".pmf"))
+        .collect();
+    let mut pmf_ok = 0usize;
+    for f in &pmf_files {
+        let reader = vfs.open_umd_reader(&f.path)?;
+        let mut demux =
+            PsmfDemuxer::open(reader).map_err(|err| format!("PMF header {}: {err}", f.path))?;
+        let hdr = demux.header().clone();
+        if hdr.video_width == 0 || hdr.video_height == 0 {
+            return Err(format!("PMF {} has 0x0 video resolution", f.path).into());
+        }
+        let stats = demux
+            .scan_stats(Some(200))
+            .map_err(|err| format!("PMF demux {}: {err}", f.path))?;
+        if stats.video_packets == 0 || stats.audio_packets == 0 || stats.first_video_pts.is_none() {
+            return Err(format!(
+                "PMF {} missing expected ES packets (video={}, audio={}, pts={:?})",
+                f.path, stats.video_packets, stats.audio_packets, stats.first_video_pts
+            )
+            .into());
+        }
+        pmf_ok += 1;
+    }
+    println!(
+        "  [OK] Verified & demuxed {pmf_ok}/{} PSMF (.pmf) cutscenes (100% pass)",
+        pmf_files.len()
+    );
+
     Ok(())
 }

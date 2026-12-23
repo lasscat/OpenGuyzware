@@ -25,6 +25,13 @@ pub enum VfsError {
 
     #[error("out of bounds read: {0}")]
     OutOfBounds(String),
+
+    #[error("CRC32 mismatch for {path}: expected 0x{expected:08x}, got 0x{actual:08x}")]
+    CrcMismatch {
+        path: String,
+        expected: u32,
+        actual: u32,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, VfsError>;

@@ -3,9 +3,12 @@ resolver = "2"
 members = [
     "crates/ogw-vfs",
     "crates/ogw-gfx",
+    "crates/ogw-audio",
+    "crates/ogw-video",
     "crates/ogw-script",
     "crates/ogw-engine",
     "crates/ogw-cli",
+    "crates/ogw-desktop",
 ]
 
 [workspace.package]
@@ -28,5 +31,7 @@ thiserror = "2.0"
 
 ogw-vfs = { path = "crates/ogw-vfs" }
 ogw-gfx = { path = "crates/ogw-gfx" }
+ogw-audio = { path = "crates/ogw-audio" }
+ogw-video = { path = "crates/ogw-video" }
 ogw-script = { path = "crates/ogw-script" }
 ogw-engine = { path = "crates/ogw-engine" }

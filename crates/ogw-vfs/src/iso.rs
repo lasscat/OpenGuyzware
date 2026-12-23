@@ -181,9 +181,81 @@ impl<R: Read + Seek> IsoReader<R> {
     }
 }
 
+/// Bounded `Read + Seek` view over a byte range inside an ISO9660 file or extracted host file.
+///
+/// Allows streaming large archives (`resource.dat`, `INSDIR/RES.DAT`, `.afs`, `.awb`, `.pmf`)
+/// directly from disc without loading the whole file into RAM.
+pub struct UmdRangeReader {
+    file: File,
+    base: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl UmdRangeReader {
+    pub fn new(mut file: File, base: u64, len: u64) -> Result<Self> {
+        file.seek(SeekFrom::Start(base))?;
+        Ok(Self {
+            file,
+            base,
+            len,
+            pos: 0,
+        })
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Read for UmdRangeReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.len.saturating_sub(self.pos);
+        if remaining == 0 {
+            return Ok(0);
+        }
+        let to_read = (buf.len() as u64).min(remaining) as usize;
+        let n = self.file.read(&mut buf[..to_read])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for UmdRangeReader {
+    fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+        let target: i128 = match style {
+            SeekFrom::Start(off) => i128::from(off),
+            SeekFrom::End(off) => i128::from(self.len) + i128::from(off),
+            SeekFrom::Current(off) => i128::from(self.pos) + i128::from(off),
+        };
+        if target < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot seek before start of UMD range",
+            ));
+        }
+        let new_pos = u64::try_from(target).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek offset overflow")
+        })?;
+        let abs = self.base.checked_add(new_pos).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "absolute offset overflow")
+        })?;
+        self.file.seek(SeekFrom::Start(abs))?;
+        self.pos = new_pos;
+        Ok(new_pos)
+    }
+}
+
 /// Unified UMD source supporting both raw `.iso` files and extracted UMD directories.
 pub enum UmdSource {
-    Iso(IsoReader<File>),
+    Iso {
+        path: PathBuf,
+        reader: IsoReader<File>,
+    },
     Directory {
         root: PathBuf,
         files: BTreeMap<String, UmdFileEntry>,
@@ -205,20 +277,30 @@ impl UmdSource {
             })
         } else {
             let file = File::open(path)?;
-            Ok(Self::Iso(IsoReader::open(file)?))
+            Ok(Self::Iso {
+                path: path.to_path_buf(),
+                reader: IsoReader::open(file)?,
+            })
+        }
+    }
+
+    pub fn source_path(&self) -> &Path {
+        match self {
+            Self::Iso { path, .. } => path.as_path(),
+            Self::Directory { root, .. } => root.as_path(),
         }
     }
 
     pub fn list_files(&self) -> Vec<UmdFileEntry> {
         match self {
-            Self::Iso(iso) => iso.entries().cloned().collect(),
+            Self::Iso { reader, .. } => reader.entries().cloned().collect(),
             Self::Directory { files, .. } => files.values().cloned().collect(),
         }
     }
 
     pub fn find(&self, path: &str) -> Option<&UmdFileEntry> {
         match self {
-            Self::Iso(iso) => iso.find(path),
+            Self::Iso { reader, .. } => reader.find(path),
             Self::Directory {
                 files, index_ci, ..
             } => {
@@ -232,9 +314,69 @@ impl UmdSource {
         self.find(path).is_some()
     }
 
+    /// Opens an independent bounded `Read + Seek` handle for a file inside the UMD.
+    pub fn open_file_reader(&self, path: &str) -> Result<UmdRangeReader> {
+        let entry = self
+            .find(path)
+            .ok_or_else(|| VfsError::NotFound(path.to_string()))?;
+        self.open_range_reader(&entry.path, 0, entry.size)
+    }
+
+    /// Opens an independent bounded `Read + Seek` handle for a sub-range `[offset..offset+len)`
+    /// of a file inside the UMD without loading the surrounding file into RAM.
+    pub fn open_range_reader(&self, path: &str, offset: u64, len: u64) -> Result<UmdRangeReader> {
+        match self {
+            Self::Iso {
+                path: iso_path,
+                reader,
+            } => {
+                let entry = reader
+                    .find(path)
+                    .ok_or_else(|| VfsError::NotFound(path.to_string()))?;
+                let lba = entry
+                    .lba
+                    .ok_or_else(|| VfsError::InvalidIso("entry missing LBA".into()))?;
+                let end = offset
+                    .checked_add(len)
+                    .ok_or_else(|| VfsError::OutOfBounds("range overflow".into()))?;
+                if end > entry.size {
+                    return Err(VfsError::OutOfBounds(format!(
+                        "{}: requested [{}..{}] exceeds file size {}",
+                        entry.path, offset, end, entry.size
+                    )));
+                }
+                let abs = u64::from(lba) * SECTOR_SIZE + offset;
+                let file = File::open(iso_path)?;
+                UmdRangeReader::new(file, abs, len)
+            }
+            Self::Directory {
+                root,
+                files,
+                index_ci,
+            } => {
+                let norm = normalize_umd_path(path);
+                let entry = index_ci
+                    .get(&norm)
+                    .and_then(|canon| files.get(canon))
+                    .ok_or_else(|| VfsError::NotFound(path.to_string()))?;
+                let end = offset
+                    .checked_add(len)
+                    .ok_or_else(|| VfsError::OutOfBounds("range overflow".into()))?;
+                if end > entry.size {
+                    return Err(VfsError::OutOfBounds(format!(
+                        "{}: requested [{}..{}] exceeds file size {}",
+                        entry.path, offset, end, entry.size
+                    )));
+                }
+                let file = File::open(root.join(&entry.path))?;
+                UmdRangeReader::new(file, offset, len)
+            }
+        }
+    }
+
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
         match self {
-            Self::Iso(iso) => iso.read_file(path),
+            Self::Iso { reader, .. } => reader.read_file(path),
             Self::Directory {
                 root,
                 files,
@@ -253,7 +395,7 @@ impl UmdSource {
 
     pub fn read_range(&mut self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
         match self {
-            Self::Iso(iso) => iso.read_range(path, offset, len),
+            Self::Iso { reader, .. } => reader.read_range(path, offset, len),
             Self::Directory {
                 root,
                 files,

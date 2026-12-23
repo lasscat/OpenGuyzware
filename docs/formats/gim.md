@@ -74,3 +74,5 @@ PSP GE textures with `pixel_order == 1` organize image bytes into **16-byte wide
 - **`INDEX4` (`format=4`, 4bpp, low nibble = even x, high nibble = odd x)** + **`RGBA8888` (16×1)** palette — Small icons (`heart.gim.gz`, `ef_rain.gim.gz`).
 - **`RGBA5650` (`format=0`, 16bpp, `order=1`)** — Observed in `load.gim.gz` (`R=5, G=6, B=5`, alpha=255).
 - **`RGBA5551` (`format=1`)**, **`RGBA4444` (`format=2`)**, **`RGBA8888` (`format=3`)** — Supported for full compatibility across all CGs and Live2D/MotionPortrait atlases.
+- **`INDEX16` (`format=6`, 16bpp LE index)** — Observed in *Toradora! Portable!* (`Act.dat/first.dat/BG0.gim`, 32×32 swizzled with `RGBA5650` palette).
+- **`DXT1` (`format=8`, 4bpp block-compressed)** — Observed in 17 *Toradora! Portable!* 3D head/face textures (`Ryuji_head*.gim`, `Tra_face*.gim`, 128×128 with 4 mipmap levels). Note Sony PSP GE reverses the 32-bit half order relative to PC BC1: each 8-byte 4×4 block stores `[color_indices: u32 LE, color0: u16 LE, color1: u16 LE]`.

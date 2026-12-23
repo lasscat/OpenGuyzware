@@ -147,14 +147,87 @@ impl Seekmap {
             .count()
     }
 
+    /// Iterates over all leaf file entries (non-container nodes).
+    pub fn leaf_entries(&self) -> impl Iterator<Item = &SeekmapEntry> {
+        self.entries.iter().filter(|e| e.child_count.is_none())
+    }
+
+    /// Returns the path of an entry stripped of the root archive prefix (e.g. `image_bg/BG00A.gim`).
+    pub fn relative_path<'a>(&self, entry: &'a SeekmapEntry) -> &'a str {
+        entry
+            .path
+            .strip_prefix(&self.root_name)
+            .and_then(|s| s.strip_prefix('/'))
+            .unwrap_or(&entry.path)
+    }
+
     /// Looks up an entry by suffix path (case-insensitive, e.g. `image_bg/BG00A.gim`).
     pub fn find_by_suffix(&self, suffix: &str) -> Option<&SeekmapEntry> {
-        let q = suffix.trim_start_matches('/').to_ascii_lowercase();
+        let q = suffix
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
         self.entries.iter().find(|e| {
             let p = e.path.to_ascii_lowercase();
             p == q || p.ends_with(&format!("/{q}"))
         })
     }
+
+    /// Looks up a leaf or container entry across engine versions, tolerating:
+    /// - optional root archive prefix (`res.dat/`, `resource.dat/`)
+    /// - case differences
+    /// - container `.dat` suffix differences (`image_bg/BG00A.gim` ↔ `image_bg.dat/BG00A.gim`)
+    /// - optional `.gz` suffix (`BG00A.gim` ↔ `BG00A.gim.gz`)
+    pub fn find_flexible(&self, query: &str) -> Option<&SeekmapEntry> {
+        if let Some(exact) = self.find_by_suffix(query) {
+            return Some(exact);
+        }
+        let q_norm = normalize_cross_gen_path(query);
+        let q_no_gz = q_norm.strip_suffix(".gz").unwrap_or(&q_norm);
+        self.entries.iter().find(|e| {
+            let rel = self.relative_path(e);
+            let e_norm = normalize_cross_gen_path(rel);
+            let e_no_gz = e_norm.strip_suffix(".gz").unwrap_or(&e_norm);
+            e_norm == q_norm || e_no_gz == q_no_gz
+        })
+    }
+}
+
+fn normalize_cross_gen_path(path: &str) -> String {
+    let cleaned = path.replace('\\', "/");
+    let parts: Vec<String> = cleaned
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .enumerate()
+        .map(|(idx, seg)| {
+            let low = seg.trim_end_matches(' ').to_ascii_lowercase();
+            // Strip `.dat` on parent container segments (Gen 1.1/2.0 vs Gen 2.1)
+            if idx == 0 && (low == "res.dat" || low == "resource.dat") {
+                String::new()
+            } else {
+                low
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if parts.is_empty() {
+        return String::new();
+    }
+    let last = parts.len() - 1;
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, seg)| {
+            if i < last {
+                seg.strip_suffix(".dat").unwrap_or(&seg).to_string()
+            } else {
+                seg
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Extracts the effective lowercase extension, keeping `.gz` double-extensions intact.

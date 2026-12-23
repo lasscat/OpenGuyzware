@@ -74,25 +74,32 @@ impl<'a> GpdaArchive<'a> {
             let name_offset =
                 u32::from_le_bytes(data[base + 12..base + 16].try_into().unwrap()) as usize;
 
-            if name_offset.saturating_add(4) > data.len() {
-                return Err(VfsError::InvalidGpda(format!(
-                    "entry {i} name_offset 0x{name_offset:x} out of bounds"
-                )));
-            }
-            let name_len =
-                u32::from_le_bytes(data[name_offset..name_offset + 4].try_into().unwrap()) as usize;
-            let name_end = name_offset
-                .checked_add(4)
-                .and_then(|v| v.checked_add(name_len))
-                .ok_or_else(|| VfsError::InvalidGpda("name_len overflow".into()))?;
-            if name_end > data.len() {
-                return Err(VfsError::InvalidGpda(format!(
-                    "entry {i} name slice [{name_offset}..{name_end}] out of bounds"
-                )));
-            }
-
-            let raw_name = String::from_utf8_lossy(&data[name_offset + 4..name_end]).into_owned();
-            let name = raw_name.trim_end_matches(' ').to_string();
+            let (raw_name, name) = if name_offset == 0 {
+                // Multi-part sprite GPDAs (e.g. `image_charactor/*.gim`) store anonymous index-only
+                // entries with `name_offset == 0`.
+                (String::new(), format!("#{i}"))
+            } else {
+                if name_offset.saturating_add(4) > data.len() {
+                    return Err(VfsError::InvalidGpda(format!(
+                        "entry {i} name_offset 0x{name_offset:x} out of bounds"
+                    )));
+                }
+                let name_len =
+                    u32::from_le_bytes(data[name_offset..name_offset + 4].try_into().unwrap())
+                        as usize;
+                let name_end = name_offset
+                    .checked_add(4)
+                    .and_then(|v| v.checked_add(name_len))
+                    .ok_or_else(|| VfsError::InvalidGpda("name_len overflow".into()))?;
+                if name_end > data.len() {
+                    return Err(VfsError::InvalidGpda(format!(
+                        "entry {i} name slice [{name_offset}..{name_end}] out of bounds"
+                    )));
+                }
+                let raw = String::from_utf8_lossy(&data[name_offset + 4..name_end]).into_owned();
+                let clean = raw.trim_end_matches(' ').to_string();
+                (raw, clean)
+            };
 
             let data_end = (offset as usize)
                 .checked_add(size as usize)
@@ -270,5 +277,27 @@ mod tests {
         );
         // "logo.dat" matches "logo"
         assert_eq!(gpda.read_raw("logo.dat").unwrap(), b"rawlogo");
+    }
+
+    #[test]
+    fn parses_anonymous_zero_name_offset_gpda() {
+        // Minimal 1-entry GPDA with name_offset == 0 (used in character sprite bundles)
+        let payload = b"MIG.00.1PSP\x00test";
+        let mut raw = Vec::new();
+        raw.extend_from_slice(GPDA_MAGIC);
+        raw.extend_from_slice(&((32 + payload.len()) as u32).to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        // Entry 0: offset=32, flags=0, size=payload.len(), name_offset=0
+        raw.extend_from_slice(&32u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(payload);
+
+        let gpda = GpdaArchive::parse(&raw).unwrap();
+        assert_eq!(gpda.entries().len(), 1);
+        assert_eq!(gpda.entries()[0].name, "#0");
+        assert_eq!(gpda.entry_bytes(0).unwrap(), payload);
     }
 }
