@@ -13,6 +13,7 @@ use ogw_gfx::{
     TextureRef, ViewportRect,
 };
 use ogw_live2d::{BlendMode as Live2dBlendMode, Live2dModelInstance};
+use ogw_motionportrait::{AimScene, Fgeo2Geometry, MotionPortraitInstance, MotionPortraitSource};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -65,9 +66,68 @@ enum AppMode {
 enum SidebarTab {
     Seekmap,
     Live2d,
+    MotionPortrait,
     Audio,
     FirstDat,
     Pmf,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MpSidebarSubtab {
+    Mp25d,
+    Rig3d,
+    Fmot,
+    Aim,
+    Fgeo2,
+    Fmdl,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MpPreviewKind {
+    Mp25d {
+        bundle_idx: usize,
+        preset_count: usize,
+    },
+    Rig3d {
+        char_idx: usize,
+        face_idx: usize,
+        face_count: usize,
+        hand_idx: usize,
+        hand_count: usize,
+    },
+    StandaloneFmdl {
+        fmdl_idx: usize,
+    },
+}
+
+struct MotionPortraitPreviewState {
+    label: String,
+    kind: MpPreviewKind,
+    instance: MotionPortraitInstance,
+    playing_fmot: Option<String>,
+    fmot_looping: bool,
+    active_aim: Option<(String, Arc<AimScene>)>,
+    inspected_fgeo2: Option<(String, Arc<Fgeo2Geometry>)>,
+    head_pitch: f32,
+    head_yaw: f32,
+    head_roll: f32,
+    gaze_x: f32,
+    gaze_y: f32,
+    auto_blink: bool,
+    manual_blink: bool,
+    blink_slider: f32,
+    mouth_slider: f32,
+    sync_mouth_to_audio: bool,
+    preset_id: usize,
+    orbit_yaw: f32,
+    orbit_pitch: f32,
+    cam_distance: f32,
+    zoom: f32,
+    emotion_row: usize,
+    last_tick: Instant,
+    last_mesh_count: usize,
+    last_tri_count: usize,
+    desired_px: (u32, u32),
 }
 
 struct Live2dPreviewState {
@@ -113,6 +173,8 @@ struct GpuState {
     compositor: SceneCompositor,
     live2d_compositor: SceneCompositor,
     live2d_target: Option<OffscreenTarget>,
+    mp_compositor: SceneCompositor,
+    mp_target: Option<OffscreenTarget>,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
@@ -167,6 +229,8 @@ impl GpuState {
         let compositor = SceneCompositor::new(&device, &queue, format);
         let live2d_compositor =
             SceneCompositor::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let mp_compositor =
+            SceneCompositor::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
 
         let egui_ctx = egui::Context::default();
         let egui_state = egui_winit::State::new(
@@ -188,6 +252,8 @@ impl GpuState {
             compositor,
             live2d_compositor,
             live2d_target: None,
+            mp_compositor,
+            mp_target: None,
             egui_ctx,
             egui_state,
             egui_renderer,
@@ -235,6 +301,49 @@ impl GpuState {
             });
         }
         self.live2d_target.as_ref().unwrap().egui_id
+    }
+
+    fn ensure_mp_target(&mut self, width: u32, height: u32) -> TextureId {
+        let w = width.clamp(64, 2048);
+        let h = height.clamp(64, 2048);
+        let needs_recreate = self
+            .mp_target
+            .as_ref()
+            .is_none_or(|t| t.width != w || t.height != h);
+        if needs_recreate {
+            if let Some(old) = self.mp_target.take() {
+                self.egui_renderer.free_texture(&old.egui_id);
+            }
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("ogw-mp-explorer-rt"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let egui_id = self.egui_renderer.register_native_texture(
+                &self.device,
+                &view,
+                wgpu::FilterMode::Linear,
+            );
+            self.mp_target = Some(OffscreenTarget {
+                _texture: texture,
+                view,
+                egui_id,
+                width: w,
+                height: h,
+            });
+        }
+        self.mp_target.as_ref().unwrap().egui_id
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -318,6 +427,9 @@ struct DesktopApp {
     nearest_filter: bool,
     preview: Option<ActivePreview>,
     live2d_preview: Option<Live2dPreviewState>,
+    mp_preview: Option<MotionPortraitPreviewState>,
+    mp_subtab: MpSidebarSubtab,
+    mp_filter: String,
     status_message: String,
 
     // Pointer tracking in physical pixels
@@ -359,6 +471,9 @@ impl DesktopApp {
             nearest_filter: false,
             preview: None,
             live2d_preview: None,
+            mp_preview: None,
+            mp_subtab: MpSidebarSubtab::Mp25d,
+            mp_filter: String::new(),
             status_message: status,
             cursor_physical: (0.0, 0.0),
         }
@@ -795,10 +910,16 @@ impl DesktopApp {
         let mut pending_bank_track: Option<(usize, usize)> = None;
         let mut pending_live2d_model: Option<usize> = None;
         let mut pending_live2d_motion: Option<usize> = None;
+        let mut pending_mp_bundle: Option<usize> = None;
+        let mut pending_rig_char: Option<(usize, usize, usize)> = None;
+        let mut pending_standalone_fmdl: Option<usize> = None;
+        let mut pending_fmot: Option<usize> = None;
+        let mut pending_aim: Option<usize> = None;
+        let mut pending_fgeo2: Option<usize> = None;
         let mut layer_changed = false;
         let mut filter_changed = false;
 
-        // Tick active Live2D previewer and prepare its offscreen HiDPI texture ID before egui layout.
+        // Tick active Live2D / MotionPortrait previewers and prepare offscreen HiDPI texture IDs before egui layout.
         let ppp = gpu.window.scale_factor() as f32;
         let live2d_tex_id = if self.tab == SidebarTab::Live2d {
             if let Some(ref mut l2d) = self.live2d_preview {
@@ -810,6 +931,58 @@ impl DesktopApp {
                 l2d.instance.update(dt);
                 let (rw, rh) = l2d.desired_px;
                 Some(gpu.ensure_live2d_target(rw, rh))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let audio_rms = self.audio.current_rms();
+        let mp_tex_id = if self.tab == SidebarTab::MotionPortrait {
+            if let Some(ref mut mp) = self.mp_preview {
+                let now = Instant::now();
+                let dt = now.duration_since(mp.last_tick).as_secs_f32().min(0.1);
+                mp.last_tick = now;
+
+                mp.instance
+                    .set_head_pose(mp.head_pitch, mp.head_yaw, mp.head_roll, 0);
+                mp.instance
+                    .set_gaze_target(mp.gaze_x, mp.gaze_y, mp.gaze_x, mp.gaze_y, 0);
+                mp.instance.auto_blink = mp.auto_blink;
+                mp.instance.set_manual_blink(if mp.manual_blink {
+                    Some(mp.blink_slider)
+                } else {
+                    None
+                });
+                let mouth = if mp.sync_mouth_to_audio && self.audio.is_playing() {
+                    (audio_rms * 3.0).clamp(0.0, 1.0)
+                } else {
+                    mp.mouth_slider
+                };
+                mp.instance.set_mouth_open(mouth);
+                mp.instance.set_preset(mp.preset_id);
+                mp.instance.camera.orbit_yaw_deg = mp.orbit_yaw;
+                mp.instance.camera.orbit_pitch_deg = mp.orbit_pitch;
+                mp.instance.camera.distance = mp.cam_distance;
+
+                let z = mp.zoom.clamp(0.4, 3.0);
+                match mp.kind {
+                    MpPreviewKind::Mp25d { .. } => {
+                        let s = 264.0 * z;
+                        mp.instance
+                            .set_viewport(240.0 - s * 0.5, 136.0 - s * 0.5, s, s);
+                    }
+                    MpPreviewKind::Rig3d { .. } | MpPreviewKind::StandaloneFmdl { .. } => {
+                        let w = 440.0 * z;
+                        let h = 268.0 * z;
+                        mp.instance
+                            .set_viewport(240.0 - w * 0.5, 136.0 - h * 0.5, w, h);
+                    }
+                }
+                mp.instance.update(dt);
+
+                let (rw, rh) = mp.desired_px;
+                Some(gpu.ensure_mp_target(rw, rh))
             } else {
                 None
             }
@@ -914,13 +1087,20 @@ impl DesktopApp {
                 .default_width(320.0)
                 .min_width(220.0)
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(&mut self.tab, SidebarTab::Seekmap, "Seekmap");
                         if !self.catalog.live2d_models.is_empty() {
                             ui.selectable_value(
                                 &mut self.tab,
                                 SidebarTab::Live2d,
                                 format!("Live2D ({})", self.catalog.live2d_models.len()),
+                            );
+                        }
+                        if self.catalog.has_motionportrait_assets() {
+                            ui.selectable_value(
+                                &mut self.tab,
+                                SidebarTab::MotionPortrait,
+                                "MP / 3D Rig",
                             );
                         }
                         ui.selectable_value(&mut self.tab, SidebarTab::Audio, "Audio");
@@ -930,6 +1110,258 @@ impl DesktopApp {
                     ui.separator();
 
                     match self.tab {
+                        SidebarTab::MotionPortrait => {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.selectable_value(
+                                    &mut self.mp_subtab,
+                                    MpSidebarSubtab::Mp25d,
+                                    format!("MP 2.5D ({})", self.catalog.mp_bundles().len()),
+                                );
+                                ui.selectable_value(
+                                    &mut self.mp_subtab,
+                                    MpSidebarSubtab::Rig3d,
+                                    format!("3D Rigs ({})", self.catalog.rig_characters.len()),
+                                );
+                                ui.selectable_value(
+                                    &mut self.mp_subtab,
+                                    MpSidebarSubtab::Fmot,
+                                    format!(".fmot ({})", self.catalog.fmot_entries.len()),
+                                );
+                                ui.selectable_value(
+                                    &mut self.mp_subtab,
+                                    MpSidebarSubtab::Aim,
+                                    format!(".aim ({})", self.catalog.aim_entries.len()),
+                                );
+                                ui.selectable_value(
+                                    &mut self.mp_subtab,
+                                    MpSidebarSubtab::Fgeo2,
+                                    format!(".fgeo2 ({})", self.catalog.fgeo2_entries.len()),
+                                );
+                                ui.selectable_value(
+                                    &mut self.mp_subtab,
+                                    MpSidebarSubtab::Fmdl,
+                                    format!(".fmdl ({})", self.catalog.fmdl_entries.len()),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Filter:");
+                                ui.text_edit_singleline(&mut self.mp_filter);
+                            });
+                            if self.mp_subtab == MpSidebarSubtab::Fmot {
+                                if let Some(ref mut mp) = self.mp_preview {
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(&mut mp.fmot_looping, "Loop");
+                                        if ui.button("Stop Motion").clicked() {
+                                            mp.instance.stop_fmot();
+                                            mp.playing_fmot = None;
+                                        }
+                                    });
+                                }
+                            }
+                            ui.separator();
+
+                            let q = self.mp_filter.trim().to_ascii_lowercase();
+                            egui::ScrollArea::vertical()
+                                .id_salt("mp_sidebar_scroll")
+                                .show(ui, |ui| match self.mp_subtab {
+                                    MpSidebarSubtab::Mp25d => {
+                                        for (idx, b) in self.catalog.mp_bundles().iter().enumerate()
+                                        {
+                                            let label = match &b.script_stem {
+                                                Some(st) => format!(
+                                                    "[{idx:02}] {} ({st})",
+                                                    b.bundle_name
+                                                ),
+                                                None => format!("[{idx:02}] {}", b.bundle_name),
+                                            };
+                                            if !q.is_empty()
+                                                && !label.to_ascii_lowercase().contains(&q)
+                                            {
+                                                continue;
+                                            }
+                                            let selected = self.mp_preview.as_ref().is_some_and(
+                                                |p| {
+                                                    matches!(
+                                                        p.kind,
+                                                        MpPreviewKind::Mp25d { bundle_idx, .. }
+                                                            if bundle_idx == idx
+                                                    )
+                                                },
+                                            );
+                                            if ui.selectable_label(selected, label).clicked() {
+                                                pending_mp_bundle = Some(idx);
+                                            }
+                                        }
+                                    }
+                                    MpSidebarSubtab::Rig3d => {
+                                        for (idx, ch) in
+                                            self.catalog.rig_characters.iter().enumerate()
+                                        {
+                                            let label = format!(
+                                                "[{idx:02}] {} ({}, {}, {} faces, {} parts)",
+                                                ch.char_id,
+                                                ch.manifest_source,
+                                                ch.skeleton,
+                                                ch.face_count,
+                                                ch.part_count
+                                            );
+                                            if !q.is_empty()
+                                                && !label.to_ascii_lowercase().contains(&q)
+                                            {
+                                                continue;
+                                            }
+                                            let selected = self.mp_preview.as_ref().is_some_and(
+                                                |p| {
+                                                    matches!(
+                                                        p.kind,
+                                                        MpPreviewKind::Rig3d { char_idx, .. }
+                                                            if char_idx == idx
+                                                    )
+                                                },
+                                            );
+                                            if ui.selectable_label(selected, label).clicked() {
+                                                pending_rig_char = Some((idx, 0, 0));
+                                            }
+                                        }
+                                    }
+                                    MpSidebarSubtab::Fmot => {
+                                        let mut shown = 0usize;
+                                        for (idx, entry) in
+                                            self.catalog.fmot_entries.iter().enumerate()
+                                        {
+                                            if !q.is_empty()
+                                                && !entry
+                                                    .name
+                                                    .to_ascii_lowercase()
+                                                    .contains(&q)
+                                            {
+                                                continue;
+                                            }
+                                            if shown >= 400 {
+                                                ui.label(
+                                                    RichText::new("... narrow filter to see more")
+                                                        .weak(),
+                                                );
+                                                break;
+                                            }
+                                            shown += 1;
+                                            let active = self.mp_preview.as_ref().is_some_and(
+                                                |p| p.playing_fmot.as_deref() == Some(&entry.name),
+                                            );
+                                            if ui
+                                                .selectable_label(
+                                                    active,
+                                                    format!("[{idx:04}] {}", entry.name),
+                                                )
+                                                .clicked()
+                                            {
+                                                pending_fmot = Some(idx);
+                                            }
+                                        }
+                                    }
+                                    MpSidebarSubtab::Aim => {
+                                        for (idx, entry) in
+                                            self.catalog.aim_entries.iter().enumerate()
+                                        {
+                                            if !q.is_empty()
+                                                && !entry
+                                                    .name
+                                                    .to_ascii_lowercase()
+                                                    .contains(&q)
+                                            {
+                                                continue;
+                                            }
+                                            let active = self.mp_preview.as_ref().is_some_and(
+                                                |p| {
+                                                    p.active_aim
+                                                        .as_ref()
+                                                        .is_some_and(|(n, _)| n == &entry.name)
+                                                },
+                                            );
+                                            if ui
+                                                .selectable_label(
+                                                    active,
+                                                    format!("[{idx:03}] {}", entry.name),
+                                                )
+                                                .clicked()
+                                            {
+                                                pending_aim = Some(idx);
+                                            }
+                                        }
+                                    }
+                                    MpSidebarSubtab::Fgeo2 => {
+                                        for (idx, entry) in
+                                            self.catalog.fgeo2_entries.iter().enumerate()
+                                        {
+                                            if !q.is_empty()
+                                                && !entry
+                                                    .name
+                                                    .to_ascii_lowercase()
+                                                    .contains(&q)
+                                            {
+                                                continue;
+                                            }
+                                            let active = self.mp_preview.as_ref().is_some_and(
+                                                |p| {
+                                                    p.inspected_fgeo2
+                                                        .as_ref()
+                                                        .is_some_and(|(n, _)| n == &entry.name)
+                                                },
+                                            );
+                                            if ui
+                                                .selectable_label(
+                                                    active,
+                                                    format!("[{idx:03}] {}", entry.name),
+                                                )
+                                                .clicked()
+                                            {
+                                                pending_fgeo2 = Some(idx);
+                                            }
+                                        }
+                                    }
+                                    MpSidebarSubtab::Fmdl => {
+                                        let mut shown = 0usize;
+                                        for (idx, entry) in
+                                            self.catalog.fmdl_entries.iter().enumerate()
+                                        {
+                                            if !q.is_empty()
+                                                && !entry
+                                                    .name
+                                                    .to_ascii_lowercase()
+                                                    .contains(&q)
+                                            {
+                                                continue;
+                                            }
+                                            if shown >= 400 {
+                                                ui.label(
+                                                    RichText::new("... narrow filter to see more")
+                                                        .weak(),
+                                                );
+                                                break;
+                                            }
+                                            shown += 1;
+                                            let selected = self.mp_preview.as_ref().is_some_and(
+                                                |p| {
+                                                    matches!(
+                                                        p.kind,
+                                                        MpPreviewKind::StandaloneFmdl { fmdl_idx }
+                                                            if fmdl_idx == idx
+                                                    )
+                                                },
+                                            );
+                                            if ui
+                                                .selectable_label(
+                                                    selected,
+                                                    format!("[{idx:04}] {}", entry.name),
+                                                )
+                                                .clicked()
+                                            {
+                                                pending_standalone_fmdl = Some(idx);
+                                            }
+                                        }
+                                    }
+                                });
+                        }
                         SidebarTab::Live2d => {
                             ui.label(
                                 RichText::new(format!(
@@ -1215,9 +1647,296 @@ impl DesktopApp {
                 }
             }
 
-            // Central live wgpu preview pane (Live2D mesh previewer OR GIM texture previewer)
+            // Optional right-hand MotionPortrait / 3D Rig controls panel
+            if self.tab == SidebarTab::MotionPortrait {
+                if let Some(ref mut mp) = self.mp_preview {
+                    let mp_table = self.catalog.resolver.mp_emotion_table().cloned();
+                    egui::SidePanel::right("mp_controls_panel")
+                        .default_width(300.0)
+                        .min_width(230.0)
+                        .show(ctx, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("mp_controls_scroll")
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Pose & Rig Controls").strong());
+                                        if ui.button("Reset Pose").clicked() {
+                                            mp.head_pitch = 0.0;
+                                            mp.head_yaw = 0.0;
+                                            mp.head_roll = 0.0;
+                                            mp.gaze_x = 0.0;
+                                            mp.gaze_y = 0.0;
+                                            mp.mouth_slider = 0.0;
+                                            mp.manual_blink = false;
+                                            mp.blink_slider = 0.0;
+                                            mp.orbit_yaw = 0.0;
+                                            mp.orbit_pitch = 2.0;
+                                            mp.cam_distance = match mp.kind {
+                                                MpPreviewKind::Mp25d { .. } => 2.0,
+                                                _ => 3.1,
+                                            };
+                                            mp.zoom = 1.0;
+                                        }
+                                    });
+                                    ui.separator();
+
+                                    ui.label(RichText::new("Head Orientation (OP 813)").strong());
+                                    ui.add(
+                                        egui::Slider::new(&mut mp.head_pitch, -4.0..=4.0)
+                                            .text("Pitch"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut mp.head_yaw, -4.0..=4.0)
+                                            .text("Yaw"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut mp.head_roll, -6.0..=6.0)
+                                            .text("Roll"),
+                                    );
+                                    ui.separator();
+
+                                    ui.label(RichText::new("Eye Gaze & Blink (OP 811/816)").strong());
+                                    ui.add(
+                                        egui::Slider::new(&mut mp.gaze_x, -0.08..=0.08)
+                                            .text("Gaze X"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut mp.gaze_y, -0.08..=0.08)
+                                            .text("Gaze Y"),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(&mut mp.auto_blink, "Auto Blink");
+                                        ui.checkbox(&mut mp.manual_blink, "Manual");
+                                    });
+                                    if mp.manual_blink {
+                                        ui.add(
+                                            egui::Slider::new(&mut mp.blink_slider, 0.0..=1.0)
+                                                .text("Blink Closed"),
+                                        );
+                                    } else {
+                                        ui.add(
+                                            egui::ProgressBar::new(mp.instance.blink_closed())
+                                                .text("Blink State"),
+                                        );
+                                    }
+                                    ui.separator();
+
+                                    ui.label(RichText::new("Lip-Sync").strong());
+                                    ui.add(
+                                        egui::Slider::new(&mut mp.mouth_slider, 0.0..=1.0)
+                                            .text("Mouth Open"),
+                                    );
+                                    ui.checkbox(&mut mp.sync_mouth_to_audio, "Sync to Audio RMS");
+                                    ui.separator();
+
+                                    match mp.kind {
+                                        MpPreviewKind::Mp25d { preset_count, .. } => {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Expression Preset (OP 807, {} total)",
+                                                    preset_count
+                                                ))
+                                                .strong(),
+                                            );
+                                            if preset_count > 1 {
+                                                ui.add(
+                                                    egui::Slider::new(
+                                                        &mut mp.preset_id,
+                                                        0..=(preset_count - 1),
+                                                    )
+                                                    .text("Preset"),
+                                                );
+                                            }
+                                            if let Some(ref tbl) = mp_table {
+                                                ui.separator();
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "mptable.dat ({} tables)",
+                                                        tbl.characters.len()
+                                                    ))
+                                                    .strong(),
+                                                );
+                                                if let Some(first_t) = tbl.characters.first() {
+                                                    if !first_t.entries.is_empty() {
+                                                        let max_r = first_t.entries.len() - 1;
+                                                        mp.emotion_row = mp.emotion_row.min(max_r);
+                                                        ui.add(
+                                                            egui::Slider::new(
+                                                                &mut mp.emotion_row,
+                                                                0..=max_r,
+                                                            )
+                                                            .text("Emotion Row"),
+                                                        );
+                                                        let level = first_t.entries[mp.emotion_row];
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{} — {} (slot {})",
+                                                                first_t.character_key,
+                                                                level.label(),
+                                                                level.as_slot_index()
+                                                            ))
+                                                            .weak(),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        MpPreviewKind::Rig3d {
+                                            char_idx,
+                                            face_idx,
+                                            face_count,
+                                            hand_idx,
+                                            hand_count,
+                                        } => {
+                                            ui.label(RichText::new("3D Rig Face & Hands").strong());
+                                            if face_count > 1 {
+                                                let mut next_face = face_idx;
+                                                if ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut next_face,
+                                                            0..=(face_count - 1),
+                                                        )
+                                                        .text("FACE Texture"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    pending_rig_char =
+                                                        Some((char_idx, next_face, hand_idx));
+                                                }
+                                            }
+                                            if hand_count > 1 {
+                                                let mut next_hand = hand_idx;
+                                                if ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut next_hand,
+                                                            0..=(hand_count - 1),
+                                                        )
+                                                        .text("Hand Pose"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    pending_rig_char =
+                                                        Some((char_idx, face_idx, next_hand));
+                                                }
+                                            }
+                                        }
+                                        MpPreviewKind::StandaloneFmdl { .. } => {}
+                                    }
+
+                                    ui.separator();
+                                    ui.label(RichText::new("Camera / Viewport").strong());
+                                    ui.add(
+                                        egui::Slider::new(&mut mp.orbit_yaw, -180.0..=180.0)
+                                            .text("Orbit Yaw°"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut mp.orbit_pitch, -60.0..=60.0)
+                                            .text("Orbit Pitch°"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut mp.cam_distance, 0.8..=6.0)
+                                            .text("Distance"),
+                                    );
+
+                                    if let Some((ref name, ref scene)) = mp.active_aim {
+                                        ui.separator();
+                                        ui.label(
+                                            RichText::new(format!(
+                                                ".aim {name} ({} nodes, {} links)",
+                                                scene.nodes.len(),
+                                                scene.links.len()
+                                            ))
+                                            .strong(),
+                                        );
+                                        for node in scene.nodes.iter().take(4) {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "• {} ({} directives)",
+                                                    node.name,
+                                                    node.directives.len()
+                                                ))
+                                                .weak(),
+                                            );
+                                        }
+                                    }
+
+                                    if let Some((ref name, ref geo)) = mp.inspected_fgeo2 {
+                                        ui.separator();
+                                        ui.label(
+                                            RichText::new(format!(
+                                                ".fgeo2 {name} ({} segments, crc=0x{:08X})",
+                                                geo.segments.len(),
+                                                geo.crc32
+                                            ))
+                                            .strong(),
+                                        );
+                                    }
+                                });
+                        });
+                }
+            }
+
+            // Central live wgpu preview pane (Live2D / MotionPortrait / GIM previewer)
             egui::CentralPanel::default().show(ctx, |ui| {
-                if self.tab == SidebarTab::Live2d {
+                if self.tab == SidebarTab::MotionPortrait {
+                    if let Some(ref mut mp) = self.mp_preview {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(&mp.label).strong());
+                            ui.separator();
+                            let kind_summary = match mp.instance.source() {
+                                MotionPortraitSource::MotionPortrait25d(b) => format!(
+                                    "2.5D MP | {} presets | {} contours",
+                                    b.change_list.presets.len(),
+                                    b.face.contours.len()
+                                ),
+                                MotionPortraitSource::SkinnedRig3d {
+                                    skeleton, parts, ..
+                                } => format!(
+                                    "3D Rig | {} bones | {} parts",
+                                    skeleton.bones.len(),
+                                    parts.len()
+                                ),
+                            };
+                            ui.label(format!(
+                                "{kind_summary} | {} meshes ({} tris)",
+                                mp.last_mesh_count, mp.last_tri_count
+                            ));
+                            ui.separator();
+                            ui.add(egui::Slider::new(&mut mp.zoom, 0.4..=2.5).text("Zoom"));
+                            if let Some(ref mname) = mp.playing_fmot {
+                                ui.colored_label(
+                                    Color32::from_rgb(130, 215, 255),
+                                    format!("▶ {mname}"),
+                                );
+                            }
+                        });
+                        ui.separator();
+
+                        let avail = ui.available_size();
+                        let px_w = ((avail.x * ppp).round() as u32).clamp(256, 2048);
+                        let px_h = ((avail.y * ppp).round() as u32).clamp(256, 2048);
+                        mp.desired_px = (px_w, px_h);
+
+                        if let Some(tex_id) = mp_tex_id {
+                            ui.centered_and_justified(|ui| {
+                                ui.image(egui::load::SizedTexture::new(tex_id, avail));
+                            });
+                        }
+                    } else {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Select a 2.5D MotionPortrait bundle (MP_*.dat) or 3D Character Rig on the left\n\
+                                     to inspect skeletal meshes, play .fmot/.aim animations, and scrub head angle,\n\
+                                     eye gaze, blink, expression presets, and lip-sync in real time at native HiDPI.",
+                                )
+                                .weak(),
+                            );
+                        });
+                    }
+                } else if self.tab == SidebarTab::Live2d {
                     if let Some(ref mut l2d) = self.live2d_preview {
                         let model = l2d.instance.model();
                         ui.horizontal_wrapped(|ui| {
@@ -1407,12 +2126,16 @@ impl DesktopApp {
                     cmds.push(DrawCommand::Mesh(MeshCommand {
                         texture: TextureRef::Cached(tex_key.clone()),
                         positions: mesh.positions,
+                        depths: None,
                         uvs: mesh.uvs,
                         indices: mesh.indices,
                         color: [1.0, 1.0, 1.0, mesh.opacity],
                         blend_mode: blend,
                         transform,
                         apply_camera: false,
+                        depth_test: false,
+                        depth_write: false,
+                        cull_backface: false,
                     }));
                 }
 
@@ -1427,6 +2150,49 @@ impl DesktopApp {
                     wgpu::Color {
                         r: 0.11,
                         g: 0.12,
+                        b: 0.15,
+                        a: 1.0,
+                    },
+                );
+            }
+        }
+
+        // Pass 0b (when MotionPortrait / 3D Rig tab has an active rig): render HiDPI projected 3D/2.5D meshes
+        if self.tab == SidebarTab::MotionPortrait {
+            if let (Some(ref mut mp), Some(ref rt)) = (&mut self.mp_preview, &gpu.mp_target) {
+                let vp = ViewportRect::fit_aspect(rt.width, rt.height);
+                let mut meshes = mp.instance.evaluate_meshes();
+                meshes.sort_by_key(|m| m.draw_order);
+                mp.last_mesh_count = meshes.len();
+                mp.last_tri_count = meshes.iter().map(|m| m.indices.len() / 3).sum();
+
+                let mut cmds: Vec<DrawCommand> = Vec::with_capacity(meshes.len());
+                for mesh in meshes {
+                    cmds.push(DrawCommand::Mesh(MeshCommand::projected_3d(
+                        mesh.texture_key,
+                        mesh.positions,
+                        mesh.depths,
+                        mesh.uvs,
+                        mesh.indices,
+                        [1.0, 1.0, 1.0, mesh.opacity.clamp(0.0, 1.0)],
+                        mesh.depth_test,
+                        mesh.depth_write,
+                        mesh.cull_backface,
+                        false,
+                    )));
+                }
+
+                gpu.mp_compositor.render_commands(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    &rt.view,
+                    vp,
+                    CameraTransform::default(),
+                    &cmds,
+                    wgpu::Color {
+                        r: 0.10,
+                        g: 0.11,
                         b: 0.15,
                         a: 1.0,
                     },
@@ -1586,6 +2352,241 @@ impl DesktopApp {
                     }
                 }
                 Err(err) => self.status_message = format!("Live2D motion error: {err}"),
+            }
+        }
+        if let Some(bundle_idx) = pending_mp_bundle {
+            match self.catalog.load_mp_bundle(bundle_idx) {
+                Ok((bundle, textures)) => {
+                    if let Some(ref mut gpu) = self.gpu {
+                        for (key, gim) in &textures {
+                            gpu.mp_compositor.ensure_texture(
+                                &gpu.device,
+                                &gpu.queue,
+                                key,
+                                gim.width,
+                                gim.height,
+                                &gim.rgba,
+                            );
+                        }
+                    }
+                    let label = bundle.bundle_name.clone();
+                    let preset_count = bundle.change_list.presets.len();
+                    let instance = MotionPortraitInstance::from_mp_bundle(bundle);
+                    self.status_message = format!(
+                        "Loaded 2.5D MotionPortrait {label} ({} textures, {preset_count} presets)",
+                        textures.len()
+                    );
+                    self.mp_preview = Some(MotionPortraitPreviewState {
+                        label,
+                        kind: MpPreviewKind::Mp25d {
+                            bundle_idx,
+                            preset_count,
+                        },
+                        instance,
+                        playing_fmot: None,
+                        fmot_looping: true,
+                        active_aim: None,
+                        inspected_fgeo2: None,
+                        head_pitch: 0.0,
+                        head_yaw: 0.0,
+                        head_roll: 0.0,
+                        gaze_x: 0.0,
+                        gaze_y: 0.0,
+                        auto_blink: true,
+                        manual_blink: false,
+                        blink_slider: 0.0,
+                        mouth_slider: 0.0,
+                        sync_mouth_to_audio: true,
+                        preset_id: 0,
+                        orbit_yaw: 0.0,
+                        orbit_pitch: 0.0,
+                        cam_distance: 2.0,
+                        zoom: 1.0,
+                        emotion_row: 0,
+                        last_tick: Instant::now(),
+                        last_mesh_count: 0,
+                        last_tri_count: 0,
+                        desired_px: (960, 544),
+                    });
+                }
+                Err(err) => self.status_message = format!("MP bundle load error: {err}"),
+            }
+        }
+        if let Some((char_idx, face_idx, hand_idx)) = pending_rig_char {
+            match self
+                .catalog
+                .load_3d_character_rig(char_idx, face_idx, hand_idx)
+            {
+                Ok((label, instance, textures)) => {
+                    if let Some(ref mut gpu) = self.gpu {
+                        for (key, gim) in &textures {
+                            gpu.mp_compositor.ensure_texture(
+                                &gpu.device,
+                                &gpu.queue,
+                                key,
+                                gim.width,
+                                gim.height,
+                                &gim.rgba,
+                            );
+                        }
+                    }
+                    let (face_count, hand_count) = self
+                        .catalog
+                        .rig_characters
+                        .get(char_idx)
+                        .map_or((0, 0), |c| (c.face_count, c.hand_count));
+                    let prev_cam = self.mp_preview.as_ref().map(|p| {
+                        (
+                            p.orbit_yaw,
+                            p.orbit_pitch,
+                            p.cam_distance,
+                            p.zoom,
+                            p.head_pitch,
+                            p.head_yaw,
+                            p.head_roll,
+                        )
+                    });
+                    self.status_message =
+                        format!("Loaded 3D rig {label} ({} textures)", textures.len());
+                    let (oy, op, dist, zoom, hp, hy, hr) =
+                        prev_cam.unwrap_or((0.0, 2.0, 3.1, 1.0, 0.0, 0.0, 0.0));
+                    self.mp_preview = Some(MotionPortraitPreviewState {
+                        label,
+                        kind: MpPreviewKind::Rig3d {
+                            char_idx,
+                            face_idx,
+                            face_count,
+                            hand_idx,
+                            hand_count,
+                        },
+                        instance,
+                        playing_fmot: None,
+                        fmot_looping: true,
+                        active_aim: None,
+                        inspected_fgeo2: None,
+                        head_pitch: hp,
+                        head_yaw: hy,
+                        head_roll: hr,
+                        gaze_x: 0.0,
+                        gaze_y: 0.0,
+                        auto_blink: true,
+                        manual_blink: false,
+                        blink_slider: 0.0,
+                        mouth_slider: 0.0,
+                        sync_mouth_to_audio: true,
+                        preset_id: 0,
+                        orbit_yaw: oy,
+                        orbit_pitch: op,
+                        cam_distance: dist,
+                        zoom,
+                        emotion_row: 0,
+                        last_tick: Instant::now(),
+                        last_mesh_count: 0,
+                        last_tri_count: 0,
+                        desired_px: (960, 544),
+                    });
+                }
+                Err(err) => self.status_message = format!("3D rig load error: {err}"),
+            }
+        }
+        if let Some(fmdl_idx) = pending_standalone_fmdl {
+            match self.catalog.load_standalone_fmdl(fmdl_idx) {
+                Ok((label, instance, textures)) => {
+                    if let Some(ref mut gpu) = self.gpu {
+                        for (key, gim) in &textures {
+                            gpu.mp_compositor.ensure_texture(
+                                &gpu.device,
+                                &gpu.queue,
+                                key,
+                                gim.width,
+                                gim.height,
+                                &gim.rgba,
+                            );
+                        }
+                    }
+                    self.status_message = format!(
+                        "Loaded standalone .fmdl {label} ({} textures)",
+                        textures.len()
+                    );
+                    self.mp_preview = Some(MotionPortraitPreviewState {
+                        label,
+                        kind: MpPreviewKind::StandaloneFmdl { fmdl_idx },
+                        instance,
+                        playing_fmot: None,
+                        fmot_looping: true,
+                        active_aim: None,
+                        inspected_fgeo2: None,
+                        head_pitch: 0.0,
+                        head_yaw: 0.0,
+                        head_roll: 0.0,
+                        gaze_x: 0.0,
+                        gaze_y: 0.0,
+                        auto_blink: true,
+                        manual_blink: false,
+                        blink_slider: 0.0,
+                        mouth_slider: 0.0,
+                        sync_mouth_to_audio: true,
+                        preset_id: 0,
+                        orbit_yaw: 0.0,
+                        orbit_pitch: 2.0,
+                        cam_distance: 2.8,
+                        zoom: 1.0,
+                        emotion_row: 0,
+                        last_tick: Instant::now(),
+                        last_mesh_count: 0,
+                        last_tri_count: 0,
+                        desired_px: (960, 544),
+                    });
+                }
+                Err(err) => self.status_message = format!(".fmdl load error: {err}"),
+            }
+        }
+        if let Some(fmot_idx) = pending_fmot {
+            match self.catalog.load_fmot(fmot_idx) {
+                Ok((mname, clip)) => {
+                    if let Some(ref mut mp) = self.mp_preview {
+                        let looping = mp.fmot_looping;
+                        mp.instance.play_fmot(clip, looping);
+                        mp.playing_fmot = Some(mname.clone());
+                        self.status_message = format!("Playing .fmot motion {mname}");
+                    } else {
+                        self.status_message =
+                            format!("Parsed {mname} — select a 3D rig first to play");
+                    }
+                }
+                Err(err) => self.status_message = format!(".fmot load error: {err}"),
+            }
+        }
+        if let Some(aim_idx) = pending_aim {
+            match self.catalog.load_aim(aim_idx) {
+                Ok((aname, scene)) => {
+                    if let Some(ref mut mp) = self.mp_preview {
+                        mp.instance.apply_aim_scene(Arc::clone(&scene));
+                        mp.orbit_pitch = mp.instance.camera.orbit_pitch_deg;
+                        mp.cam_distance = mp.instance.camera.distance;
+                        mp.active_aim = Some((aname.clone(), scene));
+                        self.status_message = format!("Applied .aim scene {aname}");
+                    } else {
+                        self.status_message = format!(
+                            "Parsed .aim {aname} ({} nodes, {} links)",
+                            scene.nodes.len(),
+                            scene.links.len()
+                        );
+                    }
+                }
+                Err(err) => self.status_message = format!(".aim load error: {err}"),
+            }
+        }
+        if let Some(fgeo2_idx) = pending_fgeo2 {
+            match self.catalog.load_fgeo2(fgeo2_idx) {
+                Ok((gname, geo)) => {
+                    let segs = geo.segments.len();
+                    if let Some(ref mut mp) = self.mp_preview {
+                        mp.inspected_fgeo2 = Some((gname.clone(), geo));
+                    }
+                    self.status_message = format!("Parsed .fgeo2 {gname} ({segs} segments)");
+                }
+                Err(err) => self.status_message = format!(".fgeo2 load error: {err}"),
             }
         }
     }
@@ -1815,7 +2816,13 @@ impl ApplicationHandler for DesktopApp {
                 self.render_frame();
                 let live2d_animating =
                     self.tab == SidebarTab::Live2d && self.live2d_preview.is_some();
-                if self.mode == AppMode::Playable || self.audio.is_playing() || live2d_animating {
+                let mp_animating =
+                    self.tab == SidebarTab::MotionPortrait && self.mp_preview.is_some();
+                if self.mode == AppMode::Playable
+                    || self.audio.is_playing()
+                    || live2d_animating
+                    || mp_animating
+                {
                     if let Some(gpu) = self.gpu.as_ref() {
                         gpu.window.request_redraw();
                     }

@@ -18,6 +18,7 @@ ogw-audio.workspace = true
 ogw-engine.workspace = true
 ogw-gfx.workspace = true
 ogw-live2d.workspace = true
+ogw-motionportrait.workspace = true
 ogw-script.workspace = true
 ogw-vfs.workspace = true
 ogw-video.workspace = true

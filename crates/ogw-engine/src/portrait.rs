@@ -1,9 +1,12 @@
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use ogw_gfx::DecodedGim;
 use ogw_live2d::{
     DrawMesh, ExpressionPreset, Live2dModelInstance, MocModel, MotionClip, OisHintKind,
 };
+use ogw_motionportrait::{AimScene, FmotClip, MotionPortraitInstance, MpBundleAssets, RenderMesh};
+use ogw_script::TopicMenuOption;
 use serde::{Deserialize, Serialize};
 
 use crate::profile::{PortraitActor, PSP_VIRTUAL_HEIGHT, PSP_VIRTUAL_WIDTH};
@@ -639,6 +642,184 @@ impl PortraitActor for Live2dPortraitActor {
     }
 }
 
+/// Registered Toradora `OP 803` MotionPortrait eye-contact conversation topic slot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MpTopicSlot {
+    pub slot_id: u32,
+    pub title: String,
+    pub options: Vec<TopicMenuOption>,
+}
+
+/// Serializable MotionPortrait snapshot for save-game persistence (`OP 800..823`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SavedMotionPortraitState {
+    pub model_id: i16,
+    pub script_stem: Option<String>,
+    pub bundle_name: String,
+    pub viewport: [f32; 4],
+    pub visible: bool,
+    pub alpha: f32,
+    pub preset_id: usize,
+    pub head_pose: [f32; 3],
+    pub gaze: [f32; 4],
+    pub camera_mp: [f32; 3],
+    pub blink_min_ms: u32,
+    pub blink_max_ms: u32,
+    pub blink_rate: u32,
+    pub sway_scale: [f32; 2],
+    pub in_interactive_block: bool,
+    pub active_topic_slots: Vec<u32>,
+}
+
+/// Gen 1.1 MotionPortrait & 3D Rig `PortraitActor` backed by `ogw-motionportrait::MotionPortraitInstance`
+/// (`OP 800`, `803`–`807`, `811`–`816`, `818`, `820`–`823` in *Toradora! Portable!*).
+pub struct MotionPortraitActor {
+    pub model_id: i16,
+    pub script_stem: Option<String>,
+    pub bundle_name: String,
+    pub instance: MotionPortraitInstance,
+    /// Decoded GIM textures keyed by the texture key referenced in `RenderMesh::texture_key`.
+    pub textures: HashMap<String, Arc<DecodedGim>>,
+    pub active_motion_name: Option<String>,
+    pub motion_looping: bool,
+    pub in_interactive_block: bool,
+    pub active_topic_slots: Vec<u32>,
+    pub topics: BTreeMap<u32, MpTopicSlot>,
+}
+
+impl MotionPortraitActor {
+    /// Creates a `MotionPortraitActor` from a loaded 2.5D `MP_*.dat` bundle.
+    pub fn from_mp_bundle(
+        model_id: i16,
+        script_stem: Option<String>,
+        bundle: MpBundleAssets,
+        textures: HashMap<String, Arc<DecodedGim>>,
+    ) -> Self {
+        let bundle_name = bundle.bundle_name.clone();
+        let instance = MotionPortraitInstance::from_mp_bundle(bundle);
+        Self {
+            model_id,
+            script_stem,
+            bundle_name,
+            instance,
+            textures,
+            active_motion_name: None,
+            motion_looping: false,
+            in_interactive_block: false,
+            active_topic_slots: Vec::new(),
+            topics: BTreeMap::new(),
+        }
+    }
+
+    /// Creates a `MotionPortraitActor` from an assembled 3D `.fskl` / `.fmdl` character rig.
+    pub fn from_3d_rig(
+        model_id: i16,
+        rig_name: String,
+        instance: MotionPortraitInstance,
+        textures: HashMap<String, Arc<DecodedGim>>,
+    ) -> Self {
+        Self {
+            model_id,
+            script_stem: None,
+            bundle_name: rig_name,
+            instance,
+            textures,
+            active_motion_name: None,
+            motion_looping: false,
+            in_interactive_block: false,
+            active_topic_slots: Vec::new(),
+            topics: BTreeMap::new(),
+        }
+    }
+
+    pub fn play_fmot_clip(&mut self, name: String, clip: Arc<FmotClip>, looping: bool) {
+        self.active_motion_name = Some(name);
+        self.motion_looping = looping;
+        self.instance.play_fmot(clip, looping);
+    }
+
+    pub fn apply_aim_scene(&mut self, scene: Arc<AimScene>) {
+        self.instance.apply_aim_scene(scene);
+    }
+
+    /// Evaluates projected 3D/2.5D meshes in virtual `480×272` PSP space.
+    pub fn evaluate_meshes_virtual(&self) -> Vec<RenderMesh> {
+        self.instance.evaluate_meshes()
+    }
+
+    pub fn to_saved(&self) -> SavedMotionPortraitState {
+        SavedMotionPortraitState {
+            model_id: self.model_id,
+            script_stem: self.script_stem.clone(),
+            bundle_name: self.bundle_name.clone(),
+            viewport: self.instance.viewport,
+            visible: self.instance.visible,
+            alpha: self.instance.alpha,
+            preset_id: self.instance.preset_id,
+            head_pose: self.instance.head_pose,
+            gaze: self.instance.gaze,
+            camera_mp: self.instance.camera.mp_raw,
+            blink_min_ms: self.instance.blink_min_ms,
+            blink_max_ms: self.instance.blink_max_ms,
+            blink_rate: self.instance.blink_rate,
+            sway_scale: self.instance.sway_scale,
+            in_interactive_block: self.in_interactive_block,
+            active_topic_slots: self.active_topic_slots.clone(),
+        }
+    }
+
+    pub fn apply_saved_state(&mut self, saved: &SavedMotionPortraitState) {
+        self.model_id = saved.model_id;
+        self.script_stem = saved.script_stem.clone();
+        self.instance.viewport = saved.viewport;
+        self.instance.visible = saved.visible;
+        self.instance.set_alpha(saved.alpha);
+        self.instance.set_preset(saved.preset_id);
+        self.instance.set_head_pose(
+            saved.head_pose[0],
+            saved.head_pose[1],
+            saved.head_pose[2],
+            0,
+        );
+        self.instance.set_gaze_target(
+            saved.gaze[0],
+            saved.gaze[1],
+            saved.gaze[2],
+            saved.gaze[3],
+            0,
+        );
+        self.instance
+            .set_camera_mp(saved.camera_mp[0], saved.camera_mp[1], saved.camera_mp[2]);
+        self.instance
+            .set_blink_params(saved.blink_min_ms, saved.blink_max_ms, saved.blink_rate);
+        self.instance
+            .set_sway_scale(saved.sway_scale[0], saved.sway_scale[1]);
+        self.in_interactive_block = saved.in_interactive_block;
+        self.active_topic_slots = saved.active_topic_slots.clone();
+    }
+}
+
+impl PortraitActor for MotionPortraitActor {
+    fn update(&mut self, dt_seconds: f32) {
+        self.instance.update(dt_seconds);
+    }
+
+    fn set_mouth_open(&mut self, value: f32) {
+        self.instance.set_mouth_open(value);
+    }
+
+    fn set_expression(&mut self, expression_id: &str) {
+        if let Ok(preset) = expression_id.trim().parse::<usize>() {
+            self.instance.set_preset(preset);
+        }
+    }
+
+    fn play_motion(&mut self, motion_name: &str, looping: bool) {
+        self.active_motion_name = Some(motion_name.to_string());
+        self.motion_looping = looping;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -709,5 +890,57 @@ mod tests {
         let p0 = meshes[0].positions[0];
         assert!(p0[0] > 200.0 && p0[0] < 240.0);
         assert!(p0[1] > 70.0 && p0[1] < 100.0);
+    }
+
+    #[test]
+    fn motionportrait_actor_implements_trait_and_roundtrips_saved_state() {
+        let face = Arc::new(
+            ogw_motionportrait::ItomFaceData::parse(&ogw_motionportrait::build_synthetic_itom())
+                .unwrap(),
+        );
+        let zmap = Arc::new(
+            ogw_motionportrait::ZmapDepthGrid::parse(&ogw_motionportrait::build_synthetic_zmap())
+                .unwrap(),
+        );
+        let cl = Arc::new(
+            ogw_motionportrait::MpChangeList::parse(
+                b"backhair.gim,,,,\r\nbody01.gim,,,,\r\n,,,,\r\n,,,,\r\nmayu01s.gim,,,,\r\n,,,,\r\nmayu01.gim,,,,\r\nkuti011.gim,kuti012.gim,kuti013.gim,,\r\nhoho.gim,,,,\r\n",
+            )
+            .unwrap(),
+        );
+        let mut tex_keys = HashMap::new();
+        tex_keys.insert("face.gim".into(), "mp/face.gim".into());
+        tex_keys.insert("kuti013.gim".into(), "mp/kuti013.gim".into());
+        let bundle = MpBundleAssets {
+            bundle_name: "MP_TEST".into(),
+            face,
+            zmap,
+            change_list: cl,
+            texture_keys: tex_keys,
+        };
+        let mut actor = MotionPortraitActor::from_mp_bundle(
+            16,
+            Some("_MP_TIG1".into()),
+            bundle.clone(),
+            HashMap::new(),
+        );
+        actor.instance.set_viewport(40.0, -88.0, 400.0, 400.0);
+        actor.instance.set_head_pose(-1.0, 1.5, 2.0, 0);
+        actor.instance.set_gaze_target(0.02, -0.01, 0.02, -0.01, 0);
+        actor.set_expression("0");
+        actor.set_mouth_open(0.9);
+        actor.play_motion("idle", true);
+        actor.update(0.1);
+
+        let meshes = actor.evaluate_meshes_virtual();
+        assert!(meshes.iter().any(|m| m.name == "face_zmap"));
+        assert!(meshes
+            .iter()
+            .any(|m| m.name == "mouth" && m.texture_key == "mp/kuti013.gim"));
+
+        let saved = actor.to_saved();
+        let mut restored = MotionPortraitActor::from_mp_bundle(0, None, bundle, HashMap::new());
+        restored.apply_saved_state(&saved);
+        assert_eq!(restored.to_saved(), saved);
     }
 }

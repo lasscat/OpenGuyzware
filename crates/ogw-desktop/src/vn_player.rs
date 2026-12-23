@@ -291,9 +291,34 @@ impl VnSession {
             }
         }
 
+        // 2b. MotionPortrait / 3D Rig actor (`OP 800..823` in Toradora! Portable!)
+        if let Some(ref actor) = self.runtime.host().state.motion_portrait {
+            if actor.instance.visible && actor.instance.alpha > 0.001 {
+                for (key, img) in &actor.textures {
+                    compositor.ensure_texture(device, queue, key, img.width, img.height, &img.rgba);
+                }
+                let mut meshes = actor.evaluate_meshes_virtual();
+                meshes.sort_by_key(|m| m.draw_order);
+                for mesh in meshes {
+                    commands.push(DrawCommand::Mesh(MeshCommand::projected_3d(
+                        mesh.texture_key,
+                        mesh.positions,
+                        mesh.depths,
+                        mesh.uvs,
+                        mesh.indices,
+                        [1.0, 1.0, 1.0, mesh.opacity.clamp(0.0, 1.0)],
+                        mesh.depth_test,
+                        mesh.depth_write,
+                        mesh.cull_backface,
+                        true,
+                    )));
+                }
+            }
+        }
+
         let state = self.runtime.state();
 
-        // 2b. Static 2D character portraits (`5xx` fallback sprite bundles)
+        // 2c. Static 2D character portraits (`5xx` fallback sprite bundles)
         let tint = state.portrait_tint;
         for portrait in state.portraits.values() {
             if !portrait.visible || portrait.alpha <= 0.001 {

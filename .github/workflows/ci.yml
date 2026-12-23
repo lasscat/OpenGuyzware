@@ -51,4 +51,4 @@ jobs:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
       - name: Check core library crates for Android target
-        run: cargo check --target aarch64-linux-android -p ogw-vfs -p ogw-gfx -p ogw-audio -p ogw-video -p ogw-script -p ogw-live2d -p ogw-engine
+        run: cargo check --target aarch64-linux-android -p ogw-vfs -p ogw-gfx -p ogw-audio -p ogw-video -p ogw-script -p ogw-live2d -p ogw-motionportrait -p ogw-engine

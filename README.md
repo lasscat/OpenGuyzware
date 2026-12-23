@@ -24,7 +24,7 @@ Target platforms: **Windows**, **macOS** (Apple Silicon & Intel), **Linux** (inc
 | Generation | Era | Notable Titles | Archive / Audio | Character Animation | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Gen 1.0** | 2007 | *Suzumiya Haruhi no Yakusoku* (`ULJS-00124`) | Pending dump verification | MotionPortrait (`S.O.S.`) | Documenting |
-| **Gen 1.1** | 2009 | *Toradora! Portable!* (`ULJS-00186`) | `resource.dat` (GPDA) + CRI `AFS/ADX/AHX` | MotionPortrait (`.fmdl`/`.fgeo2`/`.fskl`/`.fmot`/`.aim`) | VFS / Seekmap / GIM / `zz1-3` verified |
+| **Gen 1.1** | 2009 | *Toradora! Portable!* (`ULJS-00186`) | `resource.dat` (GPDA) + CRI `AFS/ADX/AHX` | MotionPortrait 2.5D (`MP_*.dat`) & 3D Rig (`.fmdl`/`.fgeo2`/`.fskl`/`.fmot`/`.aim`) | MotionPortrait (`ogw-motionportrait`) / Scripts / VFS / GIM verified |
 | **Gen 2.0** | 2011 | *Oreimo Portable* (`ULJS-00358`) | `INSDIR/RES.DAT` (GPDA, trailing spaces) + CRI `AWB/HCA` | Live2D 1.x (`.moc`/`.mtn`, `O.I.S.`) | Live2D (`ogw-live2d`) / Scripts / VFS / GIM verified |
 | **Gen 2.0b** | 2011 | *Suzumiya Haruhi no Tsuisou* (`NPJH-50401`, PSP/PS3) | Pending dump verification | `S.O.S. II` | Documenting |
 | **Gen 2.1** | 2012 | *Oreimo Tsuzuku* (`NPJH-50568`/`50569`), *Haganai*, *Anohana* | `INSDIR/RES.DAT` (extension-less GPDA, un-suffixed gzip) + CRI `AWB/HCA` | Live2D 1.x (Multi-disc) | Live2D (`ogw-live2d`) / Scripts / VFS / GIM verified |
@@ -35,7 +35,7 @@ See [docs/engine-versions.md](docs/engine-versions.md) for the full version matr
 
 ---
 
-## Quick Start (Milestone 4 — Clean-Room Live2D 1.x `ogw-live2d`, HiDPI Mesh Compositor, & Playable VN Mode)
+## Quick Start (Milestone 5 — Clean-Room MotionPortrait & 3D Rig `ogw-motionportrait`, Depth-Buffered HiDPI Compositor, & Playable VN Mode)
 
 ### Prerequisites
 - Rust toolchain (`rustup` / `cargo`, stable 1.85+)
@@ -48,13 +48,13 @@ cargo test --workspace
 
 ### Play a Local Game Dump (ISO or Extracted UMD Directory)
 ```bash
-# Launch directly in Playable Visual Novel mode (HiDPI wgpu 480x272 scene + Live2D 1.x portraits + Japanese ruby text + multi-channel CRI audio)
+# Launch directly in Playable Visual Novel mode (HiDPI wgpu 480x272 scene + Live2D 1.x & MotionPortrait portraits + Japanese ruby text + multi-channel CRI audio)
 cargo run --release -p ogw-desktop -- /path/to/game.iso --play
 
-# Launch directly into a Live2D O.I.S. scenario script (e.g. AKYO_0020T in Oreimo 1 / 2 D1, or _BKIR_0004T in Oreimo 2 D2)
-cargo run --release -p ogw-desktop -- /path/to/game.iso --play --script AKYO_0020T
+# Launch directly into a Live2D O.I.S. script (Oreimo) or MotionPortrait OP 8xx script (Toradora: e.g. _MP_AMI1 / _MP_TIG1)
+cargo run --release -p ogw-desktop -- /path/to/game.iso --play --script _MP_AMI1
 
-# Launch in Asset Explorer mode (includes Live2D .moc/.mtn model & parameter previewer; press F1 anytime to switch to Playable VN Mode)
+# Launch in Asset Explorer mode (includes Live2D .moc/.mtn AND MP / 3D Rig .fmdl/.fskl/.fmot/.aim/MP_*.dat previewers; press F1 anytime to switch to Playable VN Mode)
 cargo run --release -p ogw-desktop -- /path/to/game.iso
 ```
 
@@ -73,10 +73,13 @@ cargo run --release -p ogw-desktop -- /path/to/game.iso
 
 ### Inspect, Disassemble & Verify a Local Game Dump (`ogw-cli`)
 ```bash
-# Parse & evaluate 100% of Live2D .moc models, .mtn motions, hit*.txt masks, .gim texture atlases, and OP 1500 script bindings
-cargo run --release -p ogw-cli -- verify-live2d /path/to/game.iso
+# Parse & evaluate 100% of MotionPortrait manifests, .fskl, .fmdl, .fgeo2, .fmot, .aim, MP_*.dat bundles, .gim textures, and OP 8xx script bindings
+cargo run --release -p ogw-cli -- verify-motionportrait /path/to/toradora.iso
 
-# Step SceneRuntime headlessly through STARTPOINT/AASTARTPOINT + Script #1 + Live2D OP 1500 scripts, verifying real GIMs, Live2D meshes, CRI audio headers, VoicePack lip-sync, & Save/Load round-trip
+# Parse & evaluate 100% of Live2D .moc models, .mtn motions, hit*.txt masks, .gim texture atlases, and OP 1500 script bindings
+cargo run --release -p ogw-cli -- verify-live2d /path/to/oreimo.iso
+
+# Step SceneRuntime headlessly through STARTPOINT/AASTARTPOINT + Script #1 + Live2D OP 1500 / MotionPortrait OP 8xx scripts, verifying real GIMs, evaluated meshes, CRI audio headers, VoicePack lip-sync, & Save/Load round-trip
 cargo run --release -p ogw-cli -- scene-smoke /path/to/game.iso
 
 # Show Game ID, PARAM.SFO metadata, detected engine generation, and UMD file tree
@@ -91,7 +94,7 @@ cargo run -p ogw-cli -- disasm /path/to/game.iso --script AASTARTPOINT --limit 4
 # Verify 100% of text tables, .obj.gz bytecode (0 unknown opcodes), voicepacks, zz1-3, & headless VM smoke test
 cargo run --release -p ogw-cli -- verify-scripts /path/to/game.iso
 
-# Deep-verify 100% of archive GIMs (CRC32), CRI audio banks, PSMF cutscenes, scripts/voicepacks, and Live2D models/motions/hit masks
+# Deep-verify 100% of archive GIMs (CRC32), CRI audio banks, PSMF cutscenes, scripts/voicepacks, Live2D models/motions/hit masks, and MotionPortrait/3D rig assets
 cargo run --release -p ogw-cli -- verify --deep /path/to/game.iso
 
 # Export a CRI ADX / AHX / HCA track (standalone or inside an AFS/AWB bank) to WAV

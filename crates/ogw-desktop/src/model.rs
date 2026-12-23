@@ -1,11 +1,17 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use ogw_audio::{decode_audio, AfsReader, AwbReader, DecodedAudio};
-use ogw_engine::{infer_live2d_textures_for_model, lookup_known_game};
+use ogw_engine::{
+    infer_live2d_textures_for_model, lookup_known_game, DecodedTextureMap, MpBundleIndex,
+    SceneAssetResolver,
+};
 use ogw_gfx::{decode_gim, DecodedGim, GIM_MAGIC};
 use ogw_live2d::{MocModel, MotionClip};
+use ogw_motionportrait::{
+    AimScene, Fgeo2Geometry, FmotClip, MotionPortraitInstance, MpBundleAssets, RigManifest, RigPart,
+};
 use ogw_vfs::{
     maybe_gunzip, AssetLocation, GpdaArchive, MountedVfs, ParamSfo, SeekmapEntry, UmdData,
 };
@@ -62,15 +68,32 @@ pub struct LoadedLive2dModel {
     pub textures: Vec<(String, DecodedGim)>,
 }
 
+/// Summary of an assembled 3D character rig entry from `act.res` / `aim.res` / `amm.res` / `card.res`.
+#[derive(Debug, Clone)]
+pub struct RigCharacterItem {
+    pub manifest_source: String,
+    pub char_id: String,
+    pub skeleton: String,
+    pub face_count: usize,
+    pub hand_count: usize,
+    pub part_count: usize,
+}
+
 /// Complete mounted disc catalog powering `ogw-desktop`.
 pub struct AssetCatalog {
     pub vfs: MountedVfs,
+    pub resolver: SceneAssetResolver,
     pub disc_title: String,
     pub disc_id: String,
     pub seekmap_groups: Vec<SeekmapGroup>,
     pub live2d_models: Vec<SeekmapEntry>,
     pub live2d_motions: Vec<SeekmapEntry>,
     pub live2d_textures: Vec<SeekmapEntry>,
+    pub rig_characters: Vec<RigCharacterItem>,
+    pub fmot_entries: Vec<SeekmapEntry>,
+    pub aim_entries: Vec<SeekmapEntry>,
+    pub fgeo2_entries: Vec<SeekmapEntry>,
+    pub fmdl_entries: Vec<SeekmapEntry>,
     pub resident_assets: Vec<ResidentAsset>,
     pub audio_banks: Vec<AudioBankInfo>,
     pub pmf_entries: Vec<PmfEntryInfo>,
@@ -123,11 +146,21 @@ impl AssetCatalog {
                     .unwrap_or_else(|| "OpenGuyzware UMD".to_string())
             });
 
-        // Group seekmap leaf entries by top-level container and index Live2D assets
+        let resolver = SceneAssetResolver::index(&vfs);
+
+        // Group seekmap leaf entries by top-level container and index Live2D & 3D Rig assets
         let mut group_map: BTreeMap<String, Vec<SeekmapEntry>> = BTreeMap::new();
         let mut live2d_models = Vec::new();
         let mut live2d_motions = Vec::new();
         let mut live2d_textures = Vec::new();
+        let mut fmot_entries = Vec::new();
+        let mut aim_entries = Vec::new();
+        let mut fgeo2_entries = Vec::new();
+        let mut fmdl_entries = Vec::new();
+        let mut seen_fmot = HashSet::new();
+        let mut seen_aim = HashSet::new();
+        let mut seen_fgeo2 = HashSet::new();
+        let mut seen_fmdl = HashSet::new();
         if let Some(map) = vfs.seekmap() {
             for entry in map.leaf_entries() {
                 let rel = map.relative_path(entry);
@@ -148,6 +181,53 @@ impl AssetCatalog {
                     && (name_low.ends_with(".gim") || name_low.ends_with(".gim.gz"))
                 {
                     live2d_textures.push(entry.clone());
+                } else if name_low.ends_with(".fmot") && seen_fmot.insert(name_low.clone()) {
+                    fmot_entries.push(entry.clone());
+                } else if name_low.ends_with(".aim") && seen_aim.insert(name_low.clone()) {
+                    aim_entries.push(entry.clone());
+                } else if name_low.ends_with(".fgeo2") && seen_fgeo2.insert(name_low.clone()) {
+                    fgeo2_entries.push(entry.clone());
+                } else if name_low.ends_with(".fmdl") && seen_fmdl.insert(name_low.clone()) {
+                    fmdl_entries.push(entry.clone());
+                }
+            }
+        }
+        fmot_entries.sort_by(|a, b| a.name.cmp(&b.name));
+        aim_entries.sort_by(|a, b| a.name.cmp(&b.name));
+        fgeo2_entries.sort_by(|a, b| a.name.cmp(&b.name));
+        fmdl_entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut rig_characters = Vec::new();
+        let manifests: [(&str, Option<&Arc<RigManifest>>); 4] = [
+            ("act.res", resolver.act_manifest()),
+            ("aim.res", resolver.aim_manifest()),
+            ("amm.res", resolver.amm_manifest()),
+            ("card.res", resolver.card_manifest()),
+        ];
+        for (source, manifest_opt) in manifests {
+            if let Some(m) = manifest_opt {
+                for chr in &m.characters {
+                    let face_count = m
+                        .face_sets
+                        .get(&chr.face_set_id)
+                        .map_or(0, |f| f.texture_aliases.len());
+                    let hand_count = m
+                        .hand_sets
+                        .get(&chr.left_hand_set)
+                        .map_or(0, |h| h.model_aliases.len())
+                        .max(
+                            m.hand_sets
+                                .get(&chr.right_hand_set)
+                                .map_or(0, |h| h.model_aliases.len()),
+                        );
+                    rig_characters.push(RigCharacterItem {
+                        manifest_source: source.to_string(),
+                        char_id: chr.id.clone(),
+                        skeleton: chr.skeleton.clone(),
+                        face_count,
+                        hand_count,
+                        part_count: chr.body_part_aliases.len() + 3,
+                    });
                 }
             }
         }
@@ -241,16 +321,187 @@ impl AssetCatalog {
 
         Ok(Self {
             vfs,
+            resolver,
             disc_title,
             disc_id,
             seekmap_groups,
             live2d_models,
             live2d_motions,
             live2d_textures,
+            rig_characters,
+            fmot_entries,
+            aim_entries,
+            fgeo2_entries,
+            fmdl_entries,
             resident_assets,
             audio_banks,
             pmf_entries,
         })
+    }
+
+    /// Returns `true` when this disc contains Toradora-style MotionPortrait (`MP_*.dat`) or 3D rig assets.
+    pub fn has_motionportrait_assets(&self) -> bool {
+        !self.resolver.mp_bundles().is_empty()
+            || !self.rig_characters.is_empty()
+            || !self.fmdl_entries.is_empty()
+    }
+
+    pub fn mp_bundles(&self) -> &[MpBundleIndex] {
+        self.resolver.mp_bundles()
+    }
+
+    /// Loads a 2.5D MotionPortrait bundle (`MP_*.dat`) at `idx` along with all decoded GIM layers.
+    pub fn load_mp_bundle(
+        &mut self,
+        idx: usize,
+    ) -> Result<(MpBundleAssets, DecodedTextureMap), String> {
+        let bundle = self
+            .resolver
+            .mp_bundles()
+            .get(idx)
+            .cloned()
+            .ok_or_else(|| format!("MP bundle #{idx} out of range"))?;
+        self.resolver
+            .load_mp_bundle_index(&mut self.vfs, &bundle)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Assembles a full 3D skinned character rig from `rig_characters[char_idx]`.
+    pub fn load_3d_character_rig(
+        &mut self,
+        char_idx: usize,
+        face_idx: usize,
+        hand_idx: usize,
+    ) -> Result<(String, MotionPortraitInstance, DecodedTextureMap), String> {
+        let item = self
+            .rig_characters
+            .get(char_idx)
+            .cloned()
+            .ok_or_else(|| format!("3D rig #{char_idx} out of range"))?;
+        let manifest = match item.manifest_source.as_str() {
+            "act.res" => self.resolver.act_manifest().cloned(),
+            "aim.res" => self.resolver.aim_manifest().cloned(),
+            "amm.res" => self.resolver.amm_manifest().cloned(),
+            "card.res" => self.resolver.card_manifest().cloned(),
+            _ => None,
+        }
+        .ok_or_else(|| format!("manifest {} not loaded", item.manifest_source))?;
+
+        let (instance, textures) = self
+            .resolver
+            .assemble_3d_character_rig(&mut self.vfs, &manifest, &item.char_id, face_idx, hand_idx)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("failed to assemble 3D rig {}", item.char_id))?;
+
+        Ok((
+            format!("{} ({})", item.char_id, item.manifest_source),
+            instance,
+            textures,
+        ))
+    }
+
+    /// Loads a standalone `.fmdl` model mounted on the disc's `BASIC` skeleton for 3D inspection.
+    pub fn load_standalone_fmdl(
+        &mut self,
+        idx: usize,
+    ) -> Result<(String, MotionPortraitInstance, DecodedTextureMap), String> {
+        let entry = self
+            .fmdl_entries
+            .get(idx)
+            .cloned()
+            .ok_or_else(|| format!(".fmdl #{idx} out of range"))?;
+        let stem = entry
+            .name
+            .strip_suffix(".fmdl")
+            .or_else(|| entry.name.strip_suffix(".FMDL"))
+            .unwrap_or(&entry.name)
+            .to_string();
+        let model = self
+            .resolver
+            .resolve_fmdl(&mut self.vfs, &stem)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("failed to parse {}", entry.name))?;
+        let skeleton = self
+            .resolver
+            .resolve_fskl(&mut self.vfs, "BASIC")
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "BASIC.fskl skeleton not found on disc".to_string())?;
+        let tex_stem = model
+            .primary_texture_name()
+            .map(str::to_string)
+            .unwrap_or_else(|| stem.clone());
+        let gpu_key = format!("rig/{}", tex_stem.to_ascii_lowercase());
+        let mut textures = DecodedTextureMap::new();
+        if let Some(gim) = self
+            .resolver
+            .resolve_rig_gim(&mut self.vfs, &tex_stem)
+            .map_err(|e| e.to_string())?
+        {
+            textures.insert(gpu_key.clone(), gim);
+        }
+        let part = RigPart::new(stem.clone(), model, gpu_key, 0);
+        let instance = MotionPortraitInstance::from_rig(skeleton, vec![part]);
+        Ok((entry.name, instance, textures))
+    }
+
+    /// Loads and parses a `.fmot` skeletal animation clip from `fmot_entries[idx]`.
+    pub fn load_fmot(&mut self, idx: usize) -> Result<(String, Arc<FmotClip>), String> {
+        let entry = self
+            .fmot_entries
+            .get(idx)
+            .cloned()
+            .ok_or_else(|| format!(".fmot #{idx} out of range"))?;
+        let stem = entry
+            .name
+            .strip_suffix(".fmot")
+            .or_else(|| entry.name.strip_suffix(".FMOT"))
+            .unwrap_or(&entry.name);
+        let clip = self
+            .resolver
+            .resolve_fmot(&mut self.vfs, stem)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("failed to load {}", entry.name))?;
+        Ok((entry.name, clip))
+    }
+
+    /// Loads and parses an `.aim` scene animation/camera graph from `aim_entries[idx]`.
+    pub fn load_aim(&mut self, idx: usize) -> Result<(String, Arc<AimScene>), String> {
+        let entry = self
+            .aim_entries
+            .get(idx)
+            .cloned()
+            .ok_or_else(|| format!(".aim #{idx} out of range"))?;
+        let stem = entry
+            .name
+            .strip_suffix(".aim")
+            .or_else(|| entry.name.strip_suffix(".AIM"))
+            .unwrap_or(&entry.name);
+        let scene = self
+            .resolver
+            .resolve_aim(&mut self.vfs, stem)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("failed to load {}", entry.name))?;
+        Ok((entry.name, scene))
+    }
+
+    /// Loads and parses an `.fgeo2` 2D stage geometry file from `fgeo2_entries[idx]`.
+    pub fn load_fgeo2(&mut self, idx: usize) -> Result<(String, Arc<Fgeo2Geometry>), String> {
+        let entry = self
+            .fgeo2_entries
+            .get(idx)
+            .cloned()
+            .ok_or_else(|| format!(".fgeo2 #{idx} out of range"))?;
+        let stem = entry
+            .name
+            .strip_suffix(".fgeo2")
+            .or_else(|| entry.name.strip_suffix(".FGEO2"))
+            .unwrap_or(&entry.name);
+        let geo = self
+            .resolver
+            .resolve_fgeo2(&mut self.vfs, stem)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("failed to load {}", entry.name))?;
+        Ok((entry.name, geo))
     }
 
     /// Loads a Live2D `.moc` model from `live2d_models[idx]` and auto-decodes its inferred `.gim` texture atlases.

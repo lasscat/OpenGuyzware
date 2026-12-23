@@ -15,7 +15,8 @@ use crate::assets::{
 };
 use crate::fingerprint::{EngineError, Result};
 use crate::portrait::{
-    Live2dPortraitActor, SavedLive2dPortraitState, SavedPortraitState, StaticSpritePortrait,
+    Live2dPortraitActor, MotionPortraitActor, MpTopicSlot, SavedLive2dPortraitState,
+    SavedMotionPortraitState, SavedPortraitState, StaticSpritePortrait,
 };
 use crate::profile::{PortraitActor, PSP_VIRTUAL_HEIGHT, PSP_VIRTUAL_WIDTH};
 use crate::save::{BacklogEntry, SaveSnapshot};
@@ -571,6 +572,10 @@ pub struct AssetResolutionStats {
     pub live2d_textures_loaded: usize,
     pub live2d_commands_handled: usize,
     pub live2d_meshes_evaluated: usize,
+    pub mp_models_loaded: usize,
+    pub mp_textures_loaded: usize,
+    pub mp_commands_handled: usize,
+    pub mp_meshes_evaluated: usize,
     pub bgm_headers_ok: usize,
     pub se_headers_ok: usize,
     pub voice_headers_ok: usize,
@@ -583,6 +588,9 @@ pub struct SceneState {
     pub layers: BTreeMap<LayerSlot, VisualLayerState>,
     pub portraits: BTreeMap<u16, StaticSpritePortrait>,
     pub live2d_portraits: BTreeMap<u32, Live2dPortraitActor>,
+    pub motion_portrait: Option<MotionPortraitActor>,
+    pub mp_topics: BTreeMap<u32, MpTopicSlot>,
+    pub mp_active_slots: Vec<u32>,
     pub portrait_tint: [f32; 3],
     pub screen_overlay: ScreenOverlayState,
     pub camera: CameraState,
@@ -611,6 +619,9 @@ impl Default for SceneState {
             layers: BTreeMap::new(),
             portraits: BTreeMap::new(),
             live2d_portraits: BTreeMap::new(),
+            motion_portrait: None,
+            mp_topics: BTreeMap::new(),
+            mp_active_slots: Vec::new(),
             portrait_tint: [1.0, 1.0, 1.0],
             screen_overlay: ScreenOverlayState::default(),
             camera: CameraState::default(),
@@ -650,6 +661,10 @@ pub struct SceneHost {
     ir_cache: HashMap<usize, IrScript>,
     voicepack_cache: HashMap<usize, Option<VoicePack>>,
     voiced_ordinals: HashMap<usize, HashMap<usize, usize>>,
+    current_script_stem: Option<String>,
+    pending_mp_blink: Option<(u32, u32, u32)>,
+    pending_mp_camera: Option<[f32; 3]>,
+    pending_mp_sway: Option<[f32; 2]>,
     pub state: SceneState,
     /// When true, verifies CRI audio headers on every BGM/SE/Voice cue (used by `ogw-cli scene-smoke`).
     pub verify_audio_headers: bool,
@@ -687,6 +702,10 @@ impl SceneHost {
             ir_cache: HashMap::new(),
             voicepack_cache: HashMap::new(),
             voiced_ordinals: HashMap::new(),
+            current_script_stem: None,
+            pending_mp_blink: None,
+            pending_mp_camera: None,
+            pending_mp_sway: None,
             state: SceneState::default(),
             verify_audio_headers: false,
         })
@@ -864,6 +883,245 @@ impl SceneHost {
             }
         }
         None
+    }
+
+    /// Scans resolved scripts to locate the first scenario script containing Toradora
+    /// `OP 800..823` MotionPortrait commands (e.g. `_MP_AMI1`).
+    pub fn find_first_motionportrait_script(&mut self) -> Option<usize> {
+        let count = self.resolved_scripts.len();
+        for sid in 0..count {
+            if self.resolved_scripts[sid]
+                .stem
+                .to_ascii_uppercase()
+                .starts_with("_MP_")
+            {
+                return Some(sid);
+            }
+        }
+        for sid in 1..count {
+            if let Ok(obj) = self.parse_obj(sid) {
+                if obj
+                    .instructions
+                    .iter()
+                    .any(|i| (800..=823).contains(&i.opcode))
+                {
+                    return Some(sid);
+                }
+            }
+        }
+        None
+    }
+
+    fn load_motionportrait_actor(
+        &mut self,
+        script_stem: Option<&str>,
+        model_id: i16,
+    ) -> Option<MotionPortraitActor> {
+        match self
+            .assets
+            .resolve_mp_bundle(&mut self.vfs, script_stem, model_id)
+        {
+            Ok(Some((bundle, textures))) => {
+                self.state.stats.mp_models_loaded += 1;
+                self.state.stats.mp_textures_loaded += textures.len();
+                Some(MotionPortraitActor::from_mp_bundle(
+                    model_id,
+                    script_stem.map(str::to_string),
+                    bundle,
+                    textures,
+                ))
+            }
+            Ok(None) => None,
+            Err(err) => {
+                self.state
+                    .stats
+                    .resolution_errors
+                    .push(format!("MotionPortrait model {model_id}: {err}"));
+                None
+            }
+        }
+    }
+
+    fn restore_motionportrait_actor(&mut self, saved: &SavedMotionPortraitState) {
+        if let Some(mut actor) =
+            self.load_motionportrait_actor(saved.script_stem.as_deref(), saved.model_id)
+        {
+            actor.apply_saved_state(saved);
+            actor.topics = self.state.mp_topics.clone();
+            self.state.motion_portrait = Some(actor);
+        }
+    }
+
+    fn handle_motionportrait_command(&mut self, opcode: u16, operands: &ObjOperands) {
+        self.state.stats.mp_commands_handled += 1;
+        match (opcode, operands) {
+            // OP 800: MP_INIT (model_id, topic_count, _, pos_x, _, pos_y, _, width, _, height)
+            (800, ObjOperands::FixedI16(vals)) => {
+                let model_id = vals.first().copied().unwrap_or(0);
+                let pos_x = vals.get(3).copied().unwrap_or(40) as f32;
+                let pos_y = vals.get(5).copied().unwrap_or(-88) as f32;
+                let width = vals.get(7).copied().unwrap_or(400).max(16) as f32;
+                let height = vals.get(9).copied().unwrap_or(400).max(16) as f32;
+                let stem = self.current_script_stem.clone();
+                if let Some(mut actor) = self.load_motionportrait_actor(stem.as_deref(), model_id) {
+                    actor.instance.set_viewport(pos_x, pos_y, width, height);
+                    if let Some((min_ms, max_ms, rate)) = self.pending_mp_blink {
+                        actor.instance.set_blink_params(min_ms, max_ms, rate);
+                    }
+                    if let Some([a, b, c]) = self.pending_mp_camera {
+                        actor.instance.set_camera_mp(a, b, c);
+                    }
+                    if let Some([sx, sy]) = self.pending_mp_sway {
+                        actor.instance.set_sway_scale(sx, sy);
+                    }
+                    actor.topics = self.state.mp_topics.clone();
+                    actor.active_topic_slots = self.state.mp_active_slots.clone();
+                    self.state.motion_portrait = Some(actor);
+                }
+            }
+            // OP 803: MP_TOPIC_MENU
+            (
+                803,
+                ObjOperands::ToradoraTopicMenu {
+                    slot_id,
+                    title,
+                    options,
+                    ..
+                },
+            ) => {
+                let slot = MpTopicSlot {
+                    slot_id: *slot_id,
+                    title: title.clone(),
+                    options: options.clone(),
+                };
+                self.state.mp_topics.insert(*slot_id, slot.clone());
+                if let Some(ref mut actor) = self.state.motion_portrait {
+                    actor.topics.insert(*slot_id, slot);
+                }
+            }
+            // OP 804: MP_SLOT_LIST (count, slot_ids[count])
+            (804, ObjOperands::FixedI32(vals)) => {
+                let count = vals.first().copied().unwrap_or(0).max(0) as usize;
+                let slots: Vec<u32> = vals
+                    .iter()
+                    .skip(1)
+                    .take(count)
+                    .map(|&v| v.max(0) as u32)
+                    .collect();
+                self.state.mp_active_slots = slots.clone();
+                if let Some(ref mut actor) = self.state.motion_portrait {
+                    actor.active_topic_slots = slots;
+                }
+            }
+            // OP 805: MP_BEGIN
+            (805, _) => {
+                if let Some(ref mut actor) = self.state.motion_portrait {
+                    actor.in_interactive_block = true;
+                }
+            }
+            // OP 806: MP_END
+            (806, _) => {
+                if let Some(ref mut actor) = self.state.motion_portrait {
+                    actor.in_interactive_block = false;
+                }
+            }
+            // OP 807: MP_MODEL_SET (expression preset index 0..=10)
+            (807, ObjOperands::FixedI32(vals)) => {
+                let preset = vals.first().copied().unwrap_or(0).max(0) as usize;
+                if let Some(ref mut actor) = self.state.motion_portrait {
+                    actor.instance.set_preset(preset);
+                }
+            }
+            // OP 811: MP_GAZE_TARGET (f32 lx, f32 ly, f32 rx, f32 ry, i32 dur_ms, i32 wait)
+            (811, ObjOperands::MixedWords { words }) => {
+                if words.len() >= 4 {
+                    let lx = f32::from_bits(words[0]);
+                    let ly = f32::from_bits(words[1]);
+                    let rx = f32::from_bits(words[2]);
+                    let ry = f32::from_bits(words[3]);
+                    let dur_ms = words.get(4).copied().unwrap_or(0);
+                    if let Some(ref mut actor) = self.state.motion_portrait {
+                        actor.instance.set_gaze_target(lx, ly, rx, ry, dur_ms);
+                    }
+                }
+            }
+            // OP 812 (MP_EXPR_WAIT) & OP 814 (MP_MOTION_WAIT): synchronization markers
+            (812 | 814, _) => {}
+            // OP 813: MP_HEAD_POSE (f32 pitch, f32 yaw, f32 roll, i32 dur_ms, i32 wait)
+            (813, ObjOperands::MixedWords { words }) => {
+                if words.len() >= 3 {
+                    let pitch = f32::from_bits(words[0]);
+                    let yaw = f32::from_bits(words[1]);
+                    let roll = f32::from_bits(words[2]);
+                    let dur_ms = words.get(3).copied().unwrap_or(0);
+                    if let Some(ref mut actor) = self.state.motion_portrait {
+                        actor.instance.set_head_pose(pitch, yaw, roll, dur_ms);
+                    }
+                }
+            }
+            // OP 815: MP_CAMERA_SET (f32 a, f32 b, f32 c)
+            (815, ObjOperands::MixedWords { words }) => {
+                if words.len() >= 3 {
+                    let a = f32::from_bits(words[0]);
+                    let b = f32::from_bits(words[1]);
+                    let c = f32::from_bits(words[2]);
+                    self.pending_mp_camera = Some([a, b, c]);
+                    if let Some(ref mut actor) = self.state.motion_portrait {
+                        actor.instance.set_camera_mp(a, b, c);
+                    }
+                }
+            }
+            // OP 816: MP_BLINK_PARAM (i32 min_ms, i32 max_ms, i32 rate)
+            (816, ObjOperands::FixedI32(vals)) => {
+                let min_ms = vals.first().copied().unwrap_or(2000).max(200) as u32;
+                let max_ms = vals.get(1).copied().unwrap_or(4000).max(min_ms as i32) as u32;
+                let rate = vals.get(2).copied().unwrap_or(40).max(1) as u32;
+                self.pending_mp_blink = Some((min_ms, max_ms, rate));
+                if let Some(ref mut actor) = self.state.motion_portrait {
+                    actor.instance.set_blink_params(min_ms, max_ms, rate);
+                }
+            }
+            // OP 818: MP_RESET
+            (818, _) => {
+                if let Some(ref mut actor) = self.state.motion_portrait {
+                    actor.instance.reset();
+                }
+            }
+            // OP 820: MP_VISIBILITY (0 = visible, non-zero = hidden/alt)
+            (820, ObjOperands::FixedI32(vals)) => {
+                let flag = vals.first().copied().unwrap_or(0);
+                if let Some(ref mut actor) = self.state.motion_portrait {
+                    actor.instance.visible = flag == 0;
+                }
+            }
+            // OP 821: MP_SCALE_F (f32 sx, f32 sy)
+            (821, ObjOperands::MixedWords { words }) => {
+                if words.len() >= 2 {
+                    let sx = f32::from_bits(words[0]);
+                    let sy = f32::from_bits(words[1]);
+                    self.pending_mp_sway = Some([sx, sy]);
+                    if let Some(ref mut actor) = self.state.motion_portrait {
+                        actor.instance.set_sway_scale(sx, sy);
+                    }
+                }
+            }
+            // OP 822: MP_ALPHA (0..255)
+            (822, ObjOperands::FixedI32(vals)) => {
+                let alpha = (vals.first().copied().unwrap_or(255).clamp(0, 255) as f32) / 255.0;
+                if let Some(ref mut actor) = self.state.motion_portrait {
+                    actor.instance.set_alpha(alpha);
+                }
+            }
+            // OP 823: MP_FADE (mode [1=in, 0=out], duration_ms)
+            (823, ObjOperands::FixedI32(vals)) => {
+                let fade_in = vals.first().copied().unwrap_or(1) != 0;
+                let dur_ms = vals.get(1).copied().unwrap_or(400).max(0) as u32;
+                if let Some(ref mut actor) = self.state.motion_portrait {
+                    actor.instance.fade(fade_in, dur_ms);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn load_live2d_actor(
@@ -1192,6 +1450,9 @@ impl SceneHost {
 
 impl VmHost for SceneHost {
     fn load_script(&mut self, script_id: usize) -> ogw_script::Result<IrScript> {
+        if let Some(entry) = self.resolved_scripts.get(script_id) {
+            self.current_script_stem = Some(entry.stem.clone());
+        }
         if let Some(cached) = self.ir_cache.get(&script_id) {
             return Ok(cached.clone());
         }
@@ -1399,7 +1660,12 @@ impl VmHost for SceneHost {
             } => {
                 self.handle_live2d_command(*subcmd, *slot, args_u32, args_f32);
             }
-            PortraitOp::Sync { .. } | PortraitOp::MotionPortrait { .. } => {}
+            PortraitOp::MotionPortrait {
+                opcode, operands, ..
+            } => {
+                self.handle_motionportrait_command(*opcode, operands);
+            }
+            PortraitOp::Sync { .. } => {}
         }
     }
 
@@ -1601,6 +1867,12 @@ impl SceneRuntime {
         self.host.state.layers.clear();
         self.host.state.portraits.clear();
         self.host.state.live2d_portraits.clear();
+        self.host.state.motion_portrait = None;
+        self.host.state.mp_topics.clear();
+        self.host.state.mp_active_slots.clear();
+        self.host.pending_mp_blink = None;
+        self.host.pending_mp_camera = None;
+        self.host.pending_mp_sway = None;
         self.host.state.portrait_tint = [1.0, 1.0, 1.0];
         self.host.state.screen_overlay = ScreenOverlayState::default();
         self.host.state.camera = CameraState::default();
@@ -1699,6 +1971,17 @@ impl SceneRuntime {
             }
         }
         self.host.state.stats.live2d_meshes_evaluated += meshes_evaluated;
+
+        // Update active MotionPortrait actor (`OP 800..823`) with audio-synced lip-sync.
+        if let Some(ref mut mp_actor) = self.host.state.motion_portrait {
+            let is_speaking = mouth_open > 0.001 && mp_actor.instance.visible;
+            mp_actor.set_mouth_open(if is_speaking { mouth_open } else { 0.0 });
+            mp_actor.update(dt);
+            if mp_actor.instance.visible && self.host.verify_audio_headers {
+                self.host.state.stats.mp_meshes_evaluated +=
+                    mp_actor.evaluate_meshes_virtual().len();
+            }
+        }
 
         // 3. Advance blocking timers / presentation state.
         match self.block {
@@ -2176,6 +2459,13 @@ impl SceneRuntime {
             .map(Live2dPortraitActor::to_saved)
             .collect();
 
+        let motion_portrait = self
+            .host
+            .state
+            .motion_portrait
+            .as_ref()
+            .map(MotionPortraitActor::to_saved);
+
         SaveSnapshot {
             schema_version: 1,
             disc_id: self.host.disc_id().to_string(),
@@ -2193,6 +2483,7 @@ impl SceneRuntime {
             scene_layers,
             portraits,
             live2d_portraits,
+            motion_portrait,
             portrait_tint: self.host.state.portrait_tint,
             backlog: self.host.state.backlog.iter().cloned().collect(),
         }
@@ -2234,6 +2525,11 @@ impl SceneRuntime {
         self.host.state.live2d_portraits.clear();
         for saved_l2d in &snap.live2d_portraits {
             self.host.restore_live2d_actor(saved_l2d);
+        }
+
+        self.host.state.motion_portrait = None;
+        if let Some(ref saved_mp) = snap.motion_portrait {
+            self.host.restore_motionportrait_actor(saved_mp);
         }
 
         self.host.state.screen_overlay = ScreenOverlayState::default();
@@ -2758,6 +3054,171 @@ mod tests {
         rt.restore_snapshot(loaded).unwrap();
         assert!(rt.state().live2d_portraits.contains_key(&0));
         assert!(rt.state().live2d_portraits.get(&0).unwrap().visible);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn drives_synthetic_op8xx_motionportrait_scene_with_lipsync_and_save_restore() {
+        let unique = format!(
+            "ogw_mp_scene_test_{}_{}",
+            std::process::id(),
+            SaveSnapshot::now_unix()
+        );
+        let root = std::env::temp_dir().join(&unique);
+        let save_dir = std::env::temp_dir().join(format!("{unique}_saves"));
+        std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+        std::fs::write(
+            root.join("UMD_DATA.BIN"),
+            b"ULJS-00186|0000000000000000|0001|G             |",
+        )
+        .unwrap();
+
+        let face_dat = ogw_motionportrait::build_synthetic_itom();
+        let zmap_dat = ogw_motionportrait::build_synthetic_zmap();
+        let cl_dat = b"backhair.gim,,,,\r\nbody01.gim,,,,\r\n,,,,\r\n,,,,\r\nmayu01s.gim,,,,\r\n,,,,\r\nmayu01.gim,,,,\r\nkuti011.gim,kuti012.gim,kuti013.gim,,\r\nhoho.gim,,,,\r\n";
+        let face_gim = build_synthetic_gim(16, 16);
+        let kuti_gim = build_synthetic_gim(8, 8);
+
+        let pack_i32 =
+            |vals: &[i32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let pack_i16 =
+            |vals: &[i16]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let pack_f32_i32 = |fs: &[f32], is: &[i32]| -> Vec<u8> {
+            let mut v: Vec<u8> = fs.iter().flat_map(|x| x.to_le_bytes()).collect();
+            v.extend(is.iter().flat_map(|x| x.to_le_bytes()));
+            v
+        };
+
+        let op816 = pack_i32(&[1500, 3500, 35]);
+        let op815 = pack_f32_i32(&[0.8, 0.5, 2.0], &[]);
+        let op821 = pack_f32_i32(&[0.01, 0.01], &[]);
+        let op800 = pack_i16(&[16, 6, 0, 40, 0, -88, -1, 400, 0, 400]);
+        let op807 = pack_i32(&[0]);
+        let op822 = pack_i32(&[255]);
+        let op820 = pack_i32(&[0]);
+        let op813 = pack_f32_i32(&[-1.5, 1.0, 2.0], &[200, 1]);
+        let op811 = pack_f32_i32(&[0.02, -0.01, 0.02, -0.01], &[200, 1]);
+        let op805 = pack_i32(&[0]);
+        // Gen 1.1 OP 100 dialogue: i16 voice_id, i16 speaker_id, utf16_prefixed
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&0i16.to_le_bytes());
+        msg.extend_from_slice(&1i16.to_le_bytes());
+        msg.extend_from_slice(&utf16_prefixed("大河「モーションポートレートテスト！」"));
+
+        let obj_bytes = build_synthetic_obj(
+            "2009/03/23 00:00:00",
+            &[
+                (816, &op816),
+                (815, &op815),
+                (821, &op821),
+                (800, &op800),
+                (807, &op807),
+                (822, &op822),
+                (820, &op820),
+                (813, &op813),
+                (811, &op811),
+                (805, &op805),
+                (100, &msg),
+                (705, &[0; 4]),
+            ],
+        );
+        let vp_bytes = build_synthetic_gpda(&[("", b"1000,1111")]);
+
+        let mut archive = vec![0u8; 98304];
+        archive[2048..2048 + obj_bytes.len()].copy_from_slice(&obj_bytes);
+        archive[8192..8192 + vp_bytes.len()].copy_from_slice(&vp_bytes);
+        archive[16384..16384 + face_dat.len()].copy_from_slice(&face_dat);
+        archive[36864..36864 + zmap_dat.len()].copy_from_slice(&zmap_dat);
+        archive[53248..53248 + cl_dat.len()].copy_from_slice(cl_dat);
+        archive[57344..57344 + face_gim.len()].copy_from_slice(&face_gim);
+        archive[61440..61440 + kuti_gim.len()].copy_from_slice(&kuti_gim);
+        std::fs::write(root.join("PSP_GAME/USRDIR/resource.dat"), &archive).unwrap();
+
+        let sm_text = format!(
+            "resource.dat 0 98304 0 0 1 \r\n\
+             \tscript.dat 2048 96256 0 0 1 \r\n\
+             \t\t_MP_TIG1.dat 2048 96256 0 0 1 \r\n\
+             \t\t\t_MP_TIG1.dat 2048 96256 0 0 3 \r\n\
+             \t\t\t\t_MP_TIG1.obj.gz 2048 {} {} \r\n\
+             \t\t\t\t_MP_TIG1.dat.gz 8192 {} {} \r\n\
+             \t\t\t\t_MP_TIG1.dat 16384 65536 0 0 1 \r\n\
+             \t\t\t\t\tMP_TAIGA03.dat 16384 65536 0 0 5 \r\n\
+             \t\t\t\t\t\tface.dat 16384 {} {} \r\n\
+             \t\t\t\t\t\tzmap.dat 36864 {} {} \r\n\
+             \t\t\t\t\t\tchangelist.dat 53248 {} {} \r\n\
+             \t\t\t\t\t\tbase.dat 57344 4096 0 0 1 \r\n\
+             \t\t\t\t\t\t\tface.gim.gz 57344 {} {} \r\n\
+             \t\t\t\t\t\tlayer.dat 61440 4096 0 0 1 \r\n\
+             \t\t\t\t\t\t\tkuti013.gim.gz 61440 {} {} \r\n",
+            obj_bytes.len(),
+            crc32_mpeg2(&obj_bytes),
+            vp_bytes.len(),
+            crc32_mpeg2(&vp_bytes),
+            face_dat.len(),
+            crc32_mpeg2(&face_dat),
+            zmap_dat.len(),
+            crc32_mpeg2(&zmap_dat),
+            cl_dat.len(),
+            crc32_mpeg2(cl_dat),
+            face_gim.len(),
+            crc32_mpeg2(&face_gim),
+            kuti_gim.len(),
+            crc32_mpeg2(&kuti_gim),
+        );
+        let text_gpda = build_synthetic_gpda(&[
+            ("scriptlist.txt.gz", b"_MP_TIG1\r\n"),
+            ("scriptname.txt.gz", b"_MP_TIG1.txt\r\n"),
+        ]);
+        let mut z1 = Vec::new();
+        z1.extend_from_slice(&1u32.to_le_bytes());
+        z1.extend_from_slice(&12u32.to_le_bytes());
+        let mut z2 = Vec::new();
+        z2.extend_from_slice(&0u32.to_le_bytes());
+        let mut z3 = Vec::new();
+        z3.extend_from_slice(&1u32.to_le_bytes());
+        z3.extend_from_slice(&0u32.to_le_bytes());
+        z3.extend_from_slice(&10u32.to_le_bytes());
+        let script_gpda =
+            build_synthetic_gpda(&[("zz1.tmp", &z1), ("zz2.tmp", &z2), ("zz3.tmp", &z3)]);
+        let first_dat = build_synthetic_gpda(&[
+            ("seekmap.dat", sm_text.as_bytes()),
+            ("text.dat", &text_gpda),
+            ("script.dat", &script_gpda),
+        ]);
+        std::fs::write(root.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+
+        let vfs = MountedVfs::open(&root).unwrap();
+        let mut rt = SceneRuntime::open(vfs, Some("_MP_TIG1")).unwrap();
+        rt.set_verify_audio_headers(true);
+
+        rt.update(0.1).unwrap();
+        assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+        assert_eq!(rt.state().stats.mp_models_loaded, 1);
+        assert_eq!(rt.state().stats.mp_textures_loaded, 2);
+        assert_eq!(rt.state().stats.mp_commands_handled, 10);
+        assert!(rt.state().stats.resolution_errors.is_empty());
+
+        rt.update(0.25).unwrap();
+        assert!(rt.state().stats.mp_meshes_evaluated >= 2);
+        let mp = rt.state().motion_portrait.as_ref().unwrap();
+        assert!(mp.instance.visible);
+        assert!(mp.in_interactive_block);
+        assert!(mp.instance.mouth_open > 0.5);
+        assert_eq!(mp.instance.blink_min_ms, 1500);
+        assert!((mp.instance.head_pose[0] + 1.5).abs() < 0.05);
+
+        let mgr = SaveManager::new(&save_dir);
+        let snap = rt.save_snapshot();
+        assert!(snap.motion_portrait.is_some());
+        mgr.save_slot(0, &snap).unwrap();
+        let loaded = mgr.load_slot(0).unwrap();
+        assert_eq!(loaded, snap);
+        rt.restore_snapshot(loaded).unwrap();
+        let restored = rt.state().motion_portrait.as_ref().unwrap();
+        assert_eq!(restored.bundle_name, "MP_TAIGA03");
+        assert!(restored.instance.visible);
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&save_dir);

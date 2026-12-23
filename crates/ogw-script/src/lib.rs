@@ -13,7 +13,7 @@ pub use error::{Result, ScriptError};
 pub use ir::{IrInstruction, IrOp, IrScript, LayerSlot, PortraitOp};
 pub use obj::{
     build_synthetic_obj, AssignOp, ChoiceOption, CompareOp, CondClause, ObjHeader, ObjInstruction,
-    ObjOperands, ObjScript, OisChoiceOption, VarScope,
+    ObjOperands, ObjScript, OisChoiceOption, TopicMenuOption, VarScope,
 };
 pub use opcode::{OpcodeCategory, OpcodeSpec, OpcodeTable, OperandFormat, ALL_OPCODES};
 pub use text::{

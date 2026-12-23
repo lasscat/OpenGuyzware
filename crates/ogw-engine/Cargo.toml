@@ -9,6 +9,7 @@ description = "Core OpenGuyzware engine profile registry, shared constants, and 
 ogw-audio.workspace = true
 ogw-gfx.workspace = true
 ogw-live2d.workspace = true
+ogw-motionportrait.workspace = true
 ogw-script.workspace = true
 ogw-vfs.workspace = true
 serde.workspace = true

@@ -6,7 +6,7 @@ use ogw_script::{DialogueLine, LayerSlot, VmState};
 use serde::{Deserialize, Serialize};
 
 use crate::fingerprint::Result;
-use crate::portrait::{SavedLive2dPortraitState, SavedPortraitState};
+use crate::portrait::{SavedLive2dPortraitState, SavedMotionPortraitState, SavedPortraitState};
 
 /// Single entry in the rolling dialogue backlog history.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -33,6 +33,8 @@ pub struct SaveSnapshot {
     pub portraits: Vec<SavedPortraitState>,
     #[serde(default)]
     pub live2d_portraits: Vec<SavedLive2dPortraitState>,
+    #[serde(default)]
+    pub motion_portrait: Option<SavedMotionPortraitState>,
     pub portrait_tint: [f32; 3],
     pub backlog: Vec<BacklogEntry>,
 }
@@ -251,6 +253,7 @@ mod tests {
                 pose_id: 0,
             }],
             live2d_portraits: Vec::new(),
+            motion_portrait: None,
             portrait_tint: [1.0, 1.0, 1.0],
             backlog: vec![BacklogEntry {
                 script_id: 1,

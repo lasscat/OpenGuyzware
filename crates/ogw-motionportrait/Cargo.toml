@@ -1,0 +1,15 @@
+[package]
+name = "ogw-motionportrait"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Clean-room pure-Rust MotionPortrait 2.5D & Guyzware 3D character rig (.fskl/.fmdl/.fgeo2/.fmot/.aim/ITOM/zmap) parser and real-time evaluator"
+
+[dependencies]
+encoding_rs.workspace = true
+ogw-vfs.workspace = true
+serde.workspace = true
+thiserror.workspace = true

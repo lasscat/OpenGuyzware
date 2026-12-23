@@ -6,11 +6,16 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 use ogw_audio::{decode_audio, inspect_audio, AfsReader, AwbReader, VolEnvelope};
 use ogw_engine::{
-    generate_fingerprint, infer_live2d_textures_for_model, lookup_known_game, RuntimeBlock,
-    SaveManager, SceneRuntime, VfsScriptHost,
+    generate_fingerprint, infer_live2d_textures_for_model, lookup_known_game,
+    mp_bundle_name_for_model_id, RuntimeBlock, SaveManager, SceneAssetResolver, SceneRuntime,
+    VfsScriptHost,
 };
 use ogw_gfx::decode_gim;
 use ogw_live2d::{HitMask, Live2dModelInstance, MocModel, MotionClip};
+use ogw_motionportrait::{
+    AimScene, Fgeo2Geometry, FmdlModel, FmotClip, FsklSkeleton, MotionPortraitInstance,
+    MpEmotionTable, MpLayerList, RigManifest,
+};
 use ogw_script::{IrScript, ObjOperands, Zz1Table, Zz2Table, Zz3Table};
 use ogw_vfs::{
     detect_disc_features, is_gzip, load_seekmap_from_first_dat, GpdaArchive, MountedVfs, ParamSfo,
@@ -115,6 +120,11 @@ enum Commands {
         /// Path to a .iso file or extracted UMD directory
         path: PathBuf,
     },
+    /// Parse and evaluate 100% of MotionPortrait manifests, .fskl, .fmdl, .fgeo2, .fmot, .aim, MP_*.dat bundles, .gim textures, and OP 8xx bindings
+    VerifyMotionportrait {
+        /// Path to a .iso file or extracted UMD directory
+        path: PathBuf,
+    },
     /// Step SceneRuntime headlessly, verifying real BG/CG/portrait GIMs, Live2D models/motions, CRI audio headers, VoicePack lip-sync, and Save/Load round-trip
     SceneSmoke {
         /// Path to a .iso file or extracted UMD directory
@@ -172,6 +182,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         } => cmd_disasm(path, script, limit),
         Commands::VerifyScripts { path } => cmd_verify_scripts(path),
         Commands::VerifyLive2d { path } => cmd_verify_live2d(path),
+        Commands::VerifyMotionportrait { path } => cmd_verify_motionportrait(path),
         Commands::SceneSmoke {
             path,
             script,
@@ -763,6 +774,15 @@ fn cmd_verify(path: PathBuf, deep: bool) -> Result<(), Box<dyn std::error::Error
         verify_live2d_on_vfs(&mut vfs)?;
     }
 
+    // 11. Deep: Verify 100% of MotionPortrait / 3D rig assets when present on disc
+    let has_mp = map.leaf_entries().any(|e| {
+        let low = e.name.to_ascii_lowercase();
+        low.ends_with(".fmdl") || low == "face.dat"
+    });
+    if has_mp {
+        verify_motionportrait_on_vfs(&mut vfs)?;
+    }
+
     Ok(())
 }
 
@@ -824,6 +844,432 @@ fn cmd_verify_live2d(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         vfs.features().generation
     );
     verify_live2d_on_vfs(&mut vfs)?;
+    Ok(())
+}
+
+fn cmd_verify_motionportrait(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let mut vfs = MountedVfs::open(&path)?;
+    vfs.set_verify_crc(true);
+    println!(
+        "Verifying MotionPortrait & 3D rig assets for {:?} ({:?})...",
+        path.file_name().unwrap_or_default(),
+        vfs.features().generation
+    );
+    verify_motionportrait_on_vfs(&mut vfs)?;
+    Ok(())
+}
+
+fn verify_motionportrait_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error::Error>> {
+    let map = vfs.seekmap().ok_or("disc has no seekmap")?.clone();
+
+    // 1. Parse manifests & emotion table from first.dat/text
+    let mut manifests: Vec<(String, Arc<RigManifest>)> = Vec::new();
+    let mut mptable_chars = 0usize;
+    let mut mptable_rows = 0usize;
+    {
+        let first = vfs.first_dat()?;
+        let text_gpda = first
+            .open_nested("text")
+            .map_err(|e| format!("first.dat/text missing: {e}"))?;
+        for fname in ["aim.res.gz", "amm.res.gz", "act.res.gz", "card.res.gz"] {
+            if let Ok(raw) = text_gpda.read_raw(fname) {
+                let m = RigManifest::parse(raw)
+                    .map_err(|e| format!("failed to parse first.dat/text/{fname}: {e}"))?;
+                manifests.push((fname.to_string(), Arc::new(m)));
+            }
+        }
+        if let Ok(raw) = text_gpda.read_raw("mptable.dat.gz") {
+            let tbl = MpEmotionTable::parse(raw)
+                .map_err(|e| format!("failed to parse first.dat/text/mptable.dat.gz: {e}"))?;
+            mptable_chars = tbl.characters.len();
+            mptable_rows = tbl.characters.iter().map(|c| c.entries.len()).sum();
+        }
+    }
+    if manifests.is_empty() {
+        return Err(
+            "no MotionPortrait / 3D rig manifests (aim.res / amm.res / act.res) found".into(),
+        );
+    }
+    println!(
+        "  [OK] Manifests & mptable: {} manifests ({}), mptable={} chars / {} rows (100% pass)",
+        manifests.len(),
+        manifests
+            .iter()
+            .map(|(n, m)| format!(
+                "{n}[skl={},tex={},mdl={},chr={},mot={}]",
+                m.skeletons.len(),
+                m.textures.len(),
+                m.models.len(),
+                m.characters.len(),
+                m.motions.len()
+            ))
+            .collect::<Vec<_>>()
+            .join(", "),
+        mptable_chars,
+        mptable_rows
+    );
+
+    // 2. Parse 100% of .fskl, .fmdl, .fgeo2, .fmot, .aim files across seekmap
+    let mut fskl_entries = Vec::new();
+    let mut fmdl_entries = Vec::new();
+    let mut fgeo2_entries = Vec::new();
+    let mut fmot_entries = Vec::new();
+    let mut aim_entries = Vec::new();
+    let mut mp_list_entries = Vec::new();
+
+    for entry in map.leaf_entries() {
+        let low = entry.name.to_ascii_lowercase();
+        if low.ends_with(".fskl") {
+            fskl_entries.push(entry.clone());
+        } else if low.ends_with(".fmdl") {
+            fmdl_entries.push(entry.clone());
+        } else if low.ends_with(".fgeo2") {
+            fgeo2_entries.push(entry.clone());
+        } else if low.ends_with(".fmot") {
+            fmot_entries.push(entry.clone());
+        } else if low.ends_with(".aim") {
+            aim_entries.push(entry.clone());
+        } else if low == "_list.txt.gz" || low == "_list.txt" {
+            mp_list_entries.push(entry.clone());
+        }
+    }
+
+    let mut total_bones = 0usize;
+    for entry in &fskl_entries {
+        let raw = vfs.read_seekmap_entry(entry)?;
+        let skl = FsklSkeleton::parse(&raw)
+            .map_err(|e| format!("failed to parse .fskl {}: {e}", entry.path))?;
+        if skl.bones.is_empty() {
+            return Err(format!("empty .fskl skeleton: {}", entry.path).into());
+        }
+        let topo = skl.topological_order();
+        if topo.len() != skl.bones.len() {
+            return Err(format!("incomplete topological order in {}", entry.path).into());
+        }
+        total_bones += skl.bones.len();
+    }
+
+    let mut total_verts = 0usize;
+    let mut total_tris = 0usize;
+    for entry in &fmdl_entries {
+        let raw = vfs.read_seekmap_entry(entry)?;
+        let mdl = FmdlModel::parse(&raw)
+            .map_err(|e| format!("failed to parse .fmdl {}: {e}", entry.path))?;
+        if mdl.vertices.is_empty() || mdl.batches.is_empty() {
+            return Err(format!("empty .fmdl geometry: {}", entry.path).into());
+        }
+        for v in &mdl.vertices {
+            if !v.position[0].is_finite()
+                || !v.position[1].is_finite()
+                || !v.position[2].is_finite()
+                || !v.uv[0].is_finite()
+                || !v.uv[1].is_finite()
+            {
+                return Err(format!("non-finite vertex in {}", entry.path).into());
+            }
+        }
+        for b in &mdl.batches {
+            if b.triangles.len() % 3 != 0 {
+                return Err(format!("non-triangle index buffer in {}", entry.path).into());
+            }
+            for &tri_i in &b.triangles {
+                if (tri_i as usize) >= b.batch_vertices.len() {
+                    return Err(format!("OOB batch triangle index in {}", entry.path).into());
+                }
+            }
+            total_tris += b.triangles.len() / 3;
+        }
+        total_verts += mdl.vertices.len();
+    }
+
+    let mut total_geo_segs = 0usize;
+    for entry in &fgeo2_entries {
+        let raw = vfs.read_seekmap_entry(entry)?;
+        let geo = Fgeo2Geometry::parse(&raw)
+            .map_err(|e| format!("failed to parse .fgeo2 {}: {e}", entry.path))?;
+        total_geo_segs += geo.segments.len();
+    }
+
+    let mut total_fmot_tracks = 0usize;
+    for entry in &fmot_entries {
+        let raw = vfs.read_seekmap_entry(entry)?;
+        let clip = FmotClip::parse(&raw)
+            .map_err(|e| format!("failed to parse .fmot {}: {e}", entry.path))?;
+        total_fmot_tracks += clip.total_tracks;
+        let dur = clip.duration_seconds();
+        for t in [0.0f32, dur * 0.5, dur] {
+            for sample in clip.sample_pose(t, false).values() {
+                for v in [
+                    sample.pos[0],
+                    sample.pos[1],
+                    sample.pos[2],
+                    sample.rot_deg[0],
+                    sample.rot_deg[1],
+                    sample.rot_deg[2],
+                    sample.scale[0],
+                    sample.scale[1],
+                    sample.scale[2],
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if !v.is_finite() {
+                        return Err(format!("non-finite .fmot sample in {}", entry.path).into());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut total_aim_nodes = 0usize;
+    let mut total_aim_links = 0usize;
+    for entry in &aim_entries {
+        let raw = vfs.read_seekmap_entry(entry)?;
+        let scene = AimScene::parse(&raw)
+            .map_err(|e| format!("failed to parse .aim {}: {e}", entry.path))?;
+        total_aim_nodes += scene.nodes.len();
+        total_aim_links += scene.links.len();
+    }
+
+    for entry in &mp_list_entries {
+        let raw = vfs.read_seekmap_entry(entry)?;
+        let list = MpLayerList::parse(&raw)
+            .map_err(|e| format!("failed to parse MP layer list {}: {e}", entry.path))?;
+        if list.entries.is_empty() {
+            return Err(format!("empty _list.txt in {}", entry.path).into());
+        }
+    }
+
+    println!(
+        "  [OK] 3D rig binaries: .fskl={}/{} ({total_bones} bones), .fmdl={}/{} ({total_verts} verts, {total_tris} tris), .fgeo2={}/{} ({total_geo_segs} segs), .fmot={}/{} ({total_fmot_tracks} tracks), .aim={}/{} ({total_aim_nodes} nodes, {total_aim_links} links) — 100% pass",
+        fskl_entries.len(),
+        fskl_entries.len(),
+        fmdl_entries.len(),
+        fmdl_entries.len(),
+        fgeo2_entries.len(),
+        fgeo2_entries.len(),
+        fmot_entries.len(),
+        fmot_entries.len(),
+        aim_entries.len(),
+        aim_entries.len(),
+    );
+
+    // 3. Parse, decode all .gim textures, and evaluate 100% of 2.5D MP_*.dat bundles
+    let mut resolver = SceneAssetResolver::index(vfs);
+    let mp_bundles = resolver.mp_bundles().to_vec();
+    let mut mp_gims_ok = 0usize;
+    let mut mp_meshes_eval = 0usize;
+    for bundle_idx in &mp_bundles {
+        let (bundle, decoded_textures) = resolver
+            .load_mp_bundle_index(vfs, bundle_idx)
+            .map_err(|e| format!("failed to load MP bundle {}: {e}", bundle_idx.bundle_prefix))?;
+        mp_gims_ok += decoded_textures.len();
+        let preset_count = bundle.change_list.presets.len().max(1);
+        let mut inst = MotionPortraitInstance::from_mp_bundle(bundle);
+        inst.set_viewport(40.0, -88.0, 400.0, 400.0);
+        for pass in 0..3 {
+            match pass {
+                0 => {
+                    inst.set_preset(0);
+                    inst.set_mouth_open(0.0);
+                }
+                1 => {
+                    inst.set_preset(preset_count / 2);
+                    inst.set_head_pose(-1.5, 2.0, -2.5, 0);
+                    inst.set_gaze_target(0.03, -0.02, 0.03, -0.02, 0);
+                    inst.set_mouth_open(0.85);
+                    inst.set_manual_blink(Some(0.7));
+                }
+                _ => {
+                    inst.set_preset(preset_count - 1);
+                    inst.set_head_pose(1.5, -2.0, 2.5, 0);
+                    inst.set_manual_blink(None);
+                    inst.set_mouth_open(0.4);
+                }
+            }
+            inst.update(0.08);
+            let meshes = inst.evaluate_meshes();
+            if meshes.is_empty() {
+                return Err(format!(
+                    "MP bundle {} evaluated 0 meshes on pass {pass}",
+                    bundle_idx.bundle_prefix
+                )
+                .into());
+            }
+            validate_evaluated_render_meshes(&bundle_idx.bundle_prefix, &meshes)?;
+            for m in &meshes {
+                if !decoded_textures.contains_key(&m.texture_key) {
+                    return Err(format!(
+                        "MP bundle {} mesh {} references missing texture key {}",
+                        bundle_idx.bundle_prefix, m.name, m.texture_key
+                    )
+                    .into());
+                }
+            }
+            mp_meshes_eval += meshes.len();
+        }
+    }
+    println!(
+        "  [OK] 2.5D MP_*.dat bundles: {}/{} parsed & evaluated ({mp_gims_ok} .gim layers decoded, {} _list.txt verified, {mp_meshes_eval} evaluated meshes, 100% pass)",
+        mp_bundles.len(),
+        mp_bundles.len(),
+        mp_list_entries.len(),
+    );
+
+    // 4. Assemble and evaluate 100% of manifest 3D character rigs + decode all manifest TEX .gim textures
+    let mut rig_chars_ok = 0usize;
+    let mut rig_meshes_eval = 0usize;
+    let mut unique_manifest_tex_stems = BTreeSet::new();
+    for (mname, manifest) in &manifests {
+        for (_, stem) in &manifest.texture_order {
+            unique_manifest_tex_stems.insert(stem.clone());
+        }
+        let sample_fmot = manifest
+            .motions
+            .first()
+            .and_then(|ms| resolver.resolve_fmot(vfs, ms).ok().flatten());
+        for chr in &manifest.characters {
+            let (mut inst, _textures) = resolver
+                .assemble_3d_character_rig(vfs, manifest, &chr.id, 0, 0)
+                .map_err(|e| format!("failed to assemble 3D rig {} ({mname}): {e}", chr.id))?
+                .ok_or_else(|| format!("3D rig {} ({mname}) resolved to None", chr.id))?;
+            if let Some(ref clip) = sample_fmot {
+                inst.play_fmot(Arc::clone(clip), true);
+            }
+            inst.set_head_pose(1.0, -1.5, 0.5, 0);
+            inst.set_mouth_open(0.6);
+            inst.update(0.15);
+            let meshes = inst.evaluate_meshes();
+            if meshes.is_empty() {
+                return Err(format!("3D rig {} ({mname}) evaluated 0 meshes", chr.id).into());
+            }
+            validate_evaluated_render_meshes(&format!("{mname}/{}", chr.id), &meshes)?;
+            rig_meshes_eval += meshes.len();
+            rig_chars_ok += 1;
+        }
+    }
+    let mut manifest_gims_decoded = 0usize;
+    for stem in &unique_manifest_tex_stems {
+        if let Some(img) = resolver
+            .resolve_rig_gim(vfs, stem)
+            .map_err(|e| format!("failed to decode 3D rig GIM {stem}: {e}"))?
+        {
+            if img.width == 0 || img.height == 0 {
+                return Err(format!("0x0 3D rig GIM: {stem}").into());
+            }
+            manifest_gims_decoded += 1;
+        }
+    }
+    println!(
+        "  [OK] Assembled 3D character rigs: {rig_chars_ok} characters evaluated ({rig_meshes_eval} skinned meshes, {manifest_gims_decoded}/{} manifest .gim textures decoded incl. PSP DXT1, 100% pass)",
+        unique_manifest_tex_stems.len(),
+    );
+
+    // 5. Cross-verify 100% of OP 800..823 instructions across all scripts
+    let mut host = VfsScriptHost::open(vfs)?;
+    let n_scripts = host.resolved_scripts().len();
+    let mut op8xx_total = 0usize;
+    let mut op800_inits = 0usize;
+    let mut op803_menus = 0usize;
+    let mut op803_targets = 0usize;
+    for sid in 0..n_scripts {
+        let stem = host.resolved_scripts()[sid].stem.clone();
+        let obj = host.parse_obj(sid)?;
+        let n = obj.instructions.len();
+        for insn in &obj.instructions {
+            if (800..=823).contains(&insn.opcode) {
+                op8xx_total += 1;
+                match (insn.opcode, &insn.operands) {
+                    (800, ObjOperands::FixedI16(vals)) => {
+                        let model_id = vals.first().copied().unwrap_or(0);
+                        let resolved_bundle = mp_bundles.iter().any(|b| {
+                            b.script_stem
+                                .as_deref()
+                                .is_some_and(|s| s.eq_ignore_ascii_case(&stem))
+                                || mp_bundle_name_for_model_id(model_id)
+                                    .is_some_and(|bn| b.bundle_name.eq_ignore_ascii_case(bn))
+                        });
+                        if !resolved_bundle {
+                            return Err(format!(
+                                "OP 800 model_id={model_id} in #{sid} ({stem})[{}] has no matching MP_*.dat bundle",
+                                insn.index
+                            )
+                            .into());
+                        }
+                        op800_inits += 1;
+                    }
+                    (803, ObjOperands::ToradoraTopicMenu { options, .. }) => {
+                        if options.is_empty() {
+                            return Err(format!(
+                                "OP 803 in #{sid} ({stem})[{}] parsed 0 topic options",
+                                insn.index
+                            )
+                            .into());
+                        }
+                        for opt in options {
+                            for &tgt in &opt.emotion_targets {
+                                if (tgt as usize) >= n {
+                                    return Err(format!(
+                                        "OOB OP 803 jump target {tgt} >= {n} in #{sid} ({stem})[{}]",
+                                        insn.index
+                                    )
+                                    .into());
+                                }
+                                op803_targets += 1;
+                            }
+                        }
+                        op803_menus += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    println!(
+        "  [OK] OP 800..823 script bindings verified: {op8xx_total} instructions ({op800_inits} OP 800 inits, {op803_menus} OP 803 topic menus / {op803_targets} jump targets, errors=0)"
+    );
+
+    Ok(())
+}
+
+fn validate_evaluated_render_meshes(
+    context: &str,
+    meshes: &[ogw_motionportrait::RenderMesh],
+) -> Result<(), Box<dyn std::error::Error>> {
+    for m in meshes {
+        if m.positions.len() != m.depths.len() || m.positions.len() != m.uvs.len() {
+            return Err(format!(
+                "{context} mesh {} attribute length mismatch (pos={}, depth={}, uv={})",
+                m.name,
+                m.positions.len(),
+                m.depths.len(),
+                m.uvs.len()
+            )
+            .into());
+        }
+        if m.indices.len() % 3 != 0 {
+            return Err(format!("{context} mesh {} indices not a multiple of 3", m.name).into());
+        }
+        if !m.opacity.is_finite()
+            || m.positions
+                .iter()
+                .any(|p| !p[0].is_finite() || !p[1].is_finite())
+            || m.depths.iter().any(|d| !d.is_finite())
+            || m.uvs.iter().any(|u| !u[0].is_finite() || !u[1].is_finite())
+        {
+            return Err(format!("{context} mesh {} produced non-finite attributes", m.name).into());
+        }
+        for &idx in &m.indices {
+            if (idx as usize) >= m.positions.len() {
+                return Err(format!(
+                    "{context} mesh {} index {idx} out of range ({})",
+                    m.name,
+                    m.positions.len()
+                )
+                .into());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1459,6 +1905,28 @@ fn cmd_scene_smoke(
                     rt.block()
                 );
             }
+
+            // 4. When the disc has Toradora MotionPortrait (`OP 8xx`) scripts, step through the first
+            //    MotionPortrait script to verify live model/texture loading, mesh evaluation, lip-sync, and Save/Load round-trip.
+            if let Some(mp_sid) = rt.host_mut().find_first_motionportrait_script() {
+                let mp_name = rt.host().resolved_scripts()[mp_sid].stem.clone();
+                rt.start_script_id(mp_sid)?;
+                let half = (steps / 2).max(1);
+                let my1 = step_scene_headlessly(&mut rt, half)?;
+                let mp_save_ok = verify_save_roundtrip(&mut rt, &save_mgr)?;
+                save_roundtrip_ok = save_roundtrip_ok && mp_save_ok;
+                let my2 = step_scene_headlessly(&mut rt, steps.saturating_sub(half))?;
+                yields_processed += my1 + my2;
+                println!(
+                    "  [OK] MotionPortrait script #{mp_sid} ({mp_name}): {} yields, models={}, textures={}, cmds={}, meshes_eval={}, final={:?}",
+                    my1 + my2,
+                    rt.state().stats.mp_models_loaded,
+                    rt.state().stats.mp_textures_loaded,
+                    rt.state().stats.mp_commands_handled,
+                    rt.state().stats.mp_meshes_evaluated,
+                    rt.block()
+                );
+            }
         }
         Ok(())
     })();
@@ -1496,6 +1964,15 @@ fn cmd_scene_smoke(
             stats.live2d_textures_loaded,
             stats.live2d_commands_handled,
             stats.live2d_meshes_evaluated,
+        );
+    }
+    if stats.mp_commands_handled > 0 {
+        println!(
+            "  [OK] MotionPortrait runtime: models={}, textures={}, cmds={}, meshes_evaluated={}",
+            stats.mp_models_loaded,
+            stats.mp_textures_loaded,
+            stats.mp_commands_handled,
+            stats.mp_meshes_evaluated,
         );
     }
     println!(

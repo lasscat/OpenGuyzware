@@ -1,13 +1,55 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use ogw_audio::{decode_audio, inspect_audio, AfsReader, AudioInfo, AwbReader, DecodedAudio};
 use ogw_gfx::{decode_gim, DecodedGim, GIM_MAGIC};
 use ogw_live2d::{MocModel, MotionClip};
+use ogw_motionportrait::{
+    AimScene, Fgeo2Geometry, FmdlModel, FmotClip, FsklSkeleton, ItomFaceData,
+    MotionPortraitInstance, MpBundleAssets, MpChangeList, MpEmotionTable, RigManifest, RigPart,
+    ZmapDepthGrid,
+};
 use ogw_script::{LayerSlot, SeList};
 use ogw_vfs::{maybe_gunzip, GpdaArchive, MountedVfs, SeekmapEntry};
 
 use crate::fingerprint::{EngineError, Result};
+
+/// Indexed `MP_*.dat` 2.5D MotionPortrait bundle inside `resource.dat` (`clock.dat` or `script.dat/_MP_*`).
+#[derive(Debug, Clone)]
+pub struct MpBundleIndex {
+    pub bundle_prefix: String,
+    pub bundle_name: String,
+    pub script_stem: Option<String>,
+    pub face_entry: Option<SeekmapEntry>,
+    pub zmap_entry: Option<SeekmapEntry>,
+    pub changelist_entry: Option<SeekmapEntry>,
+    /// All `.gim` / `.gim.gz` textures inside `base.dat` and `layer.dat` of this bundle.
+    pub texture_entries: Vec<(String, SeekmapEntry)>,
+}
+
+/// Canonical *Toradora! Portable!* `OP 800` `model_id` -> `MP_*.dat` bundle stem mapping.
+pub fn mp_bundle_name_for_model_id(model_id: i16) -> Option<&'static str> {
+    match model_id {
+        0 => Some("MP_AMI00"),
+        1 => Some("MP_AMI01"),
+        2 => Some("MP_AMI02"),
+        3 => Some("MP_AMI_TIWAWA00"),
+        4 => Some("MP_INKO00"),
+        6 => Some("MP_MINORI01"),
+        7 => Some("MP_MINORI02"),
+        10 => Some("MP_SAKURA02"),
+        12 => Some("MP_SUMIRE02"),
+        14 => Some("MP_TAIGA01"),
+        15 => Some("MP_TAIGA02"),
+        16 => Some("MP_TAIGA03"),
+        17 => Some("MP_YASUKO00"),
+        18 => Some("MP_YASUKO01"),
+        _ => None,
+    }
+}
+
+/// Decoded texture lookup map (`gpu_key -> DecodedGim`) returned with resolved MotionPortrait / 3D rigs.
+pub type DecodedTextureMap = HashMap<String, Arc<DecodedGim>>;
 
 /// Decoded visual asset resolved from the seekmap or resident `first.dat` archive.
 #[derive(Debug, Clone)]
@@ -52,6 +94,18 @@ pub struct SceneAssetResolver {
     live2d_motions: Vec<SeekmapEntry>,
     live2d_textures: Vec<SeekmapEntry>,
     hit_masks: Vec<SeekmapEntry>,
+    mp_bundles: Vec<MpBundleIndex>,
+    aim_manifest: Option<Arc<RigManifest>>,
+    amm_manifest: Option<Arc<RigManifest>>,
+    act_manifest: Option<Arc<RigManifest>>,
+    card_manifest: Option<Arc<RigManifest>>,
+    mp_emotion_table: Option<Arc<MpEmotionTable>>,
+    fskl_by_stem: HashMap<String, SeekmapEntry>,
+    fmdl_by_stem: HashMap<String, SeekmapEntry>,
+    fgeo2_by_stem: HashMap<String, SeekmapEntry>,
+    fmot_by_stem: HashMap<String, SeekmapEntry>,
+    aim_by_stem: HashMap<String, SeekmapEntry>,
+    rig_gim_by_stem: HashMap<String, SeekmapEntry>,
     first_dat_sharing_names: Vec<String>,
     first_dat_systemse_names: Vec<String>,
     bgm_bank_primary: Option<AudioBankRef>,
@@ -63,6 +117,12 @@ pub struct SceneAssetResolver {
     live2d_model_cache: HashMap<usize, (String, Arc<MocModel>)>,
     live2d_motion_cache: HashMap<usize, (String, Arc<MotionClip>)>,
     live2d_texture_cache: HashMap<usize, (String, Arc<DecodedGim>)>,
+    fskl_cache: HashMap<String, Arc<FsklSkeleton>>,
+    fmdl_cache: HashMap<String, Arc<FmdlModel>>,
+    fgeo2_cache: HashMap<String, Arc<Fgeo2Geometry>>,
+    fmot_cache: HashMap<String, Arc<FmotClip>>,
+    aim_cache: HashMap<String, Arc<AimScene>>,
+    rig_gim_cache: HashMap<String, Arc<DecodedGim>>,
 }
 
 impl SceneAssetResolver {
@@ -74,11 +134,18 @@ impl SceneAssetResolver {
         let mut live2d_motions = Vec::new();
         let mut live2d_textures = Vec::new();
         let mut hit_masks = Vec::new();
+        let mut mp_bundle_map: BTreeMap<String, MpBundleIndex> = BTreeMap::new();
+        let mut fskl_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
+        let mut fmdl_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
+        let mut fgeo2_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
+        let mut fmot_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
+        let mut aim_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
+        let mut rig_gim_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
 
         if let Some(map) = vfs.seekmap() {
             // Collect depth-2 leaf entries directly under each depth-1 container, plus depth-3
-            // Live2D asset entries (`live2d/live2d_model`, `live2d_motion`, `live2d_texture`)
-            // and `hit*.txt` interaction masks.
+            // Live2D asset entries (`live2d/live2d_model`, `live2d_motion`, `live2d_texture`),
+            // `hit*.txt` interaction masks, and Gen 1.1 MotionPortrait / 3D rig assets.
             let mut current_top: Option<String> = None;
             let mut current_sub: Option<String> = None;
             for entry in &map.entries {
@@ -117,12 +184,78 @@ impl SceneAssetResolver {
                     if low.starts_with("hit") && low.ends_with(".txt") {
                         hit_masks.push(entry.clone());
                     }
+
+                    // Index MotionPortrait 2.5D bundles (`MP_*.dat/...`)
+                    if let Some((bundle_prefix, bundle_name, script_stem)) =
+                        extract_mp_bundle_prefix(&entry.path)
+                    {
+                        let idx_entry =
+                            mp_bundle_map
+                                .entry(bundle_prefix.clone())
+                                .or_insert_with(|| MpBundleIndex {
+                                    bundle_prefix,
+                                    bundle_name,
+                                    script_stem,
+                                    face_entry: None,
+                                    zmap_entry: None,
+                                    changelist_entry: None,
+                                    texture_entries: Vec::new(),
+                                });
+                        if low == "face.dat" {
+                            idx_entry.face_entry = Some(entry.clone());
+                        } else if low == "zmap.dat" {
+                            idx_entry.zmap_entry = Some(entry.clone());
+                        } else if low == "changelist.dat" {
+                            idx_entry.changelist_entry = Some(entry.clone());
+                        } else if low.ends_with(".gim") || low.ends_with(".gim.gz") {
+                            let clean_name = low.strip_suffix(".gz").unwrap_or(&low).to_string();
+                            idx_entry.texture_entries.push((clean_name, entry.clone()));
+                        }
+                    }
+
+                    // Index 3D rig assets (`.fskl`, `.fmdl`, `.fgeo2`, `.fmot`, `.aim`, and 3D `.gim`)
+                    if let Some(stem) = low.strip_suffix(".fskl") {
+                        fskl_by_stem
+                            .entry(stem.to_string())
+                            .or_insert_with(|| entry.clone());
+                    } else if let Some(stem) = low.strip_suffix(".fmdl") {
+                        fmdl_by_stem
+                            .entry(stem.to_string())
+                            .or_insert_with(|| entry.clone());
+                    } else if let Some(stem) = low.strip_suffix(".fgeo2") {
+                        fgeo2_by_stem
+                            .entry(stem.to_string())
+                            .or_insert_with(|| entry.clone());
+                    } else if let Some(stem) = low.strip_suffix(".fmot") {
+                        fmot_by_stem
+                            .entry(stem.to_string())
+                            .or_insert_with(|| entry.clone());
+                    } else if let Some(stem) = low.strip_suffix(".aim") {
+                        aim_by_stem
+                            .entry(stem.to_string())
+                            .or_insert_with(|| entry.clone());
+                    } else if (low.ends_with(".gim") || low.ends_with(".gim.gz"))
+                        && matches!(current_top.as_deref(), Some("act" | "card" | "script"))
+                    {
+                        let stem = low
+                            .strip_suffix(".gim.gz")
+                            .or_else(|| low.strip_suffix(".gim"))
+                            .unwrap_or(&low)
+                            .to_string();
+                        rig_gim_by_stem.entry(stem).or_insert_with(|| entry.clone());
+                    }
                 }
             }
         }
+        let mp_bundles: Vec<MpBundleIndex> = mp_bundle_map.into_values().collect();
 
         let mut first_dat_sharing_names = Vec::new();
         let mut first_dat_systemse_names = Vec::new();
+        let mut aim_manifest = None;
+        let mut amm_manifest = None;
+        let mut act_manifest = None;
+        let mut card_manifest = None;
+        let mut mp_emotion_table = None;
         if let Ok(first) = vfs.first_dat() {
             if let Ok(sharing) = first.open_nested("image_sharing") {
                 first_dat_sharing_names =
@@ -130,6 +263,23 @@ impl SceneAssetResolver {
             }
             if let Ok(sysse) = first.open_nested("systemse") {
                 first_dat_systemse_names = sysse.entries().iter().map(|e| e.name.clone()).collect();
+            }
+            if let Ok(text_gpda) = first.open_nested("text") {
+                if let Ok(raw) = text_gpda.read_raw("aim.res.gz") {
+                    aim_manifest = RigManifest::parse(raw).ok().map(Arc::new);
+                }
+                if let Ok(raw) = text_gpda.read_raw("amm.res.gz") {
+                    amm_manifest = RigManifest::parse(raw).ok().map(Arc::new);
+                }
+                if let Ok(raw) = text_gpda.read_raw("act.res.gz") {
+                    act_manifest = RigManifest::parse(raw).ok().map(Arc::new);
+                }
+                if let Ok(raw) = text_gpda.read_raw("card.res.gz") {
+                    card_manifest = RigManifest::parse(raw).ok().map(Arc::new);
+                }
+                if let Ok(raw) = text_gpda.read_raw("mptable.dat.gz") {
+                    mp_emotion_table = MpEmotionTable::parse(raw).ok().map(Arc::new);
+                }
             }
         }
 
@@ -202,6 +352,18 @@ impl SceneAssetResolver {
             live2d_motions,
             live2d_textures,
             hit_masks,
+            mp_bundles,
+            aim_manifest,
+            amm_manifest,
+            act_manifest,
+            card_manifest,
+            mp_emotion_table,
+            fskl_by_stem,
+            fmdl_by_stem,
+            fgeo2_by_stem,
+            fmot_by_stem,
+            aim_by_stem,
+            rig_gim_by_stem,
             first_dat_sharing_names,
             first_dat_systemse_names,
             bgm_bank_primary,
@@ -213,7 +375,299 @@ impl SceneAssetResolver {
             live2d_model_cache: HashMap::new(),
             live2d_motion_cache: HashMap::new(),
             live2d_texture_cache: HashMap::new(),
+            fskl_cache: HashMap::new(),
+            fmdl_cache: HashMap::new(),
+            fgeo2_cache: HashMap::new(),
+            fmot_cache: HashMap::new(),
+            aim_cache: HashMap::new(),
+            rig_gim_cache: HashMap::new(),
         }
+    }
+
+    pub fn mp_bundles(&self) -> &[MpBundleIndex] {
+        &self.mp_bundles
+    }
+
+    pub fn aim_manifest(&self) -> Option<&Arc<RigManifest>> {
+        self.aim_manifest.as_ref()
+    }
+
+    pub fn amm_manifest(&self) -> Option<&Arc<RigManifest>> {
+        self.amm_manifest.as_ref()
+    }
+
+    pub fn act_manifest(&self) -> Option<&Arc<RigManifest>> {
+        self.act_manifest.as_ref()
+    }
+
+    pub fn card_manifest(&self) -> Option<&Arc<RigManifest>> {
+        self.card_manifest.as_ref()
+    }
+
+    pub fn mp_emotion_table(&self) -> Option<&Arc<MpEmotionTable>> {
+        self.mp_emotion_table.as_ref()
+    }
+
+    /// Loads a 2.5D MotionPortrait `MP_*.dat` bundle by script stem (preferred) or `OP 800` `model_id`.
+    pub fn resolve_mp_bundle(
+        &mut self,
+        vfs: &mut MountedVfs,
+        script_stem: Option<&str>,
+        model_id: i16,
+    ) -> Result<Option<(MpBundleAssets, DecodedTextureMap)>> {
+        let target_bundle_name = mp_bundle_name_for_model_id(model_id);
+        let found = script_stem
+            .and_then(|st| {
+                self.mp_bundles.iter().find(|b| {
+                    b.script_stem
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(st))
+                })
+            })
+            .or_else(|| {
+                target_bundle_name.and_then(|bn| {
+                    self.mp_bundles
+                        .iter()
+                        .find(|b| b.bundle_name.eq_ignore_ascii_case(bn))
+                })
+            })
+            .or_else(|| self.mp_bundles.first())
+            .cloned();
+
+        let Some(bundle) = found else {
+            return Ok(None);
+        };
+        self.load_mp_bundle_index(vfs, &bundle).map(Some)
+    }
+
+    /// Loads and decodes a specific indexed `MP_*.dat` bundle (`face.dat`, `zmap.dat`, `changelist.dat`, and all `.gim.gz` layers).
+    pub fn load_mp_bundle_index(
+        &mut self,
+        vfs: &mut MountedVfs,
+        bundle: &MpBundleIndex,
+    ) -> Result<(MpBundleAssets, DecodedTextureMap)> {
+        let face_entry = bundle.face_entry.as_ref().ok_or_else(|| {
+            EngineError::Runtime(format!("{} missing face.dat", bundle.bundle_prefix))
+        })?;
+        let zmap_entry = bundle.zmap_entry.as_ref().ok_or_else(|| {
+            EngineError::Runtime(format!("{} missing zmap.dat", bundle.bundle_prefix))
+        })?;
+        let cl_entry = bundle.changelist_entry.as_ref().ok_or_else(|| {
+            EngineError::Runtime(format!("{} missing changelist.dat", bundle.bundle_prefix))
+        })?;
+
+        let face = Arc::new(
+            ItomFaceData::parse(&vfs.read_seekmap_entry(face_entry)?)
+                .map_err(|e| EngineError::Runtime(format!("{}: {e}", face_entry.path)))?,
+        );
+        let zmap = Arc::new(
+            ZmapDepthGrid::parse(&vfs.read_seekmap_entry(zmap_entry)?)
+                .map_err(|e| EngineError::Runtime(format!("{}: {e}", zmap_entry.path)))?,
+        );
+        let change_list = Arc::new(
+            MpChangeList::parse(&vfs.read_seekmap_entry(cl_entry)?)
+                .map_err(|e| EngineError::Runtime(format!("{}: {e}", cl_entry.path)))?,
+        );
+
+        let mut texture_keys = HashMap::with_capacity(bundle.texture_entries.len());
+        let mut decoded_textures = HashMap::with_capacity(bundle.texture_entries.len());
+        for (fname, entry) in &bundle.texture_entries {
+            let raw = vfs.read_seekmap_entry(entry)?;
+            let dec = maybe_gunzip(&raw)?;
+            let gim = Arc::new(decode_gim(&dec)?);
+            let gpu_key = format!("mp/{}/{}", bundle.bundle_name, fname);
+            texture_keys.insert(fname.clone(), gpu_key.clone());
+            if let Some(stem) = fname.strip_suffix(".gim") {
+                texture_keys.insert(stem.to_string(), gpu_key.clone());
+            }
+            decoded_textures.insert(gpu_key, gim);
+        }
+
+        Ok((
+            MpBundleAssets {
+                bundle_name: bundle.bundle_name.clone(),
+                face,
+                zmap,
+                change_list,
+                texture_keys,
+            },
+            decoded_textures,
+        ))
+    }
+
+    pub fn resolve_fskl(
+        &mut self,
+        vfs: &mut MountedVfs,
+        stem: &str,
+    ) -> Result<Option<Arc<FsklSkeleton>>> {
+        let key = stem.trim().to_ascii_lowercase();
+        if let Some(cached) = self.fskl_cache.get(&key) {
+            return Ok(Some(Arc::clone(cached)));
+        }
+        let Some(entry) = self.fskl_by_stem.get(&key).cloned() else {
+            return Ok(None);
+        };
+        let raw = vfs.read_seekmap_entry(&entry)?;
+        let skl = Arc::new(
+            FsklSkeleton::parse(&raw)
+                .map_err(|e| EngineError::Runtime(format!(".fskl {}: {e}", entry.path)))?,
+        );
+        self.fskl_cache.insert(key, Arc::clone(&skl));
+        Ok(Some(skl))
+    }
+
+    pub fn resolve_fmdl(
+        &mut self,
+        vfs: &mut MountedVfs,
+        stem: &str,
+    ) -> Result<Option<Arc<FmdlModel>>> {
+        let key = stem.trim().to_ascii_lowercase();
+        if let Some(cached) = self.fmdl_cache.get(&key) {
+            return Ok(Some(Arc::clone(cached)));
+        }
+        let Some(entry) = self.fmdl_by_stem.get(&key).cloned() else {
+            return Ok(None);
+        };
+        let raw = vfs.read_seekmap_entry(&entry)?;
+        let mdl = Arc::new(
+            FmdlModel::parse(&raw)
+                .map_err(|e| EngineError::Runtime(format!(".fmdl {}: {e}", entry.path)))?,
+        );
+        self.fmdl_cache.insert(key, Arc::clone(&mdl));
+        Ok(Some(mdl))
+    }
+
+    pub fn resolve_fgeo2(
+        &mut self,
+        vfs: &mut MountedVfs,
+        stem: &str,
+    ) -> Result<Option<Arc<Fgeo2Geometry>>> {
+        let key = stem.trim().to_ascii_lowercase();
+        if let Some(cached) = self.fgeo2_cache.get(&key) {
+            return Ok(Some(Arc::clone(cached)));
+        }
+        let Some(entry) = self.fgeo2_by_stem.get(&key).cloned() else {
+            return Ok(None);
+        };
+        let raw = vfs.read_seekmap_entry(&entry)?;
+        let geo = Arc::new(
+            Fgeo2Geometry::parse(&raw)
+                .map_err(|e| EngineError::Runtime(format!(".fgeo2 {}: {e}", entry.path)))?,
+        );
+        self.fgeo2_cache.insert(key, Arc::clone(&geo));
+        Ok(Some(geo))
+    }
+
+    pub fn resolve_fmot(
+        &mut self,
+        vfs: &mut MountedVfs,
+        stem: &str,
+    ) -> Result<Option<Arc<FmotClip>>> {
+        let key = stem.trim().to_ascii_lowercase();
+        if let Some(cached) = self.fmot_cache.get(&key) {
+            return Ok(Some(Arc::clone(cached)));
+        }
+        let Some(entry) = self.fmot_by_stem.get(&key).cloned() else {
+            return Ok(None);
+        };
+        let raw = vfs.read_seekmap_entry(&entry)?;
+        let clip = Arc::new(
+            FmotClip::parse(&raw)
+                .map_err(|e| EngineError::Runtime(format!(".fmot {}: {e}", entry.path)))?,
+        );
+        self.fmot_cache.insert(key, Arc::clone(&clip));
+        Ok(Some(clip))
+    }
+
+    pub fn resolve_aim(
+        &mut self,
+        vfs: &mut MountedVfs,
+        stem: &str,
+    ) -> Result<Option<Arc<AimScene>>> {
+        let key = stem.trim().to_ascii_lowercase();
+        if let Some(cached) = self.aim_cache.get(&key) {
+            return Ok(Some(Arc::clone(cached)));
+        }
+        let Some(entry) = self.aim_by_stem.get(&key).cloned() else {
+            return Ok(None);
+        };
+        let raw = vfs.read_seekmap_entry(&entry)?;
+        let scene = Arc::new(
+            AimScene::parse(&raw)
+                .map_err(|e| EngineError::Runtime(format!(".aim {}: {e}", entry.path)))?,
+        );
+        self.aim_cache.insert(key, Arc::clone(&scene));
+        Ok(Some(scene))
+    }
+
+    pub fn resolve_rig_gim(
+        &mut self,
+        vfs: &mut MountedVfs,
+        stem: &str,
+    ) -> Result<Option<Arc<DecodedGim>>> {
+        let low = stem.trim().to_ascii_lowercase();
+        let key = low
+            .strip_suffix(".gim.gz")
+            .or_else(|| low.strip_suffix(".gim"))
+            .unwrap_or(&low)
+            .to_string();
+        if let Some(cached) = self.rig_gim_cache.get(&key) {
+            return Ok(Some(Arc::clone(cached)));
+        }
+        let Some(entry) = self.rig_gim_by_stem.get(&key).cloned() else {
+            return Ok(None);
+        };
+        let raw = vfs.read_seekmap_entry(&entry)?;
+        let dec = maybe_gunzip(&raw)?;
+        let gim = Arc::new(decode_gim(&dec)?);
+        self.rig_gim_cache.insert(key, Arc::clone(&gim));
+        Ok(Some(gim))
+    }
+
+    /// Assembles a complete 3D character rig (`MotionPortraitInstance::from_rig`) from a manifest
+    /// character ID (e.g. `"TAIGA"`, `"RYUJI"`, `"Ami"` in `act.res` / `aim.res` / `amm.res`).
+    pub fn assemble_3d_character_rig(
+        &mut self,
+        vfs: &mut MountedVfs,
+        manifest: &RigManifest,
+        char_id: &str,
+        face_index: usize,
+        hand_pose_index: usize,
+    ) -> Result<Option<(MotionPortraitInstance, DecodedTextureMap)>> {
+        let Some(chr) = manifest.find_character(char_id).cloned() else {
+            return Ok(None);
+        };
+        let Some(skeleton) = self.resolve_fskl(vfs, &chr.skeleton)? else {
+            return Ok(None);
+        };
+
+        let resolved_parts = manifest.resolve_character_parts(&chr, face_index, hand_pose_index);
+        let mut parts = Vec::new();
+        let mut textures = HashMap::new();
+
+        for (order, (alias, fmdl_stem, tex_stem_opt)) in resolved_parts.into_iter().enumerate() {
+            let Some(model) = self.resolve_fmdl(vfs, &fmdl_stem)? else {
+                continue;
+            };
+            let tex_stem = tex_stem_opt
+                .or_else(|| model.primary_texture_name().map(str::to_string))
+                .unwrap_or_else(|| fmdl_stem.clone());
+            let gpu_key = format!("rig/{}", tex_stem.to_ascii_lowercase());
+            if !textures.contains_key(&gpu_key) {
+                if let Some(gim) = self.resolve_rig_gim(vfs, &tex_stem)? {
+                    textures.insert(gpu_key.clone(), gim);
+                }
+            }
+            parts.push(RigPart::new(alias, model, gpu_key, order as i32));
+        }
+
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((
+            MotionPortraitInstance::from_rig(skeleton, parts),
+            textures,
+        )))
     }
 
     /// Lists indexed `.moc` entries from `live2d/live2d_model`.
@@ -866,4 +1320,34 @@ pub fn infer_live2d_textures_for_model(
     }
 
     chosen
+}
+
+fn extract_mp_bundle_prefix(path: &str) -> Option<(String, String, Option<String>)> {
+    let segs: Vec<&str> = path.split('/').collect();
+    for (idx, seg) in segs.iter().enumerate() {
+        let up = seg.to_ascii_uppercase();
+        if up.starts_with("MP_") && up.ends_with(".DAT") {
+            let prefix = segs[..=idx].join("/");
+            let bundle_name = seg
+                .strip_suffix(".dat")
+                .or_else(|| seg.strip_suffix(".DAT"))
+                .unwrap_or(seg)
+                .to_string();
+            let script_stem = if segs
+                .first()
+                .is_some_and(|s| s.eq_ignore_ascii_case("script.dat"))
+            {
+                segs.get(1).map(|s| {
+                    s.strip_suffix(".dat")
+                        .or_else(|| s.strip_suffix(".DAT"))
+                        .unwrap_or(s)
+                        .to_string()
+                })
+            } else {
+                None
+            };
+            return Some((prefix, bundle_name, script_stem));
+        }
+    }
+    None
 }

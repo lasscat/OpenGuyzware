@@ -26,11 +26,11 @@ cargo build --release -p ogw-cli
 
 ## Android (Cross-Check Today, Full APK in Milestone 6)
 
-Core library crates (`ogw-vfs`, `ogw-gfx`, `ogw-audio`, `ogw-video`, `ogw-script`, `ogw-live2d`, `ogw-engine`) are kept 100% pure-Rust and Android-compatible:
+Core library crates (`ogw-vfs`, `ogw-gfx`, `ogw-audio`, `ogw-video`, `ogw-script`, `ogw-live2d`, `ogw-motionportrait`, `ogw-engine`) are kept 100% pure-Rust and Android-compatible:
 
 ```bash
 rustup target add aarch64-linux-android
-cargo check --target aarch64-linux-android -p ogw-vfs -p ogw-gfx -p ogw-audio -p ogw-video -p ogw-script -p ogw-live2d -p ogw-engine
+cargo check --target aarch64-linux-android -p ogw-vfs -p ogw-gfx -p ogw-audio -p ogw-video -p ogw-script -p ogw-live2d -p ogw-motionportrait -p ogw-engine
 ```
 
 Full Android APK builds (Milestone 6) will use Android NDK + `cargo-ndk` + Gradle with Kotlin `GameActivity` and Vulkan rendering via `wgpu`.

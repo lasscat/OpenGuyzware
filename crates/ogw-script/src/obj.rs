@@ -148,6 +148,15 @@ pub struct OisChoiceOption {
     pub style: u32,
 }
 
+/// Single intensity/style option inside Toradora `OP 803` (`MP_TOPIC_MENU`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TopicMenuOption {
+    pub label: String,
+    pub flag: u32,
+    /// 8 target instruction indices corresponding to the 8 `mptable.dat` emotion levels (`喜①..楽②`).
+    pub emotion_targets: [u32; 8],
+}
+
 /// Decoded structured operands for an `.obj` instruction.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum ObjOperands {
@@ -246,6 +255,8 @@ pub enum ObjOperands {
         entry_count: u32,
         title: String,
         prompt: String,
+        #[serde(default)]
+        options: Vec<TopicMenuOption>,
         raw_tail_len: usize,
     },
     OisChoice {
@@ -653,11 +664,14 @@ fn decode_operands(
             Ok(ObjOperands::FixedI32(words))
         }
         OperandFormat::FixedI16 => {
+            // OP 800 (MP_INIT) carries 10 i16 values (model_id, topic_count, _, x, _, y, _, w, _, h);
+            // OP 712 (SLOT_MASK) carries 6 i16 values.
+            let take_n = if opcode == 800 { 10 } else { 6 };
             let vals: Vec<i16> = pay
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .take(6)
+                .take(take_n)
                 .map(|&c| i16::from_le_bytes(c))
                 .collect();
             Ok(ObjOperands::FixedI16(vals))
@@ -697,13 +711,38 @@ fn decode_operands(
             let entry_count = read_u32(pay, 4)?;
             let mut pos = 8usize;
             let title = read_utf16_prefixed(pay, &mut pos)?;
-            let prompt = read_utf16_prefixed(pay, &mut pos)?;
+            let mut options = Vec::with_capacity(entry_count as usize);
+            let mut prompt = String::new();
+            for i in 0..entry_count {
+                if pos + 4 > pay.len() {
+                    break;
+                }
+                let label = read_utf16_prefixed(pay, &mut pos)?;
+                if i == 0 {
+                    prompt = label.clone();
+                }
+                if pos + 36 <= pay.len() {
+                    let flag = read_u32(pay, pos)?;
+                    pos += 4;
+                    let mut emotion_targets = [0u32; 8];
+                    for tgt in &mut emotion_targets {
+                        *tgt = read_u32(pay, pos)?;
+                        pos += 4;
+                    }
+                    options.push(TopicMenuOption {
+                        label,
+                        flag,
+                        emotion_targets,
+                    });
+                }
+            }
             let raw_tail_len = pay.len().saturating_sub(pos);
             Ok(ObjOperands::ToradoraTopicMenu {
                 slot_id,
                 entry_count,
                 title,
                 prompt,
+                options,
                 raw_tail_len,
             })
         }

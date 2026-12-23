@@ -244,13 +244,17 @@ impl QuadCommand {
     }
 }
 
-/// Arbitrary indexed 2D textured triangle mesh (e.g. Live2D `.moc` drawables) rasterized at
-/// native HiDPI display resolution inside the `480×272` virtual coordinate space.
+/// Arbitrary indexed 2D or projected-3D textured triangle mesh (Live2D `.moc` drawables,
+/// MotionPortrait 2.5D depth-displaced grids, and 3D skinned `.fmdl` character rigs)
+/// rasterized at native HiDPI display resolution inside the `480×272` virtual coordinate space.
 #[derive(Debug, Clone)]
 pub struct MeshCommand {
     pub texture: TextureRef,
     /// Per-vertex 2D positions (in model local space if `transform != IDENTITY`, or virtual `480×272` space).
     pub positions: Vec<[f32; 2]>,
+    /// Optional per-vertex normalized NDC depth (`0.0` = near, `1.0` = far) matching `positions`.
+    /// When `None`, every vertex uses `0.0`.
+    pub depths: Option<Vec<f32>>,
     /// Per-vertex normalized top-down texture UV coordinates `[u, v]` matching `positions`.
     pub uvs: Vec<[f32; 2]>,
     /// Triangle index list (`indices.len() % 3 == 0`).
@@ -263,10 +267,16 @@ pub struct MeshCommand {
     pub transform: MeshTransform,
     /// When `true`, applies the frame's `CameraTransform` (world/portrait space).
     pub apply_camera: bool,
+    /// When `true`, enables `Depth32Float` depth testing (`LessEqual`) for 3D `.fmdl` meshes.
+    pub depth_test: bool,
+    /// When `true`, writes fragment depth into the `Depth32Float` buffer.
+    pub depth_write: bool,
+    /// When `true`, enables hardware backface culling (`Face::Back`).
+    pub cull_backface: bool,
 }
 
 impl MeshCommand {
-    /// Creates an indexed world-space textured triangle mesh with identity model transform.
+    /// Creates an indexed world-space 2D textured triangle mesh with identity model transform.
     pub fn textured_world(
         key: impl Into<String>,
         positions: Vec<[f32; 2]>,
@@ -278,12 +288,47 @@ impl MeshCommand {
         Self {
             texture: TextureRef::Cached(key.into()),
             positions,
+            depths: None,
             uvs,
             indices,
             color,
             blend_mode,
             transform: MeshTransform::IDENTITY,
             apply_camera: true,
+            depth_test: false,
+            depth_write: false,
+            cull_backface: false,
+        }
+    }
+
+    /// Creates a perspective-projected 3D/2.5D textured triangle mesh with per-vertex depths
+    /// and configurable GPU depth testing and backface culling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn projected_3d(
+        key: impl Into<String>,
+        positions: Vec<[f32; 2]>,
+        depths: Vec<f32>,
+        uvs: Vec<[f32; 2]>,
+        indices: Vec<u16>,
+        color: [f32; 4],
+        depth_test: bool,
+        depth_write: bool,
+        cull_backface: bool,
+        apply_camera: bool,
+    ) -> Self {
+        Self {
+            texture: TextureRef::Cached(key.into()),
+            positions,
+            depths: Some(depths),
+            uvs,
+            indices,
+            color,
+            blend_mode: BlendMode::Alpha,
+            transform: MeshTransform::IDENTITY,
+            apply_camera,
+            depth_test,
+            depth_write,
+            cull_backface,
         }
     }
 }
@@ -310,9 +355,25 @@ impl From<MeshCommand> for DrawCommand {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct CompositorVertex {
-    pos: [f32; 2],
+    pos: [f32; 3],
     uv: [f32; 2],
     color: [f32; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PipelineKind {
+    Alpha2d,
+    Additive2d,
+    Multiply2d,
+    AlphaDepth3d,
+    AlphaDepth3dCulled,
+}
+
+struct DepthAttachment {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
 }
 
 struct GpuTextureEntry {
@@ -325,14 +386,14 @@ struct GpuTextureEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DrawBatch {
     texture: TextureRef,
-    blend_mode: BlendMode,
+    pipeline: PipelineKind,
     index_start: u32,
     index_count: u32,
 }
 
 const COMPOSITOR_SHADER_WGSL: &str = r#"
 struct VertexInput {
-    @location(0) pos: vec2<f32>,
+    @location(0) pos: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
 };
@@ -346,7 +407,7 @@ struct VertexOutput {
 @vertex
 fn vs_main(in: VertexInput) -> VertexOutput {
     var out: VertexOutput;
-    out.clip_pos = vec4<f32>(in.pos, 0.0, 1.0);
+    out.clip_pos = vec4<f32>(in.pos, 1.0);
     out.uv = in.uv;
     out.color = in.color;
     return out;
@@ -372,13 +433,17 @@ fn fs_multiply(in: VertexOutput) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// HiDPI `wgpu` 2D scene compositor operating in virtual `480×272` PSP coordinates
+/// HiDPI `wgpu` 2D & projected-3D scene compositor operating in virtual `480×272` PSP coordinates
 /// with aspect-preserving letterboxing/pillarboxing, layered alpha/additive/multiply blending,
-/// indexed 2D textured triangle meshes (Live2D `.moc`), sprite tint/scale, screen fades, and camera transforms.
+/// depth-buffered 3D `.fmdl` / MotionPortrait meshes, indexed 2D Live2D `.moc` triangle meshes,
+/// sprite tint/scale, screen fades, and camera transforms.
 pub struct SceneCompositor {
     pipeline_alpha: wgpu::RenderPipeline,
     pipeline_additive: wgpu::RenderPipeline,
     pipeline_multiply: wgpu::RenderPipeline,
+    pipeline_depth_3d: wgpu::RenderPipeline,
+    pipeline_depth_3d_culled: wgpu::RenderPipeline,
+    depth_target: Option<DepthAttachment>,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler_linear: wgpu::Sampler,
     white_tex: GpuTextureEntry,
@@ -438,6 +503,8 @@ impl SceneCompositor {
             "ogw-gfx-pipeline-alpha",
             "fs_main",
             wgpu::BlendState::ALPHA_BLENDING,
+            false,
+            None,
         );
         let pipeline_additive = create_blend_pipeline(
             device,
@@ -458,6 +525,8 @@ impl SceneCompositor {
                     operation: wgpu::BlendOperation::Add,
                 },
             },
+            false,
+            None,
         );
         let pipeline_multiply = create_blend_pipeline(
             device,
@@ -478,6 +547,30 @@ impl SceneCompositor {
                     operation: wgpu::BlendOperation::Add,
                 },
             },
+            false,
+            None,
+        );
+        let pipeline_depth_3d = create_blend_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            surface_format,
+            "ogw-gfx-pipeline-depth-3d",
+            "fs_main",
+            wgpu::BlendState::ALPHA_BLENDING,
+            true,
+            None,
+        );
+        let pipeline_depth_3d_culled = create_blend_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            surface_format,
+            "ogw-gfx-pipeline-depth-3d-culled",
+            "fs_main",
+            wgpu::BlendState::ALPHA_BLENDING,
+            true,
+            Some(wgpu::Face::Back),
         );
 
         let sampler_linear = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -534,6 +627,9 @@ impl SceneCompositor {
             pipeline_alpha,
             pipeline_additive,
             pipeline_multiply,
+            pipeline_depth_3d,
+            pipeline_depth_3d_culled,
+            depth_target: None,
             bind_group_layout,
             sampler_linear,
             white_tex,
@@ -543,6 +639,38 @@ impl SceneCompositor {
             vertex_capacity: initial_vcap,
             index_buffer,
             index_capacity: initial_icap,
+        }
+    }
+
+    fn ensure_depth_target(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needs_recreate = self
+            .depth_target
+            .as_ref()
+            .is_none_or(|d| d.width != w || d.height != h);
+        if needs_recreate {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("ogw-gfx-depth32f"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.depth_target = Some(DepthAttachment {
+                _texture: texture,
+                view,
+                width: w,
+                height: h,
+            });
         }
     }
 
@@ -691,15 +819,20 @@ impl SceneCompositor {
             queue.write_buffer(&self.index_buffer, 0, bytemuck::cast_slice(&indices));
         }
 
+        let surf_w = viewport.surface_width.round().max(1.0) as u32;
+        let surf_h = viewport.surface_height.round().max(1.0) as u32;
+        self.ensure_depth_target(device, surf_w, surf_h);
+
         let scissor_x = viewport.offset_x.floor().max(0.0) as u32;
         let scissor_y = viewport.offset_y.floor().max(0.0) as u32;
         let scissor_w = (viewport.width.ceil() as u32)
-            .min((viewport.surface_width as u32).saturating_sub(scissor_x))
+            .min(surf_w.saturating_sub(scissor_x))
             .max(1);
         let scissor_h = (viewport.height.ceil() as u32)
-            .min((viewport.surface_height as u32).saturating_sub(scissor_y))
+            .min(surf_h.saturating_sub(scissor_y))
             .max(1);
 
+        let depth_view = &self.depth_target.as_ref().unwrap().view;
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ogw-gfx-scene-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -710,7 +843,14 @@ impl SceneCompositor {
                     store: wgpu::StoreOp::Store,
                 },
             })],
-            depth_stencil_attachment: None,
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
             occlusion_query_set: None,
             timestamp_writes: None,
         });
@@ -719,16 +859,18 @@ impl SceneCompositor {
         rpass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         rpass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
 
-        let mut active_blend: Option<BlendMode> = None;
+        let mut active_pipeline: Option<PipelineKind> = None;
         for batch in &batches {
-            if active_blend != Some(batch.blend_mode) {
-                let pipeline = match batch.blend_mode {
-                    BlendMode::Alpha => &self.pipeline_alpha,
-                    BlendMode::Additive => &self.pipeline_additive,
-                    BlendMode::Multiply => &self.pipeline_multiply,
+            if active_pipeline != Some(batch.pipeline) {
+                let pipeline = match batch.pipeline {
+                    PipelineKind::Alpha2d => &self.pipeline_alpha,
+                    PipelineKind::Additive2d => &self.pipeline_additive,
+                    PipelineKind::Multiply2d => &self.pipeline_multiply,
+                    PipelineKind::AlphaDepth3d => &self.pipeline_depth_3d,
+                    PipelineKind::AlphaDepth3dCulled => &self.pipeline_depth_3d_culled,
                 };
                 rpass.set_pipeline(pipeline);
-                active_blend = Some(batch.blend_mode);
+                active_pipeline = Some(batch.pipeline);
             }
 
             let bind_group = match &batch.texture {
@@ -781,22 +923,22 @@ fn build_indexed_batches(
                 let idx_start = indices.len() as u32;
                 vertices.extend_from_slice(&[
                     CompositorVertex {
-                        pos: p0,
+                        pos: [p0[0], p0[1], 0.0],
                         uv: [u0, v0],
                         color: c,
                     },
                     CompositorVertex {
-                        pos: p1,
+                        pos: [p1[0], p1[1], 0.0],
                         uv: [u1, v0],
                         color: c,
                     },
                     CompositorVertex {
-                        pos: p2,
+                        pos: [p2[0], p2[1], 0.0],
                         uv: [u1, v1],
                         color: c,
                     },
                     CompositorVertex {
-                        pos: p3,
+                        pos: [p3[0], p3[1], 0.0],
                         uv: [u0, v1],
                         color: c,
                     },
@@ -809,7 +951,13 @@ fn build_indexed_batches(
                     base_v + 2,
                     base_v + 3,
                 ]);
-                push_batch(&mut batches, &q.texture, BlendMode::Alpha, idx_start, 6);
+                push_batch(
+                    &mut batches,
+                    &q.texture,
+                    PipelineKind::Alpha2d,
+                    idx_start,
+                    6,
+                );
             }
             DrawCommand::Mesh(m) => {
                 if m.color[3] <= 0.0005
@@ -823,6 +971,7 @@ fn build_indexed_batches(
                 let idx_start = indices.len() as u32;
                 let n_verts = m.positions.len();
                 let c = m.color;
+                let depths_ref = m.depths.as_deref();
 
                 for i in 0..n_verts {
                     let mut vpt = m.transform.apply_point(m.positions[i]);
@@ -830,8 +979,12 @@ fn build_indexed_batches(
                         vpt = camera.apply_point(vpt);
                     }
                     let ndc = viewport.virtual_to_ndc(vpt[0], vpt[1]);
+                    let z = depths_ref
+                        .and_then(|ds| ds.get(i).copied())
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0);
                     vertices.push(CompositorVertex {
-                        pos: ndc,
+                        pos: [ndc[0], ndc[1], z],
                         uv: m.uvs[i],
                         color: c,
                     });
@@ -850,10 +1003,23 @@ fn build_indexed_batches(
                     }
                 }
                 if pushed_indices > 0 {
+                    let pipeline = if m.depth_test || m.depth_write {
+                        if m.cull_backface {
+                            PipelineKind::AlphaDepth3dCulled
+                        } else {
+                            PipelineKind::AlphaDepth3d
+                        }
+                    } else {
+                        match m.blend_mode {
+                            BlendMode::Alpha => PipelineKind::Alpha2d,
+                            BlendMode::Additive => PipelineKind::Additive2d,
+                            BlendMode::Multiply => PipelineKind::Multiply2d,
+                        }
+                    };
                     push_batch(
                         &mut batches,
                         &m.texture,
-                        m.blend_mode,
+                        pipeline,
                         idx_start,
                         pushed_indices,
                     );
@@ -868,24 +1034,25 @@ fn build_indexed_batches(
 fn push_batch(
     batches: &mut Vec<DrawBatch>,
     texture: &TextureRef,
-    blend_mode: BlendMode,
+    pipeline: PipelineKind,
     index_start: u32,
     index_count: u32,
 ) {
     if let Some(last) = batches.last_mut() {
-        if last.texture == *texture && last.blend_mode == blend_mode {
+        if last.texture == *texture && last.pipeline == pipeline {
             last.index_count += index_count;
             return;
         }
     }
     batches.push(DrawBatch {
         texture: texture.clone(),
-        blend_mode,
+        pipeline,
         index_start,
         index_count,
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_blend_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -894,6 +1061,8 @@ fn create_blend_pipeline(
     label: &str,
     frag_entry: &str,
     blend: wgpu::BlendState,
+    depth_enabled: bool,
+    cull_mode: Option<wgpu::Face>,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
@@ -907,18 +1076,18 @@ fn create_blend_pipeline(
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &[
                     wgpu::VertexAttribute {
-                        format: wgpu::VertexFormat::Float32x2,
+                        format: wgpu::VertexFormat::Float32x3,
                         offset: 0,
                         shader_location: 0,
                     },
                     wgpu::VertexAttribute {
                         format: wgpu::VertexFormat::Float32x2,
-                        offset: 8,
+                        offset: 12,
                         shader_location: 1,
                     },
                     wgpu::VertexAttribute {
                         format: wgpu::VertexFormat::Float32x4,
-                        offset: 16,
+                        offset: 20,
                         shader_location: 2,
                     },
                 ],
@@ -938,12 +1107,22 @@ fn create_blend_pipeline(
             topology: wgpu::PrimitiveTopology::TriangleList,
             strip_index_format: None,
             front_face: wgpu::FrontFace::Ccw,
-            cull_mode: None,
+            cull_mode,
             polygon_mode: wgpu::PolygonMode::Fill,
             unclipped_depth: false,
             conservative: false,
         },
-        depth_stencil: None,
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: depth_enabled,
+            depth_compare: if depth_enabled {
+                wgpu::CompareFunction::LessEqual
+            } else {
+                wgpu::CompareFunction::Always
+            },
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
         multisample: wgpu::MultisampleState::default(),
         multiview: None,
         cache: None,
@@ -1065,6 +1244,7 @@ mod tests {
         let mesh_a = MeshCommand {
             texture: TextureRef::Cached("tex0".into()),
             positions: vec![[0.0, 0.0], [100.0, 0.0], [50.0, 100.0]],
+            depths: None,
             uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
             indices: vec![0, 1, 2],
             color: [1.0, 1.0, 1.0, 1.0],
@@ -1075,11 +1255,26 @@ mod tests {
                 translate: [240.0, 136.0],
             },
             apply_camera: true,
+            depth_test: false,
+            depth_write: false,
+            cull_backface: false,
         };
         let mut mesh_b = mesh_a.clone();
         mesh_b.blend_mode = BlendMode::Alpha; // merges with mesh_a!
         let mut mesh_c = mesh_a.clone();
         mesh_c.blend_mode = BlendMode::Additive; // starts new batch!
+        let mesh_3d = MeshCommand::projected_3d(
+            "tex0",
+            vec![[100.0, 50.0], [200.0, 50.0], [150.0, 150.0]],
+            vec![0.2, 0.4, 0.6],
+            vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
+            vec![0, 1, 2],
+            [1.0, 1.0, 1.0, 1.0],
+            true,
+            true,
+            true,
+            false,
+        );
 
         let commands = vec![
             DrawCommand::Quad(QuadCommand::solid_hud(
@@ -1089,16 +1284,20 @@ mod tests {
             DrawCommand::Mesh(mesh_a),
             DrawCommand::Mesh(mesh_b),
             DrawCommand::Mesh(mesh_c),
+            DrawCommand::Mesh(mesh_3d),
         ];
 
         let (verts, idxs, batches) = build_indexed_batches(vp, cam, &commands);
-        assert_eq!(verts.len(), 4 + 3 + 3 + 3);
-        assert_eq!(idxs.len(), 6 + 3 + 3 + 3);
-        assert_eq!(batches.len(), 3);
+        assert_eq!(verts.len(), 4 + 3 + 3 + 3 + 3);
+        assert_eq!(idxs.len(), 6 + 3 + 3 + 3 + 3);
+        assert_eq!(batches.len(), 4);
         assert_eq!(batches[0].index_count, 6);
-        assert_eq!(batches[1].blend_mode, BlendMode::Alpha);
+        assert_eq!(batches[1].pipeline, PipelineKind::Alpha2d);
         assert_eq!(batches[1].index_count, 6);
-        assert_eq!(batches[2].blend_mode, BlendMode::Additive);
+        assert_eq!(batches[2].pipeline, PipelineKind::Additive2d);
         assert_eq!(batches[2].index_count, 3);
+        assert_eq!(batches[3].pipeline, PipelineKind::AlphaDepth3dCulled);
+        assert!((verts[13].pos[2] - 0.2).abs() < 1e-5);
+        assert!((verts[15].pos[2] - 0.6).abs() < 1e-5);
     }
 }

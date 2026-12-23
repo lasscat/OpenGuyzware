@@ -7,15 +7,17 @@ pub mod scene;
 pub mod script_host;
 
 pub use assets::{
-    decode_gim_or_bundle, infer_live2d_textures_for_model, ResolvedAudioHeader, ResolvedAudioTrack,
-    ResolvedGimAsset, SceneAssetResolver,
+    decode_gim_or_bundle, infer_live2d_textures_for_model, mp_bundle_name_for_model_id,
+    DecodedTextureMap, MpBundleIndex, ResolvedAudioHeader, ResolvedAudioTrack, ResolvedGimAsset,
+    SceneAssetResolver,
 };
 pub use fingerprint::{
     generate_fingerprint, EngineError, FirstDatEntrySummary, FirstDatSummary, GameFingerprint,
     Result, SeekmapSummary,
 };
 pub use portrait::{
-    Live2dPortraitActor, SavedLive2dPortraitState, SavedPortraitState, StaticSpritePortrait,
+    Live2dPortraitActor, MotionPortraitActor, MpTopicSlot, SavedLive2dPortraitState,
+    SavedMotionPortraitState, SavedPortraitState, StaticSpritePortrait,
 };
 pub use profile::{
     lookup_known_game, KnownGame, PortraitActor, KNOWN_GAMES, PSP_VIRTUAL_HEIGHT, PSP_VIRTUAL_WIDTH,
