@@ -18,6 +18,21 @@ pub enum EngineError {
 
     #[error("script table error: {0}")]
     Script(#[from] ogw_script::ScriptError),
+
+    #[error("graphics error: {0}")]
+    Gfx(#[from] ogw_gfx::GfxError),
+
+    #[error("audio error: {0}")]
+    Audio(#[from] ogw_audio::AudioError),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("scene runtime error: {0}")]
+    Runtime(String),
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;

@@ -342,6 +342,7 @@ impl VmHost for VfsScriptHost<'_> {
         let obj = self.parse_obj(script_id).map_err(|e| match e {
             EngineError::Script(se) => se,
             EngineError::Vfs(ve) => ScriptError::Vfs(ve),
+            other => ScriptError::VmError(other.to_string()),
         })?;
         let ir = IrScript::lower(&obj, Some(script_id), Some(stem));
         self.ir_cache.insert(script_id, ir.clone());

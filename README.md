@@ -35,7 +35,7 @@ See [docs/engine-versions.md](docs/engine-versions.md) for the full version matr
 
 ---
 
-## Quick Start (Milestone 2 — `ogw-cli`, `ogw-script` VM, & `ogw-desktop`)
+## Quick Start (Milestone 3 — Playable Desktop VN Mode, `ogw-gfx`, `ogw-engine`, & `ogw-cli`)
 
 ### Prerequisites
 - Rust toolchain (`rustup` / `cargo`, stable 1.85+)
@@ -46,10 +46,35 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-### Inspect, Disassemble & Verify a Local Game Dump (ISO or Extracted UMD Directory)
+### Play a Local Game Dump (ISO or Extracted UMD Directory)
 ```bash
-# Launch the native wgpu + winit desktop asset explorer (browse seekmap, preview GIMs, play CRI audio)
+# Launch directly in Playable Visual Novel mode (HiDPI wgpu 480x272 scene + Japanese ruby text + multi-channel CRI audio)
+cargo run --release -p ogw-desktop -- /path/to/game.iso --play
+
+# Launch directly into a specific scenario script (e.g. Script #1: _0000ESS1 / AKYO_0000A / _AKYO_0000A)
+cargo run --release -p ogw-desktop -- /path/to/game.iso --play --script 1
+
+# Launch in Asset Explorer mode (press F1 anytime to switch between Explorer and Playable VN Mode)
 cargo run --release -p ogw-desktop -- /path/to/game.iso
+```
+
+#### Playable Desktop Controls
+| Input | Action |
+| :--- | :--- |
+| `Space` / `Enter` / Left Click | Advance dialogue (completes typewriter first), confirm choice, hit Tsukkomi, or continue past PMF handoff |
+| `1`–`9` / `Up` `Down` + `Enter` / Click | Select choice or O.I.S. choice option (`[済]` marks `zz2.tmp` visited choices) |
+| `A` | Toggle **Auto** advance mode |
+| `S` / `Tab` | Toggle **Skip-Read** mode (backed by `zz3.tmp` read-text tracking) |
+| `B` / `L` / Mouse Wheel Up | Open/scroll **Dialogue Backlog** (`Esc` or Click to close) |
+| `H` / Right Click | Toggle **Hide UI** |
+| `F5` / `F9` / `F6` | **Quick Save** / **Quick Load** / **Save & Load Slots** modal (JSON in local user data dir) |
+| `F2` / `F3` | Jump to **Script #1** / open **Chapter & Script Select** |
+| `F1` | Toggle **Playable VN Mode** ↔ **Asset Explorer** |
+
+### Inspect, Disassemble & Verify a Local Game Dump (`ogw-cli`)
+```bash
+# Step SceneRuntime headlessly through STARTPOINT/AASTARTPOINT + Script #1, verifying real GIMs, CRI audio headers, VoicePack lip-sync, & Save/Load round-trip
+cargo run --release -p ogw-cli -- scene-smoke /path/to/game.iso
 
 # Show Game ID, PARAM.SFO metadata, detected engine generation, and UMD file tree
 cargo run -p ogw-cli -- info /path/to/game.iso

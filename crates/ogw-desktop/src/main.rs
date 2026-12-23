@@ -1,29 +1,45 @@
 mod audio_player;
 mod model;
+mod vn_player;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
 use egui::{Color32, RichText, TextureId, Vec2};
+use ogw_gfx::SceneCompositor;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::audio_player::AudioPlayer;
 use crate::model::{filter_seekmap_entries, AssetCatalog, DecodedLayer};
+use crate::vn_player::VnSession;
 
 #[derive(Parser)]
 #[command(
     name = "ogw-desktop",
     version,
-    about = "OpenGuyzware cross-platform wgpu + winit UMD asset explorer"
+    about = "OpenGuyzware cross-platform wgpu + winit Visual Novel player & UMD asset explorer"
 )]
 struct Args {
     /// Path to a PSP UMD .iso file or extracted UMD directory
     path: PathBuf,
+
+    /// Launch directly in playable Visual Novel mode instead of Asset Explorer
+    #[arg(long)]
+    play: bool,
+
+    /// Optional starting script stem, filename, or numeric script_id for playable mode (e.g. 1, AKYO_0000A, _0000ESS1)
+    #[arg(long)]
+    script: Option<String>,
+
+    /// Optional local directory for JSON save-state slots (defaults to platform user data dir)
+    #[arg(long = "save-dir")]
+    save_dir: Option<PathBuf>,
 
     /// Optional loose-file mod/translation override directory (can be passed multiple times)
     #[arg(long = "override-dir")]
@@ -32,6 +48,12 @@ struct Args {
     /// Enable seekmap CRC-32/MPEG-2 verification on archive reads
     #[arg(long)]
     verify_crc: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppMode {
+    Explorer,
+    Playable,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,6 +79,7 @@ struct GpuState {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
+    compositor: SceneCompositor,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
@@ -108,6 +131,8 @@ impl GpuState {
         };
         surface.configure(&device, &config);
 
+        let compositor = SceneCompositor::new(&device, &queue, format);
+
         let egui_ctx = egui::Context::default();
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
@@ -125,6 +150,7 @@ impl GpuState {
             device,
             queue,
             config,
+            compositor,
             egui_ctx,
             egui_state,
             egui_renderer,
@@ -188,10 +214,20 @@ impl GpuState {
     }
 }
 
-struct ExplorerApp {
+struct DesktopApp {
+    umd_path: PathBuf,
+    override_dirs: Vec<PathBuf>,
+    verify_crc: bool,
+    initial_script: Option<String>,
+    save_dir: Option<PathBuf>,
+
+    mode: AppMode,
     catalog: AssetCatalog,
+    vn: Option<VnSession>,
     audio: AudioPlayer,
     gpu: Option<GpuState>,
+
+    // Explorer state
     tab: SidebarTab,
     search_query: String,
     gim_only: bool,
@@ -202,10 +238,18 @@ struct ExplorerApp {
     nearest_filter: bool,
     preview: Option<ActivePreview>,
     status_message: String,
+
+    // Pointer tracking in physical pixels
+    cursor_physical: (f32, f32),
 }
 
-impl ExplorerApp {
-    fn new(catalog: AssetCatalog) -> Self {
+impl DesktopApp {
+    fn new(args: Args, catalog: AssetCatalog, vn: Option<VnSession>) -> Self {
+        let mode = if args.play {
+            AppMode::Playable
+        } else {
+            AppMode::Explorer
+        };
         let status = format!(
             "Mounted {} ({:?}, {:?}, {:?})",
             catalog.disc_id,
@@ -214,7 +258,14 @@ impl ExplorerApp {
             catalog.vfs.features().portrait_backend,
         );
         Self {
+            umd_path: args.path,
+            override_dirs: args.override_dirs,
+            verify_crc: args.verify_crc,
+            initial_script: args.script,
+            save_dir: args.save_dir,
+            mode,
             catalog,
+            vn,
             audio: AudioPlayer::new(),
             gpu: None,
             tab: SidebarTab::Seekmap,
@@ -227,6 +278,47 @@ impl ExplorerApp {
             nearest_filter: false,
             preview: None,
             status_message: status,
+            cursor_physical: (0.0, 0.0),
+        }
+    }
+
+    fn ensure_vn_session(&mut self) -> bool {
+        if self.vn.is_some() {
+            return true;
+        }
+        match VnSession::open(
+            &self.umd_path,
+            &self.override_dirs,
+            self.verify_crc,
+            self.initial_script.as_deref(),
+            self.save_dir.as_ref(),
+        ) {
+            Ok(session) => {
+                self.vn = Some(session);
+                true
+            }
+            Err(err) => {
+                self.status_message = format!("Failed to start VN mode: {err}");
+                false
+            }
+        }
+    }
+
+    fn switch_mode(&mut self, target: AppMode) {
+        if self.mode == target {
+            return;
+        }
+        match target {
+            AppMode::Playable => {
+                self.audio.stop();
+                if self.ensure_vn_session() {
+                    self.mode = AppMode::Playable;
+                }
+            }
+            AppMode::Explorer => {
+                self.audio.stop_vn_all();
+                self.mode = AppMode::Explorer;
+            }
         }
     }
 
@@ -282,6 +374,331 @@ impl ExplorerApp {
     }
 
     fn render_frame(&mut self) {
+        match self.mode {
+            AppMode::Explorer => self.render_explorer_frame(),
+            AppMode::Playable => self.render_playable_frame(),
+        }
+    }
+
+    fn render_playable_frame(&mut self) {
+        if !self.ensure_vn_session() {
+            self.mode = AppMode::Explorer;
+            return;
+        }
+        if let Some(ref mut vn) = self.vn {
+            if let Err(err) = vn.tick(&mut self.audio) {
+                self.status_message = format!("VN runtime error: {err}");
+            }
+        }
+
+        let Some(gpu) = self.gpu.as_mut() else {
+            return;
+        };
+
+        let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
+        let ctx = gpu.egui_ctx.clone();
+        let ppp = gpu.window.scale_factor() as f32;
+
+        let mut switch_to_explorer = false;
+        let mut req_quick_save = false;
+        let mut req_quick_load = false;
+        let mut req_save_slot: Option<usize> = None;
+        let mut req_load_slot: Option<usize> = None;
+        let mut req_jump_script: Option<usize> = None;
+
+        let ui_hidden = self.vn.as_ref().is_some_and(|v| v.runtime.ui_hidden);
+        let top_bar_logical_h = if ui_hidden { 0.0 } else { 30.0 };
+
+        let full_output = ctx.run(raw_input, |ctx| {
+            let Some(ref mut vn) = self.vn else {
+                return;
+            };
+            if vn.runtime.ui_hidden {
+                return;
+            }
+
+            egui::TopBottomPanel::top("vn_hud_bar")
+                .exact_height(top_bar_logical_h)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("Asset Explorer (F1)")
+                            .on_hover_text("Switch to UMD Asset Explorer")
+                            .clicked()
+                        {
+                            switch_to_explorer = true;
+                        }
+                        ui.separator();
+
+                        let sid = vn.runtime.vm().state().script_id;
+                        let sname = vn
+                            .runtime
+                            .host()
+                            .resolved_scripts()
+                            .get(sid)
+                            .map(|r| r.stem.as_str())
+                            .unwrap_or("?");
+                        ui.label(
+                            RichText::new(format!("{} [#{sid} {sname}]", self.catalog.disc_id))
+                                .strong(),
+                        );
+
+                        if let Some(ref ch) = vn.runtime.state().chapter_title {
+                            ui.label(RichText::new(format!("• {ch}")).weak());
+                        }
+                        ui.separator();
+
+                        if ui
+                            .selectable_label(vn.runtime.auto_mode, "Auto (A)")
+                            .clicked()
+                        {
+                            vn.runtime.toggle_auto();
+                        }
+                        if ui
+                            .selectable_label(vn.runtime.skip_read_mode, "Skip-Read (S)")
+                            .clicked()
+                        {
+                            vn.runtime.toggle_skip_read();
+                        }
+                        if ui
+                            .selectable_label(vn.runtime.backlog_open, "Backlog (B)")
+                            .clicked()
+                        {
+                            vn.runtime.toggle_backlog();
+                        }
+                        if ui.button("Hide UI (H)").clicked() {
+                            vn.runtime.toggle_ui_hidden();
+                        }
+                        ui.separator();
+
+                        if ui.button("Q.Save (F5)").clicked() {
+                            req_quick_save = true;
+                        }
+                        if ui.button("Q.Load (F9)").clicked() {
+                            req_quick_load = true;
+                        }
+                        if ui
+                            .selectable_label(vn.save_modal_open, "Slots (F6)")
+                            .clicked()
+                        {
+                            vn.save_modal_open = !vn.save_modal_open;
+                        }
+                        ui.separator();
+
+                        if ui.button("Script #1 (F2)").clicked() {
+                            req_jump_script = Some(1);
+                        }
+                        if ui
+                            .selectable_label(vn.chapter_picker_open, "Chapters (F3)")
+                            .clicked()
+                        {
+                            vn.chapter_picker_open = !vn.chapter_picker_open;
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(ref bgm) = vn.runtime.state().active_bgm_label[0] {
+                                ui.colored_label(
+                                    Color32::from_rgb(135, 210, 255),
+                                    format!("♪ {bgm}"),
+                                );
+                            }
+                        });
+                    });
+                });
+
+            // Optional Chapter / Script Selector modal
+            if vn.chapter_picker_open {
+                let mut open = vn.chapter_picker_open;
+                egui::Window::new("Chapter / Script Jump (F3)")
+                    .open(&mut open)
+                    .default_width(360.0)
+                    .default_height(420.0)
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Filter:");
+                            ui.text_edit_singleline(&mut vn.chapter_filter);
+                        });
+                        ui.separator();
+                        let q = vn.chapter_filter.trim().to_ascii_lowercase();
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            for entry in vn.runtime.host().resolved_scripts() {
+                                if !q.is_empty()
+                                    && !entry.stem.to_ascii_lowercase().contains(&q)
+                                    && !entry.script_id.to_string().contains(&q)
+                                {
+                                    continue;
+                                }
+                                let active = vn.runtime.vm().state().script_id == entry.script_id;
+                                let label = format!("[{:03}] {}", entry.script_id, entry.stem);
+                                if ui.selectable_label(active, label).clicked() {
+                                    req_jump_script = Some(entry.script_id);
+                                }
+                            }
+                        });
+                    });
+                vn.chapter_picker_open = open;
+            }
+
+            // Optional Save / Load Slots modal
+            if vn.save_modal_open {
+                let mut open = vn.save_modal_open;
+                let existing = vn.save_manager.list_slots(10);
+                egui::Window::new("Save / Load Slots (F6)")
+                    .open(&mut open)
+                    .default_width(420.0)
+                    .show(ctx, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Save folder: {}",
+                                vn.save_manager.save_dir().display()
+                            ))
+                            .weak(),
+                        );
+                        ui.separator();
+                        for slot in 0..8 {
+                            let info = existing.iter().find(|s| s.slot == slot);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("Slot {}", slot + 1)).strong());
+                                if ui.button("Save").clicked() {
+                                    req_save_slot = Some(slot);
+                                }
+                                if ui
+                                    .add_enabled(info.is_some(), egui::Button::new("Load"))
+                                    .clicked()
+                                {
+                                    req_load_slot = Some(slot);
+                                }
+                                if let Some(meta) = info {
+                                    let preview: String =
+                                        meta.last_dialogue.chars().take(28).collect();
+                                    ui.label(format!(
+                                        "{} — {}",
+                                        meta.script_name,
+                                        preview.replace('\n', " ")
+                                    ));
+                                } else {
+                                    ui.label(RichText::new("(empty)").weak());
+                                }
+                            });
+                        }
+                    });
+                vn.save_modal_open = open;
+            }
+        });
+
+        gpu.egui_state
+            .handle_platform_output(&gpu.window, full_output.platform_output);
+        let tris = gpu
+            .egui_ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+        for (id, delta) in &full_output.textures_delta.set {
+            gpu.egui_renderer
+                .update_texture(&gpu.device, &gpu.queue, *id, delta);
+        }
+
+        let screen_desc = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [gpu.config.width, gpu.config.height],
+            pixels_per_point: full_output.pixels_per_point,
+        };
+
+        let output_frame = match gpu.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                gpu.surface.configure(&gpu.device, &gpu.config);
+                return;
+            }
+            Err(_) => return,
+        };
+
+        let view = output_frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ogw-desktop-vn-encoder"),
+            });
+
+        // Pass 1: Native HiDPI wgpu 2D scene compositor + Japanese ruby text & VN UI
+        if let Some(ref mut vn) = self.vn {
+            vn.render_scene(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                &view,
+                &mut gpu.compositor,
+                gpu.config.width,
+                gpu.config.height,
+                top_bar_logical_h * ppp,
+            );
+        }
+
+        // Pass 2: Slim egui HUD bar & optional Save/Chapter modals layered on top (`LoadOp::Load`)
+        gpu.egui_renderer.update_buffers(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &tris,
+            &screen_desc,
+        );
+        {
+            let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ogw-desktop-vn-hud-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+            let mut rpass = rpass.forget_lifetime();
+            gpu.egui_renderer.render(&mut rpass, &tris, &screen_desc);
+        }
+
+        gpu.queue.submit(Some(encoder.finish()));
+        output_frame.present();
+
+        for id in &full_output.textures_delta.free {
+            gpu.egui_renderer.free_texture(id);
+        }
+
+        // Process deferred VN actions
+        if switch_to_explorer {
+            self.switch_mode(AppMode::Explorer);
+        }
+        if let Some(ref mut vn) = self.vn {
+            if req_quick_save {
+                vn.quick_save();
+            }
+            if req_quick_load {
+                vn.quick_load(&mut self.audio);
+            }
+            if let Some(slot) = req_save_slot {
+                vn.save_slot(slot);
+            }
+            if let Some(slot) = req_load_slot {
+                vn.load_slot(slot, &mut self.audio);
+                vn.save_modal_open = false;
+            }
+            if let Some(sid) = req_jump_script {
+                self.audio.stop_vn_all();
+                match vn.runtime.start_script_id(sid) {
+                    Ok(()) => {
+                        vn.chapter_picker_open = false;
+                        vn.notify(format!("Jumped to script #{sid}"));
+                    }
+                    Err(err) => vn.notify(format!("Jump failed: {err}")),
+                }
+            }
+        }
+    }
+
+    fn render_explorer_frame(&mut self) {
         let Some(gpu) = self.gpu.as_mut() else {
             return;
         };
@@ -289,6 +706,7 @@ impl ExplorerApp {
         let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
         let ctx = gpu.egui_ctx.clone();
 
+        let mut switch_to_playable = false;
         let mut pending_seekmap_gim: Option<ogw_vfs::SeekmapEntry> = None;
         let mut pending_resident_gim: Option<model::ResidentAsset> = None;
         let mut pending_resident_audio: Option<model::ResidentAsset> = None;
@@ -300,6 +718,14 @@ impl ExplorerApp {
             // Top info bar
             egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("Play Visual Novel (F1)")
+                        .on_hover_text("Switch to playable Visual Novel mode")
+                        .clicked()
+                    {
+                        switch_to_playable = true;
+                    }
+                    ui.separator();
                     ui.label(
                         RichText::new(format!(
                             "OpenGuyzware Explorer — {} [{}]",
@@ -309,7 +735,10 @@ impl ExplorerApp {
                     );
                     ui.separator();
                     let f = self.catalog.vfs.features();
-                    ui.label(format!("{:?} | {:?} | {:?}", f.generation, f.audio_middleware, f.portrait_backend));
+                    ui.label(format!(
+                        "{:?} | {:?} | {:?}",
+                        f.generation, f.audio_middleware, f.portrait_backend
+                    ));
                     ui.separator();
                     let mut crc = self.catalog.vfs.verify_crc();
                     if ui.checkbox(&mut crc, "Verify CRC32").changed() {
@@ -359,7 +788,6 @@ impl ExplorerApp {
                                 ui.colored_label(Color32::from_rgb(120, 200, 255), "[LOOP]");
                             }
                         }
-                        // Live lip-sync RMS level bar
                         let rms = self.audio.current_rms();
                         ui.separator();
                         ui.label("RMS:");
@@ -410,11 +838,7 @@ impl ExplorerApp {
                                     if filtered.is_empty() {
                                         continue;
                                     }
-                                    let header = format!(
-                                        "{} ({})",
-                                        group.container,
-                                        filtered.len()
-                                    );
+                                    let header = format!("{} ({})", group.container, filtered.len());
                                     egui::CollapsingHeader::new(header)
                                         .default_open(!self.search_query.is_empty())
                                         .show(ui, |ui| {
@@ -426,10 +850,8 @@ impl ExplorerApp {
                                                 let low = entry.name.to_ascii_lowercase();
                                                 let is_gim = low.ends_with(".gim")
                                                     || low.ends_with(".gim.gz");
-                                                let label = format!(
-                                                    "{} ({} B)",
-                                                    entry.name, entry.size
-                                                );
+                                                let label =
+                                                    format!("{} ({} B)", entry.name, entry.size);
                                                 if ui.selectable_label(selected, label).clicked()
                                                     && is_gim
                                                 {
@@ -567,7 +989,9 @@ impl ExplorerApp {
                         ui.separator();
                         ui.checkbox(&mut self.fit_to_window, "Fit");
                         if !self.fit_to_window {
-                            ui.add(egui::Slider::new(&mut self.zoom_scale, 0.25..=4.0).text("Zoom"));
+                            ui.add(
+                                egui::Slider::new(&mut self.zoom_scale, 0.25..=4.0).text("Zoom"),
+                            );
                         }
                         if ui.checkbox(&mut self.nearest_filter, "Nearest").changed() {
                             filter_changed = true;
@@ -615,7 +1039,8 @@ impl ExplorerApp {
                         ui.label(
                             RichText::new(
                                 "Select a GIM texture from Seekmap or first.dat to preview live via wgpu,\n\
-                                 or select a CRI audio track from Audio Banks to play.",
+                                 select a CRI audio track from Audio Banks to play,\n\
+                                 or click 'Play Visual Novel (F1)' to run the game live.",
                             )
                             .weak(),
                         );
@@ -624,7 +1049,6 @@ impl ExplorerApp {
             });
         });
 
-        // Submit wgpu frame
         gpu.egui_state
             .handle_platform_output(&gpu.window, full_output.platform_output);
         let tris = gpu
@@ -697,7 +1121,10 @@ impl ExplorerApp {
             gpu.egui_renderer.free_texture(id);
         }
 
-        // Process deferred UI actions after releasing GPU borrow
+        if switch_to_playable {
+            self.switch_mode(AppMode::Playable);
+            return;
+        }
         if let Some(entry) = pending_seekmap_gim {
             match self.catalog.load_seekmap_gim(&entry) {
                 Ok((layers, from_ov)) => {
@@ -753,18 +1180,123 @@ impl ExplorerApp {
             self.refresh_active_layer_texture();
         }
     }
+
+    fn handle_playable_key(&mut self, code: KeyCode) {
+        if code == KeyCode::F1 {
+            self.switch_mode(AppMode::Explorer);
+            return;
+        }
+        let Some(ref mut vn) = self.vn else {
+            return;
+        };
+        match code {
+            KeyCode::Space | KeyCode::Enter => {
+                let _ = vn.runtime.advance();
+                vn.dispatch_audio_cues(&mut self.audio);
+            }
+            KeyCode::ArrowUp => {
+                if vn.runtime.backlog_open {
+                    vn.scroll_backlog(1);
+                } else {
+                    vn.runtime.move_choice_selection(-1);
+                }
+            }
+            KeyCode::ArrowDown => {
+                if vn.runtime.backlog_open {
+                    vn.scroll_backlog(-1);
+                } else {
+                    vn.runtime.move_choice_selection(1);
+                }
+            }
+            KeyCode::KeyA => {
+                vn.runtime.toggle_auto();
+                vn.notify(if vn.runtime.auto_mode {
+                    "Auto Mode: ON"
+                } else {
+                    "Auto Mode: OFF"
+                });
+            }
+            KeyCode::KeyS | KeyCode::Tab => {
+                vn.runtime.toggle_skip_read();
+                vn.notify(if vn.runtime.skip_read_mode {
+                    "Skip-Read Mode: ON"
+                } else {
+                    "Skip-Read Mode: OFF"
+                });
+            }
+            KeyCode::KeyB | KeyCode::KeyL => {
+                vn.runtime.toggle_backlog();
+            }
+            KeyCode::KeyH => {
+                vn.runtime.toggle_ui_hidden();
+            }
+            KeyCode::Escape => {
+                if vn.runtime.backlog_open {
+                    vn.runtime.backlog_open = false;
+                } else if vn.chapter_picker_open {
+                    vn.chapter_picker_open = false;
+                } else if vn.save_modal_open {
+                    vn.save_modal_open = false;
+                } else if vn.runtime.ui_hidden {
+                    vn.runtime.ui_hidden = false;
+                }
+            }
+            KeyCode::F2 => {
+                self.audio.stop_vn_all();
+                if vn.runtime.host().resolved_scripts().len() > 1 {
+                    let _ = vn.runtime.start_script_id(1);
+                    vn.notify("Jumped to Script #1");
+                }
+            }
+            KeyCode::F3 => {
+                vn.chapter_picker_open = !vn.chapter_picker_open;
+            }
+            KeyCode::F5 => {
+                vn.quick_save();
+            }
+            KeyCode::F6 => {
+                vn.save_modal_open = !vn.save_modal_open;
+            }
+            KeyCode::F9 => {
+                vn.quick_load(&mut self.audio);
+            }
+            KeyCode::Digit1
+            | KeyCode::Digit2
+            | KeyCode::Digit3
+            | KeyCode::Digit4
+            | KeyCode::Digit5
+            | KeyCode::Digit6
+            | KeyCode::Digit7
+            | KeyCode::Digit8
+            | KeyCode::Digit9 => {
+                let idx = match code {
+                    KeyCode::Digit1 => 0,
+                    KeyCode::Digit2 => 1,
+                    KeyCode::Digit3 => 2,
+                    KeyCode::Digit4 => 3,
+                    KeyCode::Digit5 => 4,
+                    KeyCode::Digit6 => 5,
+                    KeyCode::Digit7 => 6,
+                    KeyCode::Digit8 => 7,
+                    KeyCode::Digit9 => 8,
+                    _ => 0,
+                };
+                if vn.runtime.choose(idx).is_ok() {
+                    vn.dispatch_audio_cues(&mut self.audio);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
-impl ApplicationHandler for ExplorerApp {
+impl ApplicationHandler for DesktopApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_some() {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title(format!(
-                "OpenGuyzware Explorer — {}",
-                self.catalog.disc_title
-            ))
+            .with_title(format!("OpenGuyzware — {}", self.catalog.disc_title))
             .with_inner_size(LogicalSize::new(1200.0, 760.0));
         let window = Arc::new(
             event_loop
@@ -790,14 +1322,21 @@ impl ApplicationHandler for ExplorerApp {
         event: WindowEvent,
     ) {
         let mut repaint = false;
+        let mut egui_consumed = false;
+        let mut egui_wants_kb = false;
+        let mut egui_wants_ptr = false;
+
         if let Some(gpu) = self.gpu.as_mut() {
             let resp = gpu.egui_state.on_window_event(&gpu.window, &event);
             repaint = resp.repaint;
+            egui_consumed = resp.consumed;
+            egui_wants_kb = gpu.egui_ctx.wants_keyboard_input();
+            egui_wants_ptr = gpu.egui_ctx.wants_pointer_input();
         }
 
         match event {
             WindowEvent::CloseRequested => {
-                self.audio.stop();
+                self.audio.stop_all();
                 event_loop.exit();
             }
             WindowEvent::Resized(new_size) => {
@@ -806,9 +1345,66 @@ impl ApplicationHandler for ExplorerApp {
                     gpu.window.request_redraw();
                 }
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_physical = (position.x as f32, position.y as f32);
+                if self.mode == AppMode::Playable && !egui_wants_ptr {
+                    if let Some(ref mut vn) = self.vn {
+                        vn.handle_cursor_moved(self.cursor_physical.0, self.cursor_physical.1);
+                    }
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button,
+                ..
+            } => {
+                if self.mode == AppMode::Playable && !egui_consumed && !egui_wants_ptr {
+                    if let Some(ref mut vn) = self.vn {
+                        match button {
+                            MouseButton::Left => {
+                                vn.handle_left_click(
+                                    self.cursor_physical.0,
+                                    self.cursor_physical.1,
+                                    &mut self.audio,
+                                );
+                            }
+                            MouseButton::Right => {
+                                vn.runtime.toggle_ui_hidden();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if self.mode == AppMode::Playable && !egui_consumed && !egui_wants_ptr {
+                    let y = match delta {
+                        MouseScrollDelta::LineDelta(_, dy) => dy,
+                        MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 30.0,
+                    };
+                    if let Some(ref mut vn) = self.vn {
+                        if y > 0.2 {
+                            vn.scroll_backlog(1);
+                        } else if y < -0.2 {
+                            vn.scroll_backlog(-1);
+                        }
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event: key_ev, .. }
+                if key_ev.state == ElementState::Pressed =>
+            {
+                if let PhysicalKey::Code(code) = key_ev.physical_key {
+                    if self.mode == AppMode::Explorer && code == KeyCode::F1 && !egui_wants_kb {
+                        self.switch_mode(AppMode::Playable);
+                    } else if self.mode == AppMode::Playable && !egui_wants_kb {
+                        self.handle_playable_key(code);
+                    }
+                }
+            }
             WindowEvent::RedrawRequested => {
                 self.render_frame();
-                if self.audio.is_playing() {
+                if self.mode == AppMode::Playable || self.audio.is_playing() {
                     if let Some(gpu) = self.gpu.as_ref() {
                         gpu.window.request_redraw();
                     }
@@ -827,11 +1423,22 @@ impl ApplicationHandler for ExplorerApp {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let catalog = AssetCatalog::open(args.path, &args.override_dirs, args.verify_crc)?;
+    let catalog = AssetCatalog::open(args.path.clone(), &args.override_dirs, args.verify_crc)?;
+    let vn = if args.play {
+        Some(VnSession::open(
+            &args.path,
+            &args.override_dirs,
+            args.verify_crc,
+            args.script.as_deref(),
+            args.save_dir.as_ref(),
+        )?)
+    } else {
+        None
+    };
 
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = ExplorerApp::new(catalog);
+    let mut app = DesktopApp::new(args, catalog, vn);
     event_loop.run_app(&mut app)?;
     Ok(())
 }

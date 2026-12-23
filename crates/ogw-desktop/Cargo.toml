@@ -17,9 +17,10 @@ egui-winit = "0.31"
 ogw-audio.workspace = true
 ogw-engine.workspace = true
 ogw-gfx.workspace = true
+ogw-script.workspace = true
 ogw-vfs.workspace = true
 ogw-video.workspace = true
 pollster = "0.4"
 rodio = { version = "0.20", default-features = false }
-wgpu = "24"
+wgpu.workspace = true
 winit = "0.30"

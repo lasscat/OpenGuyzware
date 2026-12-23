@@ -4,7 +4,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use ogw_audio::{decode_audio, inspect_audio, AfsReader, AwbReader, VolEnvelope};
-use ogw_engine::{generate_fingerprint, lookup_known_game, VfsScriptHost};
+use ogw_engine::{
+    generate_fingerprint, lookup_known_game, RuntimeBlock, SaveManager, SceneRuntime, VfsScriptHost,
+};
 use ogw_gfx::decode_gim;
 use ogw_script::{IrScript, ObjOperands, Zz1Table, Zz2Table, Zz3Table};
 use ogw_vfs::{
@@ -105,6 +107,17 @@ enum Commands {
         /// Path to a .iso file or extracted UMD directory
         path: PathBuf,
     },
+    /// Step SceneRuntime headlessly, verifying real BG/CG/portrait GIMs, CRI audio headers, VoicePack lip-sync, and Save/Load round-trip
+    SceneSmoke {
+        /// Path to a .iso file or extracted UMD directory
+        path: PathBuf,
+        /// Optional script stem, filename, or numeric script_id to start from (defaults to entry script + Script #1)
+        #[arg(long)]
+        script: Option<String>,
+        /// Maximum interactive scene yields to step through per script
+        #[arg(long, default_value_t = 120)]
+        steps: usize,
+    },
     /// Run non-destructive integrity verification across UMD, first.dat, seekmap, zz1-3, and GIMs
     Verify {
         /// Path to a .iso file or extracted UMD directory
@@ -150,6 +163,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             limit,
         } => cmd_disasm(path, script, limit),
         Commands::VerifyScripts { path } => cmd_verify_scripts(path),
+        Commands::SceneSmoke {
+            path,
+            script,
+            steps,
+        } => cmd_scene_smoke(path, script, steps),
         Commands::Verify { path, deep } => cmd_verify(path, deep),
     }
 }
@@ -1001,4 +1019,192 @@ fn verify_scripts_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error:
     );
 
     Ok(())
+}
+
+fn cmd_scene_smoke(
+    path: PathBuf,
+    script: Option<String>,
+    steps: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut vfs = MountedVfs::open(&path)?;
+    vfs.set_verify_crc(true);
+    let gen = vfs.features().generation;
+    println!(
+        "Running SceneRuntime smoke test on {:?} ({gen:?}, steps={steps})...",
+        path.file_name().unwrap_or_default()
+    );
+
+    let mut rt = SceneRuntime::open(vfs, script.as_deref())?;
+    rt.set_verify_audio_headers(true);
+
+    // Verify resident first.dat/image_sharing UI atlas loads cleanly when present.
+    let ui_atlases = rt.host().assets().ui_atlas_names().to_vec();
+    let mut ui_loaded = 0usize;
+    for candidate in ["sg_megwin", "sg_select", "sg_button"] {
+        if rt.host_mut().load_ui_atlas(candidate)?.is_some() {
+            ui_loaded += 1;
+        }
+    }
+    println!(
+        "  [OK] Resident UI atlases ({ui_loaded} sampled from {} in first.dat/image_sharing)",
+        ui_atlases.len()
+    );
+
+    let mut yields_processed = 0usize;
+    let mut save_roundtrip_ok = false;
+
+    let save_dir = std::env::temp_dir().join(format!(
+        "ogw_scene_smoke_saves_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let save_mgr = SaveManager::new(&save_dir);
+
+    let run_result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(ref target) = script {
+            yields_processed += step_scene_headlessly(&mut rt, steps)?;
+            save_roundtrip_ok = verify_save_roundtrip(&mut rt, &save_mgr)?;
+            println!(
+                "  [OK] Stepped requested script {target:?} ({yields_processed} yields, final={:?})",
+                rt.block()
+            );
+        } else {
+            // 1. Step through entry script (STARTPOINT / AASTARTPOINT / _AASTARTPOINT)
+            let entry_id = rt.host().entry_script_id();
+            let entry_name = rt
+                .host()
+                .resolved_scripts()
+                .get(entry_id)
+                .map(|r| r.stem.clone())
+                .unwrap_or_else(|| format!("#{entry_id}"));
+            let entry_yields = step_scene_headlessly(&mut rt, steps.min(16))?;
+            yields_processed += entry_yields;
+            println!(
+                "  [OK] Entry script #{entry_id} ({entry_name}): {entry_yields} yields, final={:?}",
+                rt.block()
+            );
+
+            // 2. Step through Script #1 (_0000ESS1 / AKYO_0000A / _AKYO_0000A) to exercise real BGs, CGs, portraits, audio, and VoicePack lip-sync
+            if rt.host().resolved_scripts().len() > 1 {
+                let s1_name = rt.host().resolved_scripts()[1].stem.clone();
+                rt.start_script_id(1)?;
+                let half = (steps / 2).max(1);
+                let y1 = step_scene_headlessly(&mut rt, half)?;
+                // Verify SaveManager JSON slot round-trip + full scene restore mid-script
+                save_roundtrip_ok = verify_save_roundtrip(&mut rt, &save_mgr)?;
+                let y2 = step_scene_headlessly(&mut rt, steps.saturating_sub(half))?;
+                yields_processed += y1 + y2;
+                println!(
+                    "  [OK] Script #1 ({s1_name}): {} yields, backlog={}, read_tracked={}, final={:?}",
+                    y1 + y2,
+                    rt.state().backlog.len(),
+                    rt.vm().state().read_messages.len(),
+                    rt.block()
+                );
+            } else {
+                save_roundtrip_ok = verify_save_roundtrip(&mut rt, &save_mgr)?;
+            }
+        }
+        Ok(())
+    })();
+
+    let _ = std::fs::remove_dir_all(&save_dir);
+    run_result?;
+
+    let stats = &rt.state().stats;
+    if !save_roundtrip_ok {
+        return Err("SaveManager slot round-trip verification failed".into());
+    }
+    if !stats.resolution_errors.is_empty() {
+        return Err(format!(
+            "SceneRuntime encountered {} asset resolution error(s): {:?}",
+            stats.resolution_errors.len(),
+            stats.resolution_errors
+        )
+        .into());
+    }
+
+    println!(
+        "  [OK] Resolved GIMs: bg={}, cg={}, cutin={}, effect={}, portrait={}, tukkomi={}",
+        stats.bg_resolved,
+        stats.cg_resolved,
+        stats.cutin_resolved,
+        stats.effect_resolved,
+        stats.portrait_resolved,
+        stats.tukkomi_resolved,
+    );
+    println!(
+        "  [OK] Verified CRI audio headers: bgm={}, se={}, voice={}, voicepack_lipsync={}, errors=0",
+        stats.bgm_headers_ok,
+        stats.se_headers_ok,
+        stats.voice_headers_ok,
+        stats.voicepack_entries_synced,
+    );
+    println!(
+        "  [OK] SaveManager JSON slot round-trip + scene restore passed (total_yields={yields_processed})"
+    );
+    Ok(())
+}
+
+fn step_scene_headlessly(
+    rt: &mut SceneRuntime,
+    max_yields: usize,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut count = 0usize;
+    for _ in 0..max_yields {
+        rt.update(0.05)?;
+        let _ = rt.drain_audio_cues();
+        count += 1;
+        match rt.block().clone() {
+            RuntimeBlock::Dialogue => {
+                // Tick 2 frames to verify typewriter & VoicePack lip-sync sampling
+                rt.update(0.10)?;
+                rt.advance()?;
+                if *rt.block() == RuntimeBlock::Dialogue {
+                    rt.advance()?;
+                }
+            }
+            RuntimeBlock::Choice => {
+                let idx = rt
+                    .state()
+                    .choice
+                    .as_ref()
+                    .and_then(|c| c.options.iter().position(|o| o.enabled))
+                    .unwrap_or(0);
+                rt.choose(idx)?;
+            }
+            RuntimeBlock::OisChoice => {
+                rt.choose(0)?;
+            }
+            RuntimeBlock::Tsukkomi => {
+                rt.resolve_tsukkomi(true)?;
+            }
+            RuntimeBlock::Movie => {
+                rt.skip_movie()?;
+            }
+            RuntimeBlock::Wait { .. } => {
+                rt.advance()?;
+            }
+            RuntimeBlock::Ready => {}
+            RuntimeBlock::Halted => break,
+        }
+    }
+    Ok(count)
+}
+
+fn verify_save_roundtrip(
+    rt: &mut SceneRuntime,
+    mgr: &SaveManager,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let snap = rt.save_snapshot();
+    mgr.save_slot(0, &snap)?;
+    mgr.quick_save(&snap)?;
+    let loaded = mgr.load_slot(0)?;
+    let qloaded = mgr.quick_load()?;
+    let ok = loaded == snap && qloaded == snap;
+    rt.restore_snapshot(loaded)?;
+    Ok(ok)
 }

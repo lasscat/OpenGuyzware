@@ -101,10 +101,12 @@ impl Source for LoopingPcmSource {
     }
 }
 
-/// Native desktop audio playback controller backed by `rodio` with live lip-sync RMS tap.
+/// Native desktop single-track audio preview player (used by Asset Explorer) plus
+/// multi-channel VN mixer (BGM ch0 + BGM ch1 + SE + Voice with live lip-sync RMS tap).
 pub struct AudioPlayer {
     _stream: Option<OutputStream>,
     handle: Option<OutputStreamHandle>,
+    // Explorer preview channel
     sink: Option<Sink>,
     telemetry: Arc<PlaybackTelemetry>,
     pub track_label: Option<String>,
@@ -112,14 +114,30 @@ pub struct AudioPlayer {
     rms_envelope: Vec<f32>,
     rms_window_ms: f32,
     pub backend_error: Option<String>,
+
+    // Multi-channel VN mixer channels
+    bgm_sinks: [Option<Sink>; 2],
+    bgm_telemetry: [Arc<PlaybackTelemetry>; 2],
+    se_sinks: Vec<Sink>,
+    voice_sink: Option<Sink>,
+    voice_telemetry: Arc<PlaybackTelemetry>,
+    voice_info: Option<AudioInfo>,
+    voice_rms_envelope: Vec<f32>,
+    pub master_volume: f32,
 }
 
 impl AudioPlayer {
     pub fn new() -> Self {
-        let telemetry = Arc::new(PlaybackTelemetry {
-            current_frame: AtomicU64::new(0),
-            loop_enabled: AtomicBool::new(true),
-        });
+        let mk_tel = |looping: bool| {
+            Arc::new(PlaybackTelemetry {
+                current_frame: AtomicU64::new(0),
+                loop_enabled: AtomicBool::new(looping),
+            })
+        };
+        let telemetry = mk_tel(true);
+        let bgm_telemetry = [mk_tel(true), mk_tel(true)];
+        let voice_telemetry = mk_tel(false);
+
         match OutputStream::try_default() {
             Ok((stream, handle)) => Self {
                 _stream: Some(stream),
@@ -131,6 +149,14 @@ impl AudioPlayer {
                 rms_envelope: Vec::new(),
                 rms_window_ms: 33.33,
                 backend_error: None,
+                bgm_sinks: [None, None],
+                bgm_telemetry,
+                se_sinks: Vec::new(),
+                voice_sink: None,
+                voice_telemetry,
+                voice_info: None,
+                voice_rms_envelope: Vec::new(),
+                master_volume: 0.85,
             },
             Err(err) => Self {
                 _stream: None,
@@ -142,6 +168,14 @@ impl AudioPlayer {
                 rms_envelope: Vec::new(),
                 rms_window_ms: 33.33,
                 backend_error: Some(format!("Audio device unavailable: {err}")),
+                bgm_sinks: [None, None],
+                bgm_telemetry,
+                se_sinks: Vec::new(),
+                voice_sink: None,
+                voice_telemetry,
+                voice_info: None,
+                voice_rms_envelope: Vec::new(),
+                master_volume: 0.85,
             },
         }
     }
@@ -159,6 +193,7 @@ impl AudioPlayer {
                 .unwrap_or_else(|| "No audio output".into())
         })?;
         let sink = Sink::try_new(handle).map_err(|e| e.to_string())?;
+        sink.set_volume(self.master_volume);
         let source = LoopingPcmSource::new(
             Arc::new(decoded.samples),
             decoded.info.channels,
@@ -189,10 +224,160 @@ impl AudioPlayer {
         self.telemetry.current_frame.store(0, Ordering::Relaxed);
     }
 
+    /// Plays a looping BGM track on channel 0 or 1 in Playable VN Mode.
+    pub fn play_bgm(
+        &mut self,
+        channel: u8,
+        decoded: DecodedAudio,
+        volume: f32,
+    ) -> Result<(), String> {
+        let idx = usize::from(channel.min(1));
+        self.stop_bgm(channel);
+        let handle = self.handle.as_ref().ok_or_else(|| {
+            self.backend_error
+                .clone()
+                .unwrap_or_else(|| "No audio output".into())
+        })?;
+        let sink = Sink::try_new(handle).map_err(|e| e.to_string())?;
+        sink.set_volume((volume * self.master_volume).clamp(0.0, 1.5));
+        self.bgm_telemetry[idx]
+            .current_frame
+            .store(0, Ordering::Relaxed);
+        self.bgm_telemetry[idx]
+            .loop_enabled
+            .store(true, Ordering::Relaxed);
+        let source = LoopingPcmSource::new(
+            Arc::new(decoded.samples),
+            decoded.info.channels,
+            decoded.info.sample_rate,
+            decoded.info.loop_points,
+            Arc::clone(&self.bgm_telemetry[idx]),
+        );
+        sink.append(source);
+        sink.play();
+        self.bgm_sinks[idx] = Some(sink);
+        Ok(())
+    }
+
+    pub fn stop_bgm(&mut self, channel: u8) {
+        let idx = usize::from(channel.min(1));
+        if let Some(sink) = self.bgm_sinks[idx].take() {
+            sink.stop();
+        }
+        self.bgm_telemetry[idx]
+            .current_frame
+            .store(0, Ordering::Relaxed);
+    }
+
+    /// Plays a one-shot sound effect (allowing concurrent overlapping SE clips).
+    pub fn play_se(&mut self, decoded: DecodedAudio, volume: f32) -> Result<(), String> {
+        // Reap finished SE sinks
+        self.se_sinks.retain(|s| !s.empty());
+        let handle = self.handle.as_ref().ok_or_else(|| {
+            self.backend_error
+                .clone()
+                .unwrap_or_else(|| "No audio output".into())
+        })?;
+        let sink = Sink::try_new(handle).map_err(|e| e.to_string())?;
+        sink.set_volume((volume * self.master_volume).clamp(0.0, 1.5));
+        let tel = Arc::new(PlaybackTelemetry {
+            current_frame: AtomicU64::new(0),
+            loop_enabled: AtomicBool::new(false),
+        });
+        let source = LoopingPcmSource::new(
+            Arc::new(decoded.samples),
+            decoded.info.channels,
+            decoded.info.sample_rate,
+            None,
+            tel,
+        );
+        sink.append(source);
+        sink.play();
+        self.se_sinks.push(sink);
+        Ok(())
+    }
+
+    pub fn stop_all_se(&mut self) {
+        for sink in self.se_sinks.drain(..) {
+            sink.stop();
+        }
+    }
+
+    /// Plays a character dialogue voice clip on the dedicated Voice channel with live RMS lip-sync tap.
+    pub fn play_voice(&mut self, decoded: DecodedAudio) -> Result<(), String> {
+        self.stop_voice();
+        self.voice_rms_envelope = decoded.rms_envelope(self.rms_window_ms);
+        self.voice_info = Some(decoded.info.clone());
+        self.voice_telemetry
+            .current_frame
+            .store(0, Ordering::Relaxed);
+        let handle = self.handle.as_ref().ok_or_else(|| {
+            self.backend_error
+                .clone()
+                .unwrap_or_else(|| "No audio output".into())
+        })?;
+        let sink = Sink::try_new(handle).map_err(|e| e.to_string())?;
+        sink.set_volume(self.master_volume);
+        let source = LoopingPcmSource::new(
+            Arc::new(decoded.samples),
+            decoded.info.channels,
+            decoded.info.sample_rate,
+            None,
+            Arc::clone(&self.voice_telemetry),
+        );
+        sink.append(source);
+        sink.play();
+        self.voice_sink = Some(sink);
+        Ok(())
+    }
+
+    pub fn stop_voice(&mut self) {
+        if let Some(sink) = self.voice_sink.take() {
+            sink.stop();
+        }
+        self.voice_telemetry
+            .current_frame
+            .store(0, Ordering::Relaxed);
+    }
+
+    /// Stops all VN playback channels (BGM ch0/ch1, SE, Voice).
+    pub fn stop_vn_all(&mut self) {
+        self.stop_bgm(0);
+        self.stop_bgm(1);
+        self.stop_all_se();
+        self.stop_voice();
+    }
+
+    /// Stops every active audio channel (Explorer preview + VN mixer).
+    pub fn stop_all(&mut self) {
+        self.stop();
+        self.stop_vn_all();
+    }
+
     pub fn is_playing(&self) -> bool {
         self.sink
             .as_ref()
             .is_some_and(|s| !s.is_paused() && !s.empty())
+    }
+
+    pub fn is_voice_playing(&self) -> bool {
+        self.voice_sink
+            .as_ref()
+            .is_some_and(|s| !s.is_paused() && !s.empty())
+    }
+
+    /// Returns the live normalized RMS lip-sync amplitude (`0.0..=1.0`) for the active VN voice clip.
+    pub fn current_voice_rms(&self) -> f32 {
+        if !self.is_voice_playing() || self.voice_rms_envelope.is_empty() {
+            return 0.0;
+        }
+        let Some(ref info) = self.voice_info else {
+            return 0.0;
+        };
+        let frame = self.voice_telemetry.current_frame.load(Ordering::Relaxed);
+        let ms = (frame as f64 / f64::from(info.sample_rate.max(1))) as f32 * 1000.0;
+        let idx = ((ms / self.rms_window_ms) as usize).min(self.voice_rms_envelope.len() - 1);
+        self.voice_rms_envelope[idx]
     }
 
     pub fn is_paused(&self) -> bool {
@@ -219,7 +404,7 @@ impl AudioPlayer {
         frame as f64 / f64::from(info.sample_rate.max(1))
     }
 
-    /// Returns the live normalized RMS lip-sync amplitude (`0.0..=1.0`) at the current playback time.
+    /// Returns the live normalized RMS lip-sync amplitude (`0.0..=1.0`) at the current Explorer preview time.
     pub fn current_rms(&self) -> f32 {
         if !self.is_playing() || self.rms_envelope.is_empty() {
             return 0.0;
@@ -255,7 +440,6 @@ mod tests {
         let out: Vec<i16> = (0..7)
             .map(|_| (src.next().unwrap() * 32768.0).round() as i16)
             .collect();
-        // Frames: 0, 1, 2, 3, then loops back to 1, 2, 3
         assert_eq!(out, vec![100, 200, 300, 400, 200, 300, 400]);
 
         telemetry.loop_enabled.store(false, Ordering::Relaxed);
