@@ -25,6 +25,9 @@ pub struct CgGalleryGroup {
     /// Optional Toradora `albumvoice.dat` seekmap path (`cgNNN.ahx`).
     #[serde(default)]
     pub album_voice_path: Option<String>,
+    /// Gen 1.0 loose-file CG variant USRDIR paths (`data/bg/cgNNN_M.gim`).
+    #[serde(default)]
+    pub loose_gim_paths: Vec<String>,
 }
 
 /// Music or Cast Commentary track entry in the Gallery audio player.
@@ -35,6 +38,9 @@ pub struct MusicTrackEntry {
     pub bank_label: String,
     pub is_afs: bool,
     pub is_commentary: bool,
+    /// True for Gen 1.0 standalone loose `.adx` files (`sound/bgm/*.adx`).
+    #[serde(default)]
+    pub is_loose_file: bool,
     pub track_id: usize,
     pub title: String,
 }
@@ -152,6 +158,18 @@ impl GalleryCatalog {
         if unlock_all {
             return true;
         }
+        if !group.loose_gim_paths.is_empty() {
+            return group.loose_gim_paths.iter().any(|p| {
+                let stem = p
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(p)
+                    .to_ascii_lowercase();
+                let stem_no_ext = stem.strip_suffix(".gim").unwrap_or(&stem);
+                unlocked_cgs.contains(&format!("{}:{stem_no_ext}", self.disc_id))
+                    || unlocked_cgs.contains(&format!("{}:{stem}", self.disc_id))
+            });
+        }
         group.event_image_ids.iter().any(|id| {
             let key = format!("{}:{id}", self.disc_id);
             unlocked_cgs.contains(&key)
@@ -167,6 +185,14 @@ impl GalleryCatalog {
     ) -> bool {
         if unlock_all {
             return true;
+        }
+        if track.is_loose_file {
+            let stem = track
+                .bank_label
+                .to_ascii_lowercase();
+            let stem_no_ext = stem.strip_suffix(".adx").unwrap_or(&stem);
+            return unlocked_bgms.contains(&format!("{}:{stem_no_ext}", self.disc_id))
+                || unlocked_bgms.contains(&format!("{}:{stem}", self.disc_id));
         }
         let key = format!("{}:{}", self.disc_id, track.track_id);
         unlocked_bgms.contains(&key)
@@ -233,6 +259,7 @@ pub fn parse_oreimo_album_list(raw: &[u8]) -> Vec<CgGalleryGroup> {
             commentary_ids,
             thumbnail_path: None,
             album_voice_path: None,
+            loose_gim_paths: Vec::new(),
         });
     }
     out
@@ -265,6 +292,7 @@ pub fn parse_toradora_album_list(raw: &[u8]) -> Vec<CgGalleryGroup> {
             commentary_ids: Vec::new(),
             thumbnail_path: None,
             album_voice_path: None,
+            loose_gim_paths: Vec::new(),
         });
     }
     out
@@ -282,6 +310,43 @@ fn build_cg_gallery_groups(
     vfs: &mut MountedVfs,
     resolver: &SceneAssetResolver,
 ) -> Vec<CgGalleryGroup> {
+    // 0. Gen 1.0 loose filesystem CGs (`data/bg/cgNNN_M.gim` grouped by `cgNNN` prefix)
+    if vfs.features().is_loose_filesystem {
+        let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for f in vfs.list_usrdir_files("data/bg/") {
+            let rel = f
+                .path
+                .strip_prefix("PSP_GAME/USRDIR/")
+                .unwrap_or(&f.path)
+                .to_string();
+            let low = rel.to_ascii_lowercase();
+            let base = low.rsplit('/').next().unwrap_or(&low);
+            if base.starts_with("cg") && base.ends_with(".gim") {
+                let stem = base.strip_suffix(".gim").unwrap_or(base);
+                let prefix = stem.split('_').next().unwrap_or(stem).to_string();
+                grouped.entry(prefix).or_default().push(rel);
+            }
+        }
+        let mut out = Vec::with_capacity(grouped.len());
+        for (prefix, mut paths) in grouped {
+            paths.sort_by_key(|p| p.to_ascii_lowercase());
+            let idx = out.len();
+            let ids: Vec<usize> = (0..paths.len()).collect();
+            out.push(CgGalleryGroup {
+                index: idx,
+                title: format!("Event CG {} ({} var)", prefix.to_ascii_uppercase(), paths.len()),
+                event_image_ids: ids,
+                commentary_ids: Vec::new(),
+                thumbnail_path: None,
+                album_voice_path: None,
+                loose_gim_paths: paths,
+            });
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
     let event_count = resolver.container_len("image_event");
 
     // 1. Check Oreimo `omake/omake_cg/data/AlbumList.txt` in seekmap
@@ -373,6 +438,7 @@ fn build_cg_gallery_groups(
             commentary_ids: Vec::new(),
             thumbnail_path: None,
             album_voice_path: None,
+            loose_gim_paths: Vec::new(),
         })
         .collect()
 }
@@ -383,6 +449,39 @@ fn build_music_and_commentary_tracks(
 ) -> (Vec<MusicTrackEntry>, Vec<MusicTrackEntry>) {
     let mut bgm = Vec::new();
     let mut commentary = Vec::new();
+
+    if vfs.features().is_loose_filesystem {
+        let mut loose_bgms: Vec<String> = vfs
+            .list_usrdir_files("sound/bgm/")
+            .into_iter()
+            .filter(|f| f.path.to_ascii_lowercase().ends_with(".adx"))
+            .map(|f| {
+                f.path
+                    .strip_prefix("PSP_GAME/USRDIR/")
+                    .unwrap_or(&f.path)
+                    .to_string()
+            })
+            .collect();
+        loose_bgms.sort_by_key(|p| p.to_ascii_lowercase());
+        for (i, rel) in loose_bgms.into_iter().enumerate() {
+            let base = rel.rsplit('/').next().unwrap_or(&rel).to_string();
+            let stem = base
+                .strip_suffix(".adx")
+                .or_else(|| base.strip_suffix(".ADX"))
+                .unwrap_or(&base);
+            bgm.push(MusicTrackEntry {
+                index: i,
+                bank_path: rel,
+                bank_label: base.clone(),
+                is_afs: false,
+                is_commentary: false,
+                is_loose_file: true,
+                track_id: i,
+                title: format!("BGM #{:02} — {}", i + 1, stem),
+            });
+        }
+        return (bgm, commentary);
+    }
 
     for f in vfs.umd().list_files() {
         let base = f.path.rsplit('/').next().unwrap_or(&f.path);
@@ -415,6 +514,7 @@ fn build_music_and_commentary_tracks(
                     bank_label: base.to_string(),
                     is_afs: true,
                     is_commentary: false,
+                    is_loose_file: false,
                     track_id: i,
                     title,
                 });
@@ -438,6 +538,7 @@ fn build_music_and_commentary_tracks(
                         bank_label: base.to_string(),
                         is_afs: false,
                         is_commentary: true,
+                        is_loose_file: false,
                         track_id: i,
                         title,
                     });
@@ -454,6 +555,7 @@ fn build_music_and_commentary_tracks(
                         bank_label: base.to_string(),
                         is_afs: false,
                         is_commentary: false,
+                        is_loose_file: false,
                         track_id: i,
                         title: format!("{prefix} #{:02} (cue {:03})", i + 1, cue_id),
                     });

@@ -342,6 +342,26 @@ pub fn dispatch_audio_cues(runtime: &mut SceneRuntime, audio: &mut impl AudioOut
             AudioCue::StopVoice => {
                 audio.stop_voice();
             }
+            AudioCue::PlayNamedBgm { path, volume } => {
+                if let Ok(Some(track)) = runtime.host_mut().decode_named_bgm(&path) {
+                    if let Some(slot) = runtime.host_mut().state.active_bgm_label.get_mut(0) {
+                        *slot = Some(track.track_label);
+                    }
+                    audio.set_bgm_looping(0, true);
+                    let _ = audio.play_bgm(0, track.decoded, volume);
+                }
+            }
+            AudioCue::PlayNamedSe { path, volume } => {
+                if let Ok(Some(track)) = runtime.host_mut().decode_named_se(&path) {
+                    runtime.host_mut().state.last_se_label = Some(track.track_label);
+                    let _ = audio.play_se(track.decoded, volume);
+                }
+            }
+            AudioCue::PlayNamedVoice { path, .. } => {
+                if let Ok(Some(track)) = runtime.host_mut().decode_named_voice(&path) {
+                    let _ = audio.play_voice(track.decoded);
+                }
+            }
         }
     }
 }
@@ -1445,7 +1465,7 @@ impl VnPlayerCore {
             match action {
                 PlayerAction::NavigateLeft => {
                     if let Some(g) = group_opt {
-                        let n = g.event_image_ids.len().max(1);
+                        let n = g.event_image_ids.len().max(g.loose_gim_paths.len()).max(1);
                         let next = (var_idx + n - 1) % n;
                         self.open_cg_fullscreen(group_idx, next);
                         self.play_ui_sfx(UiSfxKind::Cursor, audio);
@@ -1453,7 +1473,7 @@ impl VnPlayerCore {
                 }
                 PlayerAction::NavigateRight => {
                     if let Some(g) = group_opt {
-                        let n = g.event_image_ids.len().max(1);
+                        let n = g.event_image_ids.len().max(g.loose_gim_paths.len()).max(1);
                         let next = (var_idx + 1) % n;
                         self.open_cg_fullscreen(group_idx, next);
                         self.play_ui_sfx(UiSfxKind::Cursor, audio);
@@ -1708,12 +1728,24 @@ impl VnPlayerCore {
     }
 
     fn open_cg_fullscreen(&mut self, group_idx: usize, var_idx: usize) {
-        let Some(img_id) = self
+        let Some(group) = self
             .gallery_catalog
             .as_ref()
             .and_then(|c| c.cg_groups.get(group_idx))
-            .and_then(|g| g.event_image_ids.get(var_idx).copied())
+            .cloned()
         else {
+            return;
+        };
+        if let Some(loose_path) = group.loose_gim_paths.get(var_idx) {
+            if let Some(asset) = self.runtime.host_mut().resolve_loose_gim_asset(loose_path) {
+                self.gallery_ui.cg_loaded_full = Some((group_idx, var_idx, asset));
+                self.gallery_ui.cg_fullscreen = Some((group_idx, var_idx));
+            } else {
+                self.notify(format!("Loose CG {loose_path} unavailable"));
+            }
+            return;
+        }
+        let Some(&img_id) = group.event_image_ids.get(var_idx) else {
             return;
         };
         if let Some(asset) = self
@@ -1791,13 +1823,18 @@ impl VnPlayerCore {
             self.notify("Track locked — hear in story or enable Unlock All in Settings");
             return;
         }
-        match self.runtime.host().assets().decode_bank_track(
-            self.runtime.host().vfs(),
-            &track.bank_path,
-            track.is_afs,
-            track.track_id,
-            Some(&track.title),
-        ) {
+        let decoded_res = if track.is_loose_file {
+            self.runtime.host_mut().decode_named_bgm(&track.bank_path)
+        } else {
+            self.runtime.host().assets().decode_bank_track(
+                self.runtime.host().vfs(),
+                &track.bank_path,
+                track.is_afs,
+                track.track_id,
+                Some(&track.title),
+            )
+        };
+        match decoded_res {
             Ok(Some(res)) => {
                 let _ = audio.play_bgm(0, res.decoded, 1.0);
                 self.gallery_ui.music_now_playing =
@@ -2975,11 +3012,16 @@ impl VnPlayerCore {
                 ("No flowchart nodes".into(), String::new(), false)
             };
 
+        let header_title = if graph.generation == ogw_vfs::EngineGeneration::Gen2_0b {
+            "TIMELINE / PHASE-JUMP FLOWCHART"
+        } else {
+            "ROUTE FLOWCHART"
+        };
         self.choice_hit_rects = push_flowchart_overlay_ui(
             ui_quads,
             &mut self.glyph_atlas,
             &FlowchartOverlayView {
-                header_title: "ROUTE FLOWCHART",
+                header_title,
                 progress_label: &progress_label,
                 nodes: &node_views,
                 edges: &edge_views,
@@ -3015,7 +3057,7 @@ impl VnPlayerCore {
                 .map(|g| {
                     (
                         g.title.clone(),
-                        g.event_image_ids.len(),
+                        g.event_image_ids.len().max(g.loose_gim_paths.len()).max(1),
                         !g.commentary_ids.is_empty() || g.album_voice_path.is_some(),
                     )
                 })
@@ -3192,9 +3234,12 @@ impl VnPlayerCore {
                     }
                     if let Some(ref tp) = g.thumbnail_path {
                         if !self.gallery_ui.cg_thumbs.contains_key(tp) {
-                            if let Some(asset) =
+                            let asset_opt = if !g.loose_gim_paths.is_empty() {
+                                self.runtime.host_mut().resolve_loose_gim_asset(tp)
+                            } else {
                                 self.runtime.host_mut().decode_seekmap_gim_asset(tp)
-                            {
+                            };
+                            if let Some(asset) = asset_opt {
                                 self.gallery_ui.cg_thumbs.insert(tp.clone(), asset);
                             }
                         }
@@ -3223,7 +3268,7 @@ impl VnPlayerCore {
                         CgCardView {
                             index: g.index,
                             title: &g.title,
-                            variant_count: g.event_image_ids.len(),
+                            variant_count: g.event_image_ids.len().max(g.loose_gim_paths.len()),
                             thumb_tex_key: thumb_keys[i].as_deref(),
                             unlocked: is_unlocked,
                             selected: self.gallery_ui.cg_selected == g.index,
@@ -3900,8 +3945,31 @@ impl VnPlayerCore {
                 })
                 .collect();
             let map_labels: Vec<&str> = state.map_event_labels.iter().map(String::as_str).collect();
+            let sos_hud_label = if state.location_name.is_some() {
+                state.location_name.clone()
+            } else if state.sos_state.active {
+                Some(format!(
+                    "S.O.S. • Tension:{} • Mood:{}/{}/{}/{}",
+                    state.sos_state.tension,
+                    state.sos_state.mood[0],
+                    state.sos_state.mood[1],
+                    state.sos_state.mood[2],
+                    state.sos_state.mood[3],
+                ))
+            } else if state.sos2_state.active || state.sos2_state.day > 0 {
+                let phase = state.sos2_state.phase_id.as_deref().unwrap_or("A01");
+                Some(format!(
+                    "S.O.S. II • {} Day {} {:02}:{:02}",
+                    phase,
+                    state.sos2_state.day.max(1),
+                    state.sos2_state.hour,
+                    state.sos2_state.minute,
+                ))
+            } else {
+                None
+            };
             if state.calendar_date.is_some()
-                || state.location_name.is_some()
+                || sos_hud_label.is_some()
                 || !inv_views.is_empty()
                 || self.inventory_open
                 || (state.map_overlay_active && !pin_views.is_empty())
@@ -3911,7 +3979,7 @@ impl VnPlayerCore {
                     &mut self.glyph_atlas,
                     &ToradoraHudView {
                         calendar_date: state.calendar_date,
-                        location_name: state.location_name.as_deref(),
+                        location_name: sos_hud_label.as_deref(),
                         inventory: &inv_views,
                         inventory_open: self.inventory_open,
                         map_overlay_active: state.map_overlay_active,
@@ -4035,7 +4103,7 @@ impl VnPlayerCore {
                     ui_quads,
                     &mut self.glyph_atlas,
                     &MpTopicMenuView {
-                        emotion_label: mp_menu.emotion_level.label(),
+                        emotion_label: mp_menu.header_label(),
                         topics: &topic_views,
                         expanded_topic_title: expanded_title,
                         options: &opt_views,

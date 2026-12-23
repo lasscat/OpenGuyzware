@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{MotionPortraitError, Result};
 
 pub const ITOM_MAGIC: &[u8; 4] = b"ITOM";
+pub const ITOM_V1_FILE_SIZE: usize = 9_616;
 pub const ITOM_FILE_SIZE: usize = 15_488;
 pub const ZMAP_GRID_COLS: usize = 32;
 pub const ZMAP_GRID_ROWS: usize = 32;
@@ -70,12 +71,12 @@ pub struct ItomFaceData {
 }
 
 impl ItomFaceData {
-    /// Parses a raw or gzipped `MP_*.dat/face.dat` (`ITOM`) binary file.
+    /// Parses a raw or gzipped `ITOM` binary file (Gen 1.0 v1 `.mpb` 9,616 B or Gen 1.1 v2 `face.dat` 15,488 B).
     pub fn parse(input: &[u8]) -> Result<Self> {
         let data = maybe_gunzip(input)?;
-        if data.len() < ITOM_FILE_SIZE {
+        if data.len() < ITOM_V1_FILE_SIZE {
             return Err(MotionPortraitError::InvalidMpBundle(format!(
-                "face.dat too short ({} bytes, need >= {ITOM_FILE_SIZE})",
+                "ITOM face data too short ({} bytes, need >= {ITOM_V1_FILE_SIZE})",
                 data.len()
             )));
         }
@@ -102,46 +103,50 @@ impl ItomFaceData {
             contours.push(ItomContour { index: ci, points });
         }
 
-        let layer_count =
-            (u32::from_le_bytes(data[0x3A30..0x3A34].try_into().unwrap()) as usize).min(9);
-        let mut layer_transforms = Vec::with_capacity(layer_count);
-        for li in 0..layer_count {
-            let base = 0x3A40 + li * 0x40;
-            let visible_default = u32::from_le_bytes(data[base..base + 4].try_into().unwrap()) != 0;
-            let z_order = u32::from_le_bytes(data[base + 4..base + 8].try_into().unwrap());
-            let cx = f32::from_le_bytes(data[base + 0x20..base + 0x24].try_into().unwrap());
-            let cy = f32::from_le_bytes(data[base + 0x24..base + 0x28].try_into().unwrap());
-            let sx = f32::from_le_bytes(data[base + 0x34..base + 0x38].try_into().unwrap());
-            let sy = f32::from_le_bytes(data[base + 0x38..base + 0x3C].try_into().unwrap());
-            layer_transforms.push(ItomLayerTransform {
-                layer_slot: li,
-                visible_default,
-                z_order,
-                center: [
-                    if cx.is_finite() && (0.0..=1.0).contains(&cx) {
-                        cx
-                    } else {
-                        0.5
-                    },
-                    if cy.is_finite() && (0.0..=1.0).contains(&cy) {
-                        cy
-                    } else {
-                        0.5
-                    },
-                ],
-                scale: [
-                    if sx.is_finite() && sx > 0.01 && sx <= 2.0 {
-                        sx
-                    } else {
-                        1.0
-                    },
-                    if sy.is_finite() && sy > 0.01 && sy <= 2.0 {
-                        sy
-                    } else {
-                        1.0
-                    },
-                ],
-            });
+        let mut layer_transforms = Vec::new();
+        if data.len() >= ITOM_FILE_SIZE {
+            let layer_count =
+                (u32::from_le_bytes(data[0x3A30..0x3A34].try_into().unwrap()) as usize).min(9);
+            layer_transforms.reserve(layer_count);
+            for li in 0..layer_count {
+                let base = 0x3A40 + li * 0x40;
+                let visible_default =
+                    u32::from_le_bytes(data[base..base + 4].try_into().unwrap()) != 0;
+                let z_order = u32::from_le_bytes(data[base + 4..base + 8].try_into().unwrap());
+                let cx = f32::from_le_bytes(data[base + 0x20..base + 0x24].try_into().unwrap());
+                let cy = f32::from_le_bytes(data[base + 0x24..base + 0x28].try_into().unwrap());
+                let sx = f32::from_le_bytes(data[base + 0x34..base + 0x38].try_into().unwrap());
+                let sy = f32::from_le_bytes(data[base + 0x38..base + 0x3C].try_into().unwrap());
+                layer_transforms.push(ItomLayerTransform {
+                    layer_slot: li,
+                    visible_default,
+                    z_order,
+                    center: [
+                        if cx.is_finite() && (0.0..=1.0).contains(&cx) {
+                            cx
+                        } else {
+                            0.5
+                        },
+                        if cy.is_finite() && (0.0..=1.0).contains(&cy) {
+                            cy
+                        } else {
+                            0.5
+                        },
+                    ],
+                    scale: [
+                        if sx.is_finite() && sx > 0.01 && sx <= 2.0 {
+                            sx
+                        } else {
+                            1.0
+                        },
+                        if sy.is_finite() && sy > 0.01 && sy <= 2.0 {
+                            sy
+                        } else {
+                            1.0
+                        },
+                    ],
+                });
+            }
         }
 
         Ok(Self {
@@ -247,6 +252,83 @@ impl ZmapDepthGrid {
             grid_y,
             hi_width,
             hi_height,
+            face_z,
+            hair_z,
+        })
+    }
+
+    /// Builds a `33×33` `ZmapDepthGrid` from Gen 1.0 MotionPortrait v1 8-bit grayscale `.tga`
+    /// depth maps (`Common_*/facez.tga` and optional `hairz.tga`).
+    pub fn from_grayscale_tgas(facez_tga: &[u8], hairz_tga: Option<&[u8]>) -> Result<Self> {
+        let decode_gray = |buf: &[u8]| -> Result<(usize, usize, Vec<u8>)> {
+            if buf.len() < 18 {
+                return Err(MotionPortraitError::InvalidMpBundle(
+                    "MotionPortrait v1 TGA depth map shorter than 18 bytes".into(),
+                ));
+            }
+            let id_len = buf[0] as usize;
+            let img_type = buf[2];
+            let w = u16::from_le_bytes([buf[12], buf[13]]) as usize;
+            let h = u16::from_le_bytes([buf[14], buf[15]]) as usize;
+            let bpp = buf[16];
+            let top_origin = (buf[17] & 0x20) != 0;
+            if img_type != 3 || bpp != 8 || w == 0 || h == 0 {
+                return Err(MotionPortraitError::InvalidMpBundle(format!(
+                    "expected 8-bit grayscale TGA (type=3,bpp=8), got type={img_type} bpp={bpp} {w}x{h}"
+                )));
+            }
+            let start = 18 + id_len;
+            if start + w * h > buf.len() {
+                return Err(MotionPortraitError::InvalidMpBundle(
+                    "MotionPortrait v1 TGA depth map truncated".into(),
+                ));
+            }
+            let mut out = vec![0u8; w * h];
+            for y in 0..h {
+                let dst_y = if top_origin { y } else { h - 1 - y };
+                out[dst_y * w..(dst_y + 1) * w]
+                    .copy_from_slice(&buf[start + y * w..start + (y + 1) * w]);
+            }
+            Ok((w, h, out))
+        };
+
+        let (fw, fh, fpix) = decode_gray(facez_tga)?;
+        let hair_decoded = hairz_tga.map(decode_gray).transpose()?;
+
+        let sample_grid = |w: usize, h: usize, pix: &[u8], bias: f32| -> Vec<f32> {
+            let mut out = Vec::with_capacity(ZMAP_SLICE_FLOATS);
+            for r in 0..ZMAP_VERTS_Y {
+                let v = r as f32 / ZMAP_GRID_ROWS as f32;
+                let py = ((v * (h - 1) as f32).round() as usize).min(h - 1);
+                for c in 0..ZMAP_VERTS_X {
+                    let u = c as f32 / ZMAP_GRID_COLS as f32;
+                    let px = ((u * (w - 1) as f32).round() as usize).min(w - 1);
+                    let norm = f32::from(pix[py * w + px]) / 255.0;
+                    out.push((norm - 0.5) * 0.7 + bias);
+                }
+            }
+            out
+        };
+
+        let grid_x: Vec<f32> = (0..ZMAP_VERTS_X)
+            .map(|i| i as f32 / ZMAP_GRID_COLS as f32)
+            .collect();
+        let grid_y: Vec<f32> = (0..ZMAP_VERTS_Y)
+            .map(|i| 1.0 - (i as f32 / ZMAP_GRID_ROWS as f32))
+            .collect();
+        let face_z = sample_grid(fw, fh, &fpix, 0.0);
+        let hair_z = match hair_decoded {
+            Some((hw, hh, hpix)) => sample_grid(hw, hh, &hpix, 0.04),
+            None => face_z.iter().map(|&z| z + 0.04).collect(),
+        };
+
+        Ok(Self {
+            cols: ZMAP_GRID_COLS,
+            rows: ZMAP_GRID_ROWS,
+            grid_x,
+            grid_y,
+            hi_width: fw as u32,
+            hi_height: fh as u32,
             face_z,
             hair_z,
         })

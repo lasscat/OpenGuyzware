@@ -71,7 +71,17 @@ pub enum OperandFormat {
     Live2dCommand,
     /// `OP 1600` / `OP 1700`: Oreimo Topic Clue / Mail-BBS viewer (`u32 subcmd`, optional UTF-16LE strings)
     OreimoDocumentUi,
-    /// Fixed float/int mixed records (`OP 407`, `OP 811`, `OP 813`, `OP 815`, `OP 821`, Gen 2.x `OP 1000`/`OP 1003`)
+    /// Gen 2.0b `OP 1700`: S.O.S. II multi-group interactive topic menu
+    Sos2TopicMenu,
+    /// Gen 2.0b `OP 1706`: S.O.S. II Union 3D actor command (`u32 sub`, `utf16 actor`, sub-specific args)
+    Sos2ActorCmd,
+    /// Gen 2.0b `OP 1400`: Phase/Time-Loop clock & Scene Union (`sub=3` loads `(funi, scene)`)
+    Sos2ScenePhase,
+    /// Gen 2.0b `OP 1300`: Item/Hint system (`sub=2` carries UTF-16LE hint prompt)
+    Sos2ItemHint,
+    /// Gen 2.0b `OP 1800`: Chapter title banner (`u32 0, utf16 asset_name, i32[6], f32`)
+    Sos2ChapterBanner,
+    /// Fixed float/int mixed records (`OP 407`, `OP 408`, `OP 811`, `OP 813`, `OP 815`, `OP 821`, `OP 1705`)
     MixedWords,
 }
 
@@ -110,6 +120,12 @@ impl OpcodeTable {
     /// (with 2 extra `u32` words inserted after `timeout_ms`).
     pub const fn has_gen21_tsukkomi_layout(&self) -> bool {
         matches!(self.generation, EngineGeneration::Gen2_1)
+    }
+
+    /// Returns true if this engine generation uses the Gen 2.0b (*Haruhi no Tsuisou*)
+    /// dialect for `S.O.S. II` / Phase-Jump opcodes (`1300, 1400, 1600, 1700, 1800`).
+    pub const fn is_gen20b(&self) -> bool {
+        matches!(self.generation, EngineGeneration::Gen2_0b)
     }
 
     /// Looks up the specification for `code`. Returns `None` only for genuinely unmapped opcodes.
@@ -810,7 +826,85 @@ pub const ALL_OPCODES: &[OpcodeSpec] = &[
         mnemonic: "OREIMO2_EXT",
         category: OpcodeCategory::GameUi,
         format: OperandFormat::FixedI32,
-        description: "Oreimo Tsuzuku Disc 2 extension command",
+        description: "Oreimo Tsuzuku Disc 2 / Gen 2.0b UI mode command",
+    },
+    // --- Gen 2.0b (Suzumiya Haruhi no Tsuisou) S.O.S. II & Phase-Jump Opcodes ---
+    OpcodeSpec {
+        code: 107,
+        mnemonic: "COND_CHOICE",
+        category: OpcodeCategory::Dialogue,
+        format: OperandFormat::ChoiceMenu,
+        description: "Gen 2.0b conditional player choice menu (flag-gated choices)",
+    },
+    OpcodeSpec {
+        code: 405,
+        mnemonic: "SCREEN_FX_20B",
+        category: OpcodeCategory::CameraEffect,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.0b screen/camera transition effect (sub, mode, frames, param)",
+    },
+    OpcodeSpec {
+        code: 408,
+        mnemonic: "CAMERA_ZOOM_F",
+        category: OpcodeCategory::CameraEffect,
+        format: OperandFormat::MixedWords,
+        description: "Gen 2.0b float camera pan/zoom (sub=0..2)",
+    },
+    OpcodeSpec {
+        code: 1200,
+        mnemonic: "TIMELINE_MODE",
+        category: OpcodeCategory::EventFlow,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.0b timeline / bookmark flowchart mode switch",
+    },
+    OpcodeSpec {
+        code: 1701,
+        mnemonic: "SOS2_TOPIC_FLAG",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.0b S.O.S. II topic unlock (sub=1) or complete (sub=2)",
+    },
+    OpcodeSpec {
+        code: 1702,
+        mnemonic: "SOS2_BEGIN",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.0b begin S.O.S. II interactive conversation",
+    },
+    OpcodeSpec {
+        code: 1703,
+        mnemonic: "SOS2_END",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.0b end S.O.S. II interactive conversation",
+    },
+    OpcodeSpec {
+        code: 1704,
+        mnemonic: "SOS2_ACTOR_SLOTS",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.0b S.O.S. II Union scene actor slot binding list",
+    },
+    OpcodeSpec {
+        code: 1705,
+        mnemonic: "SOS2_CAMERA",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::MixedWords,
+        description: "Gen 2.0b S.O.S. II 3D Union camera (eye/rot/fov)",
+    },
+    OpcodeSpec {
+        code: 1706,
+        mnemonic: "SOS2_ACTOR_CMD",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::Sos2ActorCmd,
+        description: "Gen 2.0b S.O.S. II Union 3D actor TRS/posture/expression/lip-sync command",
+    },
+    OpcodeSpec {
+        code: 2200,
+        mnemonic: "ENDING_COMPLETE",
+        category: OpcodeCategory::EventFlow,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.0b ending / timeline completion marker",
     },
 ];
 
@@ -820,16 +914,21 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn opcode_table_has_96_unique_entries() {
+    fn opcode_table_has_107_unique_entries() {
         let mut codes = BTreeSet::new();
         for spec in ALL_OPCODES {
             assert!(codes.insert(spec.code), "duplicate opcode {}", spec.code);
         }
-        assert_eq!(codes.len(), 96);
+        assert_eq!(codes.len(), 107);
         let tbl = OpcodeTable::for_generation(EngineGeneration::Gen2_1);
         assert_eq!(tbl.lookup(100).unwrap().mnemonic, "MSG");
         assert_eq!(tbl.lookup(713).unwrap().mnemonic, "PLACE_DISPLAY");
         assert_eq!(tbl.lookup(1500).unwrap().mnemonic, "LIVE2D_CMD");
+        let tbl20b = OpcodeTable::for_generation(EngineGeneration::Gen2_0b);
+        assert!(!tbl20b.has_gen2_dialogue_header());
+        assert!(tbl20b.is_gen20b());
+        assert_eq!(tbl20b.lookup(1706).unwrap().mnemonic, "SOS2_ACTOR_CMD");
+        assert_eq!(tbl20b.lookup(2200).unwrap().mnemonic, "ENDING_COMPLETE");
         assert!(tbl.lookup(9999).is_none());
     }
 }

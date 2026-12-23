@@ -2,7 +2,7 @@
 
 Scenario logic, dialogue, choices, portrait/Live2D/MotionPortrait cues, camera effects, BGM/SE/voice triggers, and PMF movie calls live inside compiled `.obj` bytecode files packed under `script/` inside `USRDIR/resource.dat` (Gen 1.1) or `INSDIR/RES.DAT` (Gen 2.0/2.1).
 
-Verified across **100% of all 1,232 scripts (286,832 instructions, 95 unique opcodes, 0 unknown, 0 parse errors)** and **100% of all 1,232 companion voicepacks (67,130 `.wav.vol` entries)** across *Toradora! Portable!* (Gen 1.1), *Oreimo Portable* (Gen 2.0), and *Oreimo Tsuzuku* Disc 1 & 2 (Gen 2.1).
+Verified across **100% of all 2,414 scripts (539,928 instructions, 0 unknown, 0 parse errors)** across *Suzumiya Haruhi no Yakusoku* (Gen 1.0, 640 `OBJ\0` scripts), *Toradora! Portable!* (Gen 1.1, 363 `.obj` scripts), *Oreimo Portable* (Gen 2.0, 300 `.obj` scripts), *Suzumiya Haruhi no Tsuisou* (Gen 2.0b, 542 `.obj` scripts), and *Oreimo Tsuzuku* Disc 1 & 2 (Gen 2.1, 569 `.obj` scripts), plus **100% of companion voicepacks**.
 
 ---
 
@@ -10,8 +10,10 @@ Verified across **100% of all 1,232 scripts (286,832 instructions, 95 unique opc
 
 | Engine Gen | Script Entry Example | Companion Voicepack Example | Scripts | Total Insns | Unique Opcodes | Voicepack Entries |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: |
+| **Gen 1.0** (*Haruhi Yakusoku*) | `data/script/s_0000ess0.dat` (`OBJ\0`) | Inline `sound/voice/*.dat` envelope | 640 | 181,929 | 71 | 15,743 `.dat` |
 | **Gen 1.1** (*Toradora*) | `STARTPOINT.obj.gz` | `STARTPOINT.dat.gz` | 363 | 109,765 | 80 | 21,373 |
 | **Gen 2.0** (*Oreimo 1*) | `AASTARTPOINT.obj.gz` | `AASTARTPOINT.dat.gz` | 300 | 59,833 | 59 | 14,107 |
+| **Gen 2.0b** (*Haruhi Tsuisou*) | `A01_07AA0.obj.gz` | `A01_07AA0.dat.gz` | 542 | 71,167 | 65 | Embedded |
 | **Gen 2.1** (*Oreimo 2 D1*) | `000scriptAASTARTPOINT.obj.gz` | `001voicepack.gz` | 300 | 61,987 | 60 | 18,113 |
 | **Gen 2.1** (*Oreimo 2 D2*) | `000script_AASTARTPOINT.obj.gz` | `001voicepack.gz` | 269 | 55,247 | 57 | 13,537 |
 
@@ -87,4 +89,45 @@ Opcodes are organized into decimal hundreds by subsystem. All 95 opcodes observe
 
 1. **`IrScript::lower`**: Lowers version-specific `ObjScript` instructions 1-to-1 into `IrOp` while preserving exact `source_index` values so intra-script jump targets and `zz2`/`zz3` lookup maps remain invariant.
 2. **`ScriptVm`**: Deterministic headless VM maintaining `VmState` (local/global variables, call stack, `zz3.tmp` read-text `BTreeSet`, `zz2.tmp` visited-choice map, active BGM/layers, pending branch) with full JSON save-state snapshot/restore (`VmState::to_json` / `from_json`).
-3. **`VmHost` trait**: Clean callback interface (`load_script`, `on_dialogue`, `on_layer_image`, `on_portrait`, `on_play_bgm`, `on_play_se`, `on_play_movie`, etc.) implemented by `ogw-engine::VfsScriptHost` for headless smoke testing and ready for Milestone 3's graphical scene runtime.
+3. **`VmHost` trait**: Clean callback interface (`load_script`, `on_dialogue`, `on_layer_image`, `on_portrait`, `on_play_bgm`, `on_play_se`, `on_play_movie`, etc.) implemented by `ogw-engine::VfsScriptHost` for headless smoke testing and the graphical scene runtime.
+
+---
+
+## Gen 1.0 Compact `OBJ\0` Bytecode (*Suzumiya Haruhi no Yakusoku*, `ULJS-00124`)
+
+Verified across **640/640 scripts** (`data/script/s_*.dat`, 181,929 instructions, 71 unique 1-byte opcodes, **19,442/19,442 valid jump/call/if/choice targets**):
+- **Header (8 bytes)**: `"OBJ\0"` (`4F 42 4A 00`), `u32 file_size` (little-endian).
+- **Encoding**: Variable-length 1-byte opcodes starting at `0x08`; strings are `u16 byte_len` + Shift-JIS bytes (`<str>`). Relative jumps/calls use signed `i16` offsets from `pc_after_insn`.
+- **Key Opcodes**:
+  - `0x00` `END`; `0x01` `PRINT_TEXT (<str>)`; `0x03` `PLAY_VOICE (<str>)`; `0x11` `CHOICE_ITEM (u8, u16, <str>, i16 rel)`; `0x12` `IF_FLAG_CONST (u16 flag, u8 cmp, u16 val, i16 rel)`; `0x13` `JMP (i16)`; `0x14` `CALL (i16)`; `0x15` `RET`; `0x18` `JMP_SCRIPT (<str>)`; `0x1c`/`0x1d` `CHOICE_BEGIN`/`CHOICE_END (u8)`; `0x1e` `IF_FLAG_FLAG (u16 f1, u8 cmp, u16 f2, i16 rel)`.
+  - `0x20` `SOS_TALK (u16 mode)` (`mode != 0` enters `S.O.S.` using `data/mp/<script_stem_without_s_>.btd`, e.g. `s_0016har0.dat` → `0016har0.btd`; `mode == 0` closes `S.O.S.`); `0x21` `LOAD_MAP (<str>)` (School Festival `map*.bin`); `0x31` `RETURN_TITLE`.
+  - `0x32`–`0x35` `CHARA_{SHOW,HIDE,MOVE,LOAD}`; `0x36`–`0x38` `BG_{SHOW,HIDE,LOAD}`; `0x39`–`0x3c` `OBJ_{SHOW,HIDE,LOAD}`; `0x3d` `TEXTBOX_SPEAKER (sub, u16 speaker_id, u16 style)`; `0x3e` `TEXTBOX_MODE (3 B)`.
+  - `0x52`/`0x53` `BG_SCROLL`/`OBJ_SCROLL`; `0x56`/`0x57` `FADE_IN`/`FADE_OUT`; `0x59` `SCREEN_SHAKE`; `0x5b` `PLAY_MOVIE (<str>, u16)`; `0x5d` `SE_CMD`; `0x5e` `BGM_CMD`.
+  - `0x60` `FLAG_OP (u16 flag, u8 op [0:=,1:+=,2:-=], u16 val)`; `0x61` `WAIT (u8, u16 frames)`; `0x66` `MP_EXPR`; `0x67` `MP_HEAD_GAZE`; `0x69` `PLAY_MP_VOICE (<str>)`; `0x6a` `MP_MOOD_DELTA`; `0x6b` `MP_TENSION_SET`; `0x75` `CHAPTER_TITLE (<str>)`; `0x77` `MSG_READ_ID (u16, u16)`; `0x7c` `ENDING_UNLOCK (u16)`.
+
+---
+
+## Gen 2.0b `.obj` Dialect Delta (*Suzumiya Haruhi no Tsuisou*, `ULJS-00371`)
+
+Verified across **542/542 scripts** (71,167 instructions, 65 unique opcodes, 0 unknown):
+- **`OP 100` / `OP 104`**: Uses the **Gen 1.1 layout** `(i16 voice_id, i16 speaker_id, u32 char_len, [u16])` without Gen 2.0's `u8 mode` byte.
+- **11 New Opcodes**:
+  - `107` (`COND_CHOICE`): Conditional choice menu (`u32 count`, per item: `target, utf16 label, has_cond, [utf16 cond]`).
+  - `405` (`SCREEN_FX_20B`): Screen/camera effect `(sub, mode, frames, param)`.
+  - `408` (`CAMERA_ZOOM_F`): Float camera pan/zoom (`sub=0`: 2×f32, `sub=1`: `i32 x, i32 y, f32 scale, i32 frames`, `sub=2`: reset).
+  - `1200` (`TIMELINE_MODE`): Timeline/bookmark mode (`sub=0,2`).
+  - `1701` (`SOS2_TOPIC_FLAG`): Unlock (`sub=1`) or complete (`sub=2`) S.O.S. II topic ID.
+  - `1702` / `1703` (`SOS2_BEGIN` / `SOS2_END`): Begin / end S.O.S. II interactive talk block.
+  - `1704` (`SOS2_ACTOR_SLOTS`): Bind S.O.S. II Union actor slot list.
+  - `1705` (`SOS2_CAMERA`): 3D Union camera (`sub=0` eye `3×f32`, `sub=1` rot/target `3×f32`, `sub=2,3` fov/zoom `f32`).
+  - `1706` (`SOS2_ACTOR_CMD`): Union 3D actor command (`u32 sub, utf16 actor`, `sub=0` TRS `3×f32, u32`, `sub=3` posture `utf16`, `sub=4` facial expr `utf16`, `sub=5` talk expr `utf16`, `sub=6` visibility `u32`, `sub=7` slot `u32`).
+  - `2200` (`ENDING_COMPLETE`): Ending / timeline completion `(0, ending_id)`.
+- **`zz2.tmp` Choice Table (65 records — 100% exact)**: Indexes `OP 103` (`ChoiceMenu`: 25), `OP 107` (`COND_CHOICE`: 4), and `OP 1300 sub=2` (Item-Presentation choice prompt: 36; `zz2_cnt = item_count + 1` including cancel).
+- **Tsuisou-Specific Payloads on Shared Opcode IDs** (disambiguated via Gen 2.0b dialect):
+  - `1100`: Phase-Jump Flowchart & Bookmark unlock/progress (`sub=0..9`).
+  - `1300`: Item/Hint system (`sub=0` acquire, `sub=1` check, `sub=2` item-presentation choice prompt indexed in `zz2.tmp` with `(u32 item_id, utf16 hint_text, u32 target_insn)` entries, `sub=3` close, `sub=4` flag).
+  - `1400`: Phase/Time-Loop clock & Scene Union (`sub=0` set day/time, `sub=1,2` fade/phase, `sub=3` load Scene Union `(funi_name, scene_name)`, `sub=4` end Scene Union, `sub=5,6` phase markers).
+  - `1600`: Mikuru Hint Mail trigger `(0, mail_id)`.
+  - `1700`: S.O.S. II multi-group topic menu (`group_cnt`, per group: `utf16 category, u32 id, u32 opt_cnt`, per opt: `utf16 label, u32 target_insn, u32 topic_id`).
+  - `1800`: Chapter title banner `(0, utf16 asset_name, i32[6], f32)`.
+  - `1900`: UI mode (`sub=0,1,4`).

@@ -16,8 +16,8 @@ pub use library::{GameLibrary, GameLibraryEntry, LibraryDiscEntry, LibraryScanRe
 
 pub use assets::{
     decode_gim_or_bundle, infer_live2d_textures_for_model, mp_bundle_name_for_model_id,
-    DecodedTextureMap, MpBundleIndex, ResolvedAudioHeader, ResolvedAudioTrack, ResolvedGimAsset,
-    SceneAssetResolver, UiSfxKind,
+    DecodedTextureMap, MpBundleIndex, MpV1RigIndex, ResolvedAudioHeader, ResolvedAudioTrack,
+    ResolvedGimAsset, SceneAssetResolver, UiSfxKind,
 };
 pub use fingerprint::{
     generate_fingerprint, EngineError, FirstDatEntrySummary, FirstDatSummary, GameFingerprint,
@@ -43,18 +43,21 @@ pub use profile::{
 };
 pub use save::{
     build_dialogue_preview, format_play_time, BacklogEntry, InventoryItem, OreimoDocumentKind,
-    OreimoDocumentPopup, SaveManager, SaveSlotInfo, SaveSnapshot, SystemSave, TownMapPin,
-    SAVE_THUMB_HEIGHT, SAVE_THUMB_WIDTH,
+    OreimoDocumentPopup, SaveManager, SaveSlotInfo, SaveSnapshot, Sos2State, SosState, SystemSave,
+    TownMapPin, SAVE_THUMB_HEIGHT, SAVE_THUMB_WIDTH,
 };
 pub use scene::{
     character_key_for_mp_bundle, count_visible_chars, decode_fade_rgb, AssetResolutionStats,
     AudioCue, CameraState, ChoiceItemView, ChoicePresentation, ColorGradingState,
     DialoguePresentation, Live2dHitResult, MovieHandoff, MpTopicPresentation, OisChoiceItemView,
     OisChoicePresentation, RuntimeBlock, SceneHost, SceneRuntime, SceneState, SceneTransitionState,
-    ScreenOverlayState, TsukkomiPresentation, VisualLayerState,
+    ScreenOverlayState, TopicMenuDispatch, TsukkomiPresentation, VisualLayerState,
 };
 pub use script_host::{
-    load_disc_text_tables, DiscTextTables, ResolvedScriptEntry, SmokeRunReport, VfsScriptHost,
+    load_disc_text_tables, parse_tsuisou_charaname_csv, parse_tsuisou_hintmail_csv,
+    parse_tsuisou_itemlist_csv, parse_tsuisou_pamphlet_csv, parse_tsuisou_stamp_csv,
+    resolve_disc_scripts, DiscTextTables, ResolvedScriptEntry, SmokeRunReport, TsuisouHintMail,
+    TsuisouPhaseSlot, TsuisouPhaseTable, TsuisouStampEntry, VfsScriptHost,
 };
 pub use settings::UserSettings;
 pub use translation::{

@@ -86,6 +86,44 @@ pub struct OreimoDocumentPopup {
     pub lines: Vec<String>,
 }
 
+/// Gen 1.0 (*Suzumiya Haruhi no Yakusoku*) S.O.S. interactive dialogue & mood/tension subsystem state.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SosState {
+    pub active: bool,
+    pub mood: [i32; 4],
+    pub tension: i32,
+    #[serde(default)]
+    pub active_character: Option<String>,
+    #[serde(default)]
+    pub active_btd: Option<String>,
+    #[serde(default)]
+    pub active_map: Option<String>,
+}
+
+/// Gen 2.0b (*Suzumiya Haruhi no Tsuisou*) S.O.S. II & timeline/Phase-Jump subsystem state.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Sos2State {
+    pub active: bool,
+    #[serde(default)]
+    pub phase_id: Option<String>,
+    #[serde(default)]
+    pub day: u8,
+    #[serde(default)]
+    pub hour: u8,
+    #[serde(default)]
+    pub minute: u8,
+    #[serde(default)]
+    pub active_scene_union: Option<String>,
+    #[serde(default)]
+    pub actor_slots: Vec<String>,
+    #[serde(default)]
+    pub topic_flags: BTreeMap<u32, i32>,
+    #[serde(default)]
+    pub bookmarks: Vec<String>,
+    #[serde(default)]
+    pub received_hint_mails: Vec<usize>,
+}
+
 /// Shared cross-disc **System Save** persisted separately from story save slots in `system.json`.
 ///
 /// Stores global flags (`G[id]`), per-disc `zz2.tmp` visited choices, per-disc `zz3.tmp` read
@@ -248,6 +286,12 @@ pub struct SaveSnapshot {
     /// Active Oreimo `OP 1600`/`1700` document popup state.
     #[serde(default)]
     pub document_popup: Option<OreimoDocumentPopup>,
+    /// Gen 1.0 (*Suzumiya Haruhi no Yakusoku*) S.O.S. mood/tension & topic state.
+    #[serde(default)]
+    pub sos_state: Option<SosState>,
+    /// Gen 2.0b (*Suzumiya Haruhi no Tsuisou*) S.O.S. II timeline/actor/bookmark state.
+    #[serde(default)]
+    pub sos2_state: Option<Sos2State>,
 }
 
 impl SaveSnapshot {
@@ -709,6 +753,8 @@ mod tests {
                 description: "手乗りタイガーの愛用品".into(),
             }],
             document_popup: None,
+            sos_state: None,
+            sos2_state: None,
         };
 
         mgr.save_slot(1, &snap).unwrap();
@@ -808,6 +854,8 @@ mod tests {
             map_pins: Vec::new(),
             inventory: Vec::new(),
             document_popup: None,
+            sos_state: None,
+            sos2_state: None,
         };
 
         // Pass an oversized 320x180 RGBA buffer to verify automatic 160x90 downscaling

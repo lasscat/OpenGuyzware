@@ -1,15 +1,19 @@
 # Guyzware Engine Versions & Game Catalog
 
-Guyzware (ガイズウェア, 2006–2019; later merged into Colorful Inc.) iterated on a shared visual novel / adventure engine family across more than a decade of PlayStation releases. While core building blocks (**GPDA** nested archives, **seekmap** trees, **`.obj`** script bytecode, **`zz1/2/3.tmp`** script tables, and **Sony GIM/PMF/PGF** media) remained remarkably consistent, **middleware and packing conventions evolved significantly** between releases.
+Guyzware (ガイズウェア, 2006–2019; later merged into Colorful Inc.) iterated on a shared visual novel / adventure engine family across more than a decade of PlayStation releases. While core visual/audio building blocks (**Sony GIM/PMF/PGF** media, **CRI ADX/AHX/HCA** audio, **MotionPortrait / `.fmdl` / Live2D** character rigs, and later **GPDA** nested archives, **seekmap** trees, and **`.obj`** bytecode) formed a continuous lineage, **packaging, script bytecode, and portrait middleware evolved significantly** between releases.
 
 ---
 
 ## Engine Generation Taxonomy
 
-### Gen 1.0 — MotionPortrait Prototype Era (2007)
-- **Representative Title**: *Suzumiya Haruhi no Yakusoku* (`ULJS-00124`, PSP, Dec 2007)
-- **Highlights**: First commercial PSP game using **MotionPortrait** via the `S.O.S.` (Seamless Operation System).
-- **Status**: Awaiting local fingerprint verification to confirm archive names, GPDA version, and whether `.fmdl`/`.fgeo2` already existed in this exact form.
+### Gen 1.0 — Loose-File UMD + MotionPortrait v1 Era (2007)
+- **Verified Title**: *Suzumiya Haruhi no Yakusoku* (`ULJS-00124`, PSP, Dec 2007; LE `ULJS-00123`)
+- **Verified Structure**:
+  - **No `first.dat`, `resource.dat`, `seekmap.dat`, or `envpsp.dat`**: all **18,709 assets** live as loose files under `PSP_GAME/USRDIR/{data,sound,save}/`.
+  - Scripts: 640 compact **`OBJ\0`** files (`data/script/s_*.dat`, Shift-JIS text, 1-byte opcodes, 71 unique opcodes), entry script `s_0000ess0.dat`.
+  - Character animation: **MotionPortrait v1** (`data/mp_*/` with `ITOM` v1 `.mpb`, 128×128 8-bit grayscale `.tga` depth maps, and loose `.gim` layers) + 2D bust-up sprites (`data/bu/*.gim` + `.pkg` sprite layouts).
+  - Audio: loose CRI ADX v4 (`sound/bgm/*.adx`, `sound/se/**/*.adx`), loose `.ahx`, and 15,743 `sound/voice/*.dat` wrappers (lip-sync `i16` envelope + unencrypted 44.1 kHz mono CRI AHX).
+  - Game-specific files: `data/mp/*.btd` (`BTD\0` `S.O.S.` topic tables), `data/map/map*.bin` (School Festival map event tables), 27 `PSMF0014` `.pmf` cutscenes.
 
 ### Gen 1.1 — Mature MotionPortrait + CRI AFS Era (2009)
 - **Verified Title**: *Toradora! Portable!* (`ULJS-00186`, PSP, Apr 2009; LE `ULJS-00185`)
@@ -19,9 +23,9 @@ Guyzware (ガイズウェア, 2006–2019; later merged into Colorful Inc.) iter
   - `USRDIR/first.dat` contains 8 nested entries (`image_sharing.dat`, `logo.dat`, `save.dat`, `script.dat`, `seekmap.dat`, `systemse.dat`, `text.dat`, `voice.dat`), no trailing spaces.
   - `seekmap.dat` is directly gzip-compressed ASCII text.
   - Compressed files explicitly carry `.gz` suffixes (`*.gim.gz`, `*.obj.gz`, `*.dat.gz`, `*.txt.gz`).
-  - Character animation: MotionPortrait + 3D rig (`.fmdl`, `.fmot`, `.fgeo2`, `.fskl`, `.aim`, `.vol`, `mptable.dat.gz`, `aim.res.gz`, `amm.res.gz`).
+  - Character animation: MotionPortrait v2 (`MP_*.dat` with `ITOM` v2 + `zmap.dat`) + 3D rig (`.fmdl` v1, `.fmot`, `.fgeo2`, `.fskl`, `.aim`, `.vol`, `mptable.dat.gz`, `aim.res.gz`, `amm.res.gz`).
   - Audio: CRI **AFS** (`bgm.afs`, `bgm2.afs`, `se.afs`, `voice.afs`) + raw `.adx` & `.ahx` inside `first.dat` / `resource.dat`.
-  - Scripts: 363 pairs (`<NAME>.obj.gz` + `<NAME>.dat.gz`), entry script `STARTPOINT`.
+  - Scripts: 363 pairs (`<NAME>.obj.gz` + `<NAME>.dat.gz`), UTF-16LE `OP 100` without mode byte, entry script `STARTPOINT`.
 
 ### Gen 2.0 — First Live2D + CRI ADX2 Era (2011)
 - **Verified Title**: *Ore no Imouto ga Konna ni Kawaii Wake ga Nai Portable* (`ULJS-00358`, PSP, Jan 2011)
@@ -31,13 +35,16 @@ Guyzware (ガイズウェア, 2006–2019; later merged into Colorful Inc.) iter
   - **GPDA trailing-space quirk**: entry names in `first.dat` (and sub-archives) carry a trailing ASCII space (`"script.dat "`, `"image_bg.dat "`).
   - `seekmap.dat` remains a direct gzip blob inside `first.dat` (header still calls root `resource.dat`).
   - Character animation switched from MotionPortrait to **Cybernoids Live2D 1.x** (`live2d.dat` containing `.moc`, `.mtn`, `hit*.txt`, `.gim` atlases; `O.I.S.` system).
-  - Audio migrated from CRI AFS/ADX/AHX to **CRI ADX2 / AWB (AFS2) + HCA** (`bgm.awb`, `comment.awb`, `music.awb`, `se.awb`, `voice.awb`, and `.hca` in `systemse.dat`/`voice.dat`).
+  - Audio migrated from CRI AFS/ADX/AHX to **CRI ADX2 / `CPK `-wrapped AWB + HCA** (`bgm.awb`, `comment.awb`, `music.awb`, `se.awb`, `voice.awb`, and `.hca` in `systemse.dat`/`voice.dat`).
   - Scripts: 300 pairs (`<NAME>.obj.gz` + `<NAME>.dat.gz`), entry script `AASTARTPOINT`.
 
-### Gen 2.0b — Cross-Platform PSP/PS3 Bridge (May 2011)
-- **Representative Title**: *Suzumiya Haruhi no Tsuisou* (`NPJH-50401` PSP / `BLJS-10105` PS3, May 2011)
-- **Highlights**: `S.O.S. II` system, timeline/phase-jump flowchart, PSP↔PS3 cross-save.
-- **Status**: Awaiting local fingerprint to confirm MotionPortrait vs Live2D and AFS vs AWB/HCA.
+### Gen 2.0b — Cross-Platform PSP/PS3 Bridge + `.funi` Union 3D Era (May 2011)
+- **Verified Title**: *Suzumiya Haruhi no Tsuisou* (`ULJS-00371` PSP UMD / `ULJS-00370` LE / `NPJH-50401` PSN / `BLJS-10105` PS3, May 2011)
+- **Verified Structure**:
+  - Uses Gen 2.0 packaging: `INSDIR/RES.DAT` (519 MB, 18 GPDA containers with trailing spaces), `USRDIR/envpsp.dat`, and `USRDIR/first.dat` (7 containers with trailing spaces: `saveicon.dat ` instead of `save.dat`, and no `voice.dat`).
+  - Character animation: **`S.O.S. II` `.funi` ("Union") 3D Skinned Rig Bundles** (171 `.funi` files across `union.dat` & `image_clock.dat`) containing **`FMDL` v2 (`01 45 D1 3E`)**, `FSKL`, `FMOT`, and `GIM` with `Actor.csv`/`Scene.csv` bindings (no Live2D `.moc`).
+  - Audio: 6 CRI **`CPK `-wrapped `.awb`** banks (`bgm`, `efbgm`, `efvoice`, `music`, `se`, `voice`) + 967 embedded `.hca` files inside `RES.DAT`, 100% unencrypted (`ciph = 0`).
+  - Scripts: 542 `.obj` scripts (65 unique opcodes; uses Gen 1.1 `OP 100`/`104` layout without `u8 mode`, plus 11 new `S.O.S. II` / Phase-Jump opcodes `107, 405, 408, 1200, 1701–1706, 2200`). Entry script: `A01_07AA0` (index `2`).
 
 ### Gen 2.1 — Stripped Extensions + Multi-Disc Live2D Era (2012)
 - **Verified Titles**: *Oreimo Portable ga Tsuzuku Wake ga Nai* (`NPJH-50568` Disc 1 & `NPJH-50569` Disc 2, PSP, May 2012)
@@ -55,7 +62,7 @@ Guyzware (ガイズウェア, 2006–2019; later merged into Colorful Inc.) iter
 
 ### Gen 3.0 — Post-PSP Era (PS3 / PS Vita / PS4 / Switch, 2013–2017)
 - **Representative Titles**: *Oreimo Happy End* (PS3, 2013), *Oregairu* (Vita, 2013), *Saekano: Blessing Flowers* (Vita, 2015), *Oregairu Zoku* (Vita, 2016).
-- **Known Changes**: 64-bit `GPDA64BY` containers on PS3, Sony Vita `GXT` textures instead of PSP `GIM`, higher native resolutions (544p / 720p / 1080p), newer `.moc` revisions. Out of scope until PSP milestones (M0–M6) are complete.
+- **Known Changes**: 64-bit `GPDA64BY` containers on PS3, Sony Vita `GXT` textures instead of PSP `GIM`, higher native resolutions (544p / 720p / 1080p), newer `.moc` revisions. Out of scope until PSP milestones are complete.
 
 ---
 
@@ -63,14 +70,16 @@ Guyzware (ガイズウェア, 2006–2019; later merged into Colorful Inc.) iter
 
 OpenGuyzware detects an engine profile from UMD layout and file headers rather than hardcoding game titles everywhere:
 
-| Capability Flag | Gen 1.1 (Toradora) | Gen 2.0 (Oreimo 1) | Gen 2.1 (Oreimo 2) |
-| :--- | :---: | :---: | :---: |
-| `resource_path` | `USRDIR/resource.dat` | `INSDIR/RES.DAT` | `INSDIR/RES.DAT` |
-| `gpda_trim_trailing_spaces` | safe (none) | **required** | safe (none) |
-| `gpda_extensionless_dirs` | no | no | **yes** |
-| `seekmap_nested_in_gpda` | no (`seekmap.dat`) | no (`seekmap.dat`) | **yes** (`seekmap/res.map.gz`) |
-| `unsuffixed_gzip_members` | no | partial | **yes** |
-| `audio_backend` | `CriAfs (ADX/AHX)` | `CriAwb (HCA)` | `CriAwb (HCA)` |
-| `portrait_backend` | `MotionPortrait` | `Live2D_v1` | `Live2D_v1` |
-| `config_file` | `1flist.dir` + `text/utf*.txt` | `USRDIR/envpsp.dat` | `USRDIR/envpsp.dat` |
-| `multi_disc` | no | no | **yes (2 discs)** |
+| Capability Flag | Gen 1.0 (Yakusoku) | Gen 1.1 (Toradora) | Gen 2.0 (Oreimo 1) | Gen 2.0b (Tsuisou) | Gen 2.1 (Oreimo 2) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `is_loose_filesystem` | **yes** (`USRDIR/data/`) | no | no | no | no |
+| `resource_path` | *(none — loose files)* | `USRDIR/resource.dat` | `INSDIR/RES.DAT` | `INSDIR/RES.DAT` | `INSDIR/RES.DAT` |
+| `gpda_trim_trailing_spaces` | n/a | safe (none) | **required** | **required** | safe (none) |
+| `gpda_extensionless_dirs` | n/a | no | no | no | **yes** |
+| `seekmap_nested_in_gpda` | n/a | no (`seekmap.dat`) | no (`seekmap.dat`) | no (`seekmap.dat`) | **yes** (`seekmap/res.map.gz`) |
+| `unsuffixed_gzip_members` | no | partial (`.fmdl`/`.fskl`) | partial | partial | **yes** |
+| `script_format` | `OBJ\0` (Shift-JIS) | `.obj` v1 (UTF-16LE) | `.obj` v2 (UTF-16LE) | `.obj` v1+2.0b (UTF-16LE) | `.obj` v2.1 (UTF-16LE) |
+| `audio_backend` | `CriLoose (ADX/AHX)` | `CriAfs (ADX/AHX)` | `CriAwb/CPK (HCA)` | `CriAwb/CPK (HCA)` | `CriAwb/AFS2 (HCA)` |
+| `portrait_backend` | `MotionPortrait v1` | `MotionPortrait v2 + FMDL v1` | `Live2D v1` | `MotionPortrait Union (.funi + FMDL v2)` | `Live2D v1` |
+| `config_file` | *(none)* | `1flist.dir` + `text/utf*.txt` | `USRDIR/envpsp.dat` | `USRDIR/envpsp.dat` | `USRDIR/envpsp.dat` |
+| `multi_disc` | no | no | no | no | **yes (2 discs)** |

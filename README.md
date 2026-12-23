@@ -14,8 +14,8 @@ Target platforms: **Windows**, **macOS** (Apple Silicon & Intel), **Linux** (inc
 - **Zero-CLI Game Library Launcher**: Launch `ogw-desktop` with no arguments (or use Android SAF pickers) to scan/add `.iso` images or extracted UMD folders, display real PSP `ICON0.PNG` / `PIC1.PNG` cover art and `PARAM.SFO` titles, automatically pair multi-disc titles under one logical card, and persist per-game mod/translation folders and custom fonts in `library.json`.
 - **Multi-version engine support** via clean `GameProfile` abstractions covering the evolution from Gen 1.0 (*Haruhi no Yakusoku*, 2007) through Gen 2.x (*Oreimo*, *Haganai*, *Anohana*, *Toaru*, *Henneko*, 2011–2013) and future Gen 3.0 PS3/Vita releases.
 - **Dual clean-room portrait runtimes**:
-  - **Live2D 1.x** (`.moc` / `.mtn` / `hit*.txt`) for Gen 2+ titles.
-  - **MotionPortrait + Interactive 3D Rig** (`.fmdl` / `.fgeo2` / `.fskl` / `.fmot` / `.aim` / `MP_*.dat`) for Gen 1 titles, including animated 3D character rigs and `.fgeo2` stage props in `OP 800..823` and the Toradora Card Viewer.
+  - **Live2D 1.x** (`.moc` / `.mtn` / `hit*.txt`) for Gen 2.0 / 2.1+ titles.
+  - **MotionPortrait v1/v2 & Guyzware 3D Union Rigs** (`ITOM` v1 `.mpb` + grayscale `.tga` depth maps, Gen 1.1 `MP_*.dat` / `.fmdl` v1 / `.fgeo2` / `.fskl` / `.fmot` / `.aim`, and Gen 2.0b `.funi` 3D Union bundles with `FMDL` v2 / `FSKL` / `FMOT` / `GIM`) for Gen 1.0, Gen 1.1, and Gen 2.0b titles.
 - **Complete native VN experience & modding**: GPU scene transitions & post-filters (crossfade, horizontal/vertical wipe, iris/curtain mask, flash, camera shake, sepia/monochrome/tint color grading), `160×90` PNG save slot thumbnails with rich metadata (`play_time_secs`, `chapter_title`, `disc_id`, `dialogue_preview`), HiDPI crisp font rendering with hybrid **English word-boundary + CJK wrapping** & custom `.ttf`/`.otf` fonts, native **Title Screen**, interactive **Route Flowchart**, **Extras / Gallery Hub**, persistent **`settings.json`**, seamless Disc 1 ↔ Disc 2 switching with shared `system.json`, A/V-synced `.pmf` cutscene playback on both Desktop & Android, full touch/gamepad/mouse/keyboard controls, and **loose-file JSON fan-translation overrides** with `ogw-cli dump-translations` / `verify-translations`.
 
 ---
@@ -24,10 +24,10 @@ Target platforms: **Windows**, **macOS** (Apple Silicon & Intel), **Linux** (inc
 
 | Generation | Era | Notable Titles | Archive / Audio | Character Animation | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Gen 1.0** | 2007 | *Suzumiya Haruhi no Yakusoku* (`ULJS-00124`) | Pending dump verification | MotionPortrait (`S.O.S.`) | Documenting |
+| **Gen 1.0** | 2007 | *Suzumiya Haruhi no Yakusoku* (`ULJS-00124`) | Loose UMD files (`data/`, `sound/`, `.pkg`, `BTD\0`, `OBJ\0`) + loose CRI `ADX`/`AHX` & voice `.dat` lip-sync wrappers | MotionPortrait v1 (`ITOM` `.mpb` + grayscale `.tga` depth maps + `.gim` layers, `S.O.S.`) | Playable + Library, Save Thumbnails, GPU FX, Title, Flowchart, CG/BGM/Movie Gallery, `S.O.S.` `.btd` topics/mood/tension & `map*.bin`, 640/640 `OBJ\0` scripts & 90/90 rigs verified |
 | **Gen 1.1** | 2009 | *Toradora! Portable!* (`ULJS-00186`) | `resource.dat` (GPDA) + CRI `AFS/ADX/AHX` | MotionPortrait 2.5D (`MP_*.dat`) & Animated 3D Rig (`.fmdl`/`.fgeo2`/`.fskl`/`.fmot`/`.aim`) | Playable + Library, Save Thumbnails, GPU FX, Title, Flowchart (`OP 900`–`902`), CG/BGM/Movie/3D Card Viewer/Voice/MP Clock, `OP 803` topics, map/inventory |
 | **Gen 2.0** | 2011 | *Oreimo Portable* (`ULJS-00358`) | `INSDIR/RES.DAT` (GPDA, trailing spaces) + CRI `AWB/HCA` | Live2D 1.x (`.moc`/`.mtn`/`hit*.txt`, `O.I.S.`) | Playable + Library, Save Thumbnails, GPU FX, Title, Flowchart (`OP 1800`), CG (`AlbumList.txt`) + `comment.awb` + Movie Theater, Live2D `hit*.txt` O.I.S., `OP 1600`/`1700` UI |
-| **Gen 2.0b** | 2011 | *Suzumiya Haruhi no Tsuisou* (`NPJH-50401`, PSP/PS3) | Pending dump verification | `S.O.S. II` | Documenting |
+| **Gen 2.0b** | 2011 | *Suzumiya Haruhi no Tsuisou* (`ULJS-00371` / `NPJH-50401`, PSP/PS3) | `INSDIR/RES.DAT` (GPDA, trailing spaces, `saveicon.dat`) + CRI `CPK `-AWB/HCA | MotionPortrait 3D Union (`.funi` bundles: `FMDL` v2 / `FSKL` / `FMOT` / `GIM`, `S.O.S. II`) | Playable + Library, Save Thumbnails, GPU FX, Title, Timeline / Phase-Jump Flowchart (`pamphlet.dat`, `stamp.csv`, `OP 1100`/`1400`), CG (`AlbumList.txt`) + BGM + Movie Gallery, `S.O.S. II` (`OP 1700`–`1706`), Mikuru Hint Mail (`OP 1600`), 542/542 `.obj` scripts & 171/171 `.funi` rigs verified |
 | **Gen 2.1** | 2012 | *Oreimo Tsuzuku* (`NPJH-50568`/`50569`), *Haganai*, *Anohana* | `INSDIR/RES.DAT` (extension-less GPDA, un-suffixed gzip) + CRI `AWB/HCA` | Live2D 1.x (Auto-Paired Multi-Disc) | Playable + Auto-Paired Library Card, Multi-Disc hot-swap & shared `system.json`, Save Thumbnails, GPU FX, Flowchart (`OP 1800` + `envpsp.dat`), CG + `comment.awb` + Movie Theater |
 | **Gen 2.2** | 2013 | *Toaru Ensemble*, *Henneko* | Late PSP GPDA + CRI `AWB/HCA` | Live2D 1.x | Planned |
 | **Gen 3.0** | 2013–2016 | *Oreimo Happy End* (PS3), *Oregairu* / *Saekano* (Vita) | `GPDA64BY` + HD / GXT | Live2D 1.x–2.x | Future (Phase 7+) |
@@ -36,7 +36,7 @@ See [docs/engine-versions.md](docs/engine-versions.md) for the full version matr
 
 ---
 
-## Quick Start (Milestone 8 — Game Library Launcher, Save Thumbnails, GPU Transitions & 3D Viewer, Android Parity & APK CI)
+## Quick Start (Milestone 9 — Full Gen 1.0 & Gen 2.0b Support: *Haruhi no Yakusoku* & *Haruhi no Tsuisou*)
 
 ### Prerequisites
 - Rust toolchain (`rustup` / `cargo`, stable 1.85+)

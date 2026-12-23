@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use ogw_script::{ObjOperands, ObjScript};
+use ogw_script::{ObjOperands, ObjScript, ObjV1Script};
 use ogw_vfs::EngineGeneration;
 use serde::{Deserialize, Serialize};
 
@@ -75,9 +75,21 @@ impl FlowchartGraph {
     pub fn extract_from_host(host: &mut SceneHost) -> Self {
         let generation = host.generation();
         let disc_id = host.disc_id().to_string();
-        let envpsp_titles = extract_envpsp_chapter_titles(host);
         let script_count = host.resolved_scripts().len();
 
+        if generation == EngineGeneration::Gen1_0 {
+            let mut v1_scripts: Vec<(usize, String, ObjV1Script)> =
+                Vec::with_capacity(script_count);
+            for sid in 0..script_count {
+                let stem = host.resolved_scripts()[sid].stem.clone();
+                if let Ok(v1) = host.parse_obj_v1_public(sid) {
+                    v1_scripts.push((sid, stem, v1));
+                }
+            }
+            return Self::extract_from_v1_scripts(&disc_id, &v1_scripts);
+        }
+
+        let envpsp_titles = extract_envpsp_chapter_titles(host);
         let mut parsed_scripts: Vec<(usize, String, ObjScript)> = Vec::with_capacity(script_count);
         for sid in 0..script_count {
             let stem = host.resolved_scripts()[sid].stem.clone();
@@ -87,6 +99,174 @@ impl FlowchartGraph {
         }
 
         Self::extract_from_scripts(&disc_id, generation, &parsed_scripts, &envpsp_titles)
+    }
+
+    /// Pure deterministic extractor for Gen 1.0 (*Suzumiya Haruhi no Yakusoku*) `OBJ\0` scripts:
+    /// extracts entry (`s_0000ess0`), chapter titles (`0x75`), S.O.S. hubs (`0x20`), map hubs (`0x21`),
+    /// endings (`0x7c`), and inter-script `0x18 JMP_SCRIPT` transitions.
+    pub fn extract_from_v1_scripts(
+        disc_id: &str,
+        scripts: &[(usize, String, ObjV1Script)],
+    ) -> Self {
+        let mut stem_to_sid: HashMap<String, usize> = HashMap::new();
+        for (sid, stem, _) in scripts {
+            stem_to_sid.insert(stem.to_ascii_lowercase(), *sid);
+        }
+
+        let mut nodes = Vec::new();
+        let mut node_id_by_sid: HashMap<usize, String> = HashMap::new();
+        let mut raw_jumps: Vec<(usize, usize)> = Vec::new();
+
+        for (sid, stem, v1) in scripts {
+            let mut chapter_title: Option<String> = None;
+            let mut has_sos = false;
+            let mut has_map = false;
+            let mut has_ending = false;
+            let mut has_choice = false;
+            let mut outgoing: Vec<usize> = Vec::new();
+
+            for insn in &v1.instructions {
+                match insn.opcode {
+                    0x75 => {
+                        if chapter_title.is_none() {
+                            if let Some(ref t) = insn.text {
+                                if !t.trim().is_empty() {
+                                    chapter_title = Some(t.trim().to_string());
+                                }
+                            }
+                        }
+                    }
+                    0x20 => has_sos = true,
+                    0x21 => has_map = true,
+                    0x7c => has_ending = true,
+                    0x1c => has_choice = true,
+                    0x18 => {
+                        if let Some(ref tgt_name) = insn.text {
+                            let clean = tgt_name
+                                .trim()
+                                .strip_suffix(".dat")
+                                .or_else(|| tgt_name.trim().strip_suffix(".DAT"))
+                                .unwrap_or(tgt_name.trim())
+                                .to_ascii_lowercase();
+                            if let Some(&tgt_sid) = stem_to_sid.get(&clean) {
+                                if tgt_sid != *sid && !outgoing.contains(&tgt_sid) {
+                                    outgoing.push(tgt_sid);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let is_start = stem.eq_ignore_ascii_case("s_0000ess0");
+            let is_key_node = is_start
+                || chapter_title.is_some()
+                || has_sos
+                || has_map
+                || has_ending
+                || outgoing.len() > 1;
+            if is_key_node {
+                let id = format!("YAKU_{stem}");
+                let title = chapter_title.unwrap_or_else(|| {
+                    if has_sos {
+                        format!("S.O.S. [{stem}]")
+                    } else if has_map {
+                        format!("Festival Map [{stem}]")
+                    } else if has_ending {
+                        format!("Ending [{stem}]")
+                    } else {
+                        stem.clone()
+                    }
+                });
+                let kind = if is_start {
+                    FlowchartNodeKind::Start
+                } else if has_ending {
+                    FlowchartNodeKind::Ending
+                } else if has_sos || has_map || has_choice || outgoing.len() > 1 {
+                    FlowchartNodeKind::Branch
+                } else {
+                    FlowchartNodeKind::Chapter
+                };
+                node_id_by_sid.insert(*sid, id.clone());
+                nodes.push(FlowchartNode {
+                    id,
+                    title,
+                    script_id: *sid,
+                    script_stem: stem.clone(),
+                    insn_index: 0,
+                    requirements: Vec::new(),
+                    oreimo_node_id: None,
+                    column: 0,
+                    row: 0,
+                    kind,
+                });
+            }
+
+            for tgt in outgoing {
+                raw_jumps.push((*sid, tgt));
+            }
+        }
+
+        // Collapse bridge scripts up to 4 hops so key story/S.O.S./map/ending nodes connect cleanly
+        let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &(u, v) in &raw_jumps {
+            adj.entry(u).or_default().push(v);
+        }
+        let mut edge_set: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut edges = Vec::new();
+        for (&src_sid, src_id) in &node_id_by_sid {
+            let mut q: VecDeque<(usize, usize)> = VecDeque::new();
+            let mut seen: BTreeSet<usize> = BTreeSet::new();
+            if let Some(nexts) = adj.get(&src_sid) {
+                for &n in nexts {
+                    if seen.insert(n) {
+                        q.push_back((n, 1));
+                    }
+                }
+            }
+            while let Some((cur, depth)) = q.pop_front() {
+                if let Some(dst_id) = node_id_by_sid.get(&cur) {
+                    if src_id != dst_id && edge_set.insert((src_id.clone(), dst_id.clone())) {
+                        edges.push(FlowchartEdge {
+                            from_id: src_id.clone(),
+                            to_id: dst_id.clone(),
+                            label: None,
+                            weight: 0,
+                        });
+                    }
+                } else if depth < 4 {
+                    if let Some(nexts) = adj.get(&cur) {
+                        for &n in nexts {
+                            if seen.insert(n) {
+                                q.push_back((n, depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Put the Start node first so layout roots on `s_0000ess0`
+        if let Some(pos) = nodes.iter().position(|n| n.kind == FlowchartNodeKind::Start) {
+            if pos > 0 {
+                let start = nodes.remove(pos);
+                nodes.insert(0, start);
+            }
+        } else if let Some(first) = nodes.first_mut() {
+            first.kind = FlowchartNodeKind::Start;
+        }
+
+        let mut graph = FlowchartGraph {
+            disc_id: disc_id.to_string(),
+            generation: EngineGeneration::Gen1_0,
+            nodes,
+            edges,
+            max_column: 0,
+            max_row: 0,
+        };
+        compute_layered_layout(&mut graph);
+        graph
     }
 
     /// Pure deterministic extractor operating over parsed `.obj` scripts + optional `envpsp.dat`
@@ -103,7 +283,9 @@ impl FlowchartGraph {
                 .any(|i| matches!(i.opcode, 900..=902))
         });
 
-        let mut graph = if has_toradora_flow_ops || generation == EngineGeneration::Gen1_1 {
+        let mut graph = if generation == EngineGeneration::Gen2_0b {
+            extract_tsuisou_timeline_flowchart(disc_id, generation, scripts)
+        } else if has_toradora_flow_ops || generation == EngineGeneration::Gen1_1 {
             extract_toradora_flowchart(disc_id, generation, scripts)
         } else {
             extract_oreimo_flowchart(disc_id, generation, scripts, envpsp_titles)
@@ -602,6 +784,173 @@ fn extract_oreimo_flowchart(
     }
 
     if let Some(first) = nodes.first_mut() {
+        first.kind = FlowchartNodeKind::Start;
+    }
+
+    FlowchartGraph {
+        disc_id: disc_id.to_string(),
+        generation,
+        nodes,
+        edges,
+        max_column: 0,
+        max_row: 0,
+    }
+}
+
+/// Extracts *Suzumiya Haruhi no Tsuisou* (Gen 2.0b) Timeline / Phase-Jump Flowchart from
+/// Phase prefixes (`A01..F01`), `OP 1800` chapter banners, `OP 1100` Phase-Jump bookmarks,
+/// `OP 1700` S.O.S. II hubs, `OP 2200` endings, and `OP 703` route transitions.
+fn extract_tsuisou_timeline_flowchart(
+    disc_id: &str,
+    generation: EngineGeneration,
+    scripts: &[(usize, String, ObjScript)],
+) -> FlowchartGraph {
+    let mut nodes: Vec<FlowchartNode> = Vec::new();
+    let mut node_id_by_script: HashMap<usize, String> = HashMap::new();
+    let mut script_jumps: Vec<(usize, usize)> = Vec::new();
+
+    for (sid, stem, obj) in scripts {
+        let up = stem.to_ascii_uppercase();
+        // Skip developer debug menus (`A00_00AA0`, `A00_00AA1`)
+        if up.starts_with("A00_") || is_debug_startpoint_stem(stem) {
+            continue;
+        }
+        let op700_title = find_first_chapter_title(obj);
+        let mut banner_title: Option<String> = None;
+        let mut bookmark_reqs: Vec<String> = Vec::new();
+        let mut has_sos2 = false;
+        let mut has_ending = false;
+        let mut has_choice = false;
+        let mut outgoing: Vec<usize> = Vec::new();
+
+        for insn in &obj.instructions {
+            match (insn.opcode, &insn.operands) {
+                (1800, ObjOperands::Sos2ChapterBanner { asset_name, .. }) => {
+                    if banner_title.is_none() && !asset_name.trim().is_empty() {
+                        banner_title = Some(asset_name.trim().to_string());
+                    }
+                }
+                (1100, ObjOperands::FixedI32(vals)) => {
+                    let bm = format!("PHASE_BM_{:03}", vals.first().copied().unwrap_or(0));
+                    if !bookmark_reqs.contains(&bm) {
+                        bookmark_reqs.push(bm);
+                    }
+                }
+                (1700 | 1702, _) => has_sos2 = true,
+                (2200, _) => has_ending = true,
+                (103 | 107, _) => has_choice = true,
+                (703, ObjOperands::SingleU32(tgt)) => {
+                    let t = *tgt as usize;
+                    if t != *sid && !outgoing.contains(&t) {
+                        outgoing.push(t);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let phase_prefix = up.split('_').next().unwrap_or("A01");
+        let is_start = up == "A01_07AA0";
+        let is_phase_node = is_start
+            || banner_title.is_some()
+            || !bookmark_reqs.is_empty()
+            || has_sos2
+            || has_ending
+            || outgoing.len() > 1
+            || outgoing.is_empty();
+
+        if is_phase_node {
+            let id = format!("PHASE_{stem}");
+            let title = op700_title
+                .or(banner_title)
+                .map(|t| format!("[{phase_prefix}] {t}"))
+                .unwrap_or_else(|| {
+                    if has_sos2 {
+                        format!("[{phase_prefix}] S.O.S. II ({stem})")
+                    } else if has_ending {
+                        format!("[{phase_prefix}] Ending ({stem})")
+                    } else {
+                        format!("[{phase_prefix}] {stem}")
+                    }
+                });
+            let kind = if is_start {
+                FlowchartNodeKind::Start
+            } else if has_ending || outgoing.is_empty() {
+                FlowchartNodeKind::Ending
+            } else if has_sos2 || has_choice || outgoing.len() > 1 {
+                FlowchartNodeKind::Branch
+            } else if !bookmark_reqs.is_empty() {
+                FlowchartNodeKind::Requirement
+            } else {
+                FlowchartNodeKind::Chapter
+            };
+            node_id_by_script.insert(*sid, id.clone());
+            nodes.push(FlowchartNode {
+                id,
+                title,
+                script_id: *sid,
+                script_stem: stem.clone(),
+                insn_index: 0,
+                requirements: bookmark_reqs,
+                oreimo_node_id: None,
+                column: 0,
+                row: 0,
+                kind,
+            });
+        }
+
+        for tgt in outgoing {
+            script_jumps.push((*sid, tgt));
+        }
+    }
+
+    let mut direct_adj: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &(src, dst) in &script_jumps {
+        direct_adj.entry(src).or_default().push(dst);
+    }
+
+    let mut edge_set: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut edges: Vec<FlowchartEdge> = Vec::new();
+    for (&src_sid, src_node_id) in &node_id_by_script {
+        let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+        let mut visited_sids: BTreeSet<usize> = BTreeSet::new();
+        if let Some(nexts) = direct_adj.get(&src_sid) {
+            for &n in nexts {
+                if visited_sids.insert(n) {
+                    queue.push_back((n, 1));
+                }
+            }
+        }
+        while let Some((cur_sid, depth)) = queue.pop_front() {
+            if let Some(dst_node_id) = node_id_by_script.get(&cur_sid) {
+                if src_node_id != dst_node_id
+                    && edge_set.insert((src_node_id.clone(), dst_node_id.clone()))
+                {
+                    edges.push(FlowchartEdge {
+                        from_id: src_node_id.clone(),
+                        to_id: dst_node_id.clone(),
+                        label: None,
+                        weight: 0,
+                    });
+                }
+            } else if depth < 6 {
+                if let Some(nexts) = direct_adj.get(&cur_sid) {
+                    for &n in nexts {
+                        if visited_sids.insert(n) {
+                            queue.push_back((n, depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(pos) = nodes.iter().position(|n| n.kind == FlowchartNodeKind::Start) {
+        if pos > 0 {
+            let start = nodes.remove(pos);
+            nodes.insert(0, start);
+        }
+    } else if let Some(first) = nodes.first_mut() {
         first.kind = FlowchartNodeKind::Start;
     }
 

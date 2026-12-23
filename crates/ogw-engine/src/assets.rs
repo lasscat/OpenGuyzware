@@ -1,18 +1,36 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use ogw_audio::{decode_audio, inspect_audio, AfsReader, AudioInfo, AwbReader, DecodedAudio};
+use ogw_audio::{
+    decode_audio, decode_yakusoku_voice_dat, inspect_audio, is_yakusoku_voice_dat,
+    parse_yakusoku_voice_dat, AfsReader, AudioInfo, AwbReader, DecodedAudio, VolEnvelope,
+};
 use ogw_gfx::{decode_gim, DecodedGim, GIM_MAGIC};
 use ogw_live2d::{HitMask, MocModel, MotionClip};
 use ogw_motionportrait::{
-    AimScene, Fgeo2Geometry, FmdlModel, FmotClip, FsklSkeleton, ItomFaceData,
-    MotionPortraitInstance, MpBundleAssets, MpChangeList, MpEmotionTable, RigManifest, RigPart,
-    ZmapDepthGrid,
+    AimScene, Fgeo2Geometry, FmdlModel, FmotClip, FsklSkeleton, FuniArchive, FuniEntryKind,
+    ItomFaceData, MotionPortraitInstance, MpBundleAssets, MpChangeList, MpEmotionTable,
+    MpExpressionPreset, RigManifest, RigPart, ZmapDepthGrid,
 };
-use ogw_script::{LayerSlot, SeList};
+use ogw_script::{BtdTopicTable, LayerSlot, SeList, YakusokuMapTable};
 use ogw_vfs::{maybe_gunzip, GpdaArchive, MountedVfs, SeekmapEntry};
 
 use crate::fingerprint::{EngineError, Result};
+
+/// Indexed Gen 1.0 (*Suzumiya Haruhi no Yakusoku*) MotionPortrait v1 rig under
+/// `data/mp_<char>/<variant>/` paired with its `Common_*/` grayscale TGA depth maps and eye layers.
+#[derive(Debug, Clone)]
+pub struct MpV1RigIndex {
+    pub character: String,
+    pub variant: String,
+    pub mpb_path: String,
+    pub face_gim_path: Option<String>,
+    pub hair_gim_path: Option<String>,
+    pub lip_gim_path: Option<String>,
+    pub facez_tga_path: Option<String>,
+    pub hairz_tga_path: Option<String>,
+    pub common_gim_paths: Vec<(String, String)>,
+}
 
 /// Indexed `MP_*.dat` 2.5D MotionPortrait bundle inside `resource.dat` (`clock.dat` or `script.dat/_MP_*`).
 #[derive(Debug, Clone)]
@@ -103,7 +121,8 @@ struct AssetCacheKey {
 }
 
 /// Resolves script asset IDs (backgrounds, CGs, cut-ins, effects, character portraits,
-/// Tsukkomi cut-ins, UI atlases, BGM, SE, and voice tracks) across Gen 1.1 / 2.0 / 2.1 discs.
+/// Tsukkomi cut-ins, UI atlases, BGM, SE, voice tracks, Gen 1.0 loose files, and Gen 2.0b
+/// `.funi` Union 3D rigs) across Gen 1.0 / 1.1 / 2.0 / 2.0b / 2.1 discs.
 pub struct SceneAssetResolver {
     containers: HashMap<String, Vec<SeekmapEntry>>,
     live2d_models: Vec<SeekmapEntry>,
@@ -111,6 +130,16 @@ pub struct SceneAssetResolver {
     live2d_textures: Vec<SeekmapEntry>,
     hit_masks: Vec<SeekmapEntry>,
     mp_bundles: Vec<MpBundleIndex>,
+    mp_v1_rigs: Vec<MpV1RigIndex>,
+    funi_entries: Vec<SeekmapEntry>,
+    funi_by_stem: HashMap<String, SeekmapEntry>,
+    union_csv_entries: Vec<SeekmapEntry>,
+    loose_gim_by_stem: HashMap<String, String>,
+    loose_bgm_by_stem: HashMap<String, String>,
+    loose_se_by_stem: HashMap<String, String>,
+    loose_voice_by_stem: HashMap<String, String>,
+    loose_btd_by_stem: HashMap<String, String>,
+    loose_map_by_stem: HashMap<String, String>,
     aim_manifest: Option<Arc<RigManifest>>,
     amm_manifest: Option<Arc<RigManifest>>,
     act_manifest: Option<Arc<RigManifest>>,
@@ -129,6 +158,7 @@ pub struct SceneAssetResolver {
     se_bank: Option<AudioBankRef>,
     voice_bank: Option<AudioBankRef>,
     gim_cache: HashMap<AssetCacheKey, ResolvedGimAsset>,
+    loose_gim_cache: HashMap<String, ResolvedGimAsset>,
     ui_cache: HashMap<String, Arc<DecodedGim>>,
     live2d_model_cache: HashMap<usize, (String, Arc<MocModel>)>,
     live2d_motion_cache: HashMap<usize, (String, Arc<MotionClip>)>,
@@ -152,6 +182,9 @@ impl SceneAssetResolver {
         let mut live2d_textures = Vec::new();
         let mut hit_masks = Vec::new();
         let mut mp_bundle_map: BTreeMap<String, MpBundleIndex> = BTreeMap::new();
+        let mut funi_entries: Vec<SeekmapEntry> = Vec::new();
+        let mut funi_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
+        let mut union_csv_entries: Vec<SeekmapEntry> = Vec::new();
         let mut fskl_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
         let mut fmdl_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
         let mut fgeo2_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
@@ -261,10 +294,196 @@ impl SceneAssetResolver {
                             .to_string();
                         rig_gim_by_stem.entry(stem).or_insert_with(|| entry.clone());
                     }
+
+                    // Index Gen 2.0b `.funi` 3D Union rig containers and `Actor.csv` / `Scene.csv`
+                    if low.ends_with(".funi") || low.ends_with(".funi.gz") {
+                        let stem = low
+                            .strip_suffix(".funi.gz")
+                            .or_else(|| low.strip_suffix(".funi"))
+                            .unwrap_or(&low)
+                            .to_string();
+                        funi_entries.push(entry.clone());
+                        funi_by_stem
+                            .entry(stem.clone())
+                            .or_insert_with(|| entry.clone());
+                        let path_low = entry.path.to_ascii_lowercase();
+                        if let Some((parent_dir, _)) = path_low.rsplit_once('/') {
+                            let parent_leaf = parent_dir
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or(parent_dir)
+                                .trim_end_matches(".dat");
+                            funi_by_stem
+                                .entry(format!("{parent_leaf}/{stem}"))
+                                .or_insert_with(|| entry.clone());
+                            if stem == "union" {
+                                funi_by_stem
+                                    .entry(parent_leaf.to_string())
+                                    .or_insert_with(|| entry.clone());
+                            }
+                        }
+                    } else if (low == "actor.csv" || low == "scene.csv")
+                        && entry.path.to_ascii_lowercase().contains("union")
+                    {
+                        union_csv_entries.push(entry.clone());
+                    }
                 }
             }
         }
         let mp_bundles: Vec<MpBundleIndex> = mp_bundle_map.into_values().collect();
+
+        // Index Gen 1.0 loose-filesystem UMD assets (`data/bg/`, `data/bu/`, `data/obj/`,
+        // `data/mp/`, `data/map/`, `data/mp_*/`, `sound/bgm/`, `sound/se/`, `sound/voice/`).
+        let mut loose_gim_by_stem: HashMap<String, String> = HashMap::new();
+        let mut loose_bgm_by_stem: HashMap<String, String> = HashMap::new();
+        let mut loose_se_by_stem: HashMap<String, String> = HashMap::new();
+        let mut loose_voice_by_stem: HashMap<String, String> = HashMap::new();
+        let mut loose_btd_by_stem: HashMap<String, String> = HashMap::new();
+        let mut loose_map_by_stem: HashMap<String, String> = HashMap::new();
+        let mut mp_v1_rigs: Vec<MpV1RigIndex> = Vec::new();
+
+        if vfs.features().is_loose_filesystem {
+            // Collect MotionPortrait v1 Common directories & character variant folders
+            #[derive(Default)]
+            struct CommonDirFiles {
+                facez: Option<String>,
+                hairz: Option<String>,
+                gims: Vec<(String, String)>,
+            }
+            #[derive(Default)]
+            struct VariantDirFiles {
+                character: String,
+                variant: String,
+                mpb: Option<String>,
+                face_gim: Option<String>,
+                hair_gim: Option<String>,
+                lip_gim: Option<String>,
+            }
+            let mut mp_commons: BTreeMap<String, CommonDirFiles> = BTreeMap::new();
+            let mut mp_variants: BTreeMap<String, VariantDirFiles> = BTreeMap::new();
+
+            for f in vfs.umd().list_files() {
+                let Some(rel) = strip_usrdir_prefix(&f.path) else {
+                    continue;
+                };
+                let rel_low = rel.to_ascii_lowercase();
+                let fname = rel_low.rsplit('/').next().unwrap_or(&rel_low);
+                if fname.starts_with('.') {
+                    continue;
+                }
+
+                if rel_low.ends_with(".gim") {
+                    let stem = fname.strip_suffix(".gim").unwrap_or(fname).to_string();
+                    loose_gim_by_stem.insert(rel_low.clone(), rel.clone());
+                    if let Some(sub) = rel_low.strip_prefix("data/") {
+                        let sub_stem = sub.strip_suffix(".gim").unwrap_or(sub).to_string();
+                        loose_gim_by_stem.insert(sub_stem, rel.clone());
+                    }
+                    // Prefer data/bg, data/bu, data/obj over mp_* when indexing bare stems
+                    if !rel_low.starts_with("data/mp_") {
+                        loose_gim_by_stem
+                            .entry(stem)
+                            .or_insert_with(|| rel.clone());
+                    }
+                } else if rel_low.starts_with("sound/bgm/") && rel_low.ends_with(".adx") {
+                    let stem = fname.strip_suffix(".adx").unwrap_or(fname).to_string();
+                    loose_bgm_by_stem.insert(rel_low.clone(), rel.clone());
+                    loose_bgm_by_stem.insert(fname.to_string(), rel.clone());
+                    loose_bgm_by_stem.insert(stem, rel.clone());
+                } else if rel_low.starts_with("sound/se/") && rel_low.ends_with(".adx") {
+                    let stem = fname.strip_suffix(".adx").unwrap_or(fname).to_string();
+                    loose_se_by_stem.insert(rel_low.clone(), rel.clone());
+                    loose_se_by_stem.insert(fname.to_string(), rel.clone());
+                    loose_se_by_stem
+                        .entry(stem)
+                        .or_insert_with(|| rel.clone());
+                } else if rel_low.starts_with("sound/voice/")
+                    && (rel_low.ends_with(".dat") || rel_low.ends_with(".ahx"))
+                {
+                    let stem = fname
+                        .strip_suffix(".dat")
+                        .or_else(|| fname.strip_suffix(".ahx"))
+                        .unwrap_or(fname)
+                        .to_string();
+                    loose_voice_by_stem.insert(rel_low.clone(), rel.clone());
+                    loose_voice_by_stem.insert(fname.to_string(), rel.clone());
+                    loose_voice_by_stem.insert(stem, rel.clone());
+                } else if rel_low.starts_with("data/mp/") && rel_low.ends_with(".btd") {
+                    let stem = fname.strip_suffix(".btd").unwrap_or(fname).to_string();
+                    loose_btd_by_stem.insert(rel_low.clone(), rel.clone());
+                    loose_btd_by_stem.insert(fname.to_string(), rel.clone());
+                    loose_btd_by_stem.insert(stem, rel.clone());
+                } else if rel_low.starts_with("data/map/") && rel_low.ends_with(".bin") {
+                    let stem = fname.strip_suffix(".bin").unwrap_or(fname).to_string();
+                    loose_map_by_stem.insert(rel_low.clone(), rel.clone());
+                    loose_map_by_stem.insert(fname.to_string(), rel.clone());
+                    loose_map_by_stem.insert(stem, rel.clone());
+                }
+
+                // Index `data/mp_<char>/<Common_*|variant>/*`
+                if let Some(after_mp) = rel_low.strip_prefix("data/mp_") {
+                    let parts: Vec<&str> = after_mp.split('/').collect();
+                    if parts.len() == 3 {
+                        let char_name = parts[0];
+                        let subdir = parts[1];
+                        let leaf = parts[2];
+                        if subdir.starts_with("common") {
+                            let ckey = format!("{char_name}/{subdir}");
+                            let c = mp_commons.entry(ckey).or_default();
+                            if leaf == "facez.tga" {
+                                c.facez = Some(rel.clone());
+                            } else if leaf == "hairz.tga" {
+                                c.hairz = Some(rel.clone());
+                            } else if leaf.ends_with(".gim") {
+                                c.gims.push((leaf.to_string(), rel.clone()));
+                            }
+                        } else {
+                            let vkey = format!("{char_name}/{subdir}");
+                            let v = mp_variants.entry(vkey).or_insert_with(|| VariantDirFiles {
+                                character: char_name.to_string(),
+                                variant: subdir.to_string(),
+                                ..Default::default()
+                            });
+                            if leaf.ends_with(".mpb") {
+                                v.mpb = Some(rel.clone());
+                            } else if leaf == "face.gim" {
+                                v.face_gim = Some(rel.clone());
+                            } else if leaf == "hair.gim" {
+                                v.hair_gim = Some(rel.clone());
+                            } else if leaf.contains("lip") && leaf.ends_with(".gim") {
+                                v.lip_gim = Some(rel.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            for v in mp_variants.into_values() {
+                let Some(mpb_path) = v.mpb else {
+                    continue;
+                };
+                // Pick Common_0 (or first available Common_* for this character)
+                let common = mp_commons
+                    .get(&format!("{}/common_0", v.character))
+                    .or_else(|| {
+                        mp_commons
+                            .iter()
+                            .find(|(k, _)| k.starts_with(&format!("{}/", v.character)))
+                            .map(|(_, val)| val)
+                    });
+                mp_v1_rigs.push(MpV1RigIndex {
+                    character: v.character,
+                    variant: v.variant,
+                    mpb_path,
+                    face_gim_path: v.face_gim,
+                    hair_gim_path: v.hair_gim,
+                    lip_gim_path: v.lip_gim,
+                    facez_tga_path: common.and_then(|c| c.facez.clone()),
+                    hairz_tga_path: common.and_then(|c| c.hairz.clone()),
+                    common_gim_paths: common.map(|c| c.gims.clone()).unwrap_or_default(),
+                });
+            }
+        }
 
         let mut first_dat_sharing_names = Vec::new();
         let mut first_dat_systemse_names = Vec::new();
@@ -370,6 +589,16 @@ impl SceneAssetResolver {
             live2d_textures,
             hit_masks,
             mp_bundles,
+            mp_v1_rigs,
+            funi_entries,
+            funi_by_stem,
+            union_csv_entries,
+            loose_gim_by_stem,
+            loose_bgm_by_stem,
+            loose_se_by_stem,
+            loose_voice_by_stem,
+            loose_btd_by_stem,
+            loose_map_by_stem,
             aim_manifest,
             amm_manifest,
             act_manifest,
@@ -388,6 +617,7 @@ impl SceneAssetResolver {
             se_bank,
             voice_bank,
             gim_cache: HashMap::new(),
+            loose_gim_cache: HashMap::new(),
             ui_cache: HashMap::new(),
             live2d_model_cache: HashMap::new(),
             live2d_motion_cache: HashMap::new(),
@@ -404,6 +634,632 @@ impl SceneAssetResolver {
 
     pub fn mp_bundles(&self) -> &[MpBundleIndex] {
         &self.mp_bundles
+    }
+
+    /// Indexed Gen 1.0 (*Yakusoku*) MotionPortrait v1 `.mpb` rigs under `data/mp_*/`.
+    pub fn mp_v1_rigs(&self) -> &[MpV1RigIndex] {
+        &self.mp_v1_rigs
+    }
+
+    /// Indexed Gen 2.0b (*Tsuisou*) `.funi` 3D Union rig containers.
+    pub fn funi_entries(&self) -> &[SeekmapEntry] {
+        &self.funi_entries
+    }
+
+    /// Indexed Gen 2.0b `Actor.csv` and `Scene.csv` declarative Union binding tables.
+    pub fn union_csv_entries(&self) -> &[SeekmapEntry] {
+        &self.union_csv_entries
+    }
+
+    /// Resolves and caches a loose Gen 1.0 `.gim` file by relative path (`data/bg/bg001_0.gim`)
+    /// or stem (`bg001_0`, `bg/bg001_0`, `cg001_0`, etc.).
+    pub fn resolve_loose_gim(
+        &mut self,
+        vfs: &mut MountedVfs,
+        query: &str,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        let q = query.trim().replace('\\', "/").to_ascii_lowercase();
+        if q.is_empty() {
+            return Ok(None);
+        }
+        let q_no_ext = q.strip_suffix(".gim").unwrap_or(&q);
+        let q_leaf = q_no_ext.rsplit('/').next().unwrap_or(q_no_ext);
+
+        let found_path = self
+            .loose_gim_by_stem
+            .get(&q)
+            .or_else(|| self.loose_gim_by_stem.get(q_no_ext))
+            .or_else(|| self.loose_gim_by_stem.get(&format!("data/bg/{q_leaf}.gim")))
+            .or_else(|| self.loose_gim_by_stem.get(&format!("data/bu/{q_leaf}.gim")))
+            .or_else(|| self.loose_gim_by_stem.get(&format!("data/obj/{q_leaf}.gim")))
+            .or_else(|| self.loose_gim_by_stem.get(q_leaf))
+            .cloned();
+
+        let Some(usrdir_path) = found_path else {
+            return Ok(None);
+        };
+        if let Some(cached) = self.loose_gim_cache.get(&usrdir_path) {
+            return Ok(Some(cached.clone()));
+        }
+        let raw = vfs.read_virtual(&usrdir_path)?;
+        let layers = decode_gim_or_bundle(&usrdir_path, &raw)?;
+        let asset = ResolvedGimAsset {
+            path: usrdir_path.clone(),
+            layers: Arc::new(layers),
+        };
+        self.loose_gim_cache.insert(usrdir_path, asset.clone());
+        Ok(Some(asset))
+    }
+
+    /// Resolves a loose Gen 1.0 `.adx` BGM track path (`sound/bgm/<name>.adx`).
+    fn find_loose_bgm_path(&self, query: &str) -> Option<String> {
+        let q = query.trim().replace('\\', "/").to_ascii_lowercase();
+        let stem = q
+            .rsplit('/')
+            .next()
+            .unwrap_or(&q)
+            .strip_suffix(".adx")
+            .unwrap_or(q.rsplit('/').next().unwrap_or(&q));
+        self.loose_bgm_by_stem
+            .get(&q)
+            .or_else(|| self.loose_bgm_by_stem.get(stem))
+            .or_else(|| {
+                // Yakusoku scripts sometimes reference `bgm1001` vs `bgm_1001`
+                if let Some(rest) = stem.strip_prefix("bgm") {
+                    let alt = if let Some(s) = rest.strip_prefix('_') {
+                        format!("bgm{s}")
+                    } else {
+                        format!("bgm_{rest}")
+                    };
+                    self.loose_bgm_by_stem.get(&alt)
+                } else {
+                    None
+                }
+            })
+            .cloned()
+    }
+
+    /// Inspects header metadata for a loose Gen 1.0 BGM `.adx` track.
+    pub fn inspect_loose_bgm_header(
+        &self,
+        vfs: &mut MountedVfs,
+        query: &str,
+    ) -> Result<Option<ResolvedAudioHeader>> {
+        let Some(path) = self.find_loose_bgm_path(query) else {
+            return Ok(None);
+        };
+        let raw = vfs.read_virtual(&path)?;
+        let info = inspect_audio(&raw)?;
+        let label = path.rsplit('/').next().unwrap_or(&path).to_string();
+        Ok(Some(ResolvedAudioHeader {
+            bank_path: path,
+            track_label: label,
+            info,
+        }))
+    }
+
+    /// Decodes a loose Gen 1.0 BGM `.adx` track to PCM16.
+    pub fn decode_loose_bgm(
+        &self,
+        vfs: &mut MountedVfs,
+        query: &str,
+    ) -> Result<Option<ResolvedAudioTrack>> {
+        let Some(path) = self.find_loose_bgm_path(query) else {
+            return Ok(None);
+        };
+        let raw = vfs.read_virtual(&path)?;
+        let decoded = decode_audio(&raw)?;
+        let label = path.rsplit('/').next().unwrap_or(&path).to_string();
+        Ok(Some(ResolvedAudioTrack {
+            bank_path: path,
+            track_label: label,
+            decoded,
+        }))
+    }
+
+    fn find_loose_se_path(&self, query: &str) -> Option<String> {
+        let q = query.trim().replace('\\', "/").to_ascii_lowercase();
+        let stem = q
+            .rsplit('/')
+            .next()
+            .unwrap_or(&q)
+            .strip_suffix(".adx")
+            .unwrap_or(q.rsplit('/').next().unwrap_or(&q));
+        self.loose_se_by_stem
+            .get(&q)
+            .or_else(|| self.loose_se_by_stem.get(stem))
+            .cloned()
+    }
+
+    /// Inspects header metadata for a loose Gen 1.0 SE `.adx` track.
+    pub fn inspect_loose_se_header(
+        &self,
+        vfs: &mut MountedVfs,
+        query: &str,
+    ) -> Result<Option<ResolvedAudioHeader>> {
+        let Some(path) = self.find_loose_se_path(query) else {
+            return Ok(None);
+        };
+        let raw = vfs.read_virtual(&path)?;
+        let info = inspect_audio(&raw)?;
+        let label = path.rsplit('/').next().unwrap_or(&path).to_string();
+        Ok(Some(ResolvedAudioHeader {
+            bank_path: path,
+            track_label: label,
+            info,
+        }))
+    }
+
+    /// Decodes a loose Gen 1.0 SE `.adx` track to PCM16.
+    pub fn decode_loose_se(
+        &self,
+        vfs: &mut MountedVfs,
+        query: &str,
+    ) -> Result<Option<ResolvedAudioTrack>> {
+        let Some(path) = self.find_loose_se_path(query) else {
+            return Ok(None);
+        };
+        let raw = vfs.read_virtual(&path)?;
+        let decoded = decode_audio(&raw)?;
+        let label = path.rsplit('/').next().unwrap_or(&path).to_string();
+        Ok(Some(ResolvedAudioTrack {
+            bank_path: path,
+            track_label: label,
+            decoded,
+        }))
+    }
+
+    fn find_loose_voice_path(&self, query: &str) -> Option<String> {
+        let q = query.trim().replace('\\', "/").to_ascii_lowercase();
+        let leaf = q.rsplit('/').next().unwrap_or(&q);
+        let stem = leaf
+            .strip_suffix(".dat")
+            .or_else(|| leaf.strip_suffix(".ahx"))
+            .unwrap_or(leaf);
+        self.loose_voice_by_stem
+            .get(&q)
+            .or_else(|| self.loose_voice_by_stem.get(leaf))
+            .or_else(|| self.loose_voice_by_stem.get(stem))
+            .cloned()
+    }
+
+    /// Inspects a loose Gen 1.0 voice `.dat` (60 Hz lip-sync envelope + embedded AHX) or `.ahx`.
+    pub fn inspect_loose_voice_header(
+        &self,
+        vfs: &mut MountedVfs,
+        query: &str,
+    ) -> Result<Option<(ResolvedAudioHeader, Option<VolEnvelope>)>> {
+        let Some(path) = self.find_loose_voice_path(query) else {
+            return Ok(None);
+        };
+        let raw = vfs.read_virtual(&path)?;
+        let label = path.rsplit('/').next().unwrap_or(&path).to_string();
+        if is_yakusoku_voice_dat(&raw) {
+            let parsed = parse_yakusoku_voice_dat(&raw)?;
+            let info = parsed.ahx_header.to_audio_info();
+            let env = parsed.to_vol_envelope();
+            return Ok(Some((
+                ResolvedAudioHeader {
+                    bank_path: path,
+                    track_label: label,
+                    info,
+                },
+                Some(env),
+            )));
+        }
+        let info = inspect_audio(&raw)?;
+        Ok(Some((
+            ResolvedAudioHeader {
+                bank_path: path,
+                track_label: label,
+                info,
+            },
+            None,
+        )))
+    }
+
+    /// Decodes a loose Gen 1.0 voice `.dat` (returning both PCM16 and its 60 Hz `VolEnvelope`) or `.ahx`.
+    pub fn decode_loose_voice(
+        &self,
+        vfs: &mut MountedVfs,
+        query: &str,
+    ) -> Result<Option<(ResolvedAudioTrack, Option<VolEnvelope>)>> {
+        let Some(path) = self.find_loose_voice_path(query) else {
+            return Ok(None);
+        };
+        let raw = vfs.read_virtual(&path)?;
+        let label = path.rsplit('/').next().unwrap_or(&path).to_string();
+        if is_yakusoku_voice_dat(&raw) {
+            let (decoded, env) = decode_yakusoku_voice_dat(&raw)?;
+            return Ok(Some((
+                ResolvedAudioTrack {
+                    bank_path: path,
+                    track_label: label,
+                    decoded,
+                },
+                Some(env),
+            )));
+        }
+        let decoded = decode_audio(&raw)?;
+        Ok(Some((
+            ResolvedAudioTrack {
+                bank_path: path,
+                track_label: label,
+                decoded,
+            },
+            None,
+        )))
+    }
+
+    /// Loads a Gen 1.0 `BTD\0` S.O.S. conversation topic table (`data/mp/<name>.btd`).
+    pub fn load_btd_table(
+        &self,
+        vfs: &mut MountedVfs,
+        query: &str,
+    ) -> Result<Option<BtdTopicTable>> {
+        let q = query.trim().replace('\\', "/").to_ascii_lowercase();
+        let leaf = q.rsplit('/').next().unwrap_or(&q);
+        let stem = leaf.strip_suffix(".btd").unwrap_or(leaf);
+        let found = self
+            .loose_btd_by_stem
+            .get(&q)
+            .or_else(|| self.loose_btd_by_stem.get(leaf))
+            .or_else(|| self.loose_btd_by_stem.get(stem))
+            .cloned();
+        let Some(path) = found else {
+            return Ok(None);
+        };
+        let raw = vfs.read_virtual(&path)?;
+        Ok(Some(BtdTopicTable::parse(&raw)?))
+    }
+
+    /// Loads a Gen 1.0 School Festival map event table (`data/map/map*.bin`).
+    pub fn load_yakusoku_map(
+        &self,
+        vfs: &mut MountedVfs,
+        query: &str,
+    ) -> Result<Option<YakusokuMapTable>> {
+        let q = query.trim().replace('\\', "/").to_ascii_lowercase();
+        let leaf = q.rsplit('/').next().unwrap_or(&q);
+        let stem = leaf.strip_suffix(".bin").unwrap_or(leaf);
+        let found = self
+            .loose_map_by_stem
+            .get(&q)
+            .or_else(|| self.loose_map_by_stem.get(leaf))
+            .or_else(|| self.loose_map_by_stem.get(stem))
+            .cloned();
+        let Some(path) = found else {
+            return Ok(None);
+        };
+        let raw = vfs.read_virtual(&path)?;
+        Ok(Some(YakusokuMapTable::parse(&raw)))
+    }
+
+    /// Loads a Gen 1.0 MotionPortrait v1 rig (`ITOM` `.mpb` + grayscale TGA `facez`/`hairz`
+    /// depth maps + `face.gim` / `hair.gim` / `lip_eyelash.gim` / `Common_*/*.gim`) by
+    /// character or variant name (e.g. `"haruhi"`, `"haruhi0101"`, `"mikuru"`, `"nagato"`).
+    pub fn resolve_mp_v1_rig(
+        &mut self,
+        vfs: &mut MountedVfs,
+        query: &str,
+    ) -> Result<Option<(MpBundleAssets, DecodedTextureMap)>> {
+        let q = query.trim().to_ascii_lowercase();
+        let q_clean = q
+            .strip_prefix("mp_")
+            .or_else(|| q.strip_prefix("data/mp_"))
+            .unwrap_or(&q);
+        let found = self
+            .mp_v1_rigs
+            .iter()
+            .find(|r| r.variant.eq_ignore_ascii_case(q_clean))
+            .or_else(|| {
+                self.mp_v1_rigs.iter().find(|r| {
+                    r.character.eq_ignore_ascii_case(q_clean)
+                        || q_clean.contains(&r.character)
+                        || r.variant.starts_with(q_clean)
+                })
+            })
+            .or_else(|| self.mp_v1_rigs.first())
+            .cloned();
+        let Some(rig) = found else {
+            return Ok(None);
+        };
+        self.load_mp_v1_rig_index(vfs, &rig).map(Some)
+    }
+
+    /// Loads and decodes a specific indexed Gen 1.0 [`MpV1RigIndex`] into [`MpBundleAssets`]
+    /// compatible with [`MotionPortraitInstance::from_mp_bundle`].
+    pub fn load_mp_v1_rig_index(
+        &mut self,
+        vfs: &mut MountedVfs,
+        rig: &MpV1RigIndex,
+    ) -> Result<(MpBundleAssets, DecodedTextureMap)> {
+        let mpb_raw = vfs.read_virtual(&rig.mpb_path)?;
+        let face = Arc::new(
+            ItomFaceData::parse(&mpb_raw)
+                .map_err(|e| EngineError::Runtime(format!("{}: {e}", rig.mpb_path)))?,
+        );
+
+        let facez_raw = match &rig.facez_tga_path {
+            Some(p) => Some(vfs.read_virtual(p)?),
+            None => None,
+        };
+        let hairz_raw = match &rig.hairz_tga_path {
+            Some(p) => Some(vfs.read_virtual(p)?),
+            None => None,
+        };
+        let zmap = if let Some(ref fz) = facez_raw {
+            Arc::new(
+                ZmapDepthGrid::from_grayscale_tgas(fz, hairz_raw.as_deref()).map_err(|e| {
+                    EngineError::Runtime(format!("{} depthmap: {e}", rig.variant))
+                })?,
+            )
+        } else {
+            Arc::new(
+                ZmapDepthGrid::parse(&ogw_motionportrait::build_synthetic_zmap())
+                    .map_err(|e| EngineError::Runtime(e.to_string()))?,
+            )
+        };
+
+        let mut texture_keys = HashMap::new();
+        let mut decoded_textures = HashMap::new();
+        let mut load_tex = |fname: &str, usrdir_path: &str| -> Result<()> {
+            let raw = vfs.read_virtual(usrdir_path)?;
+            let gim = Arc::new(decode_gim(&raw)?);
+            let gpu_key = format!("mp_v1/{}/{fname}", rig.variant);
+            texture_keys.insert(fname.to_ascii_lowercase(), gpu_key.clone());
+            if let Some(stem) = fname.to_ascii_lowercase().strip_suffix(".gim") {
+                texture_keys.insert(stem.to_string(), gpu_key.clone());
+            }
+            decoded_textures.insert(gpu_key, gim);
+            Ok(())
+        };
+
+        if let Some(ref p) = rig.face_gim_path {
+            load_tex("face.gim", p)?;
+        }
+        if let Some(ref p) = rig.hair_gim_path {
+            load_tex("hair.gim", p)?;
+        }
+        if let Some(ref p) = rig.lip_gim_path {
+            load_tex("lip_eyelash.gim", p)?;
+        }
+        for (fname, p) in &rig.common_gim_paths {
+            let _ = load_tex(fname, p);
+        }
+
+        // Build a synthetic default preset so MotionPortraitInstance renders face + hair + eyes cleanly
+        let mut preset = MpExpressionPreset {
+            preset_index: 0,
+            layer_files: Default::default(),
+        };
+        if texture_keys.contains_key("hair.gim") {
+            preset.layer_files[0].push("hair.gim".into());
+        }
+        if texture_keys.contains_key("lip_eyelash.gim") {
+            preset.layer_files[7].push("lip_eyelash.gim".into());
+        }
+        let change_list = Arc::new(MpChangeList {
+            presets: vec![preset],
+        });
+
+        Ok((
+            MpBundleAssets {
+                bundle_name: format!("MPV1_{}", rig.variant),
+                face,
+                zmap,
+                change_list,
+                texture_keys,
+            },
+            decoded_textures,
+        ))
+    }
+
+    /// Resolves a Gen 2.0b (*Tsuisou*) `.funi` 3D Union archive entry in the seekmap by
+    /// actor/scene/unit name (e.g. `"MG_HARU"`, `"HARUHI"`, `"Union_MAP01"`, `"MAP01"`).
+    pub fn find_funi_entry(&self, query: &str) -> Option<SeekmapEntry> {
+        if self.funi_entries.is_empty() {
+            return None;
+        }
+        let q = query.trim().to_ascii_lowercase();
+        let q_no_ext = q
+            .strip_suffix(".funi.gz")
+            .or_else(|| q.strip_suffix(".funi"))
+            .unwrap_or(&q);
+
+        // Map friendly Haruhi character names / map codes onto MG_* / Union_MAP* stems
+        let mut candidates: Vec<String> = vec![q_no_ext.to_string()];
+        if !q_no_ext.starts_with("mg_") {
+            candidates.push(format!("mg_{q_no_ext}"));
+        }
+        if !q_no_ext.starts_with("union_") {
+            candidates.push(format!("union_{q_no_ext}"));
+        }
+        if q_no_ext.contains("haru") {
+            candidates.push("mg_haru".into());
+            candidates.push("mg_k_haru".into());
+        } else if q_no_ext.contains("naga") || q_no_ext.contains("yuki") {
+            candidates.push("mg_k_naga".into());
+            candidates.push("mg_m_naga".into());
+        } else if q_no_ext.contains("miku") || q_no_ext.contains("asah") {
+            candidates.push("mg_asah".into());
+            candidates.push("mg_m_miku".into());
+        } else if q_no_ext.contains("koiz") {
+            candidates.push("mg_k_koiz".into());
+        } else if q_no_ext.contains("asak") {
+            candidates.push("mg_asak".into());
+        } else if q_no_ext.contains("tsur") || q_no_ext.contains("turu") {
+            candidates.push("mg_y_tsur".into());
+        }
+
+        candidates
+            .iter()
+            .find_map(|cand| self.funi_by_stem.get(cand).cloned())
+            .or_else(|| {
+                self.funi_entries
+                    .iter()
+                    .find(|e| e.name.to_ascii_lowercase().contains(q_no_ext))
+                    .cloned()
+            })
+            .or_else(|| self.funi_by_stem.get("mg_haru").cloned())
+            .or_else(|| self.funi_entries.first().cloned())
+    }
+
+    /// Resolves and assembles a Gen 2.0b (*Tsuisou*) `.funi` 3D Union rig by actor/scene/unit
+    /// name (e.g. `"MG_HARU"`, `"HARUHI"`, `"Union_MAP01"`, `"MAP01"`, `"jump_union"`).
+    pub fn resolve_funi_rig(
+        &mut self,
+        vfs: &mut MountedVfs,
+        query: &str,
+        preferred_motion: Option<&str>,
+    ) -> Result<Option<Resolved3dRig>> {
+        let Some(entry) = self.find_funi_entry(query) else {
+            return Ok(None);
+        };
+        self.load_funi_entry_rig(vfs, &entry, preferred_motion)
+    }
+
+    /// Loads only a matching `.fmot` clip from an already-active `.funi` archive without
+    /// re-decoding its embedded GIM textures or re-parsing its FMDL meshes.
+    pub fn load_funi_motion_only(
+        &mut self,
+        vfs: &mut MountedVfs,
+        entry: &SeekmapEntry,
+        preferred_motion: &str,
+    ) -> Result<Option<(String, Arc<FmotClip>)>> {
+        let raw = vfs.read_seekmap_entry(entry)?;
+        let funi = FuniArchive::parse(&raw)
+            .map_err(|e| EngineError::Runtime(format!(".funi {}: {e}", entry.path)))?;
+        let pref_low = preferred_motion.trim().to_ascii_lowercase();
+        let pref_stem = pref_low.strip_suffix(".fmot").unwrap_or(&pref_low);
+        for (idx, sub) in funi.entries.iter().enumerate() {
+            if sub.size == 0 || sub.kind != FuniEntryKind::Fmot {
+                continue;
+            }
+            let low = sub.name.to_ascii_lowercase();
+            let mstem = low.strip_suffix(".fmot").unwrap_or(&low);
+            if mstem == pref_stem || mstem.contains(pref_stem) {
+                if let Some(bytes) = funi.entry_bytes(idx) {
+                    if let Ok(clip) = FmotClip::parse(bytes) {
+                        return Ok(Some((mstem.to_string(), Arc::new(clip))));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Parses a specific Gen 2.0b `.funi` seekmap entry into a live 3D [`MotionPortraitInstance`]
+    /// with decoded embedded GIM textures and an active `.fmot` animation clip (when available).
+    pub fn load_funi_entry_rig(
+        &mut self,
+        vfs: &mut MountedVfs,
+        entry: &SeekmapEntry,
+        preferred_motion: Option<&str>,
+    ) -> Result<Option<Resolved3dRig>> {
+        let raw = vfs.read_seekmap_entry(entry)?;
+        let funi = FuniArchive::parse(&raw)
+            .map_err(|e| EngineError::Runtime(format!(".funi {}: {e}", entry.path)))?;
+
+        // Extract first skeleton (`.fskl`), all v2 models (`.fmdl`), all embedded `.gim` textures,
+        // and optionally the requested or first `.fmot` motion clip.
+        let mut skeleton_opt: Option<Arc<FsklSkeleton>> = None;
+        let mut models: Vec<(String, Arc<FmdlModel>)> = Vec::new();
+        let mut textures: DecodedTextureMap = HashMap::new();
+        let mut tex_by_stem: HashMap<String, String> = HashMap::new();
+        let mut chosen_motion: Option<(String, Arc<FmotClip>)> = None;
+        let pref_mot_low = preferred_motion.map(|s| {
+            let l = s.trim().to_ascii_lowercase();
+            l.strip_suffix(".fmot").unwrap_or(&l).to_string()
+        });
+
+        let stem_prefix = entry
+            .name
+            .strip_suffix(".funi.gz")
+            .or_else(|| entry.name.strip_suffix(".funi"))
+            .unwrap_or(&entry.name)
+            .to_ascii_lowercase();
+
+        for (idx, sub) in funi.entries.iter().enumerate() {
+            // Skip 0-byte external/shared reference placeholders (e.g. shared body textures in `03.funi`)
+            if sub.size == 0 {
+                continue;
+            }
+            let Some(sub_bytes) = funi.entry_bytes(idx) else {
+                continue;
+            };
+            match sub.kind {
+                FuniEntryKind::Fskl if skeleton_opt.is_none() => {
+                    if let Ok(skl) = FsklSkeleton::parse(sub_bytes) {
+                        skeleton_opt = Some(Arc::new(skl));
+                    }
+                }
+                FuniEntryKind::Fmdl => {
+                    if let Ok(mdl) = FmdlModel::parse(sub_bytes) {
+                        models.push((sub.name.clone(), Arc::new(mdl)));
+                    }
+                }
+                FuniEntryKind::Gim => {
+                    if let Ok(gim) = decode_gim(sub_bytes) {
+                        let low = sub.name.to_ascii_lowercase();
+                        let tstem = low.strip_suffix(".gim").unwrap_or(&low).to_string();
+                        let gpu_key = format!("funi/{stem_prefix}/{tstem}");
+                        tex_by_stem.insert(low, gpu_key.clone());
+                        tex_by_stem.insert(tstem, gpu_key.clone());
+                        textures.insert(gpu_key, Arc::new(gim));
+                    }
+                }
+                FuniEntryKind::Fmot => {
+                    let low = sub.name.to_ascii_lowercase();
+                    let mstem = low.strip_suffix(".fmot").unwrap_or(&low).to_string();
+                    let matches_pref = pref_mot_low
+                        .as_deref()
+                        .is_some_and(|p| mstem == p || mstem.contains(p));
+                    if matches_pref || chosen_motion.is_none() {
+                        if let Ok(clip) = FmotClip::parse(sub_bytes) {
+                            chosen_motion = Some((mstem, Arc::new(clip)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let Some(skeleton) = skeleton_opt else {
+            return Ok(None);
+        };
+        if models.is_empty() {
+            return Ok(None);
+        }
+
+        let fallback_tex_key = textures.keys().next().cloned().unwrap_or_default();
+        let mut parts = Vec::with_capacity(models.len());
+        for (order, (alias, model)) in models.into_iter().enumerate() {
+            let mat_tex = model
+                .primary_texture_name()
+                .map(|s| s.trim().to_ascii_lowercase());
+            let gpu_key = mat_tex
+                .as_deref()
+                .and_then(|t| {
+                    let ts = t
+                        .strip_suffix(".gim")
+                        .or_else(|| t.strip_suffix(".tga"))
+                        .or_else(|| t.strip_suffix(".png"))
+                        .unwrap_or(t);
+                    tex_by_stem.get(t).or_else(|| tex_by_stem.get(ts)).cloned()
+                })
+                .unwrap_or_else(|| fallback_tex_key.clone());
+            parts.push(RigPart::new(alias, model, gpu_key, order as i32));
+        }
+
+        let mut inst = MotionPortraitInstance::from_rig(skeleton, parts);
+        let active_motion = if let Some((mname, clip)) = chosen_motion {
+            inst.play_fmot(clip, true);
+            Some(mname)
+        } else {
+            None
+        };
+        Ok(Some((entry.name.clone(), inst, textures, active_motion)))
     }
 
     pub fn aim_manifest(&self) -> Option<&Arc<RigManifest>> {
@@ -1146,6 +2002,29 @@ impl SceneAssetResolver {
         &mut self,
         vfs: &mut MountedVfs,
     ) -> Result<Option<ResolvedGimAsset>> {
+        // Gen 1.0 loose filesystem title backdrop (`data/title/*.gim` or opening `data/bg/bg001_0.gim`)
+        if vfs.features().is_loose_filesystem {
+            for cand in [
+                "data/title/title_bg.gim",
+                "data/bg/cg001_0.gim",
+                "data/bg/bg001_0.gim",
+            ] {
+                if let Some(asset) = self.resolve_loose_gim(vfs, cand)? {
+                    return Ok(Some(asset));
+                }
+            }
+            if let Some(any_bg) = self
+                .loose_gim_by_stem
+                .values()
+                .find(|p| p.to_ascii_lowercase().starts_with("data/bg/"))
+                .cloned()
+            {
+                if let Some(asset) = self.resolve_loose_gim(vfs, &any_bg)? {
+                    return Ok(Some(asset));
+                }
+            }
+        }
+
         let preferred_names = [
             "tt_bgak.gim.gz",
             "tt_bgka.gim.gz",
@@ -1157,11 +2036,24 @@ impl SceneAssetResolver {
             "abg01.gim.gz",
         ];
         let found_entry: Option<SeekmapEntry> = vfs.seekmap().and_then(|map| {
-            preferred_names.iter().find_map(|want| {
-                map.leaf_entries()
-                    .find(|e| e.name.eq_ignore_ascii_case(want))
-                    .cloned()
-            })
+            preferred_names
+                .iter()
+                .find_map(|want| {
+                    map.leaf_entries()
+                        .find(|e| e.name.eq_ignore_ascii_case(want))
+                        .cloned()
+                })
+                .or_else(|| {
+                    // Gen 2.0b fallback: first `.gim`/`.gim.gz` inside any `title` container
+                    map.leaf_entries()
+                        .find(|e| {
+                            let pl = e.path.to_ascii_lowercase();
+                            let nl = e.name.to_ascii_lowercase();
+                            pl.contains("title")
+                                && (nl.ends_with(".gim") || nl.ends_with(".gim.gz"))
+                        })
+                        .cloned()
+                })
         });
         if let Some(entry) = found_entry {
             let raw = vfs.read_seekmap_entry(&entry)?;
@@ -1238,13 +2130,26 @@ impl SceneAssetResolver {
         Ok(None)
     }
 
-    /// Decodes a UI sound effect (`Cursor` / `Confirm` / `Cancel`) directly from `first.dat/systemse`.
+    /// Decodes a UI sound effect (`Cursor` / `Confirm` / `Cancel`) directly from `first.dat/systemse`
+    /// or Gen 1.0 loose `sound/se/` ADX files.
     pub fn decode_ui_sfx(
         &self,
         vfs: &mut MountedVfs,
         kind: UiSfxKind,
     ) -> Result<Option<DecodedAudio>> {
         if self.first_dat_systemse_names.is_empty() {
+            if vfs.features().is_loose_filesystem && !self.loose_se_by_stem.is_empty() {
+                let candidates: &[&str] = match kind {
+                    UiSfxKind::Cursor => &["se0001", "se1001", "se001"],
+                    UiSfxKind::Confirm => &["se0002", "se1002", "se002"],
+                    UiSfxKind::Cancel => &["se0003", "se1003", "se003"],
+                };
+                for c in candidates {
+                    if let Some(track) = self.decode_loose_se(vfs, c)? {
+                        return Ok(Some(track.decoded));
+                    }
+                }
+            }
             return Ok(None);
         }
         let candidates: &[&str] = match kind {
@@ -1730,6 +2635,16 @@ pub fn infer_live2d_textures_for_model(
     }
 
     chosen
+}
+
+fn strip_usrdir_prefix(umd_path: &str) -> Option<String> {
+    let norm = umd_path.replace('\\', "/");
+    let low = norm.to_ascii_lowercase();
+    if let Some(idx) = low.find("psp_game/usrdir/") {
+        Some(norm[idx + "psp_game/usrdir/".len()..].to_string())
+    } else {
+        None
+    }
 }
 
 fn extract_mp_bundle_prefix(path: &str) -> Option<(String, String, Option<String>)> {

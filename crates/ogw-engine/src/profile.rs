@@ -20,12 +20,21 @@ pub struct KnownGame {
 /// Known PSP Guyzware game catalog (non-exhaustive; unknown titles still work via feature auto-detection).
 pub const KNOWN_GAMES: &[KnownGame] = &[
     KnownGame {
+        disc_id: "ULJS-00123",
+        title: "Suzumiya Haruhi no Yakusoku (Super Premium Box)",
+        year: 2007,
+        expected_generation: EngineGeneration::Gen1_0,
+        expected_audio: AudioMiddleware::CriLooseAdxAhx,
+        expected_portrait: PortraitBackend::MotionPortraitV1,
+        disc_count: 1,
+    },
+    KnownGame {
         disc_id: "ULJS-00124",
         title: "Suzumiya Haruhi no Yakusoku",
         year: 2007,
         expected_generation: EngineGeneration::Gen1_0,
-        expected_audio: AudioMiddleware::CriAfsAdxAhx,
-        expected_portrait: PortraitBackend::MotionPortrait,
+        expected_audio: AudioMiddleware::CriLooseAdxAhx,
+        expected_portrait: PortraitBackend::MotionPortraitV1,
         disc_count: 1,
     },
     KnownGame {
@@ -56,12 +65,30 @@ pub const KNOWN_GAMES: &[KnownGame] = &[
         disc_count: 1,
     },
     KnownGame {
-        disc_id: "NPJH-50401",
+        disc_id: "ULJS-00370",
+        title: "Suzumiya Haruhi no Tsuisou (Limited Edition)",
+        year: 2011,
+        expected_generation: EngineGeneration::Gen2_0b,
+        expected_audio: AudioMiddleware::CriAwbHca,
+        expected_portrait: PortraitBackend::MotionPortraitUnion,
+        disc_count: 1,
+    },
+    KnownGame {
+        disc_id: "ULJS-00371",
         title: "Suzumiya Haruhi no Tsuisou",
         year: 2011,
-        expected_generation: EngineGeneration::Unknown,
-        expected_audio: AudioMiddleware::Unknown,
-        expected_portrait: PortraitBackend::Unknown,
+        expected_generation: EngineGeneration::Gen2_0b,
+        expected_audio: AudioMiddleware::CriAwbHca,
+        expected_portrait: PortraitBackend::MotionPortraitUnion,
+        disc_count: 1,
+    },
+    KnownGame {
+        disc_id: "NPJH-50401",
+        title: "Suzumiya Haruhi no Tsuisou (PSN / Best)",
+        year: 2011,
+        expected_generation: EngineGeneration::Gen2_0b,
+        expected_audio: AudioMiddleware::CriAwbHca,
+        expected_portrait: PortraitBackend::MotionPortraitUnion,
         disc_count: 1,
     },
     KnownGame {
@@ -136,6 +163,8 @@ pub fn canonical_series_save_id(disc_id: &str) -> String {
     match norm.as_str() {
         "NPJH50568" | "NPJH50569" => "NPJH-50568".to_string(),
         "ULJS00185" | "ULJS00186" => "ULJS-00186".to_string(),
+        "ULJS00123" | "ULJS00124" => "ULJS-00124".to_string(),
+        "ULJS00370" | "ULJS00371" | "NPJH50401" => "ULJS-00371".to_string(),
         _ => ogw_vfs::format_disc_id(disc_id),
     }
 }
@@ -163,7 +192,19 @@ mod tests {
         assert_eq!(toradora.expected_generation, EngineGeneration::Gen1_1);
         assert_eq!(toradora.expected_portrait, PortraitBackend::MotionPortrait);
 
-        let haruhi = lookup_known_game("ULJS-00124").unwrap();
-        assert_eq!(haruhi.expected_generation, EngineGeneration::Gen1_0);
+        let yakusoku = lookup_known_game("ULJS-00124").unwrap();
+        assert_eq!(yakusoku.expected_generation, EngineGeneration::Gen1_0);
+        assert_eq!(yakusoku.expected_audio, AudioMiddleware::CriLooseAdxAhx);
+        assert_eq!(yakusoku.expected_portrait, PortraitBackend::MotionPortraitV1);
+
+        let tsuisou = lookup_known_game("ULJS-00371").unwrap();
+        assert_eq!(tsuisou.expected_generation, EngineGeneration::Gen2_0b);
+        assert_eq!(tsuisou.expected_audio, AudioMiddleware::CriAwbHca);
+        assert_eq!(
+            tsuisou.expected_portrait,
+            PortraitBackend::MotionPortraitUnion
+        );
+        assert_eq!(canonical_series_save_id("NPJH-50401"), "ULJS-00371");
+        assert_eq!(canonical_series_save_id("ULJS00123"), "ULJS-00124");
     }
 }

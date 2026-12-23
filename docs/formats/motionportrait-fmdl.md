@@ -255,3 +255,51 @@ Observed across all 24 `_MP_*.obj.gz` scripts (100% verified):
 | `821` | `MP_SCALE_F` | `f32 sx, f32 sy` (e.g. `0.01, 0.01` or `0.003, 0.003`) | Configures idle breathing/sway scale or motion amplitude |
 | `822` | `MP_ALPHA` | `i32 alpha_0_255` (e.g. `255`) | Sets MotionPortrait opacity (`0..255`) |
 | `823` | `MP_FADE` | `i32 mode (1=in, 0=out), i32 duration_ms` | Smoothly fades MotionPortrait opacity/visibility over `duration_ms` |
+
+---
+
+## 9. Gen 1.0 MotionPortrait v1 (*Suzumiya Haruhi no Yakusoku*, `ULJS-00124`)
+
+Verified across **90/90 `.mpb` rigs** and **36/36 `.tga` depth maps** under `PSP_GAME/USRDIR/data/mp_{haruhi,mikuru,nagato,koizumi,turuya,shamisen}/`:
+
+1. **`.mpb` (`ITOM` version 1, fixed 9,616 bytes = `0x2590`)**:
+   - `0x0000..0x0030`: `"ITOM"` magic + `u32 version = 1` at `0x10`.
+   - `0x0030..0x1278`: **Identical 18 × 260-byte facial landmark contour array** as Gen 1.1 `ITOM` v2 (`u32 count` + `[[f32; 2]; 32]`).
+   - Omits Gen 1.1's `0x3A30` 9-layer transform block; instead pairs directly with loose `.gim` layers and `.tga` depth maps.
+2. **Depth & Weight Maps (`Common_{0,1}/{facez,hairz,torso_factor}.tga`, fixed 16,428 bytes)**:
+   - Standard uncompressed 8-bit grayscale TGA (`id_len = 0, cmap = 0, img_type = 3, width = 128, height = 128, bpp = 8, desc = 8`), directly providing 128×128 relief heightfields for face/hair parallax and torso weighting.
+3. **Loose Layered Textures**: `face.gim`, `hair.gim`, `lip_eyelash.gim`, plus `Common_*/{eyelash,leye,reye,leye_reflect,reye_reflect,leye_shadow,reye_shadow,shadow_eyelash,upper_teeth,lower_teeth}.gim`.
+
+---
+
+## 10. Gen 2.0b `.funi` ("Union") 3D Rig Bundles & `FMDL` v2 (*Suzumiya Haruhi no Tsuisou*, `ULJS-00371`)
+
+Verified across **171/171 `.funi` files** (`union.dat`: 51, `image_clock.dat`: 120), **1,608/1,608 `FMDL` v2 models** (480,747 verts, 299,327 tris, 0 bad indices), **168/168 `FSKL` skeletons**, **29,494/29,494 `FMOT` clips**, and **4,666/4,666 `GIM` textures**:
+
+### `.funi` Container Header (`0x00..0x26`)
+```text
+Offset  Size  Type       Field
+0x00    4     [u8;4]     magic          "FUNI"
+0x04    4     [u8;4]     version        01 55 D1 3E
+0x08    4     u32        crc32          Payload checksum
+0x0C    4     u32        payload_size   file_len - 16
+0x10    18    [u16;9]    counts         (str_len, entry_cnt, unit_cnt, part_cnt, mdl_cnt, tex_cnt, skl_cnt, mvm_cnt, mot_cnt)
+0x22    4     u32        data_off_rel   data_base = 0x10 + data_off_rel (4-byte aligned)
+```
+- `[0x26 .. 0x26 + str_len]`: Shift-JIS NUL-terminated string table.
+- `entry_cnt × 15 B`: `(u8 kind [0=FMDL, 1=GIM, 2=FSKL, 3=FMOT], u16 name_off, u32 crc32, u32 rel_off, u32 size)` where payload begins at `data_base + rel_off`.
+- Metadata tables up to `align4`: `unit_cnt*14 + part_cnt*14 + mdl_cnt*4 + tex_cnt*4 + skl_cnt*4 + mvm_cnt*6 + mot_cnt*4`.
+- **Alignment padding**: Embedded `FMDL`, `FSKL`, and `FMOT` payloads inside `.funi` carry `0..=3` trailing zero padding bytes (`blob.len() - (header_size + payload_size) ∈ 0..=3`). `FSKL` and `FMOT` binary layouts are otherwise **100% identical** to Gen 1.1 *Toradora!*.
+
+### `FMDL` v2 (`01 45 D1 3E`, 54-Byte Header)
+Evolves Gen 1.1 `FMDL` v1 by deduplicating all scalar floats into a single `fpool: Vec<f32>` table and indexing vec2/vec3/vec4 tuples via `u16` indices:
+- Header (`0x00..0x36`): `"FMDL"`, `01 45 D1 3E`, `u32 crc32`, `u32 payload_size`, `19 × u16`:
+  `(str_len, idx_pool_len, reserved=0, bone_pal_cnt, fpool_cnt, uv_cnt, pos_vec3_cnt, norm_vec3_cnt, weight4_cnt, color_cnt, vert_cnt, tex_cnt, mat_cnt, batch_cnt, draw_cnt_a, draw_cnt_b, mesh_cnt, node_cnt, root_cnt=1)`.
+- Contiguous sections:
+  1. `str_table` (`str_len` B), `idx_pool` (`idx_pool_len * 2` B), `bone_pal` (`bone_pal_cnt * 2` B), `fpool` (`fpool_cnt * 4` B).
+  2. `uv_pool` (`uv_cnt * 4` B, `[u16; 2]` into `fpool`), `pos_vec3` (`pos_vec3_cnt * 6` B, `[u16; 3]`), `norm_vec3` (`norm_vec3_cnt * 6` B, `[u16; 3]`), `weight4` (`weight4_cnt * 8` B, `[u16; 4]`), `colors` (`color_cnt * 4` B, `[u8; 4]`).
+  3. `vertices` (`vert_cnt * 34` B = `17 × u16`: `w[0]=pos_idx`, `w[1]=weight4_idx`, `w[2]=color_idx`, `w[3]=norm_idx`, `w[4]=color2_idx`, `w[5..9]=uv0..3_idx`).
+  4. `textures` (`tex_cnt * 4` B = `(slot_name_off, gim_name_off)`), `materials` (`mat_cnt * 106` B, starts with `u16 name_off`).
+  5. `batches` (`batch_cnt * 28` B = `14 × u16`: `w[0..4]=4 bone slots (0x7FFF=none)`, `u32(w[4],w[5])=vidx_start`, `w[6]=vidx_count`, `u32(w[7],w[8])=strip_idx_start`, `w[9]=strip_idx_total`, `u32(w[10],w[11])=strip_len_start`, `w[12]=strip_count`, `w[13]=active_bones`).
+  6. `draw_chunks` (`draw_cnt_a * 70` B, always `draw_cnt_a == draw_cnt_b`), `meshes` (`mesh_cnt * 10` B, identical to v1), `nodes` (`node_cnt * 16` B, identical to v1, vectors index `pos_vec3`).
+- Logical actors bind to `.funi` units/motions/expressions via Shift-JIS CSV tables in `union.dat/{jump,map,mg,scene}_union.dat/{Actor,Scene}.csv`.

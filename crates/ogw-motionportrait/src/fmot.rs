@@ -167,17 +167,24 @@ impl FmotClip {
         let track_count = u16::from_le_bytes(data[21..23].try_into().unwrap()) as usize;
         let key_count = u16::from_le_bytes(data[23..25].try_into().unwrap()) as usize;
 
-        if 25 + payload_size != data.len() {
+        let payload_end = 25 + payload_size;
+        let trailing = data.len().checked_sub(payload_end).ok_or_else(|| {
+            MotionPortraitError::InvalidFmot(format!(
+                "payload_size mismatch: header {payload_size}, actual {}",
+                data.len().saturating_sub(25)
+            ))
+        })?;
+        // Embedded FMOT blobs inside Gen 2.0b `.funi` bundles carry 0..=3 trailing zero padding bytes.
+        if trailing > 3 || !data[payload_end..].iter().all(|&b| b == 0) {
             return Err(MotionPortraitError::InvalidFmot(format!(
                 "payload_size mismatch: header {payload_size}, actual {}",
                 data.len() - 25
             )));
         }
         let expected = 25 + str_len + node_count * 5 + track_count * 4 + key_count * 6;
-        if expected != data.len() {
+        if expected != payload_end {
             return Err(MotionPortraitError::InvalidFmot(format!(
-                "computed size {expected} != file length {}",
-                data.len()
+                "computed size {expected} != payload end {payload_end}"
             )));
         }
 

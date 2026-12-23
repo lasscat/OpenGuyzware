@@ -2,6 +2,7 @@ pub mod dialogue;
 pub mod error;
 pub mod ir;
 pub mod obj;
+pub mod obj_v1;
 pub mod opcode;
 pub mod text;
 pub mod vm;
@@ -13,7 +14,12 @@ pub use error::{Result, ScriptError};
 pub use ir::{IrInstruction, IrOp, IrScript, LayerSlot, PortraitOp};
 pub use obj::{
     build_synthetic_obj, AssignOp, ChoiceOption, CompareOp, CondClause, ObjHeader, ObjInstruction,
-    ObjOperands, ObjScript, OisChoiceOption, TopicMenuOption, VarScope,
+    ObjOperands, ObjScript, OisChoiceOption, Sos2TopicGroup, Sos2TopicOption, TopicMenuOption,
+    VarScope,
+};
+pub use obj_v1::{
+    yakusoku_speaker_name, BtdTopicChoice, BtdTopicGroup, BtdTopicTable, ObjV1Instruction,
+    ObjV1Script, YakusokuMapEvent, YakusokuMapTable, BTD_MAGIC, OBJ_V1_MAGIC,
 };
 pub use opcode::{OpcodeCategory, OpcodeSpec, OpcodeTable, OperandFormat, ALL_OPCODES};
 pub use text::{

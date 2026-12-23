@@ -40,6 +40,8 @@ pub struct AudioBankInfo {
     pub track_count: usize,
     /// Optional track names (available for CRI AFS banks with filename tables).
     pub track_names: Vec<String>,
+    /// When non-empty (Gen 1.0 loose audio folders), maps `track_index -> UMD relative path`.
+    pub loose_umd_paths: Vec<String>,
 }
 
 /// Resident `first.dat` asset entry (GIM or CRI audio).
@@ -191,6 +193,28 @@ impl AssetCatalog {
                     fmdl_entries.push(entry.clone());
                 }
             }
+        } else if vfs.features().is_loose_filesystem {
+            // Expose Gen 1.0 loose USRDIR files grouped by folder in the Asset Explorer
+            for f in vfs.umd().list_files() {
+                if let Some(rel) = f.path.strip_prefix("PSP_GAME/USRDIR/") {
+                    let mut parts = rel.split('/');
+                    let top = match (parts.next(), parts.next()) {
+                        (Some(a), Some(b)) if rel.matches('/').count() >= 2 => format!("{a}/{b}"),
+                        (Some(a), _) => a.to_string(),
+                        _ => "USRDIR".to_string(),
+                    };
+                    let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
+                    group_map.entry(top).or_default().push(SeekmapEntry {
+                        depth: 1,
+                        name,
+                        path: rel.to_string(),
+                        offset: 0,
+                        size: f.size,
+                        crc32: 0,
+                        child_count: None,
+                    });
+                }
+            }
         }
         fmot_entries.sort_by(|a, b| a.name.cmp(&b.name));
         aim_entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -230,6 +254,33 @@ impl AssetCatalog {
                     });
                 }
             }
+        }
+        // Also expose Gen 1.0 `.mpb` rigs and Gen 2.0b `.funi` 3D Union rigs in the 3D/MP tab!
+        for rig in resolver.mp_v1_rigs() {
+            rig_characters.push(RigCharacterItem {
+                manifest_source: ".mpb".to_string(),
+                char_id: rig.variant.clone(),
+                skeleton: rig.character.clone(),
+                face_count: 1,
+                hand_count: 0,
+                part_count: 3 + rig.common_gim_paths.len(),
+            });
+        }
+        for funi in resolver.funi_entries() {
+            let stem = funi
+                .name
+                .strip_suffix(".funi.gz")
+                .or_else(|| funi.name.strip_suffix(".funi"))
+                .unwrap_or(&funi.name)
+                .to_string();
+            rig_characters.push(RigCharacterItem {
+                manifest_source: ".funi".to_string(),
+                char_id: stem,
+                skeleton: "FUNI".to_string(),
+                face_count: 1,
+                hand_count: 0,
+                part_count: 1,
+            });
         }
         let seekmap_groups = group_map
             .into_iter()
@@ -284,6 +335,7 @@ impl AssetCatalog {
                             is_afs: true,
                             track_count: afs.len(),
                             track_names,
+                            loose_umd_paths: Vec::new(),
                         });
                     }
                 }
@@ -301,6 +353,7 @@ impl AssetCatalog {
                             is_afs: false,
                             track_count: awb.len(),
                             track_names,
+                            loose_umd_paths: Vec::new(),
                         });
                     }
                 }
@@ -316,6 +369,36 @@ impl AssetCatalog {
                     size: f.size,
                     header,
                 });
+            }
+        }
+
+        // Index Gen 1.0 loose sound folders (`sound/bgm`, `sound/se`) as virtual banks in Audio Explorer
+        if vfs.features().is_loose_filesystem {
+            for (prefix, label) in [("sound/bgm/", "sound/bgm (ADX)"), ("sound/se/", "sound/se (ADX/AHX)")] {
+                let mut paths: Vec<String> = vfs
+                    .list_usrdir_files(prefix)
+                    .into_iter()
+                    .filter(|f| {
+                        let low = f.path.to_ascii_lowercase();
+                        low.ends_with(".adx") || low.ends_with(".ahx")
+                    })
+                    .map(|f| f.path)
+                    .collect();
+                paths.sort_by_key(|p| p.to_ascii_lowercase());
+                if !paths.is_empty() {
+                    let track_names: Vec<String> = paths
+                        .iter()
+                        .map(|p| p.rsplit('/').next().unwrap_or(p).to_string())
+                        .collect();
+                    audio_banks.push(AudioBankInfo {
+                        umd_path: prefix.to_string(),
+                        display_name: label.to_string(),
+                        is_afs: false,
+                        track_count: paths.len(),
+                        track_names,
+                        loose_umd_paths: paths,
+                    });
+                }
             }
         }
 
@@ -378,6 +461,26 @@ impl AssetCatalog {
             .get(char_idx)
             .cloned()
             .ok_or_else(|| format!("3D rig #{char_idx} out of range"))?;
+
+        if item.manifest_source == ".mpb" {
+            let (bundle, textures) = self
+                .resolver
+                .resolve_mp_v1_rig(&mut self.vfs, &item.char_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("failed to load MP v1 rig {}", item.char_id))?;
+            let instance = MotionPortraitInstance::from_mp_bundle(bundle);
+            return Ok((format!("{} (.mpb)", item.char_id), instance, textures));
+        }
+
+        if item.manifest_source == ".funi" {
+            let (name, instance, textures, _mot) = self
+                .resolver
+                .resolve_funi_rig(&mut self.vfs, &item.char_id, None)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("failed to assemble .funi rig {}", item.char_id))?;
+            return Ok((format!("{name} (.funi)"), instance, textures));
+        }
+
         let manifest = match item.manifest_source.as_str() {
             "act.res" => self.resolver.act_manifest().cloned(),
             "aim.res" => self.resolver.aim_manifest().cloned(),
@@ -566,10 +669,15 @@ impl AssetCatalog {
             self.vfs.locate(&entry.path),
             Some(AssetLocation::Override(_))
         );
-        let raw = self
-            .vfs
-            .read_seekmap_entry(entry)
-            .map_err(|e| e.to_string())?;
+        let raw = if self.vfs.features().is_loose_filesystem {
+            self.vfs
+                .read_virtual(&entry.path)
+                .map_err(|e| e.to_string())?
+        } else {
+            self.vfs
+                .read_seekmap_entry(entry)
+                .map_err(|e| e.to_string())?
+        };
         let layers = decode_gim_or_bundle(&entry.name, &raw)?;
         Ok((layers, from_override))
     }
@@ -597,6 +705,14 @@ impl AssetCatalog {
         bank: &AudioBankInfo,
         track_index: usize,
     ) -> Result<DecodedAudio, String> {
+        if let Some(loose_path) = bank.loose_umd_paths.get(track_index) {
+            let raw = self
+                .vfs
+                .umd_mut()
+                .read_file(loose_path)
+                .map_err(|e| e.to_string())?;
+            return decode_audio(&raw).map_err(|e| e.to_string());
+        }
         let reader = self
             .vfs
             .open_umd_reader(&bank.umd_path)

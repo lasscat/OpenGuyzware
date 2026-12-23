@@ -6,8 +6,8 @@ use ogw_gfx::{ColorFilterKind, DecodedGim, PostEffectState, TransitionKind};
 use ogw_motionportrait::MpEmotionLevel;
 use ogw_script::{
     ChoiceOption, DialogueLine, IrOp, IrScript, LayerImageCmd, LayerSlot, ObjOperands, ObjScript,
-    OisChoiceOption, PortraitOp, ScriptError, ScriptVm, TextSegment, VmHost, VmYield, VoicePack,
-    VoicePackEntry, Zz1Table, Zz2Table, Zz3Table,
+    ObjV1Script, OisChoiceOption, PortraitOp, ScriptError, ScriptVm, Sos2TopicGroup, TextSegment,
+    TopicMenuOption, VmHost, VmYield, VoicePack, VoicePackEntry, Zz1Table, Zz2Table, Zz3Table,
 };
 use ogw_vfs::{format_disc_id, DiscSlot, EngineGeneration, MountedVfs, MultiDiscMount};
 use serde::{Deserialize, Serialize};
@@ -25,9 +25,12 @@ use crate::profile::{
 };
 use crate::save::{
     build_dialogue_preview, BacklogEntry, InventoryItem, OreimoDocumentKind, OreimoDocumentPopup,
-    SaveSnapshot, SystemSave, TownMapPin, SAVE_THUMB_HEIGHT, SAVE_THUMB_WIDTH,
+    SaveSnapshot, Sos2State, SosState, SystemSave, TownMapPin, SAVE_THUMB_HEIGHT,
+    SAVE_THUMB_WIDTH,
 };
-use crate::script_host::{load_disc_text_tables, DiscTextTables, ResolvedScriptEntry};
+use crate::script_host::{
+    load_disc_text_tables, resolve_disc_scripts, DiscTextTables, ResolvedScriptEntry,
+};
 use crate::settings::UserSettings;
 use crate::translation::{
     apply_translation_overrides, resolve_translation_override_file, ScriptTranslationOverrides,
@@ -692,19 +695,48 @@ pub struct MovieHandoff {
     pub skippable: bool,
 }
 
-/// Active Toradora! Portable! `OP 803` / `OP 804` MotionPortrait conversation topic & intensity menu,
-/// backed by `mptable.dat` emotion lookup.
+/// Dispatch strategy backing an active [`MpTopicPresentation`] interactive topic menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopicMenuDispatch {
+    /// Toradora! Portable! (Gen 1.1) `OP 803` + `mptable.dat` emotion target lookup.
+    ToradoraMp,
+    /// *Suzumiya Haruhi no Yakusoku* (Gen 1.0) `0x20` S.O.S. `BTD\0` topic menu -> script jump + mood delta.
+    YakusokuSos {
+        /// Parallel to `slots[topic_idx].options[opt_idx]`: `(target_script, mood_deltas)`.
+        targets: Vec<Vec<(String, [i8; 4])>>,
+    },
+    /// *Suzumiya Haruhi no Tsuisou* (Gen 2.0b) `OP 1700` S.O.S. II topic menu -> `ScriptVm::choose(flat_index)`.
+    TsuisouSos2 {
+        /// Parallel to `slots[topic_idx].options[opt_idx]`: flat option index into `PendingBranch::Sos2TopicMenu`.
+        flat_indices: Vec<Vec<usize>>,
+    },
+}
+
+/// Active MotionPortrait / S.O.S. / S.O.S. II interactive conversation topic menu:
+/// - Toradora! Portable! `OP 803` / `OP 804` backed by `mptable.dat`
+/// - *Haruhi no Yakusoku* `0x20` S.O.S. backed by `data/mp/*.btd`
+/// - *Haruhi no Tsuisou* `OP 1700` S.O.S. II multi-group topic menu
 #[derive(Debug, Clone)]
 pub struct MpTopicPresentation {
     pub character_key: String,
     pub emotion_level: MpEmotionLevel,
     pub emotion_state_index: usize,
+    pub custom_header: Option<String>,
+    pub dispatch: TopicMenuDispatch,
     pub slots: Vec<MpTopicSlot>,
     pub selected_topic: usize,
     /// When `Some(idx)`, shows the intensity/dialogue options of `slots[idx]`;
     /// when `None`, shows the top-level topic cards.
     pub expanded_topic: Option<usize>,
     pub selected_option: usize,
+}
+
+impl MpTopicPresentation {
+    pub fn header_label(&self) -> &str {
+        self.custom_header
+            .as_deref()
+            .unwrap_or_else(|| self.emotion_level.label())
+    }
 }
 
 /// Result of hit-testing a virtual `480×272` pointer/touch coordinate against Live2D `hit*.txt` masks.
@@ -741,6 +773,21 @@ pub enum AudioCue {
         voice_id: u32,
         script_id: usize,
         insn_index: usize,
+        lip_sync: Option<VoicePackEntry>,
+    },
+    /// Gen 1.0 loose-file BGM cue (`sound/bgm/<name>.adx`).
+    PlayNamedBgm {
+        path: String,
+        volume: f32,
+    },
+    /// Gen 1.0 loose-file SE cue (`sound/se/**/<name>.adx`).
+    PlayNamedSe {
+        path: String,
+        volume: f32,
+    },
+    /// Gen 1.0 loose-file voice cue (`sound/voice/<name>.dat` with 60 Hz lip-sync envelope).
+    PlayNamedVoice {
+        path: String,
         lip_sync: Option<VoicePackEntry>,
     },
     StopVoice,
@@ -812,6 +859,10 @@ pub struct SceneState {
     pub last_ois_hit: Option<Live2dHitResult>,
     pub last_ois_hit_remaining_secs: f32,
     pub document_popup: Option<OreimoDocumentPopup>,
+    /// Gen 1.0 (*Suzumiya Haruhi no Yakusoku*) S.O.S. conversation & School Festival state.
+    pub sos_state: SosState,
+    /// Gen 2.0b (*Suzumiya Haruhi no Tsuisou*) S.O.S. II & Phase-Jump timeline state.
+    pub sos2_state: Sos2State,
     pub unlocked_cgs: BTreeSet<String>,
     pub unlocked_bgms: BTreeSet<String>,
     pub cleared_endings: BTreeSet<String>,
@@ -862,6 +913,8 @@ impl Default for SceneState {
             last_ois_hit: None,
             last_ois_hit_remaining_secs: 0.0,
             document_popup: None,
+            sos_state: SosState::default(),
+            sos2_state: Sos2State::default(),
             unlocked_cgs: BTreeSet::new(),
             unlocked_bgms: BTreeSet::new(),
             cleared_endings: BTreeSet::new(),
@@ -949,6 +1002,8 @@ pub struct SceneHost {
     pending_mp_camera: Option<[f32; 3]>,
     pending_mp_sway: Option<[f32; 2]>,
     pending_mp_topic_yield: bool,
+    pending_sos_btd_menu: Option<MpTopicPresentation>,
+    pending_loose_voice_lip_sync: Option<VoicePackEntry>,
     pending_document_yield: bool,
     pub state: SceneState,
     /// When true, verifies CRI audio headers on every BGM/SE/Voice cue (used by `ogw-cli scene-smoke`).
@@ -959,10 +1014,23 @@ impl SceneHost {
     /// Opens a `SceneHost` over an owned `MountedVfs`.
     pub fn open(mut vfs: MountedVfs) -> Result<Self> {
         let generation = vfs.features().generation;
+        let is_loose = vfs.features().is_loose_filesystem;
         let disc_id = vfs.disc_id().unwrap_or("UNKNOWN").to_string();
         let tables = load_disc_text_tables(&mut vfs)?;
 
-        let (zz1, zz2, zz3) = {
+        let (zz1, zz2, zz3) = if is_loose {
+            (
+                Zz1Table {
+                    entries: Vec::new(),
+                },
+                Zz2Table {
+                    records: Vec::new(),
+                },
+                Zz3Table {
+                    records: Vec::new(),
+                },
+            )
+        } else {
             let first = vfs.first_dat()?;
             let script_gpda = first.open_nested("script")?;
             let z1 = Zz1Table::parse(script_gpda.read_raw("zz1.tmp")?)?;
@@ -971,7 +1039,7 @@ impl SceneHost {
             (z1, z2, z3)
         };
 
-        let resolved_scripts = resolve_scripts_from_vfs(&vfs, &tables.script_list)?;
+        let resolved_scripts = resolve_disc_scripts(&vfs, &tables.script_list)?;
         let assets = SceneAssetResolver::index(&vfs);
 
         Ok(Self {
@@ -992,6 +1060,8 @@ impl SceneHost {
             pending_mp_camera: None,
             pending_mp_sway: None,
             pending_mp_topic_yield: false,
+            pending_sos_btd_menu: None,
+            pending_loose_voice_lip_sync: None,
             pending_document_yield: false,
             state: SceneState::default(),
             verify_audio_headers: false,
@@ -1050,11 +1120,33 @@ impl SceneHost {
     }
 
     pub fn find_script(&self, query: &str) -> Option<&ResolvedScriptEntry> {
-        let entry = self.tables.script_list.find(query)?;
+        let cleaned = query
+            .trim()
+            .strip_suffix(".dat")
+            .or_else(|| query.trim().strip_suffix(".DAT"))
+            .unwrap_or(query.trim());
+        let entry = self
+            .tables
+            .script_list
+            .find(query)
+            .or_else(|| self.tables.script_list.find(cleaned))?;
         self.resolved_scripts.get(entry.script_id)
     }
 
     pub fn entry_script_id(&self) -> usize {
+        if self.generation == EngineGeneration::Gen1_0 {
+            for cand in ["s_0000ess0", "s_0000ess1"] {
+                if let Some(found) = self.tables.script_list.find(cand) {
+                    return found.script_id;
+                }
+            }
+            return 0;
+        }
+        if self.generation == EngineGeneration::Gen2_0b {
+            if let Some(found) = self.tables.script_list.find("A01_07AA0") {
+                return found.script_id;
+            }
+        }
         for candidate in ["STARTPOINT", "AASTARTPOINT", "_AASTARTPOINT"] {
             if let Some(found) = self.tables.script_list.find(candidate) {
                 return found.script_id;
@@ -1063,10 +1155,18 @@ impl SceneHost {
         0
     }
 
-    /// Returns the first playable story script ID (`1` when script `0` is a debug jump menu
-    /// `STARTPOINT`/`AASTARTPOINT`/`_AASTARTPOINT` and script `1` exists, else `entry_script_id()`).
+    /// Returns the first playable story script ID:
+    /// - Gen 1.0 (*Yakusoku*): `s_0000ess0`
+    /// - Gen 2.0b (*Tsuisou*): `A01_07AA0`
+    /// - Gen 1.1 / 2.0 / 2.1: script `1` when script `0` is a debug jump menu `STARTPOINT`/`AASTARTPOINT`
     pub fn first_story_script_id(&self) -> usize {
         let entry = self.entry_script_id();
+        if matches!(
+            self.generation,
+            EngineGeneration::Gen1_0 | EngineGeneration::Gen2_0b
+        ) {
+            return entry;
+        }
         if let Some(r) = self.resolved_scripts.get(entry) {
             let up = r.stem.to_ascii_uppercase();
             if matches!(up.as_str(), "STARTPOINT" | "AASTARTPOINT" | "_AASTARTPOINT")
@@ -1078,9 +1178,64 @@ impl SceneHost {
         entry
     }
 
-    /// Parses the raw `.obj` bytecode for `script_id` (used by `FlowchartGraph` and CLI tools).
+    /// Parses the raw Gen 1.1–2.1 `.obj` bytecode for `script_id` (used by `FlowchartGraph` and CLI tools).
     pub fn parse_obj_public(&mut self, script_id: usize) -> Result<ObjScript> {
         self.parse_obj(script_id)
+    }
+
+    /// Parses a Gen 1.0 loose `OBJ\0` script (`data/script/s_*.dat`) for `script_id`.
+    pub fn parse_obj_v1_public(&mut self, script_id: usize) -> Result<ObjV1Script> {
+        self.parse_obj_v1(script_id)
+    }
+
+    /// Parses and lowers `script_id` to unified [`IrScript`] regardless of engine generation.
+    pub fn parse_ir_public(&mut self, script_id: usize) -> Result<IrScript> {
+        let stem = self
+            .resolved_scripts
+            .get(script_id)
+            .map(|r| r.stem.clone())
+            .ok_or_else(|| {
+                EngineError::Script(ScriptError::VmError(format!(
+                    "script_id {script_id} out of bounds (count={})",
+                    self.resolved_scripts.len()
+                )))
+            })?;
+        if self.generation == EngineGeneration::Gen1_0 {
+            let v1 = self.parse_obj_v1(script_id)?;
+            Ok(v1.to_ir(Some(script_id), Some(stem)))
+        } else {
+            let obj = self.parse_obj(script_id)?;
+            Ok(IrScript::lower(&obj, Some(script_id), Some(stem)))
+        }
+    }
+
+    /// Decodes a loose Gen 1.0 `.gim` texture by USRDIR path or stem.
+    pub fn resolve_loose_gim_asset(&mut self, path_or_stem: &str) -> Option<ResolvedGimAsset> {
+        self.assets
+            .resolve_loose_gim(&mut self.vfs, path_or_stem)
+            .ok()
+            .flatten()
+    }
+
+    /// Decodes a loose Gen 1.0 BGM `.adx` track by path or stem.
+    pub fn decode_named_bgm(&mut self, path_or_stem: &str) -> Result<Option<ResolvedAudioTrack>> {
+        self.assets.decode_loose_bgm(&mut self.vfs, path_or_stem)
+    }
+
+    /// Decodes a loose Gen 1.0 SE `.adx` track by path or stem.
+    pub fn decode_named_se(&mut self, path_or_stem: &str) -> Result<Option<ResolvedAudioTrack>> {
+        self.assets.decode_loose_se(&mut self.vfs, path_or_stem)
+    }
+
+    /// Decodes a loose Gen 1.0 voice `.dat`/`.ahx` clip by path or stem.
+    pub fn decode_named_voice(
+        &mut self,
+        path_or_stem: &str,
+    ) -> Result<Option<ResolvedAudioTrack>> {
+        Ok(self
+            .assets
+            .decode_loose_voice(&mut self.vfs, path_or_stem)?
+            .map(|(track, _)| track))
     }
 
     /// Looks up the companion `VoicePackEntry` synced to `(script_id, insn_index)`.
@@ -1203,6 +1358,14 @@ impl SceneHost {
 
     fn take_pending_mp_topic_yield(&mut self) -> bool {
         std::mem::take(&mut self.pending_mp_topic_yield)
+    }
+
+    fn take_pending_sos_btd_menu(&mut self) -> Option<MpTopicPresentation> {
+        self.pending_sos_btd_menu.take()
+    }
+
+    fn take_pending_loose_voice_lip_sync(&mut self) -> Option<VoicePackEntry> {
+        self.pending_loose_voice_lip_sync.take()
     }
 
     fn take_pending_document_yield(&mut self) -> bool {
@@ -1363,9 +1526,59 @@ impl SceneHost {
     }
 
     /// Scans resolved scripts to locate the first scenario script containing Toradora
-    /// `OP 800..823` MotionPortrait commands (e.g. `_MP_AMI1`).
+    /// `OP 800..823` MotionPortrait commands (e.g. `_MP_AMI1`), Gen 1.0 S.O.S. `0x20` (`SOS_TALK`),
+    /// or Gen 2.0b S.O.S. II `OP 1700`/`1706` Union commands.
     pub fn find_first_motionportrait_script(&mut self) -> Option<usize> {
         let count = self.resolved_scripts.len();
+        if self.generation == EngineGeneration::Gen1_0 {
+            let mut fallback_sos = None;
+            let mut fallback_mp = None;
+            for sid in 0..count {
+                if let Ok(v1) = self.parse_obj_v1(sid) {
+                    let has_sos_start = v1.instructions.iter().any(|i| {
+                        i.opcode == 0x20
+                            && (i.text.is_some()
+                                || (i.raw_args.len() >= 2
+                                    && u16::from_le_bytes([i.raw_args[0], i.raw_args[1]]) != 0))
+                    });
+                    let has_mp_ops = v1
+                        .instructions
+                        .iter()
+                        .any(|i| matches!(i.opcode, 0x66 | 0x67 | 0x6a | 0x6b));
+                    if has_sos_start && has_mp_ops {
+                        return Some(sid);
+                    }
+                    if fallback_sos.is_none() && has_sos_start {
+                        fallback_sos = Some(sid);
+                    }
+                    if fallback_mp.is_none() && has_mp_ops {
+                        fallback_mp = Some(sid);
+                    }
+                }
+            }
+            return fallback_sos.or(fallback_mp);
+        }
+        if self.generation == EngineGeneration::Gen2_0b {
+            for sid in 0..count {
+                if self.resolved_scripts[sid]
+                    .stem
+                    .to_ascii_uppercase()
+                    .starts_with("A00_")
+                {
+                    continue;
+                }
+                if let Ok(obj) = self.parse_obj(sid) {
+                    if obj
+                        .instructions
+                        .iter()
+                        .any(|i| matches!(i.opcode, 1700 | 1702 | 1706))
+                    {
+                        return Some(sid);
+                    }
+                }
+            }
+            return None;
+        }
         for sid in 0..count {
             if self.resolved_scripts[sid]
                 .stem
@@ -1452,6 +1665,26 @@ impl SceneHost {
     }
 
     fn restore_motionportrait_actor(&mut self, saved: &SavedMotionPortraitState) {
+        if self.generation == EngineGeneration::Gen1_0 {
+            let variant = saved
+                .bundle_name
+                .strip_prefix("MPV1_")
+                .unwrap_or(&saved.bundle_name);
+            self.load_mp_v1_actor(variant);
+            if let Some(ref mut actor) = self.state.motion_portrait {
+                actor.apply_saved_state(saved);
+                actor.topics = self.state.mp_topics.clone();
+            }
+            return;
+        }
+        if self.generation == EngineGeneration::Gen2_0b {
+            self.load_funi_actor(&saved.bundle_name, None);
+            if let Some(ref mut actor) = self.state.motion_portrait {
+                actor.apply_saved_state(saved);
+                actor.topics = self.state.mp_topics.clone();
+            }
+            return;
+        }
         if let Some(mut actor) =
             self.load_motionportrait_actor(saved.script_stem.as_deref(), saved.model_id)
         {
@@ -1633,7 +1866,142 @@ impl SceneHost {
                     actor.instance.fade(fade_in, dur_ms);
                 }
             }
+            // Gen 2.0b OP 1704: SOS2_ACTOR_SLOTS — actor slot binding list
+            (1704, ObjOperands::FixedI32(vals)) => {
+                self.state.sos2_state.active = true;
+                if self.state.motion_portrait.is_none() && !vals.is_empty() {
+                    self.load_funi_actor("MG_HARU", None);
+                }
+            }
+            // Gen 2.0b OP 1705: SOS2_CAMERA — 3D Union camera (eye/rot/fov)
+            (1705, ObjOperands::MixedWords { words }) => {
+                if words.len() >= 3 {
+                    let a = f32::from_bits(words[0]);
+                    let b = f32::from_bits(words[1]);
+                    let c = f32::from_bits(words[2]);
+                    if a.is_finite() && b.is_finite() && c.is_finite() {
+                        if let Some(ref mut actor) = self.state.motion_portrait {
+                            actor.instance.set_camera_mp(a, b, c);
+                        }
+                    }
+                }
+            }
+            // Gen 2.0b OP 1706: SOS2_ACTOR_CMD — load/animate `.funi` 3D Union character rig
+            (
+                1706,
+                ObjOperands::Sos2ActorCmd {
+                    subcmd,
+                    actor,
+                    text_param,
+                    floats,
+                    ..
+                },
+            ) => {
+                self.state.sos2_state.active = true;
+                if !actor.is_empty() && !self.state.sos2_state.actor_slots.contains(actor) {
+                    self.state.sos2_state.actor_slots.push(actor.clone());
+                }
+                if self.state.motion_portrait.is_none() || matches!(*subcmd, 0 | 3..=5) {
+                    self.load_funi_actor(actor, text_param.as_deref());
+                }
+                if *subcmd == 0 && floats.len() >= 3 {
+                    if let Some(ref mut mp) = self.state.motion_portrait {
+                        let yaw = floats[0].clamp(-45.0, 45.0);
+                        let pitch = floats[1].clamp(-25.0, 25.0);
+                        mp.instance.set_head_pose(pitch * 0.05, yaw * 0.05, 0.0, 180);
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+
+    fn load_funi_actor(&mut self, query: &str, preferred_motion: Option<&str>) {
+        let Some(entry) = self.assets.find_funi_entry(query) else {
+            return;
+        };
+        // Reuse the already-loaded `.funi` rig when the resolved archive matches so subcmds
+        // 3..=5 (play motion / pose updates) don't re-decode 90+ embedded GIM textures.
+        if let Some(ref mut mp) = self.state.motion_portrait {
+            if mp.bundle_name.eq_ignore_ascii_case(&entry.name) {
+                if let Some(mot) = preferred_motion.filter(|m| !m.trim().is_empty()) {
+                    let already_playing = mp
+                        .active_motion_name
+                        .as_deref()
+                        .is_some_and(|cur| cur.eq_ignore_ascii_case(mot));
+                    if !already_playing {
+                        if let Ok(Some((mname, clip))) =
+                            self.assets
+                                .load_funi_motion_only(&mut self.vfs, &entry, mot)
+                        {
+                            mp.instance.play_fmot(clip, true);
+                            mp.active_motion_name = Some(mname);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        match self
+            .assets
+            .load_funi_entry_rig(&mut self.vfs, &entry, preferred_motion)
+        {
+            Ok(Some((rig_name, mut rig_inst, rig_textures, active_mot))) => {
+                self.state.stats.mp_models_loaded += 1;
+                self.state.stats.mp_textures_loaded += rig_textures.len();
+                rig_inst.set_viewport(40.0, -32.0, 400.0, 320.0);
+                let mut mp_actor = MotionPortraitActor::from_3d_rig(
+                    0,
+                    rig_name,
+                    rig_inst,
+                    rig_textures,
+                );
+                mp_actor.active_motion_name = active_mot;
+                self.state.motion_portrait = Some(mp_actor);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.state
+                    .stats
+                    .resolution_errors
+                    .push(format!("Gen 2.0b .funi {query}: {err}"));
+            }
+        }
+    }
+
+    fn load_mp_v1_actor(&mut self, query: &str) {
+        if let Some(ref mp) = self.state.motion_portrait {
+            let q_low = query.trim().to_ascii_lowercase();
+            let q_clean = q_low
+                .strip_prefix("mp_")
+                .or_else(|| q_low.strip_prefix("data/mp_"))
+                .unwrap_or(&q_low);
+            let cur_low = mp.bundle_name.to_ascii_lowercase();
+            let cur_var = cur_low.strip_prefix("mpv1_").unwrap_or(&cur_low);
+            if !q_clean.is_empty() && (cur_var == q_clean || cur_var.starts_with(q_clean)) {
+                return;
+            }
+        }
+        match self.assets.resolve_mp_v1_rig(&mut self.vfs, query) {
+            Ok(Some((bundle, textures))) => {
+                self.state.stats.mp_models_loaded += 1;
+                self.state.stats.mp_textures_loaded += textures.len();
+                let mut actor = MotionPortraitActor::from_mp_bundle(
+                    0,
+                    self.current_script_stem.clone(),
+                    bundle,
+                    textures,
+                );
+                actor.instance.set_viewport(40.0, -48.0, 400.0, 360.0);
+                self.state.motion_portrait = Some(actor);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.state
+                    .stats
+                    .resolution_errors
+                    .push(format!("Gen 1.0 MP v1 {query}: {err}"));
+            }
         }
     }
 
@@ -1946,6 +2314,20 @@ impl SceneHost {
         Ok(ObjScript::parse(&raw, self.generation)?)
     }
 
+    fn parse_obj_v1(&mut self, script_id: usize) -> Result<ObjV1Script> {
+        let path = self
+            .resolved_scripts
+            .get(script_id)
+            .and_then(|r| r.loose_umd_path.clone())
+            .ok_or_else(|| {
+                EngineError::Script(ScriptError::VmError(format!(
+                    "script_id {script_id} has no loose Gen 1.0 script path"
+                )))
+            })?;
+        let raw = self.vfs.read_virtual(&path)?;
+        Ok(ObjV1Script::parse(&raw)?)
+    }
+
     fn parse_voicepack(&mut self, script_id: usize) -> Result<Option<VoicePack>> {
         let vp_entry = self
             .resolved_scripts
@@ -1982,12 +2364,21 @@ impl VmHost for SceneHost {
                     self.resolved_scripts.len()
                 ))
             })?;
-        let obj = self.parse_obj(script_id).map_err(|e| match e {
-            EngineError::Script(se) => se,
-            EngineError::Vfs(ve) => ScriptError::Vfs(ve),
-            other => ScriptError::VmError(other.to_string()),
-        })?;
-        let mut ir = IrScript::lower(&obj, Some(script_id), Some(stem.clone()));
+        let mut ir = if self.generation == EngineGeneration::Gen1_0 {
+            let v1 = self.parse_obj_v1(script_id).map_err(|e| match e {
+                EngineError::Script(se) => se,
+                EngineError::Vfs(ve) => ScriptError::Vfs(ve),
+                other => ScriptError::VmError(other.to_string()),
+            })?;
+            v1.to_ir(Some(script_id), Some(stem.clone()))
+        } else {
+            let obj = self.parse_obj(script_id).map_err(|e| match e {
+                EngineError::Script(se) => se,
+                EngineError::Vfs(ve) => ScriptError::Vfs(ve),
+                other => ScriptError::VmError(other.to_string()),
+            })?;
+            IrScript::lower(&obj, Some(script_id), Some(stem.clone()))
+        };
 
         // Apply optional loose-file script translation overrides (`<override_dir>/<GAME_ID>/translations/<stem>.json`)
         if let Some(tr_path) =
@@ -2041,6 +2432,10 @@ impl VmHost for SceneHost {
 
         self.ir_cache.insert(script_id, ir.clone());
         Ok(ir)
+    }
+
+    fn resolve_script_name(&mut self, name: &str) -> Option<usize> {
+        self.find_script(name).map(|r| r.script_id)
     }
 
     fn on_clear_message(&mut self) {
@@ -2366,6 +2761,17 @@ impl VmHost for SceneHost {
     }
 
     fn on_game_command(&mut self, opcode: u16, _mnemonic: &str, operands: &ObjOperands) {
+        // --- Gen 1.0 (*Suzumiya Haruhi no Yakusoku*) loose-asset & S.O.S. commands ---
+        if self.generation == EngineGeneration::Gen1_0 {
+            self.handle_gen10_game_command(opcode, operands);
+            return;
+        }
+        // --- Gen 2.0b (*Suzumiya Haruhi no Tsuisou*) S.O.S. II & Phase-Jump commands ---
+        if self.generation == EngineGeneration::Gen2_0b {
+            if self.handle_gen20b_game_command(opcode, operands) {
+                return;
+            }
+        }
         match (opcode, operands) {
             // OP 712: SLOT_MASK — Toradora multi-speaker lip-sync mask `[1, slotA, slotB, ...]`
             // or `[0, -1, ...]` to clear; also supports explicit place_id display when `mode == 2`.
@@ -2568,6 +2974,590 @@ impl VmHost for SceneHost {
             }
             _ => {}
         }
+    }
+}
+
+impl SceneHost {
+    fn handle_gen10_game_command(&mut self, opcode: u16, operands: &ObjOperands) {
+        match (opcode, operands) {
+            // 0x36 BG_SHOW: load loose `data/bg/<name>.gim`
+            (0x36, ObjOperands::NamedStringArgs { tag, .. }) => {
+                let name = tag.trim();
+                if name.is_empty() {
+                    return;
+                }
+                match self.assets.resolve_loose_gim(&mut self.vfs, name) {
+                    Ok(Some(asset)) => {
+                        let is_cg = name.to_ascii_lowercase().starts_with("cg");
+                        if is_cg {
+                            self.state.stats.cg_resolved += 1;
+                            self.state.unlocked_cgs.insert(format!(
+                                "{}:{}",
+                                format_disc_id(&self.disc_id),
+                                name.to_ascii_lowercase()
+                            ));
+                        } else {
+                            self.state.stats.bg_resolved += 1;
+                        }
+                        let slot = if is_cg {
+                            LayerSlot::EventCg
+                        } else {
+                            LayerSlot::Background
+                        };
+                        let cmd = LayerImageCmd {
+                            layer: slot,
+                            image_id: 0,
+                            alpha_from: 255,
+                            alpha_to: 255,
+                            duration_ms: 0,
+                            mode: 0,
+                            scale_pct: 100,
+                        };
+                        self.state
+                            .layers
+                            .insert(slot, VisualLayerState::from_cmd(&cmd, Some(asset)));
+                    }
+                    Ok(None) => {}
+                    Err(err) => self
+                        .state
+                        .stats
+                        .resolution_errors
+                        .push(format!("Gen 1.0 BG {name}: {err}")),
+                }
+            }
+            // 0x37 BG_HIDE
+            (0x37, _) => {
+                self.state.layers.remove(&LayerSlot::Background);
+                self.state.layers.remove(&LayerSlot::EventCg);
+            }
+            // 0x39 OBJ_SHOW / 0x3a OBJ_HIDE
+            (0x39, ObjOperands::NamedStringArgs { tag, .. }) => {
+                if let Ok(Some(asset)) = self.assets.resolve_loose_gim(&mut self.vfs, tag) {
+                    self.state.stats.cutin_resolved += 1;
+                    let cmd = LayerImageCmd {
+                        layer: LayerSlot::CutIn,
+                        image_id: 0,
+                        alpha_from: 255,
+                        alpha_to: 255,
+                        duration_ms: 0,
+                        mode: 0,
+                        scale_pct: 100,
+                    };
+                    self.state.layers.insert(
+                        LayerSlot::CutIn,
+                        VisualLayerState::from_cmd(&cmd, Some(asset)),
+                    );
+                }
+            }
+            (0x3a, _) => {
+                self.state.layers.remove(&LayerSlot::CutIn);
+            }
+            // 0x32 CHARA_SHOW: bust sprite (`data/bu/<name>.gim`) or MotionPortrait v1
+            (0x32, ObjOperands::NamedStringArgs { tag, args }) => {
+                let slot = args.first().copied().unwrap_or(0).clamp(0, 15) as u16;
+                let low = tag.trim().to_ascii_lowercase();
+                if let Ok(Some(asset)) = self.assets.resolve_loose_gim(&mut self.vfs, &low) {
+                    self.state.stats.portrait_resolved += 1;
+                    let p = self
+                        .state
+                        .portraits
+                        .entry(slot)
+                        .or_insert_with(|| StaticSpritePortrait::new(slot));
+                    p.set_asset(asset.path, asset.layers);
+                    p.show(255, 255, 0);
+                } else if low.contains("haruhi")
+                    || low.contains("mikuru")
+                    || low.contains("nagato")
+                    || low.contains("koizumi")
+                    || low.contains("turuya")
+                    || low.contains("shamisen")
+                {
+                    self.load_mp_v1_actor(&low);
+                }
+            }
+            // 0x33 CHARA_HIDE
+            (0x33, ObjOperands::FixedI32(args)) => {
+                let slot = args.first().copied().unwrap_or(0).clamp(0, 15) as u16;
+                if let Some(p) = self.state.portraits.get_mut(&slot) {
+                    p.hide();
+                }
+            }
+            // 0x5e BGM_CMD: sub=0 play `sound/bgm/<name>.adx`, sub=1 stop
+            (0x5e, ObjOperands::NamedStringArgs { tag, args }) => {
+                let sub = args.first().copied().unwrap_or(0);
+                if sub == 1 || tag.trim().is_empty() {
+                    self.state.active_bgm_label[0] = None;
+                    self.state.audio_cues.push(AudioCue::StopBgm {
+                        channel: 0,
+                        fade_ms: 250,
+                    });
+                } else {
+                    if self.verify_audio_headers {
+                        match self.assets.inspect_loose_bgm_header(&mut self.vfs, tag) {
+                            Ok(Some(hdr)) => {
+                                self.state.stats.bgm_headers_ok += 1;
+                                self.state.active_bgm_label[0] = Some(hdr.track_label);
+                            }
+                            Ok(None) => {}
+                            Err(err) => self
+                                .state
+                                .stats
+                                .resolution_errors
+                                .push(format!("Gen 1.0 BGM {tag}: {err}")),
+                        }
+                    } else {
+                        self.state.active_bgm_label[0] = Some(tag.clone());
+                    }
+                    self.state.unlocked_bgms.insert(format!(
+                        "{}:{}",
+                        format_disc_id(&self.disc_id),
+                        tag.trim().to_ascii_lowercase()
+                    ));
+                    self.state.audio_cues.push(AudioCue::PlayNamedBgm {
+                        path: tag.clone(),
+                        volume: 0.85,
+                    });
+                }
+            }
+            (0x5e, ObjOperands::FixedI32(args)) => {
+                if args.first().copied().unwrap_or(0) != 0 {
+                    self.state.active_bgm_label[0] = None;
+                    self.state.audio_cues.push(AudioCue::StopBgm {
+                        channel: 0,
+                        fade_ms: 250,
+                    });
+                }
+            }
+            // 0x5d SE_CMD: play loose `sound/se/**/<name>.adx`
+            (0x5d, ObjOperands::NamedStringArgs { tag, .. }) => {
+                if !tag.trim().is_empty() {
+                    if self.verify_audio_headers {
+                        match self.assets.inspect_loose_se_header(&mut self.vfs, tag) {
+                            Ok(Some(hdr)) => {
+                                self.state.stats.se_headers_ok += 1;
+                                self.state.last_se_label = Some(hdr.track_label);
+                            }
+                            Ok(None) => {}
+                            Err(err) => self
+                                .state
+                                .stats
+                                .resolution_errors
+                                .push(format!("Gen 1.0 SE {tag}: {err}")),
+                        }
+                    } else {
+                        self.state.last_se_label = Some(tag.clone());
+                    }
+                    self.state.audio_cues.push(AudioCue::PlayNamedSe {
+                        path: tag.clone(),
+                        volume: 0.9,
+                    });
+                }
+            }
+            // 0x03 PLAY_VOICE / 0x69 PLAY_MP_VOICE: loose `sound/voice/<name>.dat` (60 Hz lip-sync + AHX)
+            (0x03 | 0x69, ObjOperands::NamedStringArgs { tag, .. }) => {
+                if !tag.trim().is_empty() {
+                    let lip_sync = match self.assets.inspect_loose_voice_header(&mut self.vfs, tag) {
+                        Ok(Some((_, env_opt))) => {
+                            if self.verify_audio_headers {
+                                self.state.stats.voice_headers_ok += 1;
+                            }
+                            env_opt.map(|env| {
+                                self.state.stats.voicepack_entries_synced += 1;
+                                vol_envelope_to_voicepack_entry(tag, &env)
+                            })
+                        }
+                        Ok(None) => None,
+                        Err(err) => {
+                            self.state
+                                .stats
+                                .resolution_errors
+                                .push(format!("Gen 1.0 voice {tag}: {err}"));
+                            None
+                        }
+                    };
+                    self.pending_loose_voice_lip_sync = lip_sync.clone();
+                    self.state.audio_cues.push(AudioCue::PlayNamedVoice {
+                        path: tag.clone(),
+                        lip_sync,
+                    });
+                }
+            }
+            // 0x66 MP_EXPR / 0x67 MP_HEAD_GAZE / 0x6a MP_MOOD_DELTA / 0x6b MP_TENSION_SET
+            (0x66, ObjOperands::FixedI32(args)) => {
+                self.state.stats.mp_commands_handled += 1;
+                let preset = args.first().copied().unwrap_or(0).max(0) as usize;
+                if self.state.motion_portrait.is_none() {
+                    let ch = self
+                        .state
+                        .sos_state
+                        .active_character
+                        .clone()
+                        .unwrap_or_else(|| {
+                            let stem = self.current_script_stem.as_deref().unwrap_or("");
+                            infer_yakusoku_mp_char(stem).to_string()
+                        });
+                    self.load_mp_v1_actor(&ch);
+                }
+                if let Some(ref mut mp) = self.state.motion_portrait {
+                    mp.instance.set_preset(preset);
+                }
+            }
+            (0x67, ObjOperands::FixedI32(args)) => {
+                self.state.stats.mp_commands_handled += 1;
+                let yaw = (args.first().copied().unwrap_or(0) as f32 * 0.05).clamp(-1.0, 1.0);
+                let pitch = (args.get(1).copied().unwrap_or(0) as f32 * 0.05).clamp(-1.0, 1.0);
+                if self.state.motion_portrait.is_none() {
+                    let ch = self
+                        .state
+                        .sos_state
+                        .active_character
+                        .clone()
+                        .unwrap_or_else(|| {
+                            let stem = self.current_script_stem.as_deref().unwrap_or("");
+                            infer_yakusoku_mp_char(stem).to_string()
+                        });
+                    self.load_mp_v1_actor(&ch);
+                }
+                if let Some(ref mut mp) = self.state.motion_portrait {
+                    mp.instance.set_head_pose(pitch, yaw, 0.0, 220);
+                }
+            }
+            (0x6a, ObjOperands::FixedI32(args)) => {
+                self.state.stats.mp_commands_handled += 1;
+                for (i, delta) in args.iter().take(4).enumerate() {
+                    self.state.sos_state.mood[i] =
+                        self.state.sos_state.mood[i].saturating_add(*delta).clamp(-100, 100);
+                }
+            }
+            (0x6b, ObjOperands::FixedI32(args)) => {
+                self.state.stats.mp_commands_handled += 1;
+                if let Some(&val) = args.first() {
+                    self.state.sos_state.tension = val.clamp(0, 100);
+                }
+            }
+            // 0x20 SOS_TALK: launch or close Gen 1.0 S.O.S. conversation backed by `data/mp/<stem>.btd`.
+            // In retail `OBJ\0` bytecode, `0x20` takes a 16-bit mode operand (`1` = enter S.O.S. using
+            // `<current_script_stem_without_s_>.btd`, `0` = exit S.O.S.); named-tag overrides are also supported.
+            (0x20, ObjOperands::NamedStringArgs { tag, .. }) => {
+                self.launch_gen10_sos_talk(tag.trim());
+            }
+            (0x20, ObjOperands::FixedI32(args)) => {
+                let mode = args.first().copied().unwrap_or(1);
+                if mode == 0 {
+                    self.state.sos_state.active = false;
+                } else {
+                    let derived = self
+                        .current_script_stem
+                        .as_deref()
+                        .map(|s| {
+                            s.strip_prefix("s_")
+                                .or_else(|| s.strip_prefix("S_"))
+                                .unwrap_or(s)
+                                .to_string()
+                        })
+                        .unwrap_or_default();
+                    self.launch_gen10_sos_talk(&derived);
+                }
+            }
+            // 0x21 LOAD_MAP: School Festival map event table (`data/map/map*.bin`)
+            (0x21, ObjOperands::NamedStringArgs { tag, .. }) => {
+                let map_name = tag.trim();
+                self.state.sos_state.active_map = Some(map_name.to_string());
+                self.state.location_name = Some(format!("North High ({map_name})"));
+                if let Ok(Some(map_tbl)) = self.assets.load_yakusoku_map(&mut self.vfs, map_name) {
+                    self.state.map_pins = map_tbl
+                        .events
+                        .iter()
+                        .enumerate()
+                        .map(|(i, ev)| TownMapPin {
+                            name: format!("Loc#{} ({})", ev.location_id, ev.script_name),
+                            x: 60 + ((i % 4) as i32) * 95,
+                            y: 70 + ((i / 4) as i32) * 48,
+                        })
+                        .collect();
+                    self.state.map_overlay_active = !self.state.map_pins.is_empty();
+                }
+            }
+            // 0x7c ENDING_UNLOCK
+            (0x7c, ObjOperands::FixedI32(args)) => {
+                let end_id = args.first().copied().unwrap_or(0);
+                self.state
+                    .cleared_endings
+                    .insert(format!("{}:END_{end_id:03}", format_disc_id(&self.disc_id)));
+            }
+            _ => {}
+        }
+    }
+
+    fn launch_gen10_sos_talk(&mut self, btd_name: &str) {
+        self.state.stats.mp_commands_handled += 1;
+        let btd_clean = btd_name.trim();
+        self.state.sos_state.active = true;
+        if !btd_clean.is_empty() {
+            self.state.sos_state.active_btd = Some(btd_clean.to_string());
+        }
+        let inferred_char = infer_yakusoku_mp_char(btd_clean);
+        self.state.sos_state.active_character = Some(inferred_char.to_string());
+        self.load_mp_v1_actor(inferred_char);
+
+        if btd_clean.is_empty() {
+            return;
+        }
+        if let Ok(Some(table)) = self.assets.load_btd_table(&mut self.vfs, btd_clean) {
+            let mut slots = Vec::new();
+            let mut targets = Vec::new();
+            for (gi, grp) in table.groups.iter().enumerate() {
+                let mut opts = Vec::new();
+                let mut grp_targets = Vec::new();
+                for ch in &grp.choices {
+                    let label = if ch.text.trim().is_empty() {
+                        ch.target_script.clone()
+                    } else {
+                        ch.text.clone()
+                    };
+                    opts.push(TopicMenuOption {
+                        label,
+                        flag: u32::from(ch.flags),
+                        emotion_targets: [0; 8],
+                    });
+                    let deltas = [
+                        ch.mood_weights[0] as i8,
+                        ch.mood_weights[1] as i8,
+                        ch.mood_weights[2] as i8,
+                        ch.mood_weights[3] as i8,
+                    ];
+                    grp_targets.push((ch.target_script.clone(), deltas));
+                }
+                if !opts.is_empty() {
+                    slots.push(MpTopicSlot {
+                        slot_id: gi as u32,
+                        title: if grp.category.trim().is_empty() {
+                            format!("S.O.S. Topic #{}", gi + 1)
+                        } else {
+                            grp.category.clone()
+                        },
+                        options: opts,
+                    });
+                    targets.push(grp_targets);
+                }
+            }
+            if !slots.is_empty() {
+                let m = self.state.sos_state.mood;
+                let header = format!(
+                    "S.O.S. ({})  Tension:{}  Mood:{}/{}/{}/{}",
+                    inferred_char, self.state.sos_state.tension, m[0], m[1], m[2], m[3]
+                );
+                self.pending_sos_btd_menu = Some(MpTopicPresentation {
+                    character_key: inferred_char.to_string(),
+                    emotion_level: MpEmotionLevel::Joy1,
+                    emotion_state_index: 0,
+                    custom_header: Some(header),
+                    dispatch: TopicMenuDispatch::YakusokuSos { targets },
+                    slots,
+                    selected_topic: 0,
+                    expanded_topic: None,
+                    selected_option: 0,
+                });
+            }
+        }
+    }
+
+    /// Handles Gen 2.0b (*Suzumiya Haruhi no Tsuisou*) S.O.S. II, Timeline Phase-Jump,
+    /// Item/Hint, Mikuru Hint Mail, and Chapter Banner commands. Returns `true` if handled.
+    fn handle_gen20b_game_command(&mut self, opcode: u16, operands: &ObjOperands) -> bool {
+        match (opcode, operands) {
+            // OP 1100: Phase-Jump bookmark / node unlock
+            (1100, ObjOperands::FixedI32(vals)) => {
+                let bm_id = vals.first().copied().unwrap_or(0);
+                let tag = format!("PHASE_BM_{bm_id:03}");
+                self.state.visited_flowchart_nodes.insert(tag.clone());
+                if !self.state.sos2_state.bookmarks.contains(&tag) {
+                    self.state.sos2_state.bookmarks.push(tag);
+                }
+                true
+            }
+            // OP 1200: TIMELINE_MODE
+            (1200, ObjOperands::FixedI32(vals)) => {
+                let mode = vals.first().copied().unwrap_or(0);
+                self.state.sos2_state.active = mode != 0;
+                true
+            }
+            // OP 1300: SOS2_ITEM_HINT — item acquisition & clue prompt backed by `itemlist.csv`
+            (1300, ObjOperands::Sos2ItemHint { subcmd, args, label }) => {
+                let item_id = args.first().copied().unwrap_or(0).max(0) as usize;
+                if let Some(ref lbl) = label {
+                    if !lbl.trim().is_empty() {
+                        self.state.banner_text = Some(lbl.clone());
+                        self.state.banner_remaining_secs = 3.5;
+                    }
+                }
+                if *subcmd == 0 || *subcmd == 1 {
+                    if let Some(ref tbl) = self.tables.item_list {
+                        if let Some(entry) = tbl.entries.iter().find(|e| e.index == item_id) {
+                            if !self.state.inventory.iter().any(|i| i.item_id == item_id) {
+                                self.state.inventory.push(InventoryItem {
+                                    item_id,
+                                    tag: format!("SOS2_ITM_{item_id:03}"),
+                                    name: entry.name.clone(),
+                                    description: entry.description.clone(),
+                                });
+                                self.state.banner_text = Some(format!("アイテム入手: {}", entry.name));
+                                self.state.banner_remaining_secs = 3.5;
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            // OP 1400: SOS2_SCENE_PHASE — timeline day/clock update & Scene Union `.funi` launch
+            (
+                1400,
+                ObjOperands::Sos2ScenePhase {
+                    subcmd,
+                    param,
+                    funi_name,
+                    scene_name,
+                },
+            ) => {
+                match *subcmd {
+                    0 => {
+                        let day = ((*param / 10_000) as u8).max(1);
+                        let hhmm = *param % 10_000;
+                        let hour = ((hhmm / 100) as u8).min(23);
+                        let minute = ((hhmm % 100) as u8).min(59);
+                        self.state.sos2_state.day = day;
+                        self.state.sos2_state.hour = hour;
+                        self.state.sos2_state.minute = minute;
+                        self.state.calendar_date = Some((day, 12, (17 + day).min(31)));
+                        let phase_lbl = self
+                            .state
+                            .sos2_state
+                            .phase_id
+                            .as_deref()
+                            .unwrap_or("A01");
+                        self.state.location_name = Some(format!(
+                            "Phase {phase_lbl} • Day {day} {hour:02}:{minute:02}"
+                        ));
+                    }
+                    3 => {
+                        let target = funi_name
+                            .as_deref()
+                            .or(scene_name.as_deref())
+                            .unwrap_or("Union_MAP01");
+                        self.state.sos2_state.active_scene_union = Some(target.to_string());
+                        self.load_funi_actor(target, scene_name.as_deref());
+                    }
+                    4 => {
+                        self.state.sos2_state.active_scene_union = None;
+                    }
+                    _ => {}
+                }
+                true
+            }
+            // OP 1600: Mikuru Hint Mail trigger backed by `hintmail.csv`
+            (1600, ObjOperands::FixedI32(vals)) => {
+                let mail_idx = vals.first().copied().unwrap_or(0).max(0) as usize;
+                if let Some(mail) = self.tables.hint_mails.get(mail_idx).cloned() {
+                    if !self
+                        .state
+                        .sos2_state
+                        .received_hint_mails
+                        .contains(&mail_idx)
+                    {
+                        self.state.sos2_state.received_hint_mails.push(mail_idx);
+                    }
+                    let lines: Vec<String> = mail.body.lines().map(str::to_string).collect();
+                    self.state.document_popup = Some(OreimoDocumentPopup {
+                        kind: OreimoDocumentKind::MailBbs,
+                        visible: true,
+                        title: Some(mail.subject),
+                        author: Some(format!("{} -> {}", mail.sender, mail.recipient)),
+                        date: Some(format!("{} {} ({})", mail.day, mail.time, mail.location)),
+                        lines,
+                    });
+                    self.pending_document_yield = true;
+                }
+                true
+            }
+            // OP 1701..1703: S.O.S. II topic flag & session open/close
+            (1701, ObjOperands::FixedI32(vals)) => {
+                self.state.stats.mp_commands_handled += 1;
+                let sub = vals.first().copied().unwrap_or(0);
+                let topic_id = vals.get(1).copied().unwrap_or(0).max(0) as u32;
+                self.state
+                    .sos2_state
+                    .topic_flags
+                    .insert(topic_id, sub);
+                true
+            }
+            (1702, _) => {
+                self.state.stats.mp_commands_handled += 1;
+                self.state.sos2_state.active = true;
+                true
+            }
+            (1703, _) => {
+                self.state.stats.mp_commands_handled += 1;
+                self.state.sos2_state.active = false;
+                true
+            }
+            // OP 1800: SOS2_CHAPTER_BANNER
+            (1800, ObjOperands::Sos2ChapterBanner { asset_name, .. }) => {
+                if !asset_name.trim().is_empty() {
+                    let clean = asset_name.trim().to_string();
+                    self.state.chapter_title = Some(clean.clone());
+                    self.state.banner_text = Some(clean.clone());
+                    self.state.banner_remaining_secs = 3.5;
+                    self.state.visited_flowchart_nodes.insert(clean);
+                }
+                true
+            }
+            // OP 2200: ENDING_COMPLETE
+            (2200, ObjOperands::FixedI32(vals)) => {
+                let end_id = vals.first().copied().unwrap_or(0);
+                self.state.cleared_endings.insert(format!(
+                    "{}:SOS2_END_{end_id:03}",
+                    format_disc_id(&self.disc_id)
+                ));
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+fn vol_envelope_to_voicepack_entry(name: &str, env: &ogw_audio::VolEnvelope) -> VoicePackEntry {
+    let steps: Vec<u8> = env
+        .steps
+        .iter()
+        .map(|&v| u8::from(v >= 0.12))
+        .collect();
+    let duration_ms = if env.duration_ms > 0 {
+        env.duration_ms
+    } else {
+        (steps.len() as u32) * 16
+    };
+    VoicePackEntry {
+        index: 0,
+        name: Some(name.to_string()),
+        duration_ms,
+        steps,
+    }
+}
+
+fn infer_yakusoku_mp_char(btd_name: &str) -> &'static str {
+    let low = btd_name.to_ascii_lowercase();
+    if low.contains("mik") {
+        "mikuru"
+    } else if low.contains("nag") || low.contains("yuk") {
+        "nagato"
+    } else if low.contains("koi") {
+        "koizumi"
+    } else if low.contains("tur") || low.contains("tsu") {
+        "turuya"
+    } else if low.contains("sha") {
+        "shamisen"
+    } else {
+        "haruhi"
     }
 }
 
@@ -3018,6 +4008,8 @@ impl SceneRuntime {
         self.host.pending_mp_camera = None;
         self.host.pending_mp_sway = None;
         self.host.pending_mp_topic_yield = false;
+        self.host.pending_sos_btd_menu = None;
+        self.host.pending_loose_voice_lip_sync = None;
         self.host.pending_document_yield = false;
         self.host.state.portrait_tint = [1.0, 1.0, 1.0];
         self.host.state.screen_overlay = ScreenOverlayState::default();
@@ -3207,6 +4199,11 @@ impl SceneRuntime {
         for _ in 0..max_steps {
             match self.vm.step(&mut self.host)? {
                 VmYield::Continue => {
+                    if let Some(btd_pres) = self.host.take_pending_sos_btd_menu() {
+                        self.host.state.mp_topic_menu = Some(btd_pres);
+                        self.block = RuntimeBlock::MpTopicMenu;
+                        return Ok(());
+                    }
                     if self.host.take_pending_mp_topic_yield() {
                         if let Some(pres) = self.build_mp_topic_presentation() {
                             self.host.state.mp_topic_menu = Some(pres);
@@ -3265,6 +4262,8 @@ impl SceneRuntime {
                             lip_sync: entry.clone(),
                         });
                         entry
+                    } else if let Some(loose_env) = self.host.take_pending_loose_voice_lip_sync() {
+                        Some(loose_env)
                     } else {
                         self.host.state.audio_cues.push(AudioCue::StopVoice);
                         None
@@ -3426,6 +4425,16 @@ impl SceneRuntime {
                     });
                     self.block = RuntimeBlock::Tsukkomi;
                     return Ok(());
+                }
+                VmYield::Sos2TopicMenu { groups, .. } => {
+                    let pres = build_sos2_topic_presentation(&groups, &self.host.state.sos2_state);
+                    if !pres.slots.is_empty() {
+                        self.host.state.sos2_state.active = true;
+                        self.host.state.mp_topic_menu = Some(pres);
+                        self.block = RuntimeBlock::MpTopicMenu;
+                        return Ok(());
+                    }
+                    self.vm.choose(0)?;
                 }
                 VmYield::Movie {
                     filename,
@@ -3590,6 +4599,8 @@ impl SceneRuntime {
             character_key,
             emotion_level,
             emotion_state_index,
+            custom_header: None,
+            dispatch: TopicMenuDispatch::ToradoraMp,
             slots,
             selected_topic: 0,
             expanded_topic: None,
@@ -3643,6 +4654,45 @@ impl SceneRuntime {
             self.step_until_blocked(256)?;
             return Ok(self.vm.state().pc);
         };
+
+        // Dispatch according to active topic menu protocol (Toradora MP / Yakusoku S.O.S. / Tsuisou S.O.S. II)
+        match menu.dispatch {
+            TopicMenuDispatch::YakusokuSos { ref targets } => {
+                if let Some((target_script, deltas)) = targets
+                    .get(topic_idx)
+                    .and_then(|grp| grp.get(option_idx).or_else(|| grp.first()))
+                {
+                    for (i, &d) in deltas.iter().enumerate() {
+                        self.host.state.sos_state.mood[i] = self.host.state.sos_state.mood[i]
+                            .saturating_add(i32::from(d))
+                            .clamp(-100, 100);
+                    }
+                    let delta_sum: i32 = deltas.iter().map(|&d| i32::from(d)).sum();
+                    self.host.state.sos_state.tension = (self.host.state.sos_state.tension
+                        + delta_sum)
+                        .clamp(0, 100);
+                    if let Some(found) = self.host.find_script(target_script) {
+                        let next_sid = found.script_id;
+                        self.vm.start_script(&mut self.host, next_sid)?;
+                    }
+                }
+                self.block = RuntimeBlock::Ready;
+                self.step_until_blocked(256)?;
+                return Ok(self.vm.state().pc);
+            }
+            TopicMenuDispatch::TsuisouSos2 { ref flat_indices } => {
+                let flat_idx = flat_indices
+                    .get(topic_idx)
+                    .and_then(|grp| grp.get(option_idx).or_else(|| grp.first()))
+                    .copied()
+                    .unwrap_or(0);
+                self.vm.choose(flat_idx)?;
+                self.block = RuntimeBlock::Ready;
+                self.step_until_blocked(256)?;
+                return Ok(self.vm.state().pc);
+            }
+            TopicMenuDispatch::ToradoraMp => {}
+        }
 
         // Look up the target emotion level in `mptable.dat` using `(character_key, state + option_idx)`.
         let emotion = self
@@ -3905,6 +4955,16 @@ impl SceneRuntime {
             map_pins: self.host.state.map_pins.clone(),
             inventory: self.host.state.inventory.clone(),
             document_popup: self.host.state.document_popup.clone(),
+            sos_state: if self.host.generation == EngineGeneration::Gen1_0 {
+                Some(self.host.state.sos_state.clone())
+            } else {
+                None
+            },
+            sos2_state: if self.host.generation == EngineGeneration::Gen2_0b {
+                Some(self.host.state.sos2_state.clone())
+            } else {
+                None
+            },
         }
     }
 
@@ -3963,6 +5023,8 @@ impl SceneRuntime {
         self.host.state.map_overlay_active = false;
         self.host.state.inventory = snap.inventory;
         self.host.state.document_popup = snap.document_popup;
+        self.host.state.sos_state = snap.sos_state.unwrap_or_default();
+        self.host.state.sos2_state = snap.sos2_state.unwrap_or_default();
         self.host.state.mp_topic_menu = None;
         self.host.state.dialogue = None;
         self.host.state.choice = None;
@@ -4147,6 +5209,64 @@ impl SceneRuntime {
     }
 }
 
+fn build_sos2_topic_presentation(
+    groups: &[Sos2TopicGroup],
+    sos2: &Sos2State,
+) -> MpTopicPresentation {
+    let mut slots = Vec::with_capacity(groups.len());
+    let mut flat_indices = Vec::with_capacity(groups.len());
+    let mut flat_cursor = 0usize;
+
+    for (gi, g) in groups.iter().enumerate() {
+        let mut opts = Vec::with_capacity(g.options.len());
+        let mut idxs = Vec::with_capacity(g.options.len());
+        for opt in &g.options {
+            let label = if opt.label.trim().is_empty() {
+                format!("Topic #{}", opt.topic_id)
+            } else {
+                opt.label.clone()
+            };
+            opts.push(TopicMenuOption {
+                label,
+                flag: opt.topic_id,
+                emotion_targets: [opt.target_insn; 8],
+            });
+            idxs.push(flat_cursor);
+            flat_cursor += 1;
+        }
+        if !opts.is_empty() {
+            slots.push(MpTopicSlot {
+                slot_id: g.group_id,
+                title: if g.title.trim().is_empty() {
+                    format!("S.O.S. II Group #{}", gi + 1)
+                } else {
+                    g.title.clone()
+                },
+                options: opts,
+            });
+            flat_indices.push(idxs);
+        }
+    }
+
+    let phase_lbl = sos2.phase_id.as_deref().unwrap_or("A01");
+    let header = format!(
+        "S.O.S. II • Phase {phase_lbl} Day {} {:02}:{:02}",
+        sos2.day, sos2.hour, sos2.minute
+    );
+
+    MpTopicPresentation {
+        character_key: "sos2".into(),
+        emotion_level: MpEmotionLevel::Joy1,
+        emotion_state_index: 0,
+        custom_header: Some(header),
+        dispatch: TopicMenuDispatch::TsuisouSos2 { flat_indices },
+        slots,
+        selected_topic: 0,
+        expanded_topic: None,
+        selected_option: 0,
+    }
+}
+
 fn clean_choice_label(opt: &ChoiceOption) -> String {
     opt.text.trim_start_matches('\t').trim().to_string()
 }
@@ -4163,75 +5283,6 @@ pub fn character_key_for_mp_bundle(bundle_name: &str) -> String {
     } else {
         clean.to_string()
     }
-}
-
-fn resolve_scripts_from_vfs(
-    vfs: &MountedVfs,
-    script_list: &ogw_script::ScriptList,
-) -> Result<Vec<ResolvedScriptEntry>> {
-    let map = vfs
-        .seekmap()
-        .ok_or_else(|| EngineError::Vfs(ogw_vfs::VfsError::NotFound("seekmap".into())))?;
-
-    let mut obj_by_stem: HashMap<String, ogw_vfs::SeekmapEntry> = HashMap::new();
-    let mut vp_by_parent: HashMap<String, ogw_vfs::SeekmapEntry> = HashMap::new();
-
-    for entry in map.leaf_entries() {
-        let low = entry.name.to_ascii_lowercase();
-        let parent = entry
-            .path
-            .rsplit_once('/')
-            .map(|(p, _)| p.to_ascii_lowercase())
-            .unwrap_or_default();
-
-        if low.ends_with(".obj.gz") || low.ends_with(".obj") {
-            let mut stem = low
-                .strip_suffix(".obj.gz")
-                .or_else(|| low.strip_suffix(".obj"))
-                .unwrap_or(&low)
-                .to_string();
-            if let Some(stripped) = stem.strip_prefix("000script") {
-                stem = stripped.to_string();
-            }
-            obj_by_stem.insert(stem, entry.clone());
-        } else if low == "001voicepack.gz"
-            || low == "001voicepack"
-            || (low.ends_with(".dat.gz") && parent.contains("script"))
-        {
-            vp_by_parent.insert(parent, entry.clone());
-        }
-    }
-
-    let mut resolved = Vec::with_capacity(script_list.entries.len());
-    for s in &script_list.entries {
-        let key = s.stem.to_ascii_lowercase();
-        let obj_entry = obj_by_stem
-            .get(&key)
-            .or_else(|| obj_by_stem.get(key.trim_start_matches('_')))
-            .cloned()
-            .ok_or_else(|| {
-                EngineError::Vfs(ogw_vfs::VfsError::NotFound(format!(
-                    "script .obj.gz for {} (script_id={})",
-                    s.stem, s.script_id
-                )))
-            })?;
-
-        let parent = obj_entry
-            .path
-            .rsplit_once('/')
-            .map(|(p, _)| p.to_ascii_lowercase())
-            .unwrap_or_default();
-        let voicepack_entry = vp_by_parent.get(&parent).cloned();
-
-        resolved.push(ResolvedScriptEntry {
-            script_id: s.script_id,
-            stem: s.stem.clone(),
-            obj_entry,
-            voicepack_entry,
-        });
-    }
-
-    Ok(resolved)
 }
 
 #[cfg(test)]
@@ -5391,5 +6442,520 @@ mod tests {
             state.build_post_effect_state().filter_kind,
             ColorFilterKind::None
         );
+    }
+
+    fn build_synthetic_obj_v1_blob(body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(b"OBJ\0");
+        out.extend_from_slice(&((8 + body.len()) as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn build_synthetic_yakusoku_voice_dat() -> Vec<u8> {
+        // Minimal valid silent AHX frame (mono, 22050 Hz, 1152 samples)
+        let mut ahx = vec![0u8; 0x24];
+        ahx[0] = 0x80;
+        ahx[1] = 0x00;
+        ahx[2..4].copy_from_slice(&0x0020u16.to_be_bytes());
+        ahx[4] = 0x11;
+        ahx[7] = 1;
+        ahx[8..12].copy_from_slice(&22050u32.to_be_bytes());
+        ahx[12..16].copy_from_slice(&1152u32.to_be_bytes());
+        ahx[18] = 6;
+        ahx[19] = 0;
+        ahx[0x1E..0x24].copy_from_slice(b"(c)CRI");
+        ahx.extend_from_slice(&[0xFF, 0xF5, 0xE0, 0xC0]);
+        ahx.extend_from_slice(&[0u8; 10]);
+        ahx.extend_from_slice(&[0x80, 0x01, 0x00, 0x0C]);
+        ahx.extend_from_slice(b"AHXE(c)CRI\0\0");
+
+        let lip_samples: [i16; 4] = [0, 8000, 16000, 4000];
+        let audio_offset = (8 + lip_samples.len() * 2) as u32;
+        let file_size = audio_offset + ahx.len() as u32;
+        let mut out = Vec::with_capacity(file_size as usize);
+        out.extend_from_slice(&file_size.to_le_bytes());
+        out.extend_from_slice(&audio_offset.to_le_bytes());
+        for s in lip_samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out.extend_from_slice(&ahx);
+        out
+    }
+
+    #[test]
+    fn drives_gen10_yakusoku_loose_assets_sos_btd_mp_v1_and_translations() {
+        let unique = format!(
+            "ogw_gen10_yakusoku_test_{}_{}",
+            std::process::id(),
+            SaveSnapshot::now_unix()
+        );
+        let root = std::env::temp_dir().join(&unique);
+        let ovr_dir = std::env::temp_dir().join(format!("{unique}_ovr"));
+        let save_dir = std::env::temp_dir().join(format!("{unique}_saves"));
+
+        let usr = root.join("PSP_GAME/USRDIR");
+        std::fs::create_dir_all(usr.join("data/script")).unwrap();
+        std::fs::create_dir_all(usr.join("data/bg")).unwrap();
+        std::fs::create_dir_all(usr.join("data/mp")).unwrap();
+        std::fs::create_dir_all(usr.join("data/map")).unwrap();
+        std::fs::create_dir_all(usr.join("data/mp_haruhi/haruhi0101")).unwrap();
+        std::fs::create_dir_all(usr.join("sound/bgm")).unwrap();
+        std::fs::create_dir_all(usr.join("sound/voice")).unwrap();
+        std::fs::write(
+            root.join("UMD_DATA.BIN"),
+            b"ULJS-00124|0000000000000000|0001|G             |",
+        )
+        .unwrap();
+
+        // Loose GIMs (BG + CG + MP v1 face/hair) & grayscale TGA depth maps + ITOM .mpb
+        let bg_gim = build_synthetic_gim(16, 16);
+        let cg_gim = build_synthetic_gim(16, 16);
+        std::fs::write(usr.join("data/bg/bg001.gim"), &bg_gim).unwrap();
+        std::fs::write(usr.join("data/bg/cg001.gim"), &cg_gim).unwrap();
+        let mpb = ogw_motionportrait::build_synthetic_itom();
+        let tga = ogw_gfx::build_synthetic_grayscale_tga(16, 16, &vec![128u8; 256]);
+        std::fs::write(usr.join("data/mp_haruhi/haruhi0101/haruhi0101.mpb"), &mpb).unwrap();
+        std::fs::write(usr.join("data/mp_haruhi/haruhi0101/facez.tga"), &tga).unwrap();
+        std::fs::write(usr.join("data/mp_haruhi/haruhi0101/hairz.tga"), &tga).unwrap();
+        std::fs::write(usr.join("data/mp_haruhi/haruhi0101/face.gim"), &bg_gim).unwrap();
+        std::fs::write(usr.join("data/mp_haruhi/haruhi0101/hair.gim"), &bg_gim).unwrap();
+
+        // Loose ADX BGM + Yakusoku voice .dat (60 Hz lip-sync + AHX)
+        let bgm_adx = ogw_audio::build_synthetic_adx(&[0i16; 64], 1, 22050, None, 0);
+        std::fs::write(usr.join("sound/bgm/bgm01.adx"), &bgm_adx).unwrap();
+        let voice_dat = build_synthetic_yakusoku_voice_dat();
+        std::fs::write(usr.join("sound/voice/v_001.dat"), &voice_dat).unwrap();
+
+        // S.O.S. BTD table (`data/mp/0000ess0.btd`) pointing choice 0 -> `s_har0101.dat`
+        let mut btd = vec![0u8; 12 + 244 + 12];
+        btd[0..4].copy_from_slice(b"BTD\0");
+        btd[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let goff = 12;
+        btd[goff..goff + 6].copy_from_slice(b"AskSOS");
+        btd[goff + 50..goff + 54].copy_from_slice(&[3, 1, 0, 2]);
+        btd[goff + 54..goff + 67].copy_from_slice(b"s_har0101.dat");
+        btd[goff + 212..goff + 219].copy_from_slice(b"Culture");
+        std::fs::write(usr.join("data/mp/0000ess0.btd"), &btd).unwrap();
+
+        // School Festival map table (`data/map/map01.bin`)
+        std::fs::write(
+            usr.join("data/map/map01.bin"),
+            b"\x01\x00\x0e\x00s_har0101.dat",
+        )
+        .unwrap();
+
+        // Entry script `s_0000ess0.dat`:
+        // 0x36 BG_SHOW "bg001" | 0x5e BGM_CMD sub=0 "bgm01" | 0x03 PLAY_VOICE "v_001"
+        // 0x6a MP_MOOD_DELTA (+2,+1,0,0) | 0x6b MP_TENSION_SET (65) | 0x66 MP_EXPR (0)
+        // 0x21 LOAD_MAP "map01" | 0x20 SOS_TALK mode=1 | 0x00 END
+        let push_len_str = |buf: &mut Vec<u8>, s: &[u8]| {
+            buf.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            buf.extend_from_slice(s);
+        };
+        let mut s0 = Vec::new();
+        s0.extend_from_slice(&[0x36, 0x02]); // BG_SHOW sub=2 + 5 trailing bytes
+        push_len_str(&mut s0, b"bg001");
+        s0.extend_from_slice(&[0u8; 5]);
+        s0.extend_from_slice(&[0x5e, 0x00]); // BGM_CMD sub=0 + string + 4 bytes
+        push_len_str(&mut s0, b"bgm01");
+        s0.extend_from_slice(&[0u8; 4]);
+        s0.push(0x03); // PLAY_VOICE
+        push_len_str(&mut s0, b"v_001");
+        s0.extend_from_slice(&[0x6a, 2, 0]); // MP_MOOD_DELTA (2 bytes)
+        s0.extend_from_slice(&[0x6b, 65, 0, 0]); // MP_TENSION_SET (3 bytes)
+        s0.extend_from_slice(&[0x66, 0, 0, 0, 0]); // MP_EXPR sub=0 (3 bytes)
+        s0.push(0x21); // LOAD_MAP
+        push_len_str(&mut s0, b"map01");
+        s0.extend_from_slice(&[0x20, 0x01, 0x00]); // SOS_TALK mode=1 -> loads `0000ess0.btd`
+        s0.push(0x00);
+        std::fs::write(
+            usr.join("data/script/s_0000ess0.dat"),
+            build_synthetic_obj_v1_blob(&s0),
+        )
+        .unwrap();
+
+        // Target script `s_har0101.dat`:
+        // 0x3d TEXTBOX_SPEAKER sub=0 speaker=2 (Haruhi) | 0x01 PRINT_TEXT "テスト" | 0x7c ENDING_UNLOCK(1) | 0x00 END
+        let mut s1 = Vec::new();
+        s1.extend_from_slice(&[0x3d, 0x00, 0x02, 0x00, 0x00, 0x00]);
+        s1.push(0x01);
+        push_len_str(&mut s1, &[0x83, 0x65, 0x83, 0x58, 0x83, 0x67]); // Shift-JIS "テスト"
+        s1.extend_from_slice(&[0x7c, 0x01, 0x00]);
+        s1.push(0x00);
+        std::fs::write(
+            usr.join("data/script/s_har0101.dat"),
+            build_synthetic_obj_v1_blob(&s1),
+        )
+        .unwrap();
+
+        // Loose-file JSON translation override for `s_har0101`
+        let tr_dir = ovr_dir.join("ULJS-00124/translations");
+        std::fs::create_dir_all(&tr_dir).unwrap();
+        let tr_json = r#"{
+            "1": "SOS Brigade Test!"
+        }"#;
+        std::fs::write(tr_dir.join("s_har0101.json"), tr_json).unwrap();
+
+        // Mount with override dir & verify auto-detection
+        let vfs = MountedVfs::open(&root)
+            .unwrap()
+            .with_override_dir(ovr_dir.clone());
+        assert_eq!(vfs.features().generation, EngineGeneration::Gen1_0);
+        assert!(vfs.features().is_loose_filesystem);
+        assert!(vfs.features().has_mpb_v1);
+        assert_eq!(
+            vfs.features().audio_middleware,
+            ogw_vfs::AudioMiddleware::CriLooseAdxAhx
+        );
+        assert_eq!(
+            vfs.features().portrait_backend,
+            ogw_vfs::PortraitBackend::MotionPortraitV1
+        );
+        let known = crate::profile::lookup_known_game("ULJS-00124").unwrap();
+        assert_eq!(known.expected_generation, EngineGeneration::Gen1_0);
+
+        let mut rt = SceneRuntime::open(vfs, None).unwrap();
+        rt.set_verify_audio_headers(true);
+        rt.update(0.05).unwrap();
+        // Second frame ticks the loaded MotionPortrait v1 actor and evaluates its meshes
+        rt.update(0.05).unwrap();
+
+        // Stopped at S.O.S. `.btd` topic menu with live MotionPortrait v1 actor + map pins + BG + audio headers!
+        assert_eq!(*rt.block(), RuntimeBlock::MpTopicMenu);
+        assert_eq!(rt.state().stats.bg_resolved, 1);
+        assert_eq!(rt.state().stats.bgm_headers_ok, 1);
+        assert_eq!(rt.state().stats.voice_headers_ok, 1);
+        assert_eq!(rt.state().stats.voicepack_entries_synced, 1);
+        assert_eq!(rt.state().stats.mp_models_loaded, 1);
+        assert!(rt.state().sos_state.active);
+        assert_eq!(rt.state().sos_state.tension, 65);
+        assert_eq!(rt.state().sos_state.mood[0], 2);
+        assert_eq!(rt.state().map_pins.len(), 1);
+        assert!(rt.state().motion_portrait.is_some());
+        assert!(rt.state().stats.mp_meshes_evaluated > 0);
+
+        // SaveManager snapshot round-trip + restore preserves `sos_state` & reloads Gen 1.0 MP v1 rig!
+        let mgr = SaveManager::new(&save_dir);
+        let snap = rt.save_snapshot();
+        assert!(snap.sos_state.is_some());
+        assert!(snap.motion_portrait.is_some());
+        mgr.save_slot(0, &snap).unwrap();
+        let loaded = mgr.load_slot(0).unwrap();
+        assert_eq!(loaded, snap);
+
+        // Choose S.O.S. topic `(0, 0)` -> adds mood weights `[3,1,0,2]` and jumps to `s_har0101.dat`
+        rt.expand_mp_topic(0);
+        let _ = rt.choose_mp_topic_option(0, 0).unwrap();
+        assert_eq!(rt.state().sos_state.mood[0], 5); // 2 + 3
+        assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+        assert_eq!(rt.state().stats.translation_overrides_applied, 1);
+        let dlg_text = rt.state().dialogue.as_ref().unwrap().line.plain_text();
+        assert!(
+            dlg_text.contains("SOS Brigade Test!"),
+            "expected translated dialogue, got: {dlg_text:?}"
+        );
+
+        // Advance to finish `s_har0101.dat` (triggers 0x7c ENDING_UNLOCK)
+        rt.advance().unwrap();
+        if *rt.block() == RuntimeBlock::Dialogue {
+            rt.advance().unwrap();
+        }
+        assert!(rt.state().cleared_endings.contains("ULJS-00124:END_001"));
+
+        // Verify FlowchartGraph & GalleryCatalog on Gen 1.0
+        let flowchart = crate::flowchart::FlowchartGraph::extract_from_host(rt.host_mut());
+        assert_eq!(flowchart.nodes.len(), 2);
+        let gallery = rt.host_mut().build_gallery_catalog();
+        assert_eq!(gallery.cg_groups.len(), 1);
+        assert_eq!(gallery.bgm_tracks.len(), 1);
+
+        // Verify restore_snapshot reloads Gen 1.0 MP v1 actor cleanly
+        rt.restore_snapshot(loaded).unwrap();
+        assert_eq!(rt.state().sos_state.tension, 65);
+        assert!(rt.state().motion_portrait.is_some());
+        assert!(rt.state().stats.resolution_errors.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&ovr_dir);
+        let _ = std::fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn drives_gen20b_tsuisou_res_dat_funi_sos2_and_phase_jump_flowchart() {
+        let unique = format!(
+            "ogw_gen20b_tsuisou_test_{}_{}",
+            std::process::id(),
+            SaveSnapshot::now_unix()
+        );
+        let root = std::env::temp_dir().join(&unique);
+        let ovr_dir = std::env::temp_dir().join(format!("{unique}_ovr"));
+        let save_dir = std::env::temp_dir().join(format!("{unique}_saves"));
+
+        std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+        std::fs::create_dir_all(root.join("PSP_GAME/INSDIR")).unwrap();
+        std::fs::write(
+            root.join("UMD_DATA.BIN"),
+            b"ULJS-00371|0000000000000000|0001|G             |",
+        )
+        .unwrap();
+        let bgm_awb = build_synthetic_afs2(&[(0, b"HCA\0")], 32);
+        std::fs::write(root.join("PSP_GAME/USRDIR/bgm.awb"), &bgm_awb).unwrap();
+
+        // Synthetic `.funi` 3D Union archive with FSKL + FMDL + FMOT + GIM + 0-byte external ref GIM
+        let fskl = ogw_motionportrait::build_synthetic_fskl();
+        let fmdl = ogw_motionportrait::build_synthetic_fmdl("tex0", "Face");
+        let fmot = ogw_motionportrait::build_synthetic_fmot("Face", 4);
+        let gim = build_synthetic_gim(16, 16);
+        let funi_bytes = ogw_motionportrait::build_synthetic_funi(&[
+            (ogw_motionportrait::FuniEntryKind::Fskl, "MG_HARU.fskl", &fskl),
+            (ogw_motionportrait::FuniEntryKind::Fmdl, "body.fmdl", &fmdl),
+            (ogw_motionportrait::FuniEntryKind::Fmot, "idle.fmot", &fmot),
+            (ogw_motionportrait::FuniEntryKind::Gim, "tex0", &gim),
+            // 0-byte external placeholder (must be skipped cleanly, just like retail `03.funi`)
+            (ogw_motionportrait::FuniEntryKind::Gim, "shared_ext_ref", &[]),
+        ]);
+
+        // Synthetic Gen 2.0b RES.DAT CSV tables (Shift-JIS, matching exact retail schemas)
+        let (charas_sjis, _, _) = encoding_rs::SHIFT_JIS.encode("ハルヒ,sg_name000\r\n");
+        let (items_sjis, _, _) =
+            encoding_rs::SHIFT_JIS.encode("0,腕章,select0,get0,list0\r\n");
+        let (mails_sjis, _, _) = encoding_rs::SHIFT_JIS.encode(
+            "朝比奈みくる,キョン,北高,1日目,10:30,みくるからの連絡,\"部室に来てください\"\r\n",
+        );
+        let (pamphlet_sjis, _, _) =
+            encoding_rs::SHIFT_JIS.encode("1030,A01_07AA0,北高文化祭\r\n");
+        let (stamps_sjis, _, _) = encoding_rs::SHIFT_JIS.encode("0,1,120,80,32,7\r\n");
+
+        // Debug script #0 (`A00_00AA0`): just returns
+        let debug_obj = build_synthetic_obj("2011/03/28 00:00:00", &[(705, &[0; 4])]);
+
+        // Story script #1 (`A01_07AA0`):
+        // [0] OP 1100 bookmark #5
+        // [1] OP 1300 sub=0 item #0 (団長腕章)
+        // [2] OP 1400 day=1 hour=10 min=30 + "Union_MAP01"
+        // [3] OP 1706 sub=0 actor="MG_HARU" (loads `.funi` 3D Union rig)
+        // [4] OP 1600 sub=0 mail #0 (Mikuru Hint Mail -> DocumentPopup)
+        // [5] OP 1700 S.O.S. II topic menu -> option 0 jumps to [6]
+        // [6] OP 100 Dialogue ("追想テスト")
+        // [7] OP 1800 chapter banner
+        // [8] OP 2200 ending #3
+        // [9] OP 705 RETURN
+        let op1100 = 5i32.to_le_bytes().to_vec();
+        let mut op1300 = Vec::new();
+        op1300.extend_from_slice(&0u16.to_le_bytes()); // subcmd 0 = acquire item
+        op1300.extend_from_slice(&0u16.to_le_bytes());
+        op1300.extend_from_slice(&0i32.to_le_bytes()); // item_id 0
+
+        let mut op1400 = Vec::new();
+        op1400.extend_from_slice(&0u32.to_le_bytes()); // subcmd 0 = day/clock
+        op1400.extend_from_slice(&11030u32.to_le_bytes()); // Day 1 10:30
+
+        let mut op1706 = Vec::new();
+        op1706.extend_from_slice(&0u32.to_le_bytes()); // subcmd 0
+        op1706.extend_from_slice(&utf16_prefixed("MG_HARU"));
+        op1706.extend_from_slice(&0.0f32.to_le_bytes());
+        op1706.extend_from_slice(&0.0f32.to_le_bytes());
+        op1706.extend_from_slice(&0.0f32.to_le_bytes());
+
+        let mut op1600 = Vec::new();
+        op1600.extend_from_slice(&0u32.to_le_bytes()); // subcmd 0
+        op1600.extend_from_slice(&0u32.to_le_bytes()); // mail_id 0
+
+        let mut op1700 = Vec::new();
+        op1700.extend_from_slice(&1u32.to_le_bytes()); // 1 group
+        op1700.extend_from_slice(&utf16_prefixed("話題グループ")); // group title
+        op1700.extend_from_slice(&0u32.to_le_bytes()); // group_id
+        op1700.extend_from_slice(&1u32.to_le_bytes()); // 1 option
+        op1700.extend_from_slice(&utf16_prefixed("元の話題")); // option label
+        op1700.extend_from_slice(&6u32.to_le_bytes()); // target_insn = 6
+        op1700.extend_from_slice(&10u32.to_le_bytes()); // topic_id
+
+        let mut op100 = Vec::new();
+        op100.extend_from_slice(&(-1i16).to_le_bytes()); // voice_id (Gen 2.0b uses 4-byte header)
+        op100.extend_from_slice(&0i16.to_le_bytes()); // speaker_id 0 -> ハルヒ from Charactersname.csv
+        op100.extend_from_slice(&utf16_prefixed("追想テスト"));
+
+        let mut op1800 = Vec::new();
+        op1800.extend_from_slice(&1u32.to_le_bytes()); // banner id
+        op1800.extend_from_slice(&utf16_prefixed("Phase 1 Start"));
+        let op2200 = 3i32.to_le_bytes().to_vec();
+
+        let story_obj = build_synthetic_obj(
+            "2011/03/28 00:00:00",
+            &[
+                (1100, &op1100),
+                (1300, &op1300),
+                (1400, &op1400),
+                (1706, &op1706),
+                (1600, &op1600),
+                (1700, &op1700),
+                (100, &op100),
+                (1800, &op1800),
+                (2200, &op2200),
+                (705, &[0; 4]),
+            ],
+        );
+        let vp_bytes = build_synthetic_gpda(&[]);
+
+        let mut archive = vec![0u8; 65536];
+        let mut cursor = 2048usize;
+        let mut put = |bytes: &[u8]| -> (usize, usize, u32) {
+            let off = cursor;
+            archive[off..off + bytes.len()].copy_from_slice(bytes);
+            cursor = (off + bytes.len() + 2047) & !2047;
+            (off, bytes.len(), crc32_mpeg2(bytes))
+        };
+        let (off_funi, len_funi, crc_funi) = put(&funi_bytes);
+        let (off_ch, len_ch, crc_ch) = put(charas_sjis.as_ref());
+        let (off_it, len_it, crc_it) = put(items_sjis.as_ref());
+        let (off_ml, len_ml, crc_ml) = put(mails_sjis.as_ref());
+        let (off_pm, len_pm, crc_pm) = put(pamphlet_sjis.as_ref());
+        let (off_st, len_st, crc_st) = put(stamps_sjis.as_ref());
+        let (off_s0, len_s0, crc_s0) = put(&debug_obj);
+        let (off_s1, len_s1, crc_s1) = put(&story_obj);
+        let (off_vp, len_vp, crc_vp) = put(&vp_bytes);
+        std::fs::write(root.join("PSP_GAME/INSDIR/RES.DAT"), &archive).unwrap();
+
+        let sm_text = format!(
+            "res.dat 0 65536 0 0 3 \r\n\
+             \tunion 2048 16384 0 0 1 \r\n\
+             \t\tMG_HARU.funi {off_funi} {len_funi} {crc_funi} \r\n\
+             \ttext 16384 16384 0 0 5 \r\n\
+             \t\tCharactersname.csv {off_ch} {len_ch} {crc_ch} \r\n\
+             \t\titemlist.dat 16384 4096 0 0 1 \r\n\
+             \t\t\titemlist.csv {off_it} {len_it} {crc_it} \r\n\
+             \t\thintmail.csv {off_ml} {len_ml} {crc_ml} \r\n\
+             \t\tpamphlet.dat 16384 4096 0 0 1 \r\n\
+             \t\t\tA1.csv {off_pm} {len_pm} {crc_pm} \r\n\
+             \t\tstamp.dat 16384 4096 0 0 1 \r\n\
+             \t\t\tstamp.csv {off_st} {len_st} {crc_st} \r\n\
+             \tscript 32768 32768 0 0 2 \r\n\
+             \t\tA00_00AA0 32768 8192 0 0 2 \r\n\
+             \t\t\t000scriptA00_00AA0.obj.gz {off_s0} {len_s0} {crc_s0} \r\n\
+             \t\t\t001voicepack.gz {off_vp} {len_vp} {crc_vp} \r\n\
+             \t\tA01_07AA0 40960 16384 0 0 2 \r\n\
+             \t\t\t000scriptA01_07AA0.obj.gz {off_s1} {len_s1} {crc_s1} \r\n\
+             \t\t\t001voicepack.gz {off_vp} {len_vp} {crc_vp} \r\n"
+        );
+        let text_gpda = build_synthetic_gpda(&[
+            ("scriptname.txt  ", b"A00_00AA0.txt\r\nA01_07AA0.txt\r\n"),
+        ]);
+        let mut z1 = Vec::new();
+        z1.extend_from_slice(&2u32.to_le_bytes());
+        z1.extend_from_slice(&1u32.to_le_bytes());
+        z1.extend_from_slice(&10u32.to_le_bytes());
+        let z2 = 0u32.to_le_bytes().to_vec();
+        let mut z3 = Vec::new();
+        z3.extend_from_slice(&1u32.to_le_bytes());
+        z3.extend_from_slice(&1u32.to_le_bytes());
+        z3.extend_from_slice(&6u32.to_le_bytes());
+        let script_gpda = build_synthetic_gpda(&[
+            ("zz1.tmp ", &z1),
+            ("zz2.tmp ", &z2),
+            ("zz3.tmp ", &z3),
+        ]);
+        let first_dat = build_synthetic_gpda(&[
+            ("seekmap.dat ", sm_text.as_bytes()),
+            ("text.dat    ", &text_gpda),
+            ("script.dat  ", &script_gpda),
+        ]);
+        std::fs::write(root.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+
+        // Loose-file JSON translation override for `A01_07AA0` (both dialogue + Sos2TopicMenu!)
+        let tr_dir = ovr_dir.join("ULJS-00371/translations");
+        std::fs::create_dir_all(&tr_dir).unwrap();
+        let tr_json = r#"{
+            "5": ["Translated SOS II Topic"],
+            "6": "Tsuisou Reminiscence!"
+        }"#;
+        std::fs::write(tr_dir.join("A01_07AA0.json"), tr_json).unwrap();
+
+        // Mount & verify Gen 2.0b auto-detection + RES.DAT CSV tables
+        let vfs = MountedVfs::open(&root)
+            .unwrap()
+            .with_override_dir(ovr_dir.clone());
+        assert_eq!(vfs.features().generation, EngineGeneration::Gen2_0b);
+        assert!(vfs.features().has_funi_union);
+        assert_eq!(
+            vfs.features().audio_middleware,
+            ogw_vfs::AudioMiddleware::CriAwbHca
+        );
+        assert_eq!(
+            vfs.features().portrait_backend,
+            ogw_vfs::PortraitBackend::MotionPortraitUnion
+        );
+        let known = crate::profile::lookup_known_game("ULJS-00371").unwrap();
+        assert_eq!(known.expected_generation, EngineGeneration::Gen2_0b);
+
+        let mut rt = SceneRuntime::open(vfs, None).unwrap();
+        rt.set_verify_audio_headers(true);
+        assert_eq!(rt.host().entry_script_id(), 1);
+        assert_eq!(rt.host().tables().hint_mails.len(), 1);
+        assert_eq!(rt.host().tables().pamphlet_phases.len(), 1);
+        assert_eq!(rt.host().tables().stamps.len(), 1);
+
+        // Step 1: executes OP 1100, 1300, 1400, 1706, and pauses on OP 1600 Mikuru Hint Mail popup!
+        rt.update(0.05).unwrap();
+        // Second frame ticks the loaded `.funi` 3D Union rig and evaluates its skinned meshes
+        rt.update(0.05).unwrap();
+        assert_eq!(*rt.block(), RuntimeBlock::DocumentPopup);
+        assert!(rt.state().sos2_state.bookmarks.contains(&"PHASE_BM_005".to_string()));
+        assert_eq!(rt.state().inventory.len(), 1);
+        assert_eq!(rt.state().inventory[0].name, "腕章");
+        assert_eq!(rt.state().sos2_state.hour, 10);
+        assert_eq!(rt.state().sos2_state.minute, 30);
+        assert_eq!(rt.state().stats.mp_models_loaded, 1);
+        assert!(rt.state().stats.mp_meshes_evaluated > 0);
+        let mail = rt.state().document_popup.as_ref().unwrap();
+        assert_eq!(mail.title.as_deref(), Some("みくるからの連絡"));
+
+        // SaveManager snapshot round-trip + restore preserves `sos2_state` & reloads `.funi` 3D rig
+        let mgr = SaveManager::new(&save_dir);
+        let snap = rt.save_snapshot();
+        assert!(snap.sos2_state.is_some());
+        assert!(snap.motion_portrait.is_some());
+        mgr.save_slot(0, &snap).unwrap();
+        let loaded = mgr.load_slot(0).unwrap();
+        assert_eq!(loaded, snap);
+
+        // Advance past Mikuru Hint Mail -> stops at OP 1700 S.O.S. II Topic Menu (with translated label!)
+        rt.advance().unwrap();
+        assert_eq!(*rt.block(), RuntimeBlock::MpTopicMenu);
+        assert_eq!(rt.state().stats.translation_overrides_applied, 2);
+        let menu = rt.state().mp_topic_menu.as_ref().unwrap();
+        assert_eq!(menu.slots[0].options[0].label, "Translated SOS II Topic");
+
+        // Choose topic `(0, 0)` -> jumps to [6] translated dialogue with Charactersname.csv speaker!
+        rt.expand_mp_topic(0);
+        let _ = rt.choose_mp_topic_option(0, 0).unwrap();
+        assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+        let dlg = rt.state().dialogue.as_ref().unwrap();
+        assert_eq!(dlg.insn_index, 6);
+        assert_eq!(dlg.speaker_name.as_deref(), Some("ハルヒ"));
+        assert!(dlg.line.plain_text().contains("Tsuisou Reminiscence!"));
+
+        // Advance past dialogue -> executes OP 1800 banner + OP 2200 ending unlock + OP 705 RETURN
+        rt.advance().unwrap();
+        if *rt.block() == RuntimeBlock::Dialogue {
+            rt.advance().unwrap();
+        }
+        assert_eq!(*rt.block(), RuntimeBlock::Halted);
+        assert!(rt.state().cleared_endings.contains("ULJS-00371:SOS2_END_003"));
+
+        // Verify Timeline / Phase-Jump FlowchartGraph skips `A00_00AA0` debug script
+        let flowchart = crate::flowchart::FlowchartGraph::extract_from_host(rt.host_mut());
+        assert_eq!(flowchart.nodes.len(), 1);
+        assert_eq!(flowchart.nodes[0].script_stem, "A01_07AA0");
+
+        // Verify restore_snapshot reloads `.funi` 3D Union rig cleanly
+        rt.restore_snapshot(loaded).unwrap();
+        assert_eq!(rt.state().sos2_state.hour, 10);
+        assert!(rt.state().motion_portrait.is_some());
+        assert!(rt.state().stats.resolution_errors.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&ovr_dir);
+        let _ = std::fs::remove_dir_all(&save_dir);
     }
 }

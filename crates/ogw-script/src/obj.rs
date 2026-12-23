@@ -157,6 +157,22 @@ pub struct TopicMenuOption {
     pub emotion_targets: [u32; 8],
 }
 
+/// Single option inside a Gen 2.0b `OP 1700` S.O.S. II topic group.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Sos2TopicOption {
+    pub label: String,
+    pub target_insn: u32,
+    pub topic_id: u32,
+}
+
+/// Single topic category group inside a Gen 2.0b `OP 1700` S.O.S. II conversation menu.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Sos2TopicGroup {
+    pub title: String,
+    pub group_id: u32,
+    pub options: Vec<Sos2TopicOption>,
+}
+
 /// Decoded structured operands for an `.obj` instruction.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum ObjOperands {
@@ -280,6 +296,42 @@ pub enum ObjOperands {
     OreimoDocumentUi {
         subcmd: u32,
         strings: Vec<String>,
+    },
+    /// Gen 2.0b `OP 1700`: S.O.S. II multi-group interactive topic menu.
+    Sos2TopicMenu {
+        groups: Vec<Sos2TopicGroup>,
+    },
+    /// Gen 2.0b `OP 1706`: S.O.S. II Union 3D actor command.
+    Sos2ActorCmd {
+        subcmd: u32,
+        actor: String,
+        text_param: Option<String>,
+        floats: Vec<f32>,
+        args_u32: Vec<u32>,
+    },
+    /// Gen 2.0b `OP 1400`: Phase/Time-Loop clock & Scene Union command.
+    Sos2ScenePhase {
+        subcmd: u32,
+        param: u32,
+        funi_name: Option<String>,
+        scene_name: Option<String>,
+    },
+    /// Gen 2.0b `OP 1300`: Item / Hint system command.
+    Sos2ItemHint {
+        subcmd: u32,
+        args: Vec<i32>,
+        label: Option<String>,
+    },
+    /// Gen 2.0b `OP 1800`: Chapter title banner graphic.
+    Sos2ChapterBanner {
+        asset_name: String,
+        params: Vec<i32>,
+        duration_f: f32,
+    },
+    /// Gen 1.0 loose asset / named command `(string tag, integer args)`.
+    NamedStringArgs {
+        tag: String,
+        args: Vec<i32>,
     },
     MixedWords {
         words: Vec<u32>,
@@ -476,7 +528,19 @@ fn decode_operands(
     table: &OpcodeTable,
     insn_index: usize,
 ) -> Result<ObjOperands> {
-    match fmt {
+    let effective_fmt = if table.is_gen20b() {
+        match opcode {
+            1300 => OperandFormat::Sos2ItemHint,
+            1400 => OperandFormat::Sos2ScenePhase,
+            1600 => OperandFormat::FixedI32,
+            1700 => OperandFormat::Sos2TopicMenu,
+            1800 => OperandFormat::Sos2ChapterBanner,
+            _ => fmt,
+        }
+    } else {
+        fmt
+    };
+    match effective_fmt {
         OperandFormat::VarAssign => {
             let scope = VarScope::from_raw(read_u32(pay, 0)?);
             let var_id = read_u32(pay, 4)?;
@@ -834,6 +898,183 @@ fn decode_operands(
             }
             Ok(ObjOperands::OreimoDocumentUi { subcmd, strings })
         }
+        OperandFormat::Sos2TopicMenu => {
+            let group_cnt = read_u32(pay, 0)? as usize;
+            let mut pos = 4usize;
+            let mut groups = Vec::with_capacity(group_cnt);
+            for _ in 0..group_cnt {
+                if pos + 4 > pay.len() {
+                    break;
+                }
+                let title = read_utf16_prefixed(pay, &mut pos)?;
+                let group_id = if pos + 4 <= pay.len() {
+                    let v = read_u32(pay, pos)?;
+                    pos += 4;
+                    v
+                } else {
+                    0
+                };
+                let opt_cnt = if pos + 4 <= pay.len() {
+                    let v = read_u32(pay, pos)? as usize;
+                    pos += 4;
+                    v
+                } else {
+                    0
+                };
+                let mut options = Vec::with_capacity(opt_cnt);
+                for _ in 0..opt_cnt {
+                    if pos + 4 > pay.len() {
+                        break;
+                    }
+                    let label = read_utf16_prefixed(pay, &mut pos)?;
+                    let target_insn = if pos + 4 <= pay.len() {
+                        let v = read_u32(pay, pos)?;
+                        pos += 4;
+                        v
+                    } else {
+                        0
+                    };
+                    let topic_id = if pos + 4 <= pay.len() {
+                        let v = read_u32(pay, pos)?;
+                        pos += 4;
+                        v
+                    } else {
+                        0
+                    };
+                    options.push(Sos2TopicOption {
+                        label,
+                        target_insn,
+                        topic_id,
+                    });
+                }
+                groups.push(Sos2TopicGroup {
+                    title,
+                    group_id,
+                    options,
+                });
+            }
+            Ok(ObjOperands::Sos2TopicMenu { groups })
+        }
+        OperandFormat::Sos2ActorCmd => {
+            let subcmd = read_u32(pay, 0)?;
+            let mut pos = 4usize;
+            let actor = read_utf16_prefixed(pay, &mut pos)?;
+            let mut text_param = None;
+            let mut floats = Vec::new();
+            let mut args_u32 = Vec::new();
+            match subcmd {
+                0 => {
+                    for _ in 0..3 {
+                        if pos + 4 <= pay.len() {
+                            floats.push(f32::from_bits(read_u32(pay, pos)?));
+                            pos += 4;
+                        }
+                    }
+                    while pos + 4 <= pay.len() {
+                        args_u32.push(read_u32(pay, pos)?);
+                        pos += 4;
+                    }
+                }
+                3..=5 => {
+                    if pos + 4 <= pay.len() {
+                        let sl = read_u32(pay, pos)? as usize;
+                        if sl > 0 && pos + 4 + sl * 2 <= pay.len() {
+                            text_param = Some(read_utf16_prefixed(pay, &mut pos)?);
+                        }
+                    }
+                    while pos + 4 <= pay.len() {
+                        args_u32.push(read_u32(pay, pos)?);
+                        pos += 4;
+                    }
+                }
+                _ => {
+                    while pos + 4 <= pay.len() {
+                        args_u32.push(read_u32(pay, pos)?);
+                        pos += 4;
+                    }
+                }
+            }
+            Ok(ObjOperands::Sos2ActorCmd {
+                subcmd,
+                actor,
+                text_param,
+                floats,
+                args_u32,
+            })
+        }
+        OperandFormat::Sos2ScenePhase => {
+            let subcmd = read_u32(pay, 0)?;
+            if subcmd == 3 && pay.len() > 8 {
+                let mut pos = 4usize;
+                let funi_name = read_utf16_prefixed(pay, &mut pos).ok();
+                let scene_name = if pos + 4 <= pay.len() {
+                    read_utf16_prefixed(pay, &mut pos).ok()
+                } else {
+                    None
+                };
+                Ok(ObjOperands::Sos2ScenePhase {
+                    subcmd,
+                    param: 0,
+                    funi_name,
+                    scene_name,
+                })
+            } else {
+                let param = if pay.len() >= 8 { read_u32(pay, 4)? } else { 0 };
+                Ok(ObjOperands::Sos2ScenePhase {
+                    subcmd,
+                    param,
+                    funi_name: None,
+                    scene_name: None,
+                })
+            }
+        }
+        OperandFormat::Sos2ItemHint => {
+            let subcmd = read_u32(pay, 0)?;
+            if subcmd == 2 && pay.len() >= 16 {
+                let a1 = read_i32(pay, 4)?;
+                let a2 = read_i32(pay, 8)?;
+                let mut pos = 12usize;
+                let label = read_utf16_prefixed(pay, &mut pos).ok();
+                Ok(ObjOperands::Sos2ItemHint {
+                    subcmd,
+                    args: vec![a1, a2],
+                    label,
+                })
+            } else {
+                let mut args = Vec::new();
+                let mut pos = 4usize;
+                while pos + 4 <= pay.len() {
+                    args.push(read_i32(pay, pos)?);
+                    pos += 4;
+                }
+                Ok(ObjOperands::Sos2ItemHint {
+                    subcmd,
+                    args,
+                    label: None,
+                })
+            }
+        }
+        OperandFormat::Sos2ChapterBanner => {
+            let mut pos = 4usize;
+            let asset_name = read_utf16_prefixed(pay, &mut pos)?;
+            let mut params = Vec::new();
+            for _ in 0..6 {
+                if pos + 4 <= pay.len() {
+                    params.push(read_i32(pay, pos)?);
+                    pos += 4;
+                }
+            }
+            let duration_f = if pos + 4 <= pay.len() {
+                f32::from_bits(read_u32(pay, pos)?)
+            } else {
+                0.0
+            };
+            Ok(ObjOperands::Sos2ChapterBanner {
+                asset_name,
+                params,
+                duration_f,
+            })
+        }
         OperandFormat::MixedWords => {
             let words: Vec<u32> = pay
                 .as_chunks::<4>()
@@ -1012,6 +1253,53 @@ fn format_operands(ops: &ObjOperands) -> String {
         ObjOperands::OreimoDocumentUi { subcmd, strings } => {
             format!("sub={subcmd} texts={strings:?}")
         }
+        ObjOperands::Sos2TopicMenu { groups } => {
+            let parts: Vec<String> = groups
+                .iter()
+                .map(|g| format!("{}({})[{} opts]", g.title, g.group_id, g.options.len()))
+                .collect();
+            parts.join(" | ")
+        }
+        ObjOperands::Sos2ActorCmd {
+            subcmd,
+            actor,
+            text_param,
+            floats,
+            args_u32,
+        } => {
+            if let Some(tp) = text_param {
+                format!("sub={subcmd} actor={actor:?} param={tp:?}")
+            } else if !floats.is_empty() {
+                format!("sub={subcmd} actor={actor:?} f32={floats:?}")
+            } else {
+                let trim_end = args_u32
+                    .iter()
+                    .rposition(|&w| w != 0)
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                format!("sub={subcmd} actor={actor:?} args={:?}", &args_u32[..trim_end])
+            }
+        }
+        ObjOperands::Sos2ScenePhase {
+            subcmd,
+            param,
+            funi_name,
+            scene_name,
+        } => match (funi_name, scene_name) {
+            (Some(f), Some(s)) => format!("sub={subcmd} union={f:?} scene={s:?}"),
+            _ => format!("sub={subcmd} param=0x{param:x}"),
+        },
+        ObjOperands::Sos2ItemHint {
+            subcmd,
+            args,
+            label,
+        } => format!("sub={subcmd} args={args:?} label={label:?}"),
+        ObjOperands::Sos2ChapterBanner {
+            asset_name,
+            duration_f,
+            ..
+        } => format!("banner={asset_name:?} dur={duration_f}"),
+        ObjOperands::NamedStringArgs { tag, args } => format!("{tag:?} args={args:?}"),
         ObjOperands::MixedWords { words } => {
             let trim_end = words
                 .iter()

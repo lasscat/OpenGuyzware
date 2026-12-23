@@ -314,11 +314,19 @@ impl MountedVfs {
             });
         }
 
+        // Gen 1.0 loose-file UMDs place `data/...`, `sound/...`, `save/...` under `PSP_GAME/USRDIR/`.
+        let usrdir_candidate = format!("PSP_GAME/USRDIR/{}", virtual_path.trim_start_matches('/'));
+        if let Some(umd_entry) = self.umd.find(&usrdir_candidate) {
+            return Some(AssetLocation::UmdRoot {
+                path: umd_entry.path.clone(),
+            });
+        }
+
         None
     }
 
     /// Reads a virtual asset following the full VFS lookup order:
-    /// loose overrides -> seekmap resource archive -> `first.dat` -> UMD root.
+    /// loose overrides -> seekmap resource archive -> `first.dat` -> UMD root -> `PSP_GAME/USRDIR/<path>`.
     pub fn read_virtual(&mut self, virtual_path: &str) -> Result<Vec<u8>> {
         if let Some(override_path) = self.resolve_override(virtual_path) {
             return Ok(std::fs::read(override_path)?);
@@ -347,7 +355,26 @@ impl MountedVfs {
             return self.umd.read_file(virtual_path);
         }
 
+        let usrdir_candidate = format!("PSP_GAME/USRDIR/{}", virtual_path.trim_start_matches('/'));
+        if self.umd.exists(&usrdir_candidate) {
+            return self.umd.read_file(&usrdir_candidate);
+        }
+
         Err(VfsError::NotFound(virtual_path.to_string()))
+    }
+
+    /// Lists UMD files under `PSP_GAME/USRDIR/<prefix>` (case-insensitive), useful for Gen 1.0
+    /// loose-file layouts (`data/script/`, `data/bg/`, `data/mp_`, `sound/bgm/`, etc.).
+    pub fn list_usrdir_files(&self, prefix: &str) -> Vec<crate::iso::UmdFileEntry> {
+        let want = format!(
+            "psp_game/usrdir/{}",
+            prefix.replace('\\', "/").trim_start_matches('/').to_ascii_lowercase()
+        );
+        self.umd
+            .list_files()
+            .into_iter()
+            .filter(|e| e.path.to_ascii_lowercase().starts_with(&want))
+            .collect()
     }
 
     /// Reads a virtual asset and transparently gunzips if gzip magic (`1F 8B`) is present.

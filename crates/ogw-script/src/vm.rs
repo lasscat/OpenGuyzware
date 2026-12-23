@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use crate::dialogue::DialogueLine;
 use crate::error::{Result, ScriptError};
 use crate::ir::{IrOp, IrScript, LayerSlot, PortraitOp};
-use crate::obj::{AssignOp, ChoiceOption, CondClause, ObjOperands, OisChoiceOption, VarScope};
+use crate::obj::{
+    AssignOp, ChoiceOption, CondClause, ObjOperands, OisChoiceOption, Sos2TopicGroup, VarScope,
+};
 use crate::zz::{Zz2Table, Zz3Table};
 
 /// Call stack frame for `CallScript` / `Return`.
@@ -36,6 +38,12 @@ pub enum PendingBranch {
     OisTsukkomi {
         target_hit: usize,
         target_miss: usize,
+    },
+    Sos2TopicMenu {
+        script_id: usize,
+        insn_index: usize,
+        groups: Vec<Sos2TopicGroup>,
+        fallthrough_pc: usize,
     },
 }
 
@@ -124,6 +132,12 @@ pub enum VmYield {
         timeout_ms: u32,
         rect: [i32; 4],
     },
+    /// Gen 2.0b `OP 1700` S.O.S. II multi-group topic menu (call `ScriptVm::choose` with flat option index).
+    Sos2TopicMenu {
+        script_id: usize,
+        insn_index: usize,
+        groups: Vec<Sos2TopicGroup>,
+    },
     /// Timed pause requested by script (`WAIT` / `SCREEN_WAIT`).
     Wait { duration_ms: u32 },
     /// Full-screen Sony PSP `.pmf` movie playback requested.
@@ -138,6 +152,11 @@ pub enum VmYield {
 pub trait VmHost {
     /// Loads and returns the lowered `IrScript` for `script_id`.
     fn load_script(&mut self, script_id: usize) -> Result<IrScript>;
+
+    /// Resolves a named script jump (used by Gen 1.0 `0x18 JMP_SCRIPT`, e.g. `"s_0000ess1.dat"`).
+    fn resolve_script_name(&mut self, _name: &str) -> Option<usize> {
+        None
+    }
 
     fn on_dialogue(
         &mut self,
@@ -341,6 +360,20 @@ impl ScriptVm {
                     "pending branch is OisTsukkomi; call resolve_tsukkomi()".into(),
                 ))
             }
+            PendingBranch::Sos2TopicMenu {
+                groups,
+                fallthrough_pc,
+                ..
+            } => {
+                let target = groups
+                    .iter()
+                    .flat_map(|g| g.options.iter())
+                    .nth(option_index)
+                    .map(|o| o.target_insn as usize)
+                    .unwrap_or(fallthrough_pc);
+                self.state.pc = target;
+                Ok(())
+            }
         }
     }
 
@@ -412,6 +445,16 @@ impl ScriptVm {
                     timeout_ms: 0,
                     rect: [0; 4],
                 },
+                PendingBranch::Sos2TopicMenu {
+                    script_id,
+                    insn_index,
+                    groups,
+                    ..
+                } => VmYield::Sos2TopicMenu {
+                    script_id,
+                    insn_index,
+                    groups,
+                },
             });
         }
 
@@ -460,9 +503,44 @@ impl ScriptVm {
                 self.state.pc = if passed { cur_pc + 1 } else { cur_pc + 2 };
                 Ok(VmYield::Continue)
             }
+            IrOp::BranchIf {
+                clause,
+                target_insn,
+                jump_when_true,
+            } => {
+                let passed = self.eval_clause(&clause);
+                self.state.pc = if passed == jump_when_true {
+                    target_insn
+                } else {
+                    cur_pc + 1
+                };
+                Ok(VmYield::Continue)
+            }
             IrOp::Jump { target_insn } => {
                 self.state.pc = target_insn;
                 Ok(VmYield::Continue)
+            }
+            IrOp::CallLocal { target_insn } => {
+                self.state.call_stack.push(CallFrame {
+                    script_id: cur_script_id,
+                    return_pc: cur_pc + 1,
+                });
+                self.state.pc = target_insn;
+                Ok(VmYield::Continue)
+            }
+            IrOp::RetLocal => {
+                if let Some(frame) = self.state.call_stack.pop() {
+                    if frame.script_id != cur_script_id {
+                        let caller = host.load_script(frame.script_id)?;
+                        self.state.script_id = frame.script_id;
+                        self.current_script = Some(caller);
+                    }
+                    self.state.pc = frame.return_pc;
+                    Ok(VmYield::Continue)
+                } else {
+                    self.state.pc = cur_pc + 1;
+                    Ok(VmYield::Continue)
+                }
             }
             IrOp::JumpScript { target_script_id } => {
                 let next_script = host.load_script(target_script_id)?;
@@ -470,6 +548,19 @@ impl ScriptVm {
                 self.state.pc = 0;
                 self.current_script = Some(next_script);
                 Ok(VmYield::Continue)
+            }
+            IrOp::JumpScriptByName { script_name } => {
+                if let Some(target_script_id) = host.resolve_script_name(&script_name) {
+                    let next_script = host.load_script(target_script_id)?;
+                    self.state.script_id = target_script_id;
+                    self.state.pc = 0;
+                    self.state.call_stack.clear();
+                    self.current_script = Some(next_script);
+                    Ok(VmYield::Continue)
+                } else {
+                    self.state.halted = true;
+                    Ok(VmYield::Halted)
+                }
             }
             IrOp::CallScript { target_script_id } => {
                 let next_script = host.load_script(target_script_id)?;
@@ -625,6 +716,19 @@ impl ScriptVm {
                     target_miss,
                     timeout_ms,
                     rect,
+                })
+            }
+            IrOp::Sos2TopicMenu { groups } => {
+                self.state.pending_branch = Some(PendingBranch::Sos2TopicMenu {
+                    script_id: cur_script_id,
+                    insn_index: insn.source_index,
+                    groups: groups.clone(),
+                    fallthrough_pc: cur_pc + 1,
+                });
+                Ok(VmYield::Sos2TopicMenu {
+                    script_id: cur_script_id,
+                    insn_index: insn.source_index,
+                    groups,
                 })
             }
             IrOp::ScreenFade {

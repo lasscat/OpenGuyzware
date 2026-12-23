@@ -72,7 +72,15 @@ impl FsklSkeleton {
         let ik_count = data[21] as usize;
         let root_ref_count = data[22] as usize;
 
-        if 25 + payload_size != data.len() {
+        let payload_end = 25 + payload_size;
+        let trailing = data.len().checked_sub(payload_end).ok_or_else(|| {
+            MotionPortraitError::InvalidFskl(format!(
+                "payload_size mismatch: header declares {payload_size}, actual {}",
+                data.len().saturating_sub(25)
+            ))
+        })?;
+        // Embedded FSKL blobs inside Gen 2.0b `.funi` bundles carry 0..=3 trailing zero padding bytes.
+        if trailing > 3 || !data[payload_end..].iter().all(|&b| b == 0) {
             return Err(MotionPortraitError::InvalidFskl(format!(
                 "payload_size mismatch: header declares {payload_size}, actual {}",
                 data.len() - 25
@@ -85,10 +93,9 @@ impl FsklSkeleton {
             + vec3_count * 12
             + ik_count * 13
             + root_ref_count * 2;
-        if expected_len != data.len() {
+        if expected_len != payload_end {
             return Err(MotionPortraitError::InvalidFskl(format!(
-                "section length sum {expected_len} != file length {}",
-                data.len()
+                "section length sum {expected_len} != payload end {payload_end}"
             )));
         }
 

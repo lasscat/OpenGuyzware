@@ -34,6 +34,83 @@ impl AhxHeader {
     }
 }
 
+/// Parsed Gen 1.0 (*Suzumiya Haruhi no Yakusoku*) `sound/voice/*.dat` wrapper:
+/// `[0..4]` `u32 file_size`, `[4..8]` `u32 audio_offset`, `[8..audio_offset]` signed `i16`
+/// 60 Hz lip-sync amplitude envelope, `[audio_offset..]` unencrypted 44.1 kHz mono CRI AHX.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct YakusokuVoiceDat {
+    pub file_size: u32,
+    pub audio_offset: u32,
+    pub lip_sync_i16: Vec<i16>,
+    pub ahx_header: AhxHeader,
+}
+
+impl YakusokuVoiceDat {
+    /// Converts the 60 Hz signed `i16` amplitude track into a normalized `[0.0..=1.0]` `VolEnvelope`.
+    pub fn to_vol_envelope(&self) -> crate::pcm::VolEnvelope {
+        let duration_ms = ((self.ahx_header.to_audio_info().duration_seconds() * 1000.0).round()
+            as u32)
+            .max(((self.lip_sync_i16.len() as f64) * (1000.0 / 60.0)).round() as u32);
+        let max_abs = self
+            .lip_sync_i16
+            .iter()
+            .map(|&v| v.unsigned_abs())
+            .max()
+            .unwrap_or(1)
+            .max(1) as f32;
+        let steps = self
+            .lip_sync_i16
+            .iter()
+            .map(|&v| (f32::from(v.unsigned_abs()) / max_abs).clamp(0.0, 1.0))
+            .collect();
+        crate::pcm::VolEnvelope { duration_ms, steps }
+    }
+}
+
+/// Returns true if `data` matches a Gen 1.0 `sound/voice/*.dat` lip-sync + CRI AHX wrapper.
+pub fn is_yakusoku_voice_dat(data: &[u8]) -> bool {
+    if data.len() < 28 {
+        return false;
+    }
+    let file_size = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+    let audio_offset = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    file_size == data.len()
+        && audio_offset >= 8
+        && audio_offset + 20 <= data.len()
+        && is_ahx(&data[audio_offset..])
+}
+
+/// Parses a Gen 1.0 `sound/voice/*.dat` wrapper without decoding the embedded AHX frames.
+pub fn parse_yakusoku_voice_dat(data: &[u8]) -> Result<YakusokuVoiceDat> {
+    if !is_yakusoku_voice_dat(data) {
+        return Err(AudioError::InvalidAhx(
+            "buffer is not a valid Gen 1.0 voice .dat wrapper".into(),
+        ));
+    }
+    let file_size = u32::from_le_bytes(data[0..4].try_into().unwrap());
+    let audio_offset = u32::from_le_bytes(data[4..8].try_into().unwrap());
+    let aoff = audio_offset as usize;
+    let mut lip_sync_i16 = Vec::with_capacity((aoff - 8) / 2);
+    for chunk in data[8..aoff].chunks_exact(2) {
+        lip_sync_i16.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    let ahx_header = parse_ahx_header(&data[aoff..])?;
+    Ok(YakusokuVoiceDat {
+        file_size,
+        audio_offset,
+        lip_sync_i16,
+        ahx_header,
+    })
+}
+
+/// Decodes a Gen 1.0 `sound/voice/*.dat` wrapper into PCM16 plus its 60 Hz lip-sync envelope.
+pub fn decode_yakusoku_voice_dat(data: &[u8]) -> Result<(DecodedAudio, crate::pcm::VolEnvelope)> {
+    let parsed = parse_yakusoku_voice_dat(data)?;
+    let env = parsed.to_vol_envelope();
+    let decoded = decode_ahx(&data[parsed.audio_offset as usize..])?;
+    Ok((decoded, env))
+}
+
 /// Returns true if `data` begins with a CRI AHX header (`0x8000`, encoding `0x10`/`0x11`).
 pub fn is_ahx(data: &[u8]) -> bool {
     data.len() >= 20 && data[0] == 0x80 && data[1] == 0x00 && matches!(data[4], 0x10 | 0x11)

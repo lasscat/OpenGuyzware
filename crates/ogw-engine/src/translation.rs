@@ -263,6 +263,34 @@ pub fn extract_translation_template(
                     },
                 );
             }
+            IrOp::Sos2TopicMenu { groups } => {
+                let mut orig_opts = Vec::new();
+                for g in groups {
+                    for o in &g.options {
+                        orig_opts.push(o.label.clone());
+                    }
+                }
+                let empty_opts = vec![String::new(); orig_opts.len()];
+                let title = groups
+                    .iter()
+                    .map(|g| g.title.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" / ");
+                entries.insert(
+                    insn.source_index,
+                    TranslationEntry {
+                        kind: TranslationEntryKind::TopicMenu,
+                        speaker: None,
+                        original: (!title.is_empty()).then_some(title),
+                        translation: Some(String::new()),
+                        original_options: orig_opts,
+                        options: empty_opts,
+                        original_cancel: None,
+                        cancel: None,
+                        ruby_tags: Vec::new(),
+                    },
+                );
+            }
             _ => {}
         }
     }
@@ -323,6 +351,35 @@ pub fn apply_translation_overrides(
                         if !part.is_empty() {
                             opt.text = (*part).to_string();
                             changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    applied += 1;
+                }
+            }
+            IrOp::Sos2TopicMenu { groups } => {
+                let mut changed = false;
+                if let Some(tr) = overrides.text_overrides.get(&idx) {
+                    let titles: Vec<&str> = tr.split(" / ").collect();
+                    for (g, t) in groups.iter_mut().zip(titles.iter()) {
+                        if !t.is_empty() {
+                            g.title = (*t).to_string();
+                            changed = true;
+                        }
+                    }
+                }
+                if let Some((opt_trs, _)) = overrides.option_overrides.get(&idx) {
+                    let mut cursor = 0usize;
+                    for g in groups.iter_mut() {
+                        for o in &mut g.options {
+                            if let Some(tr) = opt_trs.get(cursor) {
+                                if !tr.is_empty() {
+                                    o.label = tr.clone();
+                                    changed = true;
+                                }
+                            }
+                            cursor += 1;
                         }
                     }
                 }

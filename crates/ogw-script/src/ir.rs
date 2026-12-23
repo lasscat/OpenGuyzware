@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::dialogue::DialogueLine;
 use crate::obj::{
     AssignOp, ChoiceOption, CondClause, ObjInstruction, ObjOperands, ObjScript, OisChoiceOption,
-    VarScope,
+    Sos2TopicGroup, VarScope,
 };
 
 /// Logical visual layer targeted by `OP 204..220`.
@@ -115,11 +115,27 @@ pub enum IrOp {
     CondGuard {
         clauses: Vec<CondClause>,
     },
+    /// Gen 1.0 conditional jump (`0x12`/`0x1e`): jumps to `target_insn` when condition matches `jump_when_true`.
+    BranchIf {
+        clause: CondClause,
+        target_insn: usize,
+        jump_when_true: bool,
+    },
     Jump {
         target_insn: usize,
     },
+    /// Gen 1.0 intra-script subroutine call (`0x14`) returning via `RetLocal` (`0x15`).
+    CallLocal {
+        target_insn: usize,
+    },
+    /// Gen 1.0 intra-script subroutine return (`0x15`).
+    RetLocal,
     JumpScript {
         target_script_id: usize,
+    },
+    /// Gen 1.0 named script jump (`0x18`, e.g. `"s_0000ess1.dat"`).
+    JumpScriptByName {
+        script_name: String,
     },
     CallScript {
         target_script_id: usize,
@@ -161,6 +177,10 @@ pub enum IrOp {
         target_miss: usize,
         timeout_ms: u32,
         rect: [i32; 4],
+    },
+    /// Gen 2.0b `OP 1700` S.O.S. II multi-group interactive topic menu.
+    Sos2TopicMenu {
+        groups: Vec<Sos2TopicGroup>,
     },
     ScreenFade {
         color_idx: i32,
@@ -298,7 +318,7 @@ fn lower_instruction(insn: &ObjInstruction) -> IrOp {
             is_notice: insn.opcode == 104,
         },
         (
-            103 | 105,
+            103 | 105 | 107,
             ObjOperands::ChoiceMenu {
                 options,
                 cancel_option,
@@ -348,12 +368,12 @@ fn lower_instruction(insn: &ObjInstruction) -> IrOp {
             duration_ms: first_u32(v, 0),
         },
         (302, ObjOperands::SingleString { text, .. }) => IrOp::ShowBanner { text: text.clone() },
-        (400..=407, ObjOperands::FixedI32(v)) => IrOp::CameraEffect {
+        (400..=408, ObjOperands::FixedI32(v)) => IrOp::CameraEffect {
             opcode: insn.opcode,
             mnemonic: insn.mnemonic.clone(),
             words: v.iter().map(|&x| x as u32).collect(),
         },
-        (400..=407, ObjOperands::MixedWords { words }) => IrOp::CameraEffect {
+        (400..=408, ObjOperands::MixedWords { words }) => IrOp::CameraEffect {
             opcode: insn.opcode,
             mnemonic: insn.mnemonic.clone(),
             words: words.clone(),
@@ -490,11 +510,14 @@ fn lower_instruction(insn: &ObjInstruction) -> IrOp {
             filename: filename.clone(),
             skippable: *skippable,
         },
-        (800..=823, _) => IrOp::Portrait(PortraitOp::MotionPortrait {
+        (800..=823, _) | (1704..=1706, _) => IrOp::Portrait(PortraitOp::MotionPortrait {
             opcode: insn.opcode,
             mnemonic: insn.mnemonic.clone(),
             operands: insn.operands.clone(),
         }),
+        (1700, ObjOperands::Sos2TopicMenu { groups }) => IrOp::Sos2TopicMenu {
+            groups: groups.clone(),
+        },
         (1301, ObjOperands::OisChoice { options }) => IrOp::OisChoice {
             options: options.clone(),
         },

@@ -4,7 +4,21 @@ Guyzware transitioned between two major generations of **CRI Middleware** audio 
 
 ---
 
-## Gen 1.x — CRI ADX / AHX / AFS (2007–2009, e.g., *Toradora! Portable!*)
+## Gen 1.0 — Loose CRI ADX / AHX + Lip-Sync Voice Wrapper (2007, *Suzumiya Haruhi no Yakusoku*)
+
+- **Loose Audio Tree (`PSP_GAME/USRDIR/sound/`)** — no AFS containers:
+  - `sound/bgm/*.adx` (35 tracks): unencrypted CRI ADX v4 (`44100 Hz` stereo, `enc = 0x03`, standard loop metadata).
+  - `sound/se/**/*.adx` (338 tracks): unencrypted CRI ADX v4 (`44100 Hz` mono/stereo).
+  - `sound/voice/*.ahx` (25 tracks): loose unencrypted **44.1 kHz mono CRI AHX** (`enc = 0x11`, `ver = 6`, `flags = 0`).
+- **Voice `.dat` Wrapper (`sound/voice/*.dat`, 15,743 files)**:
+  - `0x00..0x04`: `u32 file_size` (little-endian, equals file byte length).
+  - `0x04..0x08`: `u32 audio_offset` (little-endian).
+  - `0x08..audio_offset`: array of little-endian `i16` lip-sync amplitude envelope samples driving MotionPortrait v1 mouth animation.
+  - `audio_offset..EOF`: standard unencrypted **44.1 kHz mono CRI AHX** (`80 00 00 20 11 00 00 01 00 00 AC 44`, MPEG-2 Layer II LSF frames `0xFF 0xF5 0xE0 0xC0`, terminated by `0x80 0x01 ... "AHXE(c)CRI"`).
+
+---
+
+## Gen 1.1 — CRI ADX / AHX / AFS (2009, *Toradora! Portable!*)
 
 - **Streaming Banks (`USRDIR/*.afs`)**:
   - `bgm.afs` (17 tracks), `bgm2.afs` (27 tracks), `se.afs` (197 tracks), `voice.afs` (21,343 tracks).
@@ -22,9 +36,11 @@ Guyzware transitioned between two major generations of **CRI Middleware** audio 
 
 ---
 
-## Gen 2.0 — Early CRI ADX2 (`CPK `-Wrapped `.awb` + HCA v1.02, *Oreimo Portable*, 2011)
+## Gen 2.0 & 2.0b — Early CRI ADX2 (`CPK `-Wrapped `.awb` + HCA v1.02, *Oreimo Portable* & *Haruhi no Tsuisou*, 2011)
 
-- **Streaming Banks (`USRDIR/*.awb`)**: `bgm.awb` (17), `comment.awb` (381), `music.awb` (17), `se.awb` (164), `voice.awb` (14,147).
+- **Streaming Banks (`USRDIR/*.awb`)**:
+  - *Oreimo Portable* (Gen 2.0): `bgm.awb` (17), `comment.awb` (381), `music.awb` (17), `se.awb` (164), `voice.awb` (14,147).
+  - *Suzumiya Haruhi no Tsuisou* (Gen 2.0b): `bgm.awb`, `efbgm.awb`, `efvoice.awb`, `music.awb`, `se.awb`, `voice.awb` (all 6 use the exact same `CPK ` ITOC format and 100% unencrypted `ciph = 0` HCA). In addition, `RES.DAT` embeds 967 unencrypted `.hca` files across `script.dat` (268), `image_block.dat` (74), and `endless.dat` (625).
 - **Container Format (Observed Quirk!)**: Unlike Gen 2.1+, *Oreimo Portable*'s `.awb` files do **not** use the `AFS2` header. Built with early CRI ADX2 (`awb for ADX2.1.07.00` / `awb for PSP.1.07.00`), they are **CRI `CPK ` containers**:
   - `0x00`: `"CPK "` chunk containing a `@UTF` `CpkHeader` table (`ContentOffset`, `ItocOffset`, `ItocSize`, `Align = 32`, `Version = 7`).
   - `ItocOffset`: `"ITOC"` chunk containing a `@UTF` `CpkItocInfo` table with nested `DataL` (`u16` sizes) and `DataH` (`u32` sizes) `@UTF` tables of `(ID, FileSize, ExtractSize)`.

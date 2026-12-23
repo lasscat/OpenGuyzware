@@ -4,20 +4,26 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use ogw_audio::{decode_audio, inspect_audio, AfsReader, AwbReader, VolEnvelope};
+use ogw_audio::{
+    decode_audio, decode_yakusoku_voice_dat, inspect_audio, is_yakusoku_voice_dat,
+    parse_yakusoku_voice_dat, AfsReader, AwbReader, VolEnvelope,
+};
 use ogw_engine::{
     extract_translation_template, generate_fingerprint, infer_live2d_textures_for_model,
     lookup_known_game, mp_bundle_name_for_model_id, resolve_translation_dir,
     verify_script_translation, FlowchartGraph, GameLibrary, RuntimeBlock, SaveManager,
     SceneAssetResolver, SceneRuntime, UiSfxKind, VfsScriptHost,
 };
-use ogw_gfx::{decode_gim, decode_png_rgba};
+use ogw_gfx::{decode_gim, decode_png_rgba, decode_tga_grayscale, PkgSpriteSheet};
 use ogw_live2d::{HitMask, Live2dModelInstance, MocModel, MotionClip};
 use ogw_motionportrait::{
-    AimScene, Fgeo2Geometry, FmdlModel, FmotClip, FsklSkeleton, MotionPortraitInstance,
-    MpEmotionTable, MpLayerList, RigManifest,
+    AimScene, Fgeo2Geometry, FmdlModel, FmotClip, FsklSkeleton, FuniArchive, FuniEntryKind,
+    ItomFaceData, MotionPortraitInstance, MpEmotionTable, MpLayerList, RigManifest,
+    UnionBindingTable,
 };
-use ogw_script::{IrScript, ObjOperands, Zz1Table, Zz2Table, Zz3Table};
+use ogw_script::{
+    BtdTopicTable, IrScript, ObjOperands, YakusokuMapTable, Zz1Table, Zz2Table, Zz3Table,
+};
 use ogw_vfs::{
     detect_disc_features, is_gzip, load_seekmap_from_first_dat, GpdaArchive, MountedVfs,
     MultiDiscMount, ParamSfo, UmdData, UmdSource,
@@ -390,11 +396,15 @@ fn cmd_info(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         println!("Main Archive:       {res}");
     }
     println!(
-        "Quirks:             trailing_spaces={}, extensionless_gpda={}, nested_seekmap={}, unsuffixed_gzip={}",
+        "Quirks:             trailing_spaces={}, extensionless_gpda={}, nested_seekmap={}, unsuffixed_gzip={}, loose_fs={}, mpb_v1={}, funi_union={}, saveicon_dat={}",
         features.gpda_trailing_spaces,
         features.gpda_extensionless_containers,
         features.seekmap_nested_in_gpda,
-        features.has_unsuffixed_gzip
+        features.has_unsuffixed_gzip,
+        features.is_loose_filesystem,
+        features.has_mpb_v1,
+        features.has_funi_union,
+        features.has_saveicon_dat
     );
 
     let files = umd.list_files();
@@ -647,6 +657,10 @@ fn cmd_verify(path: PathBuf, deep: bool) -> Result<(), Box<dyn std::error::Error
         features.generation,
         if deep { ", deep" } else { "" }
     );
+
+    if features.is_loose_filesystem {
+        return verify_loose_gen10_disc(&mut vfs, deep);
+    }
 
     // 1. Verify first.dat GPDA + nested GPDAs
     let first_gpda = vfs.first_dat()?;
@@ -932,14 +946,192 @@ fn cmd_verify(path: PathBuf, deep: bool) -> Result<(), Box<dyn std::error::Error
     }
 
     // 11. Deep: Verify 100% of MotionPortrait / 3D rig assets when present on disc
-    let has_mp = map.leaf_entries().any(|e| {
-        let low = e.name.to_ascii_lowercase();
-        low.ends_with(".fmdl") || low == "face.dat"
-    });
+    let has_mp = features.has_funi_union
+        || map.leaf_entries().any(|e| {
+            let low = e.name.to_ascii_lowercase();
+            low.ends_with(".fmdl") || low == "face.dat"
+        });
     if has_mp {
         verify_motionportrait_on_vfs(&mut vfs)?;
     }
 
+    Ok(())
+}
+
+fn verify_loose_gen10_disc(
+    vfs: &mut MountedVfs,
+    deep: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let all_files = vfs.umd().list_files();
+    let gim_files: Vec<String> = all_files
+        .iter()
+        .filter(|f| f.path.to_ascii_lowercase().ends_with(".gim"))
+        .map(|f| f.path.clone())
+        .collect();
+    let tga_files: Vec<String> = all_files
+        .iter()
+        .filter(|f| f.path.to_ascii_lowercase().ends_with(".tga"))
+        .map(|f| f.path.clone())
+        .collect();
+    let pkg_files: Vec<String> = all_files
+        .iter()
+        .filter(|f| f.path.to_ascii_lowercase().ends_with(".pkg"))
+        .map(|f| f.path.clone())
+        .collect();
+    let pmf_files: Vec<String> = all_files
+        .iter()
+        .filter(|f| f.path.to_ascii_lowercase().ends_with(".pmf"))
+        .map(|f| f.path.clone())
+        .collect();
+    let adx_files: Vec<String> = all_files
+        .iter()
+        .filter(|f| {
+            let low = f.path.to_ascii_lowercase();
+            low.ends_with(".adx") || low.ends_with(".ahx")
+        })
+        .map(|f| f.path.clone())
+        .collect();
+    let voice_dat_files: Vec<String> = all_files
+        .iter()
+        .filter(|f| {
+            let low = f.path.to_ascii_lowercase();
+            low.contains("sound/voice/") && low.ends_with(".dat")
+        })
+        .map(|f| f.path.clone())
+        .collect();
+
+    println!(
+        "  [OK] Loose Gen 1.0 UMD layout: {} total files (.gim={}, .tga={}, .pkg={}, .adx/.ahx={}, voice.dat={}, .pmf={})",
+        all_files.len(),
+        gim_files.len(),
+        tga_files.len(),
+        pkg_files.len(),
+        adx_files.len(),
+        voice_dat_files.len(),
+        pmf_files.len()
+    );
+
+    // 1. Decode GIM images (sample 16 in quick mode, 100% in --deep mode)
+    let gim_limit = if deep { gim_files.len() } else { gim_files.len().min(16) };
+    for p in gim_files.iter().take(gim_limit) {
+        let raw = vfs.umd_mut().read_file(p)?;
+        let img = decode_gim(&raw).map_err(|e| format!("GIM decode {p}: {e}"))?;
+        if img.width == 0 || img.height == 0 {
+            return Err(format!("decoded 0x0 GIM: {p}").into());
+        }
+    }
+    println!(
+        "  [OK] Decoded {gim_limit}/{} loose .gim images (100% pass)",
+        gim_files.len()
+    );
+
+    if !deep {
+        return Ok(());
+    }
+
+    // 2. Decode 100% of grayscale .tga depth maps
+    for p in &tga_files {
+        let raw = vfs.umd_mut().read_file(p)?;
+        let tga = decode_tga_grayscale(&raw).map_err(|e| format!("TGA decode {p}: {e}"))?;
+        if tga.width == 0 || tga.height == 0 {
+            return Err(format!("decoded 0x0 TGA: {p}").into());
+        }
+    }
+    println!(
+        "  [OK] Decoded {}/{} grayscale .tga depth maps (100% pass)",
+        tga_files.len(),
+        tga_files.len()
+    );
+
+    // 3. Parse 100% of .pkg UI sprite sheets
+    let mut pkg_sprites = 0usize;
+    for p in &pkg_files {
+        let raw = vfs.umd_mut().read_file(p)?;
+        let pkg = PkgSpriteSheet::parse(&raw).map_err(|e| format!("PKG parse {p}: {e}"))?;
+        pkg_sprites += pkg.cells.len();
+    }
+    println!(
+        "  [OK] Parsed {}/{} .pkg UI sprite sheets ({pkg_sprites} sprites, 100% pass)",
+        pkg_files.len(),
+        pkg_files.len()
+    );
+
+    // 4. Verify 100% of loose ADX/AHX headers + 100% of sound/voice/*.dat wrappers + sample decodes
+    let mut bgm_decoded = false;
+    let mut se_decoded = false;
+    for p in &adx_files {
+        let raw = vfs.umd_mut().read_file(p)?;
+        let _info = inspect_audio(&raw).map_err(|e| format!("audio inspect {p}: {e}"))?;
+        let low = p.to_ascii_lowercase();
+        if !bgm_decoded && low.contains("sound/bgm/") {
+            let dec = decode_audio(&raw).map_err(|e| format!("BGM decode {p}: {e}"))?;
+            if dec.samples.is_empty() {
+                return Err(format!("0 PCM samples in {p}").into());
+            }
+            bgm_decoded = true;
+        } else if !se_decoded && low.contains("sound/se/") {
+            let dec = decode_audio(&raw).map_err(|e| format!("SE decode {p}: {e}"))?;
+            if dec.samples.is_empty() {
+                return Err(format!("0 PCM samples in {p}").into());
+            }
+            se_decoded = true;
+        }
+    }
+    let mut voice_decoded = 0usize;
+    for (idx, p) in voice_dat_files.iter().enumerate() {
+        let raw = vfs.umd_mut().read_file(p)?;
+        if !is_yakusoku_voice_dat(&raw) {
+            return Err(format!("invalid Gen 1.0 voice wrapper: {p}").into());
+        }
+        let parsed = parse_yakusoku_voice_dat(&raw).map_err(|e| format!("voice {p}: {e}"))?;
+        if parsed.ahx_header.sample_rate == 0 {
+            return Err(format!("0 Hz AHX header in {p}").into());
+        }
+        if idx < 4 {
+            let (dec, env) =
+                decode_yakusoku_voice_dat(&raw).map_err(|e| format!("voice decode {p}: {e}"))?;
+            if dec.samples.is_empty() || env.steps.is_empty() {
+                return Err(format!("empty voice decode or envelope in {p}").into());
+            }
+            voice_decoded += 1;
+        }
+    }
+    println!(
+        "  [OK] Verified {}/{} loose ADX/AHX + {}/{} voice .dat lip-sync+AHX wrappers (bgm_dec={bgm_decoded}, se_dec={se_decoded}, voice_dec={voice_decoded}, 100% pass)",
+        adx_files.len(),
+        adx_files.len(),
+        voice_dat_files.len(),
+        voice_dat_files.len()
+    );
+
+    // 5. Validate & demux 100% of .pmf cutscenes
+    for p in &pmf_files {
+        let reader = vfs.open_umd_reader(p)?;
+        let mut demux = PsmfDemuxer::open(reader).map_err(|e| format!("PMF {p}: {e}"))?;
+        let hdr = demux.header().clone();
+        if hdr.video_width == 0 || hdr.video_height == 0 {
+            return Err(format!("0x0 PMF resolution in {p}").into());
+        }
+        let stats = demux
+            .scan_stats(Some(200))
+            .map_err(|e| format!("PMF demux {p}: {e}"))?;
+        if stats.video_packets == 0 || stats.audio_packets == 0 || stats.first_video_pts.is_none() {
+            return Err(format!("PMF {p} missing ES packets").into());
+        }
+    }
+    println!(
+        "  [OK] Verified & demuxed {}/{} PSMF (.pmf) cutscenes (100% pass)",
+        pmf_files.len(),
+        pmf_files.len()
+    );
+
+    // 6. Scripts (.dat + .btd + map*.bin + VM smoke)
+    verify_scripts_on_vfs(vfs)?;
+
+    // 7. MotionPortrait v1 (.mpb + .tga + face/hair/lip GIM + 0x20/0x66 bindings)
+    if vfs.features().has_mpb_v1 {
+        verify_motionportrait_on_vfs(vfs)?;
+    }
     Ok(())
 }
 
@@ -960,6 +1152,21 @@ fn cmd_disasm(
             )
         })?
         .clone();
+
+    if host.generation() == ogw_vfs::EngineGeneration::Gen1_0 {
+        let obj = host.parse_obj_v1(resolved.script_id)?;
+        println!(
+            "; Script #{} ({}) | path={}",
+            resolved.script_id,
+            resolved.stem,
+            resolved
+                .loose_umd_path
+                .as_deref()
+                .unwrap_or(&resolved.obj_entry.path),
+        );
+        print!("{}", obj.disassemble(limit));
+        return Ok(());
+    }
 
     let obj = host.parse_obj(resolved.script_id)?;
     let vp = host.parse_voicepack(resolved.script_id)?;
@@ -1017,6 +1224,12 @@ fn cmd_verify_motionportrait(path: PathBuf) -> Result<(), Box<dyn std::error::Er
 }
 
 fn verify_motionportrait_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error::Error>> {
+    if vfs.features().has_mpb_v1 {
+        return verify_motionportrait_v1_on_vfs(vfs);
+    }
+    if vfs.features().has_funi_union {
+        return verify_motionportrait_funi_on_vfs(vfs);
+    }
     let map = vfs.seekmap().ok_or("disc has no seekmap")?.clone();
 
     // 1. Parse manifests & emotion table from first.dat/text
@@ -1389,6 +1602,360 @@ fn verify_motionportrait_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std:
     Ok(())
 }
 
+fn verify_motionportrait_v1_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error::Error>> {
+    let mut resolver = SceneAssetResolver::index(vfs);
+    let rigs = resolver.mp_v1_rigs().to_vec();
+    if rigs.is_empty() {
+        return Err("no Gen 1.0 .mpb MotionPortrait v1 rigs indexed".into());
+    }
+
+    let mut total_gims = 0usize;
+    let mut total_meshes = 0usize;
+    for rig in &rigs {
+        let mpb_raw = vfs.read_virtual(&rig.mpb_path)?;
+        let _face = ItomFaceData::parse(&mpb_raw)
+            .map_err(|e| format!("failed to parse {}: {e}", rig.mpb_path))?;
+        let (bundle, decoded_textures) = resolver
+            .load_mp_v1_rig_index(vfs, rig)
+            .map_err(|e| format!("failed to load MP v1 rig {}: {e}", rig.variant))?;
+        total_gims += decoded_textures.len();
+
+        let mut inst = MotionPortraitInstance::from_mp_bundle(bundle);
+        inst.set_viewport(40.0, -88.0, 400.0, 400.0);
+        for pass in 0..3 {
+            match pass {
+                0 => inst.set_mouth_open(0.0),
+                1 => {
+                    inst.set_head_pose(-1.5, 2.0, -2.0, 0);
+                    inst.set_gaze_target(0.02, -0.02, 0.02, -0.02, 0);
+                    inst.set_mouth_open(0.8);
+                    inst.set_manual_blink(Some(0.65));
+                }
+                _ => {
+                    inst.set_head_pose(1.5, -2.0, 2.0, 0);
+                    inst.set_manual_blink(None);
+                    inst.set_mouth_open(0.35);
+                }
+            }
+            inst.update(0.08);
+            let meshes = inst.evaluate_meshes();
+            if meshes.is_empty() {
+                return Err(format!("MP v1 rig {} evaluated 0 meshes", rig.variant).into());
+            }
+            validate_evaluated_render_meshes(&rig.variant, &meshes)?;
+            for m in &meshes {
+                if !decoded_textures.contains_key(&m.texture_key) {
+                    return Err(format!(
+                        "MP v1 rig {} mesh {} references missing texture {}",
+                        rig.variant, m.name, m.texture_key
+                    )
+                    .into());
+                }
+            }
+            total_meshes += meshes.len();
+        }
+    }
+
+    // Cross-verify 0x20 (SOS_TALK -> data/mp/<stem>.btd) and 0x66..0x6b MP instructions across all scripts
+    let mut btd_refs: Vec<(String, String, bool)> = Vec::new();
+    let mut mp_ops = 0usize;
+    {
+        let mut host = VfsScriptHost::open(vfs)?;
+        let n_scripts = host.resolved_scripts().len();
+        for sid in 0..n_scripts {
+            let stem = host.resolved_scripts()[sid].stem.clone();
+            let obj = host.parse_obj_v1(sid)?;
+            for insn in &obj.instructions {
+                match insn.opcode {
+                    0x20 => {
+                        if let Some(ref btd_name) = insn.text {
+                            let clean = btd_name.trim();
+                            if !clean.is_empty() {
+                                btd_refs.push((stem.clone(), clean.to_string(), true));
+                            }
+                        } else {
+                            let mode = if insn.raw_args.len() >= 2 {
+                                u16::from_le_bytes([insn.raw_args[0], insn.raw_args[1]])
+                            } else {
+                                0
+                            };
+                            if mode != 0 {
+                                let derived = stem
+                                    .strip_prefix("s_")
+                                    .or_else(|| stem.strip_prefix("S_"))
+                                    .unwrap_or(&stem)
+                                    .to_string();
+                                btd_refs.push((stem.clone(), derived, false));
+                            }
+                        }
+                    }
+                    0x66 | 0x67 | 0x6a | 0x6b => {
+                        mp_ops += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut sos_calls = 0usize;
+    for (stem, clean, explicit) in &btd_refs {
+        let found = resolver
+            .load_btd_table(vfs, clean)
+            .map_err(|e| format!("0x20 {clean} in {stem}: {e}"))?;
+        if found.is_some() {
+            sos_calls += 1;
+        } else if *explicit {
+            return Err(format!("0x20 SOS_TALK in {stem} references missing BTD {clean:?}").into());
+        }
+    }
+
+    println!(
+        "  [OK] Gen 1.0 MotionPortrait v1 (.mpb + .tga): {}/{} rigs parsed & evaluated ({total_gims} .gim layers, {total_meshes} meshes, 100% pass)",
+        rigs.len(),
+        rigs.len()
+    );
+    println!(
+        "  [OK] Gen 1.0 S.O.S. / MP bindings verified: {sos_calls} 0x20 SOS_TALK -> .btd refs, {mp_ops} 0x66/67/6a/6b MP ops (errors=0)"
+    );
+    Ok(())
+}
+
+fn verify_motionportrait_funi_on_vfs(
+    vfs: &mut MountedVfs,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let map = vfs.seekmap().ok_or("disc has no seekmap")?.clone();
+    let mut resolver = SceneAssetResolver::index(vfs);
+    let funi_entries = resolver.funi_entries().to_vec();
+    if funi_entries.is_empty() {
+        return Err("no Gen 2.0b .funi 3D Union archives found in seekmap".into());
+    }
+
+    // 1. Parse Actor.csv / Scene.csv union binding tables
+    let csv_entries: Vec<_> = map
+        .leaf_entries()
+        .filter(|e| {
+            let p = e.path.to_ascii_lowercase();
+            let n = e.name.to_ascii_lowercase();
+            (n == "actor.csv" || n == "scene.csv") && p.contains("union")
+        })
+        .cloned()
+        .collect();
+    let mut csv_rows = 0usize;
+    for entry in &csv_entries {
+        let raw = vfs.read_seekmap_entry(entry)?;
+        let tbl = UnionBindingTable::parse(&raw)
+            .map_err(|e| format!("failed to parse {}: {e}", entry.path))?;
+        csv_rows += tbl.rows.len();
+    }
+    println!(
+        "  [OK] Union CSV manifests: {}/{} parsed ({csv_rows} ON,ACTOR/SCENE/UNIT directives)",
+        csv_entries.len(),
+        csv_entries.len()
+    );
+
+    // 2. Parse 100% of .funi archives and every embedded FSKL, FMDL v2, FMOT, and GIM!
+    let mut total_fskl = 0usize;
+    let mut total_fmdl = 0usize;
+    let mut total_fmot = 0usize;
+    let mut total_gim = 0usize;
+    let mut external_refs = 0usize;
+    let mut total_verts = 0usize;
+    let mut total_tris = 0usize;
+    let mut rigs_evaluated = 0usize;
+    let mut eval_meshes = 0usize;
+
+    for entry in &funi_entries {
+        let raw = vfs.read_seekmap_entry(entry)?;
+        let funi = FuniArchive::parse(&raw)
+            .map_err(|e| format!("failed to parse .funi {}: {e}", entry.path))?;
+        let mut has_skl = false;
+        let mut has_mdl = false;
+        let mut sampled_fmot_in_funi = 0usize;
+
+        for (idx, sub) in funi.entries.iter().enumerate() {
+            // Skip 0-byte external/shared asset placeholders (e.g. shared body GIM references)
+            if sub.size == 0 {
+                external_refs += 1;
+                continue;
+            }
+            let bytes = funi
+                .entry_bytes(idx)
+                .ok_or_else(|| format!("missing sub-entry #{idx} in {}", entry.path))?;
+            match sub.kind {
+                FuniEntryKind::Fskl => {
+                    let skl = FsklSkeleton::parse(bytes).map_err(|e| {
+                        format!("failed to parse FSKL {} in {}: {e}", sub.name, entry.path)
+                    })?;
+                    if skl.bones.is_empty() || skl.topological_order().len() != skl.bones.len() {
+                        return Err(format!("invalid FSKL {} in {}", sub.name, entry.path).into());
+                    }
+                    total_fskl += 1;
+                    has_skl = true;
+                }
+                FuniEntryKind::Fmdl => {
+                    let mdl = FmdlModel::parse(bytes).map_err(|e| {
+                        format!("failed to parse FMDL {} in {}: {e}", sub.name, entry.path)
+                    })?;
+                    if mdl.vertices.is_empty() || mdl.batches.is_empty() {
+                        return Err(format!("empty FMDL {} in {}", sub.name, entry.path).into());
+                    }
+                    for v in &mdl.vertices {
+                        if !v.position[0].is_finite()
+                            || !v.position[1].is_finite()
+                            || !v.position[2].is_finite()
+                            || !v.uv[0].is_finite()
+                            || !v.uv[1].is_finite()
+                        {
+                            return Err(format!(
+                                "non-finite vertex in FMDL {} ({})",
+                                sub.name, entry.path
+                            )
+                            .into());
+                        }
+                    }
+                    for b in &mdl.batches {
+                        if b.triangles.len() % 3 != 0 {
+                            return Err(format!(
+                                "non-triangle batch in FMDL {} ({})",
+                                sub.name, entry.path
+                            )
+                            .into());
+                        }
+                        for &ti in &b.triangles {
+                            if (ti as usize) >= b.batch_vertices.len() {
+                                return Err(format!(
+                                    "OOB triangle index in FMDL {} ({})",
+                                    sub.name, entry.path
+                                )
+                                .into());
+                            }
+                        }
+                        total_tris += b.triangles.len() / 3;
+                    }
+                    total_verts += mdl.vertices.len();
+                    total_fmdl += 1;
+                    has_mdl = true;
+                }
+                FuniEntryKind::Fmot => {
+                    let clip = FmotClip::parse(bytes).map_err(|e| {
+                        format!("failed to parse FMOT {} in {}: {e}", sub.name, entry.path)
+                    })?;
+                    // Sample start/mid/end on first 8 clips per .funi to keep verification brisk yet thorough
+                    if sampled_fmot_in_funi < 8 {
+                        let dur = clip.duration_seconds();
+                        for t in [0.0f32, dur * 0.5, dur] {
+                            for sample in clip.sample_pose(t, false).values() {
+                                for v in [
+                                    sample.pos[0],
+                                    sample.pos[1],
+                                    sample.pos[2],
+                                    sample.rot_deg[0],
+                                    sample.rot_deg[1],
+                                    sample.rot_deg[2],
+                                    sample.scale[0],
+                                    sample.scale[1],
+                                    sample.scale[2],
+                                ]
+                                .into_iter()
+                                .flatten()
+                                {
+                                    if !v.is_finite() {
+                                        return Err(format!(
+                                            "non-finite FMOT sample in {} ({})",
+                                            sub.name, entry.path
+                                        )
+                                        .into());
+                                    }
+                                }
+                            }
+                        }
+                        sampled_fmot_in_funi += 1;
+                    }
+                    total_fmot += 1;
+                }
+                FuniEntryKind::Gim => {
+                    let img = decode_gim(bytes).map_err(|e| {
+                        format!("failed to decode GIM {} in {}: {e}", sub.name, entry.path)
+                    })?;
+                    if img.width == 0 || img.height == 0 {
+                        return Err(format!("0x0 GIM {} in {}", sub.name, entry.path).into());
+                    }
+                    total_gim += 1;
+                }
+                _ => {}
+            }
+        }
+
+        // Assemble and evaluate every complete 3D rig (FSKL + FMDL) in this .funi archive
+        if has_skl && has_mdl {
+            if let Some((_name, mut inst, _textures, _mot)) = resolver
+                .load_funi_entry_rig(vfs, entry, None)
+                .map_err(|e| format!("failed to assemble .funi rig {}: {e}", entry.path))?
+            {
+                inst.set_viewport(40.0, -24.0, 400.0, 320.0);
+                inst.set_head_pose(1.0, -1.5, 0.5, 0);
+                inst.set_mouth_open(0.6);
+                inst.update(0.15);
+                let meshes = inst.evaluate_meshes();
+                if meshes.is_empty() {
+                    return Err(format!(".funi rig {} evaluated 0 meshes", entry.path).into());
+                }
+                validate_evaluated_render_meshes(&entry.name, &meshes)?;
+                eval_meshes += meshes.len();
+                rigs_evaluated += 1;
+            }
+        }
+    }
+
+    println!(
+        "  [OK] Gen 2.0b .funi 3D Union archives: {}/{} parsed (FSKL={total_fskl}, FMDL v2={total_fmdl} [{total_verts} verts, {total_tris} tris], FMOT={total_fmot}, GIM={total_gim}, external_refs={external_refs}, 100% pass)",
+        funi_entries.len(),
+        funi_entries.len()
+    );
+    println!(
+        "  [OK] Assembled & evaluated {rigs_evaluated} .funi 3D rigs ({eval_meshes} skinned meshes, 0 NaNs, 100% pass)"
+    );
+
+    // 3. Cross-verify OP 1700..1706 S.O.S. II bindings across all scripts
+    let mut host = VfsScriptHost::open(vfs)?;
+    let n_scripts = host.resolved_scripts().len();
+    let mut op1700_menus = 0usize;
+    let mut op1700_targets = 0usize;
+    let mut op170x_ops = 0usize;
+    for sid in 0..n_scripts {
+        let stem = host.resolved_scripts()[sid].stem.clone();
+        let obj = host.parse_obj(sid)?;
+        let n = obj.instructions.len();
+        for insn in &obj.instructions {
+            match (insn.opcode, &insn.operands) {
+                (1700, ObjOperands::Sos2TopicMenu { groups }) => {
+                    for g in groups {
+                        for o in &g.options {
+                            if (o.target_insn as usize) >= n {
+                                return Err(format!(
+                                    "OOB OP 1700 jump target {} >= {n} in #{sid} ({stem})[{}]",
+                                    o.target_insn, insn.index
+                                )
+                                .into());
+                            }
+                            op1700_targets += 1;
+                        }
+                    }
+                    op1700_menus += 1;
+                }
+                (1701..=1706, _) => {
+                    op170x_ops += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    println!(
+        "  [OK] Gen 2.0b S.O.S. II script bindings verified: {op1700_menus} OP 1700 topic menus ({op1700_targets} jump targets), {op170x_ops} OP 1701..1706 actor/camera ops (errors=0)"
+    );
+    Ok(())
+}
+
 fn validate_evaluated_render_meshes(
     context: &str,
     meshes: &[ogw_motionportrait::RenderMesh],
@@ -1731,6 +2298,9 @@ fn verify_live2d_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error::
 }
 
 fn verify_scripts_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error::Error>> {
+    if vfs.features().is_loose_filesystem {
+        return verify_gen10_scripts_on_vfs(vfs);
+    }
     let mut host = VfsScriptHost::open(vfs)?;
     let script_count = host.resolved_scripts().len();
     let tables = host.tables().clone();
@@ -1771,6 +2341,19 @@ fn verify_scripts_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error:
             .map(|l| l.entries.len())
             .unwrap_or(0),
     );
+    if !tables.hint_mails.is_empty()
+        || !tables.pamphlet_phases.is_empty()
+        || !tables.stamps.is_empty()
+    {
+        println!(
+            "  [OK] Gen 2.0b RES.DAT CSV tables (charas={}, items={}, hint_mails={}, pamphlet_phases={}, stamps={})",
+            tables.chara_names.as_ref().map(|t| t.entries.len()).unwrap_or(0),
+            tables.item_list.as_ref().map(|t| t.entries.len()).unwrap_or(0),
+            tables.hint_mails.len(),
+            tables.pamphlet_phases.len(),
+            tables.stamps.len(),
+        );
+    }
 
     // 2. Parse, disassemble, lower to IR, and cross-reference 100% of .obj.gz + voicepacks
     let zz1 = host.zz1().clone();
@@ -1841,6 +2424,34 @@ fn verify_scripts_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error:
                                 opt.target_insn, insn.index
                             )
                             .into());
+                        }
+                    }
+                }
+                (107, ObjOperands::ChoiceMenu { options, .. }) => {
+                    observed_zz2_positions.push((sid as u32, insn.index as u32));
+                    for opt in options {
+                        if (opt.target_insn as usize) >= n {
+                            return Err(format!(
+                                "OOB OP 107 jump target {} >= {n} in #{sid} ({stem})[{}]",
+                                opt.target_insn, insn.index
+                            )
+                            .into());
+                        }
+                    }
+                }
+                (1300, ObjOperands::Sos2ItemHint { subcmd: 2, .. }) => {
+                    observed_zz2_positions.push((sid as u32, insn.index as u32));
+                }
+                (1700, ObjOperands::Sos2TopicMenu { groups }) => {
+                    for g in groups {
+                        for opt in &g.options {
+                            if (opt.target_insn as usize) >= n {
+                                return Err(format!(
+                                    "OOB OP 1700 jump target {} >= {n} in #{sid} ({stem})[{}]",
+                                    opt.target_insn, insn.index
+                                )
+                                .into());
+                            }
                         }
                     }
                 }
@@ -1953,6 +2564,110 @@ fn verify_scripts_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+fn verify_gen10_scripts_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error::Error>> {
+    let smoke = {
+        let mut host = VfsScriptHost::open(vfs)?;
+        let script_count = host.resolved_scripts().len();
+        if script_count == 0 {
+            return Err("no Gen 1.0 data/script/s_*.dat scripts found".into());
+        }
+
+        let mut total_insns = 0usize;
+        let mut total_dialogues = 0usize;
+        let mut unique_opcodes = BTreeSet::new();
+        for sid in 0..script_count {
+            let stem = host.resolved_scripts()[sid].stem.clone();
+            let obj = host
+                .parse_obj_v1(sid)
+                .map_err(|e| format!("failed to parse Gen 1.0 script #{sid} ({stem}): {e}"))?;
+            let n = obj.instructions.len();
+            for insn in &obj.instructions {
+                unique_opcodes.insert(insn.opcode);
+                if insn.opcode == 0x01
+                    && insn
+                        .text
+                        .as_deref()
+                        .is_some_and(|t| !t.trim().is_empty())
+                {
+                    total_dialogues += 1;
+                }
+                if let Some(tgt) = insn.target_index {
+                    if tgt >= n {
+                        return Err(format!(
+                            "OOB Gen 1.0 jump target {tgt} >= {n} in #{sid} ({stem})[{}]",
+                            insn.index
+                        )
+                        .into());
+                    }
+                }
+            }
+            let ir = obj.to_ir(Some(sid), Some(stem.clone()));
+            if ir.instructions.len() != obj.instructions.len() {
+                return Err(format!("Gen 1.0 IR lowering length mismatch in #{sid} ({stem})").into());
+            }
+            total_insns += n;
+        }
+
+        println!(
+            "  [OK] Parsed & lowered {script_count}/{script_count} Gen 1.0 OBJ\\0 scripts ({total_insns} insns, {total_dialogues} dialogues, {} unique opcodes, 0 unknown, 0 errors)",
+            unique_opcodes.len()
+        );
+
+        host.run_headless_smoke_test(32)?
+    };
+
+    // Parse 100% of data/mp/*.btd S.O.S. topic tables and data/map/map*.bin tables
+    let btd_files: Vec<String> = vfs
+        .list_usrdir_files("data/mp/")
+        .into_iter()
+        .filter(|f| f.path.to_ascii_lowercase().ends_with(".btd"))
+        .map(|f| f.path)
+        .collect();
+    let mut btd_groups = 0usize;
+    let mut btd_choices = 0usize;
+    for p in &btd_files {
+        let raw = vfs.umd_mut().read_file(p)?;
+        let tbl = BtdTopicTable::parse(&raw).map_err(|e| format!("BTD parse {p}: {e}"))?;
+        btd_groups += tbl.groups.len();
+        btd_choices += tbl.groups.iter().map(|g| g.choices.len()).sum::<usize>();
+    }
+    let map_files: Vec<String> = vfs
+        .list_usrdir_files("data/map/")
+        .into_iter()
+        .filter(|f| f.path.to_ascii_lowercase().ends_with(".bin"))
+        .map(|f| f.path)
+        .collect();
+    let mut map_events = 0usize;
+    for p in &map_files {
+        let raw = vfs.umd_mut().read_file(p)?;
+        let tbl = YakusokuMapTable::parse(&raw);
+        map_events += tbl.events.len();
+    }
+    println!(
+        "  [OK] Parsed {}/{} S.O.S. .btd tables ({btd_groups} groups, {btd_choices} choices) and {}/{} map*.bin tables ({map_events} hotspots)",
+        btd_files.len(),
+        btd_files.len(),
+        map_files.len(),
+        map_files.len()
+    );
+
+    if !smoke.save_state_roundtrip_ok {
+        return Err("Gen 1.0 headless ScriptVm save-state JSON round-trip check failed".into());
+    }
+    println!(
+        "  [OK] Headless VM smoke test from {} (#{}): {} steps, scripts_visited={:?}, dialogues={}, choices={}, save_roundtrip=ok, final={}",
+        smoke.start_script_name,
+        smoke.start_script_id,
+        smoke.steps_executed,
+        smoke.scripts_visited,
+        smoke.dialogues_seen,
+        smoke.choices_seen,
+        smoke.final_yield
+    );
+
+    Ok(())
+}
+
 fn cmd_scene_smoke(
     path: PathBuf,
     script: Option<String>,
@@ -2019,10 +2734,27 @@ fn cmd_scene_smoke(
                 rt.block()
             );
 
-            // 2. Step through Script #1 (_0000ESS1 / AKYO_0000A / _AKYO_0000A) to exercise real BGs, CGs, portraits, audio, and VoicePack lip-sync
-            if rt.host().resolved_scripts().len() > 1 {
-                let s1_name = rt.host().resolved_scripts()[1].stem.clone();
-                rt.start_script_id(1)?;
+            // 2. Step through first story script (when distinct from entry, or next story script)
+            let story_id = rt.host().first_story_script_id();
+            let second_id = if story_id != entry_id {
+                Some(story_id)
+            } else if gen == ogw_vfs::EngineGeneration::Gen2_0b {
+                rt.host()
+                    .resolved_scripts()
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, r)| {
+                        *idx != entry_id && !r.stem.to_ascii_uppercase().starts_with("A00_")
+                    })
+                    .map(|(idx, _)| idx)
+            } else if rt.host().resolved_scripts().len() > 1 {
+                Some(if entry_id == 1 { 0 } else { 1 })
+            } else {
+                None
+            };
+            if let Some(s1_id) = second_id {
+                let s1_name = rt.host().resolved_scripts()[s1_id].stem.clone();
+                rt.start_script_id(s1_id)?;
                 let half = (steps / 2).max(1);
                 let y1 = step_scene_headlessly(&mut rt, half)?;
                 // Verify SaveManager JSON slot round-trip + full scene restore mid-script
@@ -2030,7 +2762,7 @@ fn cmd_scene_smoke(
                 let y2 = step_scene_headlessly(&mut rt, steps.saturating_sub(half))?;
                 yields_processed += y1 + y2;
                 println!(
-                    "  [OK] Script #1 ({s1_name}): {} yields, backlog={}, read_tracked={}, final={:?}",
+                    "  [OK] Story script #{s1_id} ({s1_name}): {} yields, backlog={}, read_tracked={}, final={:?}",
                     y1 + y2,
                     rt.state().backlog.len(),
                     rt.vm().state().read_messages.len(),
@@ -2386,8 +3118,7 @@ fn cmd_dump_translations(
 
     for sid in 0..script_count {
         let stem = host.resolved_scripts()[sid].stem.clone();
-        let obj = host.parse_obj(sid)?;
-        let ir = IrScript::lower(&obj, Some(sid), Some(stem.clone()));
+        let ir = host.parse_ir(sid)?;
         let tpl = extract_translation_template(&disc_id, sid, &stem, &ir);
         if tpl.entries.is_empty() {
             continue;
@@ -2483,8 +3214,7 @@ fn cmd_verify_translations(
             continue;
         };
         let raw_json = std::fs::read_to_string(file_path)?;
-        let obj = host.parse_obj(entry.script_id)?;
-        let ir = IrScript::lower(&obj, Some(entry.script_id), Some(entry.stem.clone()));
+        let ir = host.parse_ir(entry.script_id)?;
         let check = verify_script_translation(&ir, &raw_json);
         total_translatable_in_files += check.total_translatable;
         total_translated += check.translated_entries;

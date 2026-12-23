@@ -18,15 +18,25 @@ Guyzware PSP games ship on standard Sony UMD discs formatted as **ISO9660** (204
     │   ├── RES.DAT               # Main nested GPDA resource archive (Oreimo 1/2, etc.)
     │   └── DUMMY.DAT             # Optional disc padding (Gen 2.1)
     └── USRDIR/
-        ├── first.dat             # Resident boot GPDA archive (present in all verified gens)
+        ├── first.dat             # Resident boot GPDA archive (Gen 1.1+)
         ├── resource.dat          # Main nested GPDA resource archive (Gen 1.1 Toradora)
         ├── envpsp.dat            # UTF-16LE game/system config (Gen 2.0+)
         ├── 1flist.dir / 3flist.dir # Disc/Memory Stick path lists (Gen 1.1)
-        ├── *.afs / *.awb         # Streaming CRI audio banks
+        ├── *.afs / *.awb         # Streaming CRI audio banks (Gen 1.1+)
         ├── *.pmf                 # Sony PSMF cutscenes
+        ├── data/                 # Gen 1.0 loose asset tree (Yakusoku: script/, bg/, bu/, mp/, mp_*/, map/, *.pmf)
+        ├── sound/                # Gen 1.0 loose CRI audio tree (bgm/*.adx, se/**/*.adx, voice/*.dat)
+        ├── save/contents.dat     # Gen 1.0 3-entry save banner bundle (PIC1.PNG, ICON0.PNG, RIFF WAVE)
         ├── libfont.prx           # Sony PGF font module
         └── libpsmfplayer.prx / psmf.prx
 ```
+
+## Gen 1.0 Loose-File Layout (*Suzumiya Haruhi no Yakusoku*, `ULJS-00124`)
+
+Gen 1.0 predates Guyzware's GPDA/seekmap packer: `first.dat`, `resource.dat`, and `INSDIR/RES.DAT` are absent, and all **18,709** game assets reside directly in ISO9660 subdirectories under `PSP_GAME/USRDIR/`:
+- `data/script/s_*.dat` (640 compact `OBJ\0` scripts), `data/bg/*.gim`, `data/bu/*.{gim,pkg}`, `data/mp/*.btd`, `data/mp_*/*.{mpb,tga,gim}`, `data/map/map*.bin`, `data/*.pmf`.
+- `sound/bgm/*.adx`, `sound/se/**/*.adx`, `sound/voice/*.{dat,ahx}`.
+- `save/contents.dat`: little-endian header `(u32 total_size, u32 pair_count)` followed by `(offset, size)` pairs for embedded `PIC1.PNG`, `ICON0.PNG`, and RIFF `WAVE` chime.
 
 ## `UMD_DATA.BIN` Format
 

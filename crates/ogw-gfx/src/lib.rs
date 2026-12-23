@@ -2,7 +2,9 @@ pub mod compositor;
 pub mod gim;
 pub mod hub_ui;
 pub mod image_io;
+pub mod pkg;
 pub mod text;
+pub mod tga;
 pub mod vn_ui;
 
 pub use compositor::{
@@ -22,7 +24,11 @@ pub use hub_ui::{
     HIT_ACTION_E, HIT_ACTION_F, HIT_BACK, HIT_SUBTAB_BASE, HIT_TAB_BASE,
 };
 pub use image_io::{decode_png_rgba, downscale_rgba_bilinear, encode_png_rgba, DecodedRgbaImage};
+pub use pkg::{PkgAnimStep, PkgSpriteCell, PkgSpriteLayer, PkgSpriteSheet};
 pub use text::{GlyphAtlas, JapaneseFont, RasterizedGlyph};
+pub use tga::{
+    build_synthetic_grayscale_tga, decode_tga_grayscale, decode_tga_rgba, DecodedGrayscaleImage,
+};
 pub use vn_ui::{
     push_backlog_overlay_ui, push_banner_ui, push_choice_menu_ui, push_dialogue_box_ui,
     push_mobile_touch_hud_ui, push_movie_handoff_ui, push_mp_topic_menu_ui, push_ois_choice_ui,
