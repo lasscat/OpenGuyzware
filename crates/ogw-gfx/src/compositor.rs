@@ -701,6 +701,56 @@ impl SceneCompositor {
         self.cached_textures.insert(key.to_string(), entry);
     }
 
+    /// Uploads or updates a named RGBA8888 texture in-place (for dynamic video frames without reallocating).
+    pub fn upsert_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: &str,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) {
+        let w = width.max(1);
+        let h = height.max(1);
+        if let Some(existing) = self.cached_textures.get(key) {
+            if existing.width == w && existing.height == h {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &existing._texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    rgba,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(4 * w),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                return;
+            }
+        }
+        let entry = create_gpu_texture(
+            device,
+            queue,
+            &self.bind_group_layout,
+            &self.sampler_linear,
+            key,
+            w,
+            h,
+            rgba,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        self.cached_textures.insert(key.to_string(), entry);
+    }
+
     /// Drops all cached scene textures (e.g. when switching discs or scripts).
     pub fn clear_texture_cache(&mut self) {
         self.cached_textures.clear();

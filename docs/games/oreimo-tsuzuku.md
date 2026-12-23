@@ -11,8 +11,8 @@
 ## Verified Archive & Asset Layout
 
 - **Multi-Disc Structure**:
-  - **Disc 1 (`NPJH-50568`)**: Revised edition of *Oreimo Portable* routes (`RES.DAT` = 203,726,848 bytes, `first.dat` = 1,742,848 bytes, 300 scripts, 13 `.moc`, 689 `.mtn`).
-  - **Disc 2 (`NPJH-50569`)**: Sequel routes (`RES.DAT` = 205,637,632 bytes, `first.dat` = 2,058,240 bytes, 269 scripts, 24 `.moc`, 381 `.mtn`).
+  - **Disc 1 (`NPJH-50568`)**: Revised edition of *Oreimo Portable* routes (`RES.DAT` = 203,726,848 bytes, `first.dat` = 1,742,848 bytes, 300 scripts, 13 `.moc`, 689 `.mtn`). `envpsp.dat` header flags `(is_disc1=1, is_disc2=0)`.
+  - **Disc 2 (`NPJH-50569`)**: Sequel routes (`RES.DAT` = 205,637,632 bytes, `first.dat` = 2,058,240 bytes, 269 scripts, 24 `.moc`, 381 `.mtn`). `envpsp.dat` header flags `(is_disc1=0, is_disc2=1)`.
 - **Gen 2.1 Format Changes (Both Discs)**:
   - Dropped `.dat` suffix on GPDA container names (`image_bg`, `live2d`, `script`, etc., 13 top-level containers).
   - `first.dat/seekmap` is now a nested GPDA wrapping `res.map.gz` (root named `res.dat`).
@@ -23,6 +23,16 @@
   - Audio: CRI ADX2 / AWB (`bgm.awb`, `comment.awb`, `music.awb`, `se.awb`, `voice.awb`) + `.hca` (`v1.02` & `v1.03`).
   - Video: Disc 1 has `OIP_OP/ED/GEB01/GEB02.pmf`; Disc 2 has `OIP_OP.pmf`, `OreImo_BS_ED2.pmf`, `OreImo_BS_ED_KA.pmf`.
 
-## Game-Specific Subsystems (`profiles/oreimo`)
+## Implemented Gameplay & Multi-Disc Subsystems (Milestone 6)
 
-- Shares core O.I.S. & Tsukkomi framework with *Oreimo Portable* (Gen 2.0), plus expanded routes, additional Live2D models, and **seamless Disc 1 ↔ Disc 2 switching** with shared system save flags.
+- **Seamless Multi-Disc Mounting & Shared System Save**:
+  - `ogw-vfs::MultiDiscMount` inspects `envpsp.dat` disc flags (`(1, 0)` vs `(0, 1)`) and unifies Disc 1 (`NPJH-50568`) and Disc 2 (`NPJH-50569`) under logical series ID `NPJH-50568`.
+  - Shared `system.json` (`ogw-engine::SystemSave`) stores global script flags (`G[*]`), per-disc `zz2.tmp` visited choices, per-disc `zz3.tmp` read messages, unlocked CGs/BGMs, and cleared endings separately from per-slot story saves (`slot_XX.json`).
+  - Launch both discs together in `ogw-desktop` via `--play --disc2 <disc2.iso>` and hot-swap anytime with `F8` / HUD button / Gamepad `R2` (or `DISC` touch HUD button on Android).
+  - Verify cross-disc hot-swapping & shared `system.json` persistence headlessly via `ogw-cli multi-disc-smoke <disc1.iso> <disc2.iso>`.
+- **Live2D O.I.S. `hit*.txt` Interaction Mask Hit-Testing**:
+  - Pointer clicks and touch taps during active O.I.S. (`OP 1300`/`1301`) scenes map virtual `480×272` coordinates back into `.moc` canvas UV space and hit-test the character's `hit*.txt` binary masks (`hit00.txt`..`hit62.txt`), triggering Live2D O.I.S. reactions and visual feedback.
+- **In-Game Clue/Chat & Email/BBS Popups (`OP 1600` & `OP 1700`)**:
+  - `OreimoDocumentUi` (`OP 1600` clue/chat memos and `OP 1700` mail/BBS articles) renders via `ogw-gfx::push_oreimo_document_ui` with title/author/date headers and wrapped Japanese body text.
+- **Live `.pmf` Cutscene Playback Bridge**:
+  - `ogw-desktop` streams `PsmfDemuxer`'s H.264 + ATRAC3plus (`EA3` OMA) packets through runtime-detected `ffmpeg` into a live `wgpu` video quad + synced `rodio` audio, falling back cleanly to the skippable handoff card when `ffmpeg` is absent.

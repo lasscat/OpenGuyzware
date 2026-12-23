@@ -18,8 +18,8 @@ use ogw_motionportrait::{
 };
 use ogw_script::{IrScript, ObjOperands, Zz1Table, Zz2Table, Zz3Table};
 use ogw_vfs::{
-    detect_disc_features, is_gzip, load_seekmap_from_first_dat, GpdaArchive, MountedVfs, ParamSfo,
-    UmdData, UmdSource,
+    detect_disc_features, is_gzip, load_seekmap_from_first_dat, GpdaArchive, MountedVfs,
+    MultiDiscMount, ParamSfo, UmdData, UmdSource,
 };
 use ogw_video::PsmfDemuxer;
 
@@ -136,6 +136,16 @@ enum Commands {
         #[arg(long, default_value_t = 120)]
         steps: usize,
     },
+    /// Mount a multi-disc title (e.g. Oreimo Tsuzuku Disc 1 + Disc 2) and verify cross-disc hot-switching & shared system.json persistence
+    MultiDiscSmoke {
+        /// Path to Disc 1 .iso or extracted UMD directory
+        disc1: PathBuf,
+        /// Path to Disc 2 .iso or extracted UMD directory
+        disc2: PathBuf,
+        /// Maximum interactive scene yields to step per disc
+        #[arg(long, default_value_t = 40)]
+        steps: usize,
+    },
     /// Run non-destructive integrity verification across UMD, first.dat, seekmap, zz1-3, and GIMs
     Verify {
         /// Path to a .iso file or extracted UMD directory
@@ -188,6 +198,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             script,
             steps,
         } => cmd_scene_smoke(path, script, steps),
+        Commands::MultiDiscSmoke {
+            disc1,
+            disc2,
+            steps,
+        } => cmd_multi_disc_smoke(disc1, disc2, steps),
         Commands::Verify { path, deep } => cmd_verify(path, deep),
     }
 }
@@ -2018,6 +2033,13 @@ fn step_scene_headlessly(
             RuntimeBlock::OisChoice => {
                 rt.choose(0)?;
             }
+            RuntimeBlock::MpTopicMenu => {
+                rt.expand_mp_topic(0);
+                let _ = rt.choose_mp_topic_option(0, 0)?;
+            }
+            RuntimeBlock::DocumentPopup => {
+                rt.advance()?;
+            }
             RuntimeBlock::Tsukkomi => {
                 rt.resolve_tsukkomi(true)?;
             }
@@ -2046,4 +2068,136 @@ fn verify_save_roundtrip(
     let ok = loaded == snap && qloaded == snap;
     rt.restore_snapshot(loaded)?;
     Ok(ok)
+}
+
+fn cmd_multi_disc_smoke(
+    disc1: PathBuf,
+    disc2: PathBuf,
+    steps: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    println!(
+        "Running Multi-Disc smoke test on {:?} + {:?} (steps={steps})...",
+        disc1.file_name().unwrap_or_default(),
+        disc2.file_name().unwrap_or_default()
+    );
+
+    let mount = MultiDiscMount::open_discs(&[disc1, disc2], &[], true)?;
+    if !mount.is_multi_disc() || mount.disc_count() != 2 {
+        return Err("expected 2 mounted discs in MultiDiscMount".into());
+    }
+    let slots = mount.discs().to_vec();
+    println!(
+        "  [OK] Logical series ID: {} | Disc 1: {} (flags={:?}) | Disc 2: {} (flags={:?})",
+        mount.logical_series_id(),
+        slots[0].disc_id,
+        slots[0].envpsp_flags,
+        slots[1].disc_id,
+        slots[1].envpsp_flags,
+    );
+
+    let save_dir = std::env::temp_dir().join(format!(
+        "ogw_multidisc_smoke_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mgr = SaveManager::new(&save_dir);
+
+    let run_result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let mut rt = SceneRuntime::open_multi_disc(mount, None)?;
+        rt.set_verify_audio_headers(true);
+        let mut sys = mgr.load_or_init_system_save(rt.logical_series_id())?;
+        rt.apply_system_save(&sys);
+
+        // 1. Step Disc 1 Script #1 and set a sentinel global flag to verify cross-disc carry-over
+        if rt.host().resolved_scripts().len() > 1 {
+            rt.start_script_id(1)?;
+        }
+        let d1_yields = step_scene_headlessly(&mut rt, steps)?;
+        rt.vm_mut_global_sentinel(9000, 12345);
+        let d1_id = rt.host().disc_id().to_string();
+        let d1_reads = rt.vm().state().read_messages.len();
+        if !rt.state().stats.resolution_errors.is_empty() {
+            return Err(format!(
+                "Disc 1 asset errors: {:?}",
+                rt.state().stats.resolution_errors
+            )
+            .into());
+        }
+        sys = rt.export_system_save(Some(&sys));
+        mgr.save_system_save(&sys)?;
+        println!(
+            "  [OK] Disc 1 ({d1_id}): {d1_yields} yields, zz3_read={d1_reads}, cgs={}, bgms={}",
+            sys.unlocked_cgs.len(),
+            sys.unlocked_bgms.len(),
+        );
+
+        // 2. Hot-swap to Disc 2 and verify global flag carried over automatically
+        let switched_d2 = rt.switch_next_disc(None, &mut sys)?;
+        mgr.save_system_save(&sys)?;
+        if switched_d2 == d1_id {
+            return Err(
+                format!("expected disc switch away from {d1_id}, still on {switched_d2}").into(),
+            );
+        }
+        if rt.vm().get_var(ogw_script::VarScope::Global, 9000) != 12345 {
+            return Err(
+                "global flag G[9000] did not persist across Disc 1 -> Disc 2 switch".into(),
+            );
+        }
+        if rt.host().resolved_scripts().len() > 1 {
+            rt.start_script_id(1)?;
+        }
+        let d2_yields = step_scene_headlessly(&mut rt, steps)?;
+        rt.vm_mut_global_sentinel(9001, 54321);
+        let d2_reads = rt.vm().state().read_messages.len();
+        if !rt.state().stats.resolution_errors.is_empty() {
+            return Err(format!(
+                "Disc 2 asset errors: {:?}",
+                rt.state().stats.resolution_errors
+            )
+            .into());
+        }
+        sys = rt.export_system_save(Some(&sys));
+        mgr.save_system_save(&sys)?;
+        println!(
+            "  [OK] Disc 2 ({switched_d2}): {d2_yields} yields, zz3_read={d2_reads}, carried G[9000]=12345"
+        );
+
+        // 3. Reload system.json from disk and hot-swap back to Disc 1 -> verify BOTH discs' progress survived
+        let mut reloaded_sys = mgr
+            .load_system_save()?
+            .ok_or("system.json missing after multi-disc save")?;
+        let back_d1 = rt.switch_disc(0, None, &mut reloaded_sys)?;
+        if back_d1 != d1_id {
+            return Err(format!("expected switch back to {d1_id}, got {back_d1}").into());
+        }
+        if rt.vm().get_var(ogw_script::VarScope::Global, 9000) != 12345
+            || rt.vm().get_var(ogw_script::VarScope::Global, 9001) != 54321
+        {
+            return Err("shared global flags did not persist on Disc 2 -> Disc 1 return".into());
+        }
+        if rt.vm().state().read_messages.len() < d1_reads {
+            return Err(format!(
+                "Disc 1 read messages regressed: {} < {d1_reads}",
+                rt.vm().state().read_messages.len()
+            )
+            .into());
+        }
+        if reloaded_sys.read_messages_for_disc(&switched_d2).len() < d2_reads {
+            return Err("Disc 2 read messages missing from shared system.json".into());
+        }
+        println!(
+            "  [OK] Returned to Disc 1 ({back_d1}) with shared system.json verified: G[9000]=12345, G[9001]=54321, D1_read={}, D2_read={}, total_bgms={}",
+            reloaded_sys.read_messages_for_disc(&d1_id).len(),
+            reloaded_sys.read_messages_for_disc(&switched_d2).len(),
+            reloaded_sys.unlocked_bgms.len(),
+        );
+        Ok(())
+    })();
+
+    let _ = std::fs::remove_dir_all(&save_dir);
+    run_result
 }

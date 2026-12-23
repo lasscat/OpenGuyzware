@@ -1,13 +1,15 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ogw_gfx::DecodedGim;
+use ogw_motionportrait::MpEmotionLevel;
 use ogw_script::{
     ChoiceOption, DialogueLine, IrOp, IrScript, LayerImageCmd, LayerSlot, ObjOperands, ObjScript,
     OisChoiceOption, PortraitOp, ScriptError, ScriptVm, TextSegment, VmHost, VmYield, VoicePack,
     VoicePackEntry, Zz1Table, Zz2Table, Zz3Table,
 };
-use ogw_vfs::{EngineGeneration, MountedVfs};
+use ogw_vfs::{format_disc_id, DiscSlot, EngineGeneration, MountedVfs, MultiDiscMount};
 use serde::{Deserialize, Serialize};
 
 use crate::assets::{
@@ -18,8 +20,13 @@ use crate::portrait::{
     Live2dPortraitActor, MotionPortraitActor, MpTopicSlot, SavedLive2dPortraitState,
     SavedMotionPortraitState, SavedPortraitState, StaticSpritePortrait,
 };
-use crate::profile::{PortraitActor, PSP_VIRTUAL_HEIGHT, PSP_VIRTUAL_WIDTH};
-use crate::save::{BacklogEntry, SaveSnapshot};
+use crate::profile::{
+    canonical_series_save_id, PortraitActor, PSP_VIRTUAL_HEIGHT, PSP_VIRTUAL_WIDTH,
+};
+use crate::save::{
+    BacklogEntry, InventoryItem, OreimoDocumentKind, OreimoDocumentPopup, SaveSnapshot, SystemSave,
+    TownMapPin,
+};
 use crate::script_host::{load_disc_text_tables, DiscTextTables, ResolvedScriptEntry};
 
 const MAX_BACKLOG_ENTRIES: usize = 200;
@@ -517,6 +524,32 @@ pub struct MovieHandoff {
     pub skippable: bool,
 }
 
+/// Active Toradora! Portable! `OP 803` / `OP 804` MotionPortrait conversation topic & intensity menu,
+/// backed by `mptable.dat` emotion lookup.
+#[derive(Debug, Clone)]
+pub struct MpTopicPresentation {
+    pub character_key: String,
+    pub emotion_level: MpEmotionLevel,
+    pub emotion_state_index: usize,
+    pub slots: Vec<MpTopicSlot>,
+    pub selected_topic: usize,
+    /// When `Some(idx)`, shows the intensity/dialogue options of `slots[idx]`;
+    /// when `None`, shows the top-level topic cards.
+    pub expanded_topic: Option<usize>,
+    pub selected_option: usize,
+}
+
+/// Result of hit-testing a virtual `480×272` pointer/touch coordinate against Live2D `hit*.txt` masks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Live2dHitResult {
+    pub slot: u32,
+    pub character_id: u32,
+    pub mask_name: String,
+    pub zone_index: usize,
+    pub u: f32,
+    pub v: f32,
+}
+
 /// Audio cue emitted by `SceneRuntime` for live playback in `ogw-desktop` (or inspection in `ogw-cli`).
 #[derive(Debug, Clone)]
 pub enum AudioCue {
@@ -549,11 +582,17 @@ pub enum AudioCue {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuntimeBlock {
     Ready,
-    Wait { remaining_secs: f32 },
+    Wait {
+        remaining_secs: f32,
+    },
     Dialogue,
     Choice,
     OisChoice,
     Tsukkomi,
+    /// Toradora! Portable! `OP 803` / `OP 804` MotionPortrait topic & intensity selector.
+    MpTopicMenu,
+    /// Oreimo `OP 1600` (Clue/Chat) or `OP 1700` (Mail/BBS) document popup waiting confirmation.
+    DocumentPopup,
     Movie,
     Halted,
 }
@@ -591,6 +630,22 @@ pub struct SceneState {
     pub motion_portrait: Option<MotionPortraitActor>,
     pub mp_topics: BTreeMap<u32, MpTopicSlot>,
     pub mp_active_slots: Vec<u32>,
+    pub mp_topic_menu: Option<MpTopicPresentation>,
+    pub active_speaker_slots: Vec<u16>,
+    pub location_name: Option<String>,
+    pub location_bg_id: Option<String>,
+    pub calendar_date: Option<(u8, u8, u8)>,
+    pub map_pins: Vec<TownMapPin>,
+    pub map_event_labels: Vec<String>,
+    pub map_overlay_active: bool,
+    pub inventory: Vec<InventoryItem>,
+    pub ois_active: bool,
+    pub last_ois_hit: Option<Live2dHitResult>,
+    pub last_ois_hit_remaining_secs: f32,
+    pub document_popup: Option<OreimoDocumentPopup>,
+    pub unlocked_cgs: BTreeSet<String>,
+    pub unlocked_bgms: BTreeSet<String>,
+    pub cleared_endings: BTreeSet<String>,
     pub portrait_tint: [f32; 3],
     pub screen_overlay: ScreenOverlayState,
     pub camera: CameraState,
@@ -622,6 +677,22 @@ impl Default for SceneState {
             motion_portrait: None,
             mp_topics: BTreeMap::new(),
             mp_active_slots: Vec::new(),
+            mp_topic_menu: None,
+            active_speaker_slots: Vec::new(),
+            location_name: None,
+            location_bg_id: None,
+            calendar_date: None,
+            map_pins: Vec::new(),
+            map_event_labels: Vec::new(),
+            map_overlay_active: false,
+            inventory: Vec::new(),
+            ois_active: false,
+            last_ois_hit: None,
+            last_ois_hit_remaining_secs: 0.0,
+            document_popup: None,
+            unlocked_cgs: BTreeSet::new(),
+            unlocked_bgms: BTreeSet::new(),
+            cleared_endings: BTreeSet::new(),
             portrait_tint: [1.0, 1.0, 1.0],
             screen_overlay: ScreenOverlayState::default(),
             camera: CameraState::default(),
@@ -665,6 +736,8 @@ pub struct SceneHost {
     pending_mp_blink: Option<(u32, u32, u32)>,
     pending_mp_camera: Option<[f32; 3]>,
     pending_mp_sway: Option<[f32; 2]>,
+    pending_mp_topic_yield: bool,
+    pending_document_yield: bool,
     pub state: SceneState,
     /// When true, verifies CRI audio headers on every BGM/SE/Voice cue (used by `ogw-cli scene-smoke`).
     pub verify_audio_headers: bool,
@@ -706,6 +779,8 @@ impl SceneHost {
             pending_mp_blink: None,
             pending_mp_camera: None,
             pending_mp_sway: None,
+            pending_mp_topic_yield: false,
+            pending_document_yield: false,
             state: SceneState::default(),
             verify_audio_headers: false,
         })
@@ -798,6 +873,82 @@ impl SceneHost {
     /// Loads a resident UI atlas from `first.dat/image_sharing` (e.g. `sg_megwin.gim`).
     pub fn load_ui_atlas(&mut self, name: &str) -> Result<Option<Arc<DecodedGim>>> {
         self.assets.load_ui_atlas(&mut self.vfs, name)
+    }
+
+    fn take_pending_mp_topic_yield(&mut self) -> bool {
+        std::mem::take(&mut self.pending_mp_topic_yield)
+    }
+
+    fn take_pending_document_yield(&mut self) -> bool {
+        std::mem::take(&mut self.pending_document_yield)
+    }
+
+    fn update_location_from_bg_path(&mut self, asset_path: &str) {
+        let Some(ref places) = self.tables.place_names else {
+            return;
+        };
+        let fname = asset_path.rsplit('/').next().unwrap_or(asset_path);
+        let stem = fname
+            .strip_suffix(".gim.gz")
+            .or_else(|| fname.strip_suffix(".GIM.GZ"))
+            .or_else(|| fname.strip_suffix(".gim"))
+            .or_else(|| fname.strip_suffix(".GIM"))
+            .unwrap_or(fname);
+        if let Some(entry) = places
+            .entries
+            .iter()
+            .find(|p| p.bg_id.eq_ignore_ascii_case(stem))
+        {
+            self.state.location_bg_id = Some(entry.bg_id.clone());
+            self.state.location_name = Some(entry.name.clone());
+        }
+    }
+
+    fn set_location_by_place_index(&mut self, place_idx: i32) {
+        if place_idx < 0 {
+            self.state.location_bg_id = None;
+            self.state.location_name = None;
+            return;
+        }
+        if let Some(ref places) = self.tables.place_names {
+            if let Some(entry) = places.entries.get(place_idx as usize) {
+                self.state.location_bg_id = Some(entry.bg_id.clone());
+                self.state.location_name = Some(entry.name.clone());
+            }
+        }
+    }
+
+    fn record_toradora_item_event(&mut self, tag: &str) {
+        let trimmed = tag.trim();
+        let digits: String = trimmed
+            .rsplit('_')
+            .next()
+            .unwrap_or(trimmed)
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .collect();
+        let Ok(item_id) = digits.parse::<usize>() else {
+            return;
+        };
+        if self.state.inventory.iter().any(|i| i.item_id == item_id) {
+            return;
+        }
+        let (name, description) = self
+            .tables
+            .item_list
+            .as_ref()
+            .and_then(|tbl| tbl.entries.get(item_id))
+            .map(|e| (e.name.clone(), e.description.clone()))
+            .unwrap_or_else(|| (trimmed.to_string(), String::new()));
+
+        self.state.banner_text = Some(format!("アイテム入手: {name}"));
+        self.state.banner_remaining_secs = 3.5;
+        self.state.inventory.push(InventoryItem {
+            item_id,
+            tag: trimmed.to_string(),
+            name,
+            description,
+        });
     }
 
     pub fn decode_bgm(&self, channel: u8, track_id: u32) -> Result<Option<ResolvedAudioTrack>> {
@@ -999,7 +1150,7 @@ impl SceneHost {
                     actor.topics.insert(*slot_id, slot);
                 }
             }
-            // OP 804: MP_SLOT_LIST (count, slot_ids[count])
+            // OP 804: MP_SLOT_LIST (count, slot_ids[count]) -> triggers interactive OP 803 topic menu
             (804, ObjOperands::FixedI32(vals)) => {
                 let count = vals.first().copied().unwrap_or(0).max(0) as usize;
                 let slots: Vec<u32> = vals
@@ -1010,7 +1161,11 @@ impl SceneHost {
                     .collect();
                 self.state.mp_active_slots = slots.clone();
                 if let Some(ref mut actor) = self.state.motion_portrait {
-                    actor.active_topic_slots = slots;
+                    actor.active_topic_slots = slots.clone();
+                }
+                let has_registered = slots.iter().any(|s| self.state.mp_topics.contains_key(s));
+                if has_registered {
+                    self.pending_mp_topic_yield = true;
                 }
             }
             // OP 805: MP_BEGIN
@@ -1561,13 +1716,21 @@ impl VmHost for SceneHost {
             .resolve_layer_gim(&mut self.vfs, cmd.layer, cmd.image_id)
         {
             Ok(asset) => {
-                if asset.is_some() {
+                if let Some(ref resolved) = asset {
                     match cmd.layer {
                         LayerSlot::Background
                         | LayerSlot::BackgroundOverlay
-                        | LayerSlot::BackgroundSub => self.state.stats.bg_resolved += 1,
+                        | LayerSlot::BackgroundSub => {
+                            self.state.stats.bg_resolved += 1;
+                            if cmd.layer == LayerSlot::Background {
+                                self.update_location_from_bg_path(&resolved.path);
+                            }
+                        }
                         LayerSlot::EventCg | LayerSlot::EventCgDiff => {
-                            self.state.stats.cg_resolved += 1
+                            self.state.stats.cg_resolved += 1;
+                            let cg_key =
+                                format!("{}:{}", format_disc_id(&self.disc_id), cmd.image_id);
+                            self.state.unlocked_cgs.insert(cg_key);
                         }
                         LayerSlot::CutIn | LayerSlot::CutInAlt => {
                             self.state.stats.cutin_resolved += 1
@@ -1690,6 +1853,8 @@ impl VmHost for SceneHost {
         } else if let Some(slot) = self.state.active_bgm_label.get_mut(usize::from(channel)) {
             *slot = Some(format!("BGM #{track_id}"));
         }
+        let bgm_key = format!("{}:{track_id}", format_disc_id(&self.disc_id));
+        self.state.unlocked_bgms.insert(bgm_key);
         self.state.audio_cues.push(AudioCue::PlayBgm {
             channel,
             track_id,
@@ -1749,14 +1914,181 @@ impl VmHost for SceneHost {
         });
     }
 
-    fn on_game_command(&mut self, _opcode: u16, _mnemonic: &str, _operands: &ObjOperands) {}
+    fn on_game_command(&mut self, opcode: u16, _mnemonic: &str, operands: &ObjOperands) {
+        match (opcode, operands) {
+            // OP 712: SLOT_MASK — Toradora multi-speaker lip-sync mask `[1, slotA, slotB, ...]`
+            // or `[0, -1, ...]` to clear; also supports explicit place_id display when `mode == 2`.
+            (712, ObjOperands::FixedI16(vals)) => {
+                let mode = vals.first().copied().unwrap_or(0);
+                if mode == 0 {
+                    self.state.active_speaker_slots.clear();
+                } else if mode == 1 {
+                    self.state.active_speaker_slots = vals
+                        .iter()
+                        .skip(1)
+                        .copied()
+                        .filter(|&s| s >= 0)
+                        .map(|s| s as u16)
+                        .collect();
+                } else if mode == 2 {
+                    if let Some(&place_idx) = vals.get(1) {
+                        self.set_location_by_place_index(i32::from(place_idx));
+                    }
+                }
+            }
+            // OP 713: PLACE_DISPLAY — explicit `placename.txt.gz` location index (`< 0` clears).
+            (713, ObjOperands::FixedI32(vals)) => {
+                let place_idx = vals.first().copied().unwrap_or(-1);
+                self.set_location_by_place_index(place_idx);
+            }
+            // OP 904: ITEM_EVENT — Toradora item acquisition (`D_ITM_NNN` -> `ItemList.csv.gz`).
+            (904, ObjOperands::SingleString { text, .. }) => {
+                self.record_toradora_item_event(text);
+            }
+            // OP 1004: SYS_CALENDAR — Toradora calendar date `[period, month, day, ...]`.
+            (1004, ObjOperands::FixedI32(vals)) => {
+                let period = vals.first().copied().unwrap_or(0).clamp(0, 255) as u8;
+                let month = vals.get(1).copied().unwrap_or(0).clamp(0, 12) as u8;
+                let day = vals.get(2).copied().unwrap_or(0).clamp(0, 31) as u8;
+                if month > 0 && day > 0 {
+                    self.state.calendar_date = Some((period, month, day));
+                }
+            }
+            // OP 1005: SYS_ROUTE_FLAG — Toradora route/ending completion flag.
+            (1005, ObjOperands::FixedI32(vals)) => {
+                if let Some(&flag) = vals.first() {
+                    if flag > 0 {
+                        self.state
+                            .cleared_endings
+                            .insert(format!("{}:ROUTE_{flag:03}", format_disc_id(&self.disc_id)));
+                    }
+                }
+            }
+            // OP 1100: MAP_COMMIT — activates Toradora town map pin display.
+            (1100, _) => {
+                self.state.map_overlay_active = !self.state.map_pins.is_empty();
+            }
+            // OP 1101: MAP_EVENT_LABEL — adds character/event marker on Toradora town map.
+            (1101, ObjOperands::SingleString { text, .. }) => {
+                if !text.is_empty() && !self.state.map_event_labels.contains(text) {
+                    self.state.map_event_labels.push(text.clone());
+                }
+            }
+            // OP 1102: MAP_PIN — places a Toradora town map location pin `(name, x, y)`.
+            (1102, ObjOperands::MapLocation { name, x, y }) => {
+                if !self
+                    .state
+                    .map_pins
+                    .iter()
+                    .any(|p| p.name == *name && p.x == *x && p.y == *y)
+                {
+                    self.state.map_pins.push(TownMapPin {
+                        name: name.clone(),
+                        x: *x,
+                        y: *y,
+                    });
+                }
+                if !name.is_empty() {
+                    self.state.location_name = Some(name.clone());
+                }
+            }
+            // OP 1300: OIS_MODE — Oreimo Interactive System active state.
+            (1300, ObjOperands::FixedI32(vals)) => {
+                let mode = vals.first().copied().unwrap_or(0);
+                // Mode 0/2/5 configure active O.I.S. topics/prompts; mode 1/3/99 end O.I.S.
+                self.state.ois_active = !matches!(mode, 1 | 3 | 99);
+            }
+            // OP 1600 (OREIMO_CLUE_UI) & OP 1700 (OREIMO_MAIL_UI): Oreimo document popups.
+            (1600 | 1700, ObjOperands::OreimoDocumentUi { subcmd, strings }) => {
+                let kind = if opcode == 1700 {
+                    OreimoDocumentKind::MailBbs
+                } else {
+                    OreimoDocumentKind::ClueChat
+                };
+                match *subcmd {
+                    0 => {
+                        let popup =
+                            self.state
+                                .document_popup
+                                .get_or_insert_with(|| OreimoDocumentPopup {
+                                    kind,
+                                    visible: true,
+                                    title: None,
+                                    author: None,
+                                    date: None,
+                                    lines: Vec::new(),
+                                });
+                        popup.kind = kind;
+                        popup.visible = true;
+                        if kind == OreimoDocumentKind::MailBbs {
+                            popup.title = None;
+                            popup.author = None;
+                            popup.date = None;
+                            popup.lines.clear();
+                        }
+                    }
+                    1 => {
+                        if let Some(ref mut popup) = self.state.document_popup {
+                            popup.visible = false;
+                        }
+                    }
+                    2 => {
+                        let popup =
+                            self.state
+                                .document_popup
+                                .get_or_insert_with(|| OreimoDocumentPopup {
+                                    kind,
+                                    visible: true,
+                                    title: None,
+                                    author: None,
+                                    date: None,
+                                    lines: Vec::new(),
+                                });
+                        popup.kind = kind;
+                        popup.visible = true;
+                        if kind == OreimoDocumentKind::MailBbs && strings.len() >= 4 {
+                            popup.title = Some(strings[0].clone());
+                            popup.author = Some(strings[1].clone());
+                            popup.date = Some(strings[2].clone());
+                            popup.lines = strings[3..]
+                                .iter()
+                                .flat_map(|s| s.split(['\n', '＿']).map(str::to_string))
+                                .collect();
+                        } else {
+                            for s in strings {
+                                if !s.is_empty() {
+                                    popup.lines.push(s.clone());
+                                }
+                            }
+                        }
+                        if !strings.is_empty() {
+                            self.pending_document_yield = true;
+                        }
+                    }
+                    3 => {
+                        if let Some(ref mut popup) = self.state.document_popup {
+                            popup.lines.clear();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
-/// Real-time frame-driven visual novel runtime owning `ScriptVm` + `SceneHost`.
+/// Real-time frame-driven visual novel runtime owning `ScriptVm` + `SceneHost`
+/// with optional multi-disc hot-swap (`MultiDiscMount`) and shared `SystemSave` persistence.
 pub struct SceneRuntime {
     vm: ScriptVm,
     host: SceneHost,
     block: RuntimeBlock,
+    disc_slots: Vec<DiscSlot>,
+    active_disc_index: usize,
+    logical_series_id: String,
+    override_dirs: Vec<PathBuf>,
+    verify_crc: bool,
     pub auto_mode: bool,
     pub skip_read_mode: bool,
     pub auto_delay_secs: f32,
@@ -1767,10 +2099,59 @@ pub struct SceneRuntime {
 }
 
 impl SceneRuntime {
-    /// Opens a `SceneRuntime` over a mounted `MountedVfs`, starting at the disc entry script
+    /// Opens a `SceneRuntime` over an owned `MountedVfs`, starting at the disc entry script
     /// (`STARTPOINT` / `AASTARTPOINT`) unless `start_script` overrides it.
     pub fn open(vfs: MountedVfs, start_script: Option<&str>) -> Result<Self> {
-        let mut host = SceneHost::open(vfs)?;
+        let override_dirs = vfs.override_dirs().to_vec();
+        let verify_crc = vfs.verify_crc();
+        let host = SceneHost::open(vfs)?;
+        let logical_series_id = host
+            .tables()
+            .envpsp
+            .as_ref()
+            .and_then(|e| e.multi_disc_save.as_ref())
+            .map(|m| format_disc_id(&m.disc1_id))
+            .unwrap_or_else(|| canonical_series_save_id(host.disc_id()));
+        Self::from_host(
+            host,
+            Vec::new(),
+            0,
+            logical_series_id,
+            override_dirs,
+            verify_crc,
+            start_script,
+        )
+    }
+
+    /// Opens a `SceneRuntime` over a [`MultiDiscMount`] (supporting seamless Disc 1 ↔ Disc 2
+    /// hot-swapping under one logical library session, e.g. *Oreimo Tsuzuku*).
+    pub fn open_multi_disc(mount: MultiDiscMount, start_script: Option<&str>) -> Result<Self> {
+        let slots = mount.discs().to_vec();
+        let active_index = mount.active_index();
+        let series_id = mount.logical_series_id().to_string();
+        let override_dirs = mount.override_dirs().to_vec();
+        let verify_crc = mount.verify_crc();
+        let host = SceneHost::open(mount.into_active_vfs())?;
+        Self::from_host(
+            host,
+            slots,
+            active_index,
+            series_id,
+            override_dirs,
+            verify_crc,
+            start_script,
+        )
+    }
+
+    fn from_host(
+        mut host: SceneHost,
+        disc_slots: Vec<DiscSlot>,
+        active_disc_index: usize,
+        logical_series_id: String,
+        override_dirs: Vec<PathBuf>,
+        verify_crc: bool,
+        start_script: Option<&str>,
+    ) -> Result<Self> {
         let zz2 = host.zz2().clone();
         let zz3 = host.zz3().clone();
         let mut vm = ScriptVm::new(Some(&zz2), Some(&zz3));
@@ -1793,6 +2174,11 @@ impl SceneRuntime {
             vm,
             host,
             block: RuntimeBlock::Ready,
+            disc_slots,
+            active_disc_index,
+            logical_series_id,
+            override_dirs,
+            verify_crc,
             auto_mode: false,
             skip_read_mode: false,
             auto_delay_secs: 1.2,
@@ -1803,8 +2189,205 @@ impl SceneRuntime {
         })
     }
 
+    pub fn disc_slots(&self) -> &[DiscSlot] {
+        &self.disc_slots
+    }
+
+    pub fn disc_count(&self) -> usize {
+        self.disc_slots.len().max(1)
+    }
+
+    pub fn active_disc_index(&self) -> usize {
+        self.active_disc_index
+    }
+
+    pub fn can_switch_disc(&self) -> bool {
+        self.disc_slots.len() > 1
+    }
+
+    pub fn logical_series_id(&self) -> &str {
+        &self.logical_series_id
+    }
+
+    /// Dynamically attaches another disc image/folder (e.g. Disc 2 chosen at runtime on Android).
+    pub fn attach_disc(&mut self, path: PathBuf) -> Result<usize> {
+        let mut mount = MultiDiscMount::open_single(&path, &self.override_dirs, self.verify_crc)?;
+        let slot = mount.active_slot().clone();
+        if self.disc_slots.is_empty() {
+            // Seed slot 0 with the currently mounted disc metadata so slot indices stay consistent.
+            self.disc_slots.push(DiscSlot {
+                disc_number: 1,
+                path: PathBuf::new(),
+                disc_id: format_disc_id(self.host.disc_id()),
+                title: self
+                    .host
+                    .tables()
+                    .envpsp
+                    .as_ref()
+                    .map(|e| e.active_title().to_string()),
+                generation: self.host.generation(),
+                envpsp_flags: self
+                    .host
+                    .tables()
+                    .envpsp
+                    .as_ref()
+                    .and_then(|e| e.disc_flags),
+                partner_disc_ids: Vec::new(),
+            });
+        }
+        if !mount.logical_series_id().is_empty() && mount.logical_series_id() != "UNKNOWN" {
+            self.logical_series_id = mount.logical_series_id().to_string();
+        }
+        let _ = mount.active_vfs_mut();
+        self.disc_slots.push(slot);
+        Ok(self.disc_slots.len() - 1)
+    }
+
+    /// Applies shared cross-disc [`SystemSave`] progress (`global_vars`, current disc's
+    /// `zz2.tmp` visited choices, `zz3.tmp` read messages, unlocked CGs/BGMs, and cleared endings).
+    pub fn apply_system_save(&mut self, sys: &SystemSave) {
+        let disc_id = self.host.disc_id().to_string();
+        let vm_state = self.vm.state_mut();
+        for (&k, &v) in &sys.global_vars {
+            vm_state.global_vars.insert(k, v);
+        }
+        for (cid, chosen) in sys.visited_choices_for_disc(&disc_id) {
+            vm_state
+                .visited_choices
+                .entry(cid)
+                .or_default()
+                .extend(chosen);
+        }
+        vm_state
+            .read_messages
+            .extend(sys.read_messages_for_disc(&disc_id));
+
+        self.host
+            .state
+            .unlocked_cgs
+            .extend(sys.unlocked_cgs.iter().cloned());
+        self.host
+            .state
+            .unlocked_bgms
+            .extend(sys.unlocked_bgms.iter().cloned());
+        self.host
+            .state
+            .cleared_endings
+            .extend(sys.cleared_endings.iter().cloned());
+    }
+
+    /// Exports an updated [`SystemSave`] merging current global flags, `zz2`/`zz3` progress,
+    /// and unlocked CG/BGM/ending flags into `existing` (preserving other discs' data).
+    pub fn export_system_save(&self, existing: Option<&SystemSave>) -> SystemSave {
+        let mut sys = existing
+            .cloned()
+            .unwrap_or_else(|| SystemSave::new(&self.logical_series_id));
+        if sys.series_id.is_empty() {
+            sys.series_id = self.logical_series_id.clone();
+        }
+        let vm_state = self.vm.state();
+        sys.merge_disc_progress(
+            self.host.disc_id(),
+            &vm_state.global_vars,
+            &vm_state.visited_choices,
+            &vm_state.read_messages,
+        );
+        sys.unlocked_cgs
+            .extend(self.host.state.unlocked_cgs.iter().cloned());
+        sys.unlocked_bgms
+            .extend(self.host.state.unlocked_bgms.iter().cloned());
+        sys.cleared_endings
+            .extend(self.host.state.cleared_endings.iter().cloned());
+        sys
+    }
+
+    /// Hot-swaps seamlessly to another mounted disc (`disc_index`), preserving shared
+    /// [`SystemSave`] flags (`global_vars`, `zz2`/`zz3` per disc, unlocked CGs/endings).
+    pub fn switch_disc(
+        &mut self,
+        disc_index: usize,
+        start_script: Option<&str>,
+        system_save: &mut SystemSave,
+    ) -> Result<String> {
+        let Some(slot) = self.disc_slots.get(disc_index).cloned() else {
+            return Err(EngineError::Runtime(format!(
+                "disc index {disc_index} not mounted (count={})",
+                self.disc_slots.len()
+            )));
+        };
+        if slot.path.as_os_str().is_empty() {
+            return Err(EngineError::Runtime(
+                "cannot hot-swap back to a disc without a filesystem path".into(),
+            ));
+        }
+
+        // Capture current disc's progress into SystemSave before unmounting.
+        *system_save = self.export_system_save(Some(system_save));
+
+        let mut vfs = MountedVfs::open(&slot.path)?;
+        vfs.set_verify_crc(self.verify_crc);
+        for dir in &self.override_dirs {
+            vfs.push_override_dir(dir);
+        }
+
+        let verify_audio = self.host.verify_audio_headers;
+        let mut new_host = SceneHost::open(vfs)?;
+        new_host.verify_audio_headers = verify_audio;
+        let zz2 = new_host.zz2().clone();
+        let zz3 = new_host.zz3().clone();
+        let mut new_vm = ScriptVm::new(Some(&zz2), Some(&zz3));
+
+        let initial_id = match start_script {
+            Some(query) => new_host
+                .find_script(query)
+                .map(|r| r.script_id)
+                .ok_or_else(|| {
+                    EngineError::Runtime(format!(
+                        "script {query:?} not found on disc {}",
+                        slot.disc_id
+                    ))
+                })?,
+            None => new_host.entry_script_id(),
+        };
+        new_vm.start_script(&mut new_host, initial_id)?;
+
+        self.host = new_host;
+        self.vm = new_vm;
+        self.active_disc_index = disc_index;
+        self.block = RuntimeBlock::Ready;
+        self.backlog_open = false;
+        self.backlog_scroll = 0;
+
+        // Re-apply carried-over shared SystemSave onto the newly mounted disc!
+        self.apply_system_save(system_save);
+        Ok(self.host.disc_id().to_string())
+    }
+
+    /// Hot-swaps to the next mounted disc (`Disc 1` ↔ `Disc 2`), persisting `system_save`.
+    pub fn switch_next_disc(
+        &mut self,
+        start_script: Option<&str>,
+        system_save: &mut SystemSave,
+    ) -> Result<String> {
+        if self.disc_slots.len() <= 1 {
+            return Err(EngineError::Runtime(
+                "only one disc is mounted; pass --disc2 to enable disc switching".into(),
+            ));
+        }
+        let next = (self.active_disc_index + 1) % self.disc_slots.len();
+        self.switch_disc(next, start_script, system_save)
+    }
+
     pub fn vm(&self) -> &ScriptVm {
         &self.vm
+    }
+
+    pub fn vm_mut(&mut self) -> &mut ScriptVm {
+        &mut self.vm
+    }
+
+    pub fn vm_mut_global_sentinel(&mut self, var_id: u32, value: i32) {
+        self.vm.set_var(ogw_script::VarScope::Global, var_id, value);
     }
 
     pub fn host(&self) -> &SceneHost {
@@ -1870,9 +2453,20 @@ impl SceneRuntime {
         self.host.state.motion_portrait = None;
         self.host.state.mp_topics.clear();
         self.host.state.mp_active_slots.clear();
+        self.host.state.mp_topic_menu = None;
+        self.host.state.active_speaker_slots.clear();
+        self.host.state.map_pins.clear();
+        self.host.state.map_event_labels.clear();
+        self.host.state.map_overlay_active = false;
+        self.host.state.ois_active = false;
+        self.host.state.last_ois_hit = None;
+        self.host.state.last_ois_hit_remaining_secs = 0.0;
+        self.host.state.document_popup = None;
         self.host.pending_mp_blink = None;
         self.host.pending_mp_camera = None;
         self.host.pending_mp_sway = None;
+        self.host.pending_mp_topic_yield = false;
+        self.host.pending_document_yield = false;
         self.host.state.portrait_tint = [1.0, 1.0, 1.0];
         self.host.state.screen_overlay = ScreenOverlayState::default();
         self.host.state.camera = CameraState::default();
@@ -1915,6 +2509,13 @@ impl SceneRuntime {
                 self.host.state.banner_text = None;
             }
         }
+        if self.host.state.last_ois_hit_remaining_secs > 0.0 {
+            self.host.state.last_ois_hit_remaining_secs =
+                (self.host.state.last_ois_hit_remaining_secs - dt).max(0.0);
+            if self.host.state.last_ois_hit_remaining_secs <= 0.0 {
+                self.host.state.last_ois_hit = None;
+            }
+        }
 
         // 2. Update portrait animations & audio-synced lip-sync mouth openness.
         let (speaker_slot, mouth_open) = if let Some(ref dlg) = self.host.state.dialogue {
@@ -1932,9 +2533,14 @@ impl SceneRuntime {
             .values()
             .filter(|p| p.visible)
             .count();
+        let active_mask = self.host.state.active_speaker_slots.clone();
         for (&slot, portrait) in self.host.state.portraits.iter_mut() {
-            let is_speaking = (speaker_slot >= 0 && slot == speaker_slot as u16)
-                || (speaker_slot < 0 && visible_count == 1 && portrait.visible);
+            let is_speaking = (!active_mask.is_empty() && active_mask.contains(&slot))
+                || (speaker_slot >= 0 && slot == speaker_slot as u16)
+                || (speaker_slot < 0
+                    && active_mask.is_empty()
+                    && visible_count == 1
+                    && portrait.visible);
             portrait.set_mouth_open(if is_speaking { mouth_open } else { 0.0 });
             portrait.update(dt);
         }
@@ -2023,6 +2629,8 @@ impl SceneRuntime {
             RuntimeBlock::Ready
             | RuntimeBlock::Choice
             | RuntimeBlock::OisChoice
+            | RuntimeBlock::MpTopicMenu
+            | RuntimeBlock::DocumentPopup
             | RuntimeBlock::Movie
             | RuntimeBlock::Halted => {}
         }
@@ -2039,7 +2647,20 @@ impl SceneRuntime {
     fn step_until_blocked(&mut self, max_steps: usize) -> Result<()> {
         for _ in 0..max_steps {
             match self.vm.step(&mut self.host)? {
-                VmYield::Continue => continue,
+                VmYield::Continue => {
+                    if self.host.take_pending_mp_topic_yield() {
+                        if let Some(pres) = self.build_mp_topic_presentation() {
+                            self.host.state.mp_topic_menu = Some(pres);
+                            self.block = RuntimeBlock::MpTopicMenu;
+                            return Ok(());
+                        }
+                    }
+                    if self.host.take_pending_document_yield() {
+                        self.block = RuntimeBlock::DocumentPopup;
+                        return Ok(());
+                    }
+                    continue;
+                }
                 VmYield::Wait { duration_ms } => {
                     if duration_ms > 0 {
                         self.block = RuntimeBlock::Wait {
@@ -2189,6 +2810,7 @@ impl SceneRuntime {
                             visited: visited.contains(&i),
                         })
                         .collect();
+                    self.host.state.ois_active = true;
                     self.host.state.ois_choice = Some(OisChoicePresentation {
                         script_id,
                         insn_index,
@@ -2313,6 +2935,26 @@ impl SceneRuntime {
                     .unwrap_or(0);
                 self.choose(sel)
             }
+            RuntimeBlock::MpTopicMenu => {
+                let (expanded, sel_topic, sel_opt) = self
+                    .host
+                    .state
+                    .mp_topic_menu
+                    .as_ref()
+                    .map(|m| (m.expanded_topic, m.selected_topic, m.selected_option))
+                    .unwrap_or((None, 0, 0));
+                if let Some(topic_idx) = expanded {
+                    self.choose_mp_topic_option(topic_idx, sel_opt)?;
+                    Ok(())
+                } else {
+                    self.expand_mp_topic(sel_topic);
+                    Ok(())
+                }
+            }
+            RuntimeBlock::DocumentPopup => {
+                self.block = RuntimeBlock::Ready;
+                self.step_until_blocked(256)
+            }
             RuntimeBlock::Tsukkomi => self.resolve_tsukkomi(true),
             RuntimeBlock::Movie => self.skip_movie(),
             RuntimeBlock::Ready => self.step_until_blocked(256),
@@ -2320,13 +2962,200 @@ impl SceneRuntime {
         }
     }
 
-    /// Selects a choice or O.I.S. choice option index and resumes execution.
+    /// Selects a choice, O.I.S. choice, or Toradora `OP 803` MotionPortrait topic/option index.
     pub fn choose(&mut self, option_index: usize) -> Result<()> {
+        if self.block == RuntimeBlock::MpTopicMenu {
+            let expanded = self
+                .host
+                .state
+                .mp_topic_menu
+                .as_ref()
+                .and_then(|m| m.expanded_topic);
+            if let Some(topic_idx) = expanded {
+                self.choose_mp_topic_option(topic_idx, option_index)?;
+                return Ok(());
+            } else {
+                self.expand_mp_topic(option_index);
+                return Ok(());
+            }
+        }
         self.vm.choose(option_index)?;
         self.host.state.choice = None;
         self.host.state.ois_choice = None;
         self.block = RuntimeBlock::Ready;
         self.step_until_blocked(256)
+    }
+
+    fn build_mp_topic_presentation(&self) -> Option<MpTopicPresentation> {
+        let slots: Vec<MpTopicSlot> = self
+            .host
+            .state
+            .mp_active_slots
+            .iter()
+            .filter_map(|id| self.host.state.mp_topics.get(id).cloned())
+            .collect();
+        if slots.is_empty() {
+            return None;
+        }
+        let bundle_name = self
+            .host
+            .state
+            .motion_portrait
+            .as_ref()
+            .map(|mp| mp.bundle_name.as_str())
+            .unwrap_or("MP_TAIGA01");
+        let character_key = character_key_for_mp_bundle(bundle_name);
+        let mood = self.vm.get_var(ogw_script::VarScope::Local, 197).max(0) as usize;
+        let turn = self.vm.get_var(ogw_script::VarScope::Local, 254).max(0) as usize;
+        let preset = self
+            .host
+            .state
+            .motion_portrait
+            .as_ref()
+            .map(|mp| mp.instance.preset_id)
+            .unwrap_or(0);
+        let emotion_state_index = mood.saturating_add(turn).saturating_add(preset);
+        let emotion_level = self
+            .host
+            .assets
+            .mp_emotion_table()
+            .and_then(|t| t.lookup(&character_key, emotion_state_index))
+            .unwrap_or(MpEmotionLevel::Joy1);
+
+        Some(MpTopicPresentation {
+            character_key,
+            emotion_level,
+            emotion_state_index,
+            slots,
+            selected_topic: 0,
+            expanded_topic: None,
+            selected_option: 0,
+        })
+    }
+
+    /// Expands a Toradora `OP 803` MotionPortrait topic slot to show its intensity options.
+    pub fn expand_mp_topic(&mut self, topic_idx: usize) {
+        if let Some(ref mut menu) = self.host.state.mp_topic_menu {
+            if topic_idx < menu.slots.len() {
+                menu.selected_topic = topic_idx;
+                menu.expanded_topic = Some(topic_idx);
+                menu.selected_option = 0;
+            }
+        }
+    }
+
+    /// Returns from the Toradora `OP 803` intensity submenu back to the topic list.
+    pub fn collapse_mp_topic(&mut self) -> bool {
+        if let Some(ref mut menu) = self.host.state.mp_topic_menu {
+            if menu.expanded_topic.is_some() {
+                menu.expanded_topic = None;
+                menu.selected_option = 0;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Dispatches a Toradora `OP 803` MotionPortrait `(topic_idx, option_idx)` selection through
+    /// `mptable.dat` emotion lookup to its jump target instruction and resumes script execution.
+    pub fn choose_mp_topic_option(&mut self, topic_idx: usize, option_idx: usize) -> Result<usize> {
+        let Some(menu) = self.host.state.mp_topic_menu.take() else {
+            return Err(EngineError::Runtime(
+                "no active MotionPortrait topic menu".into(),
+            ));
+        };
+        let Some(slot) = menu.slots.get(topic_idx) else {
+            self.host.state.mp_topic_menu = Some(menu);
+            return Err(EngineError::Runtime(format!(
+                "MP topic index {topic_idx} out of bounds"
+            )));
+        };
+        let Some(opt) = slot
+            .options
+            .get(option_idx)
+            .or_else(|| slot.options.first())
+        else {
+            self.block = RuntimeBlock::Ready;
+            self.step_until_blocked(256)?;
+            return Ok(self.vm.state().pc);
+        };
+
+        // Look up the target emotion level in `mptable.dat` using `(character_key, state + option_idx)`.
+        let emotion = self
+            .host
+            .assets
+            .mp_emotion_table()
+            .and_then(|tbl| {
+                tbl.lookup(
+                    &menu.character_key,
+                    menu.emotion_state_index.saturating_add(option_idx),
+                )
+            })
+            .unwrap_or(menu.emotion_level);
+
+        let mut target = opt.emotion_targets[emotion.as_slot_index()] as usize;
+        if target == 0 {
+            if let Some(&fallback) = opt.emotion_targets.iter().find(|&&t| t > 0) {
+                target = fallback as usize;
+            }
+        }
+
+        if target > 0 {
+            self.vm.state_mut().pc = target;
+        }
+        self.block = RuntimeBlock::Ready;
+        self.step_until_blocked(256)?;
+        Ok(target)
+    }
+
+    /// Hit-tests a virtual `480×272` pointer/touch coordinate against active Live2D portraits
+    /// using Oreimo's `hit*.txt` interaction masks (during O.I.S. `OP 130x` scenes).
+    pub fn hit_test_live2d_virtual(&mut self, vx: f32, vy: f32) -> Option<Live2dHitResult> {
+        // Iterate visible Live2D actors from highest slot (frontmost) to lowest.
+        let candidates: Vec<(u32, u32, [f32; 2])> = self
+            .host
+            .state
+            .live2d_portraits
+            .iter()
+            .rev()
+            .filter(|(_, a)| a.visible && a.tint[3] > 0.01)
+            .filter_map(|(&slot, actor)| {
+                let uv = actor.virtual_to_normalized_uv(vx, vy)?;
+                Some((slot, actor.character_id, uv))
+            })
+            .collect();
+
+        for (slot, char_id, [u, v]) in candidates {
+            let masks = self
+                .host
+                .assets
+                .resolve_hit_masks_for_character(&mut self.host.vfs, char_id)
+                .ok()?;
+            for (zone_index, mask_name, mask) in masks {
+                if mask.hit_test_normalized(u, v) {
+                    let result = Live2dHitResult {
+                        slot,
+                        character_id: char_id,
+                        mask_name,
+                        zone_index,
+                        u,
+                        v,
+                    };
+                    // Trigger subtle Live2D O.I.S. feedback reaction on the hit portrait
+                    if let Some(actor) = self.host.state.live2d_portraits.get_mut(&slot) {
+                        match zone_index {
+                            0 => actor.set_blush(true),
+                            1 => actor.set_hint_id(3), // MAYU_PIKUPIKU
+                            _ => actor.set_hint_id(1), // MESEN_HAZUSHI
+                        }
+                    }
+                    self.host.state.last_ois_hit = Some(result.clone());
+                    self.host.state.last_ois_hit_remaining_secs = 2.0;
+                    return Some(result);
+                }
+            }
+        }
+        None
     }
 
     /// Resolves an active Tsukkomi prompt (`hit = true` on click/confirm inside window, `false` on timeout).
@@ -2380,6 +3209,22 @@ impl SceneRuntime {
             if total > 0 {
                 let next = (ois.selected as isize + delta).rem_euclid(total as isize) as usize;
                 ois.selected = next;
+            }
+        } else if let Some(ref mut mp) = self.host.state.mp_topic_menu {
+            if let Some(topic_idx) = mp.expanded_topic {
+                let total = mp.slots.get(topic_idx).map_or(0, |s| s.options.len());
+                if total > 0 {
+                    let next =
+                        (mp.selected_option as isize + delta).rem_euclid(total as isize) as usize;
+                    mp.selected_option = next;
+                }
+            } else {
+                let total = mp.slots.len();
+                if total > 0 {
+                    let next =
+                        (mp.selected_topic as isize + delta).rem_euclid(total as isize) as usize;
+                    mp.selected_topic = next;
+                }
             }
         }
     }
@@ -2486,6 +3331,12 @@ impl SceneRuntime {
             motion_portrait,
             portrait_tint: self.host.state.portrait_tint,
             backlog: self.host.state.backlog.iter().cloned().collect(),
+            location_name: self.host.state.location_name.clone(),
+            location_bg_id: self.host.state.location_bg_id.clone(),
+            calendar_date: self.host.state.calendar_date,
+            map_pins: self.host.state.map_pins.clone(),
+            inventory: self.host.state.inventory.clone(),
+            document_popup: self.host.state.document_popup.clone(),
         }
     }
 
@@ -2535,6 +3386,14 @@ impl SceneRuntime {
         self.host.state.screen_overlay = ScreenOverlayState::default();
         self.host.state.camera = CameraState::default();
         self.host.state.chapter_title = snap.chapter_title;
+        self.host.state.location_name = snap.location_name;
+        self.host.state.location_bg_id = snap.location_bg_id;
+        self.host.state.calendar_date = snap.calendar_date;
+        self.host.state.map_pins = snap.map_pins;
+        self.host.state.map_overlay_active = false;
+        self.host.state.inventory = snap.inventory;
+        self.host.state.document_popup = snap.document_popup;
+        self.host.state.mp_topic_menu = None;
         self.host.state.dialogue = None;
         self.host.state.choice = None;
         self.host.state.ois_choice = None;
@@ -2563,6 +3422,20 @@ impl SceneRuntime {
 
 fn clean_choice_label(opt: &ChoiceOption) -> String {
     opt.text.trim_start_matches('\t').trim().to_string()
+}
+
+/// Derives the `mptable.dat.gz` character CSV key from a MotionPortrait bundle name
+/// (e.g. `"MP_AMI_TIWAWA00"` -> `"ami_tiwawa"`, `"MP_TAIGA03"` -> `"taiga"`).
+pub fn character_key_for_mp_bundle(bundle_name: &str) -> String {
+    let low = bundle_name.trim().to_ascii_lowercase();
+    let stripped = low.strip_prefix("mp_").unwrap_or(&low);
+    let no_digits = stripped.trim_end_matches(|c: char| c.is_ascii_digit());
+    let clean = no_digits.trim_end_matches('_');
+    if clean.is_empty() {
+        "taiga".to_string()
+    } else {
+        clean.to_string()
+    }
 }
 
 fn resolve_scripts_from_vfs(
@@ -3222,5 +4095,513 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn drives_toradora_op803_topic_emotion_routing_location_and_inventory() {
+        let unique = format!(
+            "ogw_td_m6_test_{}_{}",
+            std::process::id(),
+            SaveSnapshot::now_unix()
+        );
+        let root = std::env::temp_dir().join(&unique);
+        let save_dir = std::env::temp_dir().join(format!("{unique}_saves"));
+        std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+        std::fs::write(
+            root.join("UMD_DATA.BIN"),
+            b"ULJS-00186|0000000000000000|0001|G             |",
+        )
+        .unwrap();
+
+        let face_dat = ogw_motionportrait::build_synthetic_itom();
+        let zmap_dat = ogw_motionportrait::build_synthetic_zmap();
+        let cl_dat = b"backhair.gim,,,,\r\nbody01.gim,,,,\r\n,,,,\r\n,,,,\r\n,,,,\r\n,,,,\r\n,,,,\r\nkuti011.gim,,,,\r\n,,,,\r\n";
+        let face_gim = build_synthetic_gim(16, 16);
+
+        // Build mptable.dat (taiga.csv: index 0 = 喜① [slot 0], index 1 = 怒② [slot 3])
+        let (taiga_csv, _, _) = encoding_rs::SHIFT_JIS.encode("喜①\r\n怒②\r\n哀①\r\n楽②\r\n");
+        let mptable_gpda = build_synthetic_gpda(&[("taiga.csv", taiga_csv.as_ref())]);
+
+        let (place_sjis, _, _) =
+            encoding_rs::SHIFT_JIS.encode("BG007,２年Ｃ組教室,360,150,120,30,\r\n");
+        let (item_sjis, _, _) = encoding_rs::SHIFT_JIS.encode("木刀,手乗りタイガーの愛用品\r\n");
+
+        let pack_i32 =
+            |vals: &[i32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let pack_i16 =
+            |vals: &[i16]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+
+        // OP 803: slot=0, entry_count=2, title="見つめる"
+        // Option 0 ("熱く見つめる"): slot 0 (喜①) -> @9, slot 3 (怒②) -> @10
+        // Option 1 ("そっと見つめる"): slot 0 (喜①) -> @9, slot 3 (怒②) -> @10
+        let mut op803 = Vec::new();
+        op803.extend_from_slice(&0u32.to_le_bytes());
+        op803.extend_from_slice(&2u32.to_le_bytes());
+        op803.extend_from_slice(&utf16_prefixed("見つめる"));
+        for label in ["熱く見つめる", "そっと見つめる"] {
+            op803.extend_from_slice(&utf16_prefixed(label));
+            op803.extend_from_slice(&0u32.to_le_bytes()); // flag
+            let targets: [u32; 8] = [9, 9, 9, 10, 9, 9, 9, 9];
+            for t in targets {
+                op803.extend_from_slice(&t.to_le_bytes());
+            }
+        }
+
+        let op1004 = pack_i32(&[1, 12, 30]); // Calendar 12/30
+        let op713 = pack_i32(&[0]); // Place index 0 -> ２年Ｃ組教室
+        let op712 = pack_i16(&[1, 10, 20, -1, -1, -1]); // Multi-speaker mask
+        let op904 = utf16_prefixed("D_ITM_000"); // Acquire item #0 (木刀)
+        let mut op1102 = utf16_prefixed("駅前");
+        op1102.extend_from_slice(&144i32.to_le_bytes());
+        op1102.extend_from_slice(&82i32.to_le_bytes());
+        let op1100 = pack_i32(&[0]);
+        let op800 = pack_i16(&[16, 1, 0, 40, 0, -88, -1, 400, 0, 400]); // MP_TAIGA03
+        let op804 = pack_i32(&[1, 0]); // Present slot 0
+
+        let mut msg_joy = Vec::new();
+        msg_joy.extend_from_slice(&(-1i16).to_le_bytes());
+        msg_joy.extend_from_slice(&(-1i16).to_le_bytes());
+        msg_joy.extend_from_slice(&utf16_prefixed("大河「喜①ルート！」"));
+
+        let mut msg_anger = Vec::new();
+        msg_anger.extend_from_slice(&(-1i16).to_le_bytes());
+        msg_anger.extend_from_slice(&(-1i16).to_le_bytes());
+        msg_anger.extend_from_slice(&utf16_prefixed("大河「怒②ルート！」"));
+
+        let obj_bytes = build_synthetic_obj(
+            "2009/03/23 00:00:00",
+            &[
+                (803, &op803),     // 0
+                (1004, &op1004),   // 1
+                (713, &op713),     // 2
+                (712, &op712),     // 3
+                (904, &op904),     // 4
+                (1102, &op1102),   // 5
+                (1100, &op1100),   // 6
+                (800, &op800),     // 7
+                (804, &op804),     // 8 -> yields MpTopicMenu!
+                (100, &msg_joy),   // 9
+                (100, &msg_anger), // 10
+                (705, &[0; 4]),    // 11
+            ],
+        );
+        let vp_bytes = build_synthetic_gpda(&[]);
+
+        let mut archive = vec![0u8; 98304];
+        archive[2048..2048 + obj_bytes.len()].copy_from_slice(&obj_bytes);
+        archive[8192..8192 + vp_bytes.len()].copy_from_slice(&vp_bytes);
+        archive[16384..16384 + face_dat.len()].copy_from_slice(&face_dat);
+        archive[36864..36864 + zmap_dat.len()].copy_from_slice(&zmap_dat);
+        archive[53248..53248 + cl_dat.len()].copy_from_slice(cl_dat);
+        archive[57344..57344 + face_gim.len()].copy_from_slice(&face_gim);
+        std::fs::write(root.join("PSP_GAME/USRDIR/resource.dat"), &archive).unwrap();
+
+        let sm_text = format!(
+            "resource.dat 0 98304 0 0 1 \r\n\
+             \tscript.dat 2048 96256 0 0 1 \r\n\
+             \t\t_MP_TIG1.dat 2048 96256 0 0 1 \r\n\
+             \t\t\t_MP_TIG1.dat 2048 96256 0 0 3 \r\n\
+             \t\t\t\t_MP_TIG1.obj.gz 2048 {} {} \r\n\
+             \t\t\t\t_MP_TIG1.dat.gz 8192 {} {} \r\n\
+             \t\t\t\t_MP_TIG1.dat 16384 65536 0 0 1 \r\n\
+             \t\t\t\t\tMP_TAIGA03.dat 16384 65536 0 0 4 \r\n\
+             \t\t\t\t\t\tface.dat 16384 {} {} \r\n\
+             \t\t\t\t\t\tzmap.dat 36864 {} {} \r\n\
+             \t\t\t\t\t\tchangelist.dat 53248 {} {} \r\n\
+             \t\t\t\t\t\tbase.dat 57344 4096 0 0 1 \r\n\
+             \t\t\t\t\t\t\tface.gim.gz 57344 {} {} \r\n",
+            obj_bytes.len(),
+            crc32_mpeg2(&obj_bytes),
+            vp_bytes.len(),
+            crc32_mpeg2(&vp_bytes),
+            face_dat.len(),
+            crc32_mpeg2(&face_dat),
+            zmap_dat.len(),
+            crc32_mpeg2(&zmap_dat),
+            cl_dat.len(),
+            crc32_mpeg2(cl_dat),
+            face_gim.len(),
+            crc32_mpeg2(&face_gim),
+        );
+        let text_gpda = build_synthetic_gpda(&[
+            ("scriptlist.txt.gz", b"_MP_TIG1\r\n"),
+            ("scriptname.txt.gz", b"_MP_TIG1.txt\r\n"),
+            ("placename.txt.gz", place_sjis.as_ref()),
+            ("ItemList.csv.gz", item_sjis.as_ref()),
+            ("mptable.dat.gz", &mptable_gpda),
+        ]);
+        let mut z1 = Vec::new();
+        z1.extend_from_slice(&1u32.to_le_bytes());
+        z1.extend_from_slice(&12u32.to_le_bytes());
+        let z2 = 0u32.to_le_bytes().to_vec();
+        let mut z3 = Vec::new();
+        z3.extend_from_slice(&2u32.to_le_bytes());
+        for insn in [9u32, 10u32] {
+            z3.extend_from_slice(&0u32.to_le_bytes());
+            z3.extend_from_slice(&insn.to_le_bytes());
+        }
+        let script_gpda =
+            build_synthetic_gpda(&[("zz1.tmp", &z1), ("zz2.tmp", &z2), ("zz3.tmp", &z3)]);
+        let first_dat = build_synthetic_gpda(&[
+            ("seekmap.dat", sm_text.as_bytes()),
+            ("text.dat", &text_gpda),
+            ("script.dat", &script_gpda),
+        ]);
+        std::fs::write(root.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+
+        let vfs = MountedVfs::open(&root).unwrap();
+        let mut rt = SceneRuntime::open(vfs, Some("_MP_TIG1")).unwrap();
+        rt.update(0.05).unwrap();
+
+        // Stopped cleanly at OP 804 interactive MotionPortrait topic menu
+        assert_eq!(*rt.block(), RuntimeBlock::MpTopicMenu);
+        assert_eq!(rt.state().calendar_date, Some((1, 12, 30)));
+        assert_eq!(rt.state().active_speaker_slots, vec![10, 20]);
+        assert_eq!(rt.state().inventory.len(), 1);
+        assert_eq!(rt.state().inventory[0].name, "木刀");
+        assert_eq!(rt.state().map_pins.len(), 1);
+        assert_eq!(rt.state().map_pins[0].name, "駅前");
+        assert!(rt.state().map_overlay_active);
+
+        let menu = rt.state().mp_topic_menu.as_ref().unwrap();
+        assert_eq!(menu.character_key, "taiga");
+        assert_eq!(menu.emotion_level, MpEmotionLevel::Joy1);
+        assert_eq!(menu.slots.len(), 1);
+        assert_eq!(menu.slots[0].title, "見つめる");
+
+        // Expand topic 0 and pick intensity option 1 -> state_index(0) + option(1) = 1 -> 怒② (slot 3 -> @10!)
+        rt.expand_mp_topic(0);
+        let jumped = rt.choose_mp_topic_option(0, 1).unwrap();
+        assert_eq!(jumped, 10);
+        assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+        assert!(rt
+            .state()
+            .dialogue
+            .as_ref()
+            .unwrap()
+            .line
+            .plain_text()
+            .contains("怒②ルート"));
+
+        // SaveSnapshot round-trips Toradora location, calendar, map pins, and inventory cleanly
+        let mgr = SaveManager::new(&save_dir);
+        let snap = rt.save_snapshot();
+        mgr.save_slot(0, &snap).unwrap();
+        let loaded = mgr.load_slot(0).unwrap();
+        assert_eq!(loaded.calendar_date, Some((1, 12, 30)));
+        assert_eq!(loaded.inventory.len(), 1);
+        assert_eq!(loaded.inventory[0].name, "木刀");
+        rt.restore_snapshot(loaded).unwrap();
+        assert_eq!(rt.state().inventory[0].name, "木刀");
+        assert_eq!(rt.state().map_pins[0].name, "駅前");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn drives_oreimo_ois_hit_mask_and_op1600_op1700_document_popups() {
+        let unique = format!(
+            "ogw_oreimo_m6_test_{}_{}",
+            std::process::id(),
+            SaveSnapshot::now_unix()
+        );
+        let root = std::env::temp_dir().join(&unique);
+        std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+        std::fs::create_dir_all(root.join("PSP_GAME/INSDIR")).unwrap();
+        std::fs::write(
+            root.join("UMD_DATA.BIN"),
+            b"NPJH-50568|0000000000000000|0001|G             |",
+        )
+        .unwrap();
+        let bgm_awb = build_synthetic_afs2(&[(0, b"HCA\0")], 32);
+        std::fs::write(root.join("PSP_GAME/USRDIR/bgm.awb"), &bgm_awb).unwrap();
+
+        let moc_bytes = ogw_live2d::build_synthetic_moc(1000, 1000, ogw_live2d::BlendMode::Alpha);
+        let tex_gim = build_synthetic_gim(16, 16);
+        let hit_txt = b"0000\r\n0110\r\n0110\r\n0000\r\n";
+
+        let build_l2d_cmd = |sub: u32, slot: u32, words: &[u32]| -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&sub.to_le_bytes());
+            v.extend_from_slice(&slot.to_le_bytes());
+            for &w in words {
+                v.extend_from_slice(&w.to_le_bytes());
+            }
+            v
+        };
+        let load_cmd = build_l2d_cmd(2, 1, &[0, 1, 1, 0]);
+        let pivot_cmd = build_l2d_cmd(14, 0, &[500.0f32.to_bits(), 500.0f32.to_bits()]);
+        let scale_cmd = build_l2d_cmd(13, 0, &[0.20f32.to_bits(), 0.20f32.to_bits(), 0]);
+        let pos_cmd = build_l2d_cmd(12, 0, &[240.0f32.to_bits(), 136.0f32.to_bits(), 0]);
+        let show_cmd = build_l2d_cmd(3, 0, &[1]);
+
+        let ois_mode = [0i32, 63]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>();
+        let doc_open = 0u32.to_le_bytes().to_vec();
+        let mut doc_clue = 2u32.to_le_bytes().to_vec();
+        doc_clue.extend_from_slice(&utf16_prefixed("ＤＶＤの持ち主は桐乃"));
+        let doc_close = 1u32.to_le_bytes().to_vec();
+
+        let mut doc_mail = 2u32.to_le_bytes().to_vec();
+        for s in ["件名テスト", "黒猫", "2010年7月20日", "本文です"] {
+            doc_mail.extend_from_slice(&utf16_prefixed(s));
+        }
+
+        let obj_bytes = build_synthetic_obj(
+            "2012/05/17 00:00:00",
+            &[
+                (1500, &load_cmd),
+                (1500, &pivot_cmd),
+                (1500, &scale_cmd),
+                (1500, &pos_cmd),
+                (1500, &show_cmd),
+                (1300, &ois_mode),
+                (1600, &doc_open),
+                (1600, &doc_clue),
+                (1600, &doc_close),
+                (1700, &doc_open),
+                (1700, &doc_mail),
+                (1700, &doc_close),
+                (705, &[0; 4]),
+            ],
+        );
+        let vp_bytes = build_synthetic_gpda(&[]);
+
+        let mut archive = vec![0u8; 65536];
+        archive[2048..2048 + moc_bytes.len()].copy_from_slice(&moc_bytes);
+        archive[8192..8192 + tex_gim.len()].copy_from_slice(&tex_gim);
+        archive[12288..12288 + hit_txt.len()].copy_from_slice(hit_txt);
+        archive[16384..16384 + obj_bytes.len()].copy_from_slice(&obj_bytes);
+        archive[24576..24576 + vp_bytes.len()].copy_from_slice(&vp_bytes);
+        std::fs::write(root.join("PSP_GAME/INSDIR/RES.DAT"), &archive).unwrap();
+
+        let sm_text = format!(
+            "res.dat 0 65536 0 0 3 \r\n\
+             \tlive2d 2048 10240 0 0 2 \r\n\
+             \t\tlive2d_model 2048 6144 0 0 1 \r\n\
+             \t\t\tkirino.moc 2048 {} {} \r\n\
+             \t\tlive2d_texture 8192 4096 0 0 1 \r\n\
+             \t\t\ttex0.gim 8192 {} {} \r\n\
+             \timage_block 12288 4096 0 0 1 \r\n\
+             \t\tblock_data 12288 4096 0 0 1 \r\n\
+             \t\t\thit00.txt 12288 {} {} \r\n\
+             \tscript 16384 16384 0 0 1 \r\n\
+             \t\tAASTARTPOINT 16384 16384 0 0 1 \r\n\
+             \t\t\t000 16384 16384 0 0 2 \r\n\
+             \t\t\t\t000scriptAASTARTPOINT.obj.gz 16384 {} {} \r\n\
+             \t\t\t\t001voicepack.gz 24576 {} {} \r\n",
+            moc_bytes.len(),
+            crc32_mpeg2(&moc_bytes),
+            tex_gim.len(),
+            crc32_mpeg2(&tex_gim),
+            hit_txt.len(),
+            crc32_mpeg2(hit_txt),
+            obj_bytes.len(),
+            crc32_mpeg2(&obj_bytes),
+            vp_bytes.len(),
+            crc32_mpeg2(&vp_bytes),
+        );
+        let sm_gpda = build_synthetic_gpda(&[("res.map.gz", sm_text.as_bytes())]);
+        let text_gpda = build_synthetic_gpda(&[("scriptname.txt", b"AASTARTPOINT.txt\r\n")]);
+        let mut z1 = Vec::new();
+        z1.extend_from_slice(&1u32.to_le_bytes());
+        z1.extend_from_slice(&13u32.to_le_bytes());
+        let z2 = 0u32.to_le_bytes().to_vec();
+        let z3 = 0u32.to_le_bytes().to_vec();
+        let script_gpda =
+            build_synthetic_gpda(&[("zz1.tmp", &z1), ("zz2.tmp", &z2), ("zz3.tmp", &z3)]);
+        let first_dat = build_synthetic_gpda(&[
+            ("seekmap", &sm_gpda),
+            ("text", &text_gpda),
+            ("script", &script_gpda),
+        ]);
+        std::fs::write(root.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+
+        let vfs = MountedVfs::open(&root).unwrap();
+        let mut rt = SceneRuntime::open(vfs, None).unwrap();
+
+        // Step 1: stops at OP 1600 Clue popup
+        rt.update(0.05).unwrap();
+        assert_eq!(*rt.block(), RuntimeBlock::DocumentPopup);
+        assert!(rt.state().ois_active);
+        let popup = rt.state().document_popup.as_ref().unwrap();
+        assert!(popup.visible);
+        assert_eq!(popup.kind, OreimoDocumentKind::ClueChat);
+        assert_eq!(popup.lines, vec!["ＤＶＤの持ち主は桐乃"]);
+
+        // Test Live2D hit*.txt hit-testing: center (240, 136) maps to (u=0.5, v=0.5) -> HIT!
+        let hit = rt.hit_test_live2d_virtual(240.0, 136.0).unwrap();
+        assert_eq!(hit.mask_name, "hit00.txt");
+        assert_eq!(hit.zone_index, 0);
+        assert!(rt.state().live2d_portraits.get(&0).unwrap().blush);
+        // Edge corner (145, 45) maps to (u~0.025, v~0.045) -> MISS!
+        assert!(rt.hit_test_live2d_virtual(145.0, 45.0).is_none());
+
+        // Advance past Clue popup -> OP 1700 Mail/BBS popup
+        rt.advance().unwrap();
+        assert_eq!(*rt.block(), RuntimeBlock::DocumentPopup);
+        let mail = rt.state().document_popup.as_ref().unwrap();
+        assert!(mail.visible);
+        assert_eq!(mail.kind, OreimoDocumentKind::MailBbs);
+        assert_eq!(mail.title.as_deref(), Some("件名テスト"));
+        assert_eq!(mail.author.as_deref(), Some("黒猫"));
+        assert_eq!(mail.date.as_deref(), Some("2010年7月20日"));
+        assert_eq!(mail.lines, vec!["本文です"]);
+
+        // Advance past Mail popup -> closes & halts
+        rt.advance().unwrap();
+        assert_eq!(*rt.block(), RuntimeBlock::Halted);
+        assert!(!rt.state().document_popup.as_ref().unwrap().visible);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hot_swaps_multi_disc_preserving_shared_system_save() {
+        let base = std::env::temp_dir().join(format!(
+            "ogw_multidisc_runtime_test_{}_{}",
+            std::process::id(),
+            SaveSnapshot::now_unix()
+        ));
+        let save_dir = base.join("saves");
+        let d1 = base.join("disc1");
+        let d2 = base.join("disc2");
+
+        let build_disc =
+            |root: &std::path::Path, disc_num: u8, g_var: u32, g_val: i32, line: &str| {
+                std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+                std::fs::create_dir_all(root.join("PSP_GAME/INSDIR")).unwrap();
+                let (disc_id, flags) = if disc_num == 1 {
+                    ("NPJH-50568", [1u8, 0u8])
+                } else {
+                    ("NPJH-50569", [0u8, 1u8])
+                };
+                let active_no_dash = disc_id.replace('-', "");
+                std::fs::write(
+                    root.join("UMD_DATA.BIN"),
+                    format!("{disc_id}|0000000000000000|0001|G             |"),
+                )
+                .unwrap();
+                std::fs::write(root.join("PSP_GAME/USRDIR/bgm.awb"), b"AFS2").unwrap();
+
+                let mut env = Vec::new();
+                env.extend_from_slice(&1u16.to_le_bytes());
+                env.extend_from_slice(&flags);
+                for s in ["ULJS00358", "Prequel", "Save", "Detail"] {
+                    env.extend_from_slice(&utf16_prefixed(s));
+                }
+                env.extend_from_slice(&5u32.to_le_bytes());
+                for s in [
+                    "NPJH50568",
+                    "NPJH50569",
+                    &active_no_dash,
+                    &format!("Oreimo Tsuzuku Disc {disc_num}"),
+                    "Save",
+                    "Detail",
+                ] {
+                    env.extend_from_slice(&utf16_prefixed(s));
+                }
+                env.extend_from_slice(&7u32.to_le_bytes());
+                std::fs::write(root.join("PSP_GAME/USRDIR/envpsp.dat"), &env).unwrap();
+
+                // OP 0: G[g_var] = g_val; OP 100: MSG; OP 705: RETURN
+                let mut set_g = Vec::new();
+                set_g.extend_from_slice(&1u32.to_le_bytes()); // Global
+                set_g.extend_from_slice(&g_var.to_le_bytes());
+                set_g.extend_from_slice(&0u32.to_le_bytes()); // Set
+                set_g.extend_from_slice(&g_val.to_le_bytes());
+
+                let mut msg = vec![0u8];
+                msg.extend_from_slice(&(-1i16).to_le_bytes());
+                msg.extend_from_slice(&(-1i16).to_le_bytes());
+                msg.extend_from_slice(&utf16_prefixed(line));
+
+                let obj = build_synthetic_obj(
+                    "2012/05/17 00:00:00",
+                    &[(0, &set_g), (100, &msg), (705, &[0; 4])],
+                );
+                let vp = build_synthetic_gpda(&[]);
+                let mut archive = vec![0u8; 16384];
+                archive[2048..2048 + obj.len()].copy_from_slice(&obj);
+                archive[8192..8192 + vp.len()].copy_from_slice(&vp);
+                std::fs::write(root.join("PSP_GAME/INSDIR/RES.DAT"), &archive).unwrap();
+
+                let sm = format!(
+                    "res.dat 0 16384 0 0 1 \r\n\
+                 \tscript 2048 12288 0 0 1 \r\n\
+                 \t\tAASTARTPOINT 2048 12288 0 0 1 \r\n\
+                 \t\t\t000 2048 12288 0 0 2 \r\n\
+                 \t\t\t\t000scriptAASTARTPOINT.obj.gz 2048 {} {} \r\n\
+                 \t\t\t\t001voicepack.gz 8192 {} {} \r\n",
+                    obj.len(),
+                    crc32_mpeg2(&obj),
+                    vp.len(),
+                    crc32_mpeg2(&vp),
+                );
+                let sm_gpda = build_synthetic_gpda(&[("res.map.gz", sm.as_bytes())]);
+                let text_gpda =
+                    build_synthetic_gpda(&[("scriptname.txt", b"AASTARTPOINT.txt\r\n")]);
+                let mut z1 = Vec::new();
+                z1.extend_from_slice(&1u32.to_le_bytes());
+                z1.extend_from_slice(&3u32.to_le_bytes());
+                let z2 = 0u32.to_le_bytes().to_vec();
+                let mut z3 = Vec::new();
+                z3.extend_from_slice(&1u32.to_le_bytes());
+                z3.extend_from_slice(&0u32.to_le_bytes());
+                z3.extend_from_slice(&1u32.to_le_bytes());
+                let script_gpda =
+                    build_synthetic_gpda(&[("zz1.tmp", &z1), ("zz2.tmp", &z2), ("zz3.tmp", &z3)]);
+                let first_dat = build_synthetic_gpda(&[
+                    ("seekmap", &sm_gpda),
+                    ("text", &text_gpda),
+                    ("script", &script_gpda),
+                ]);
+                std::fs::write(root.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+            };
+
+        build_disc(&d1, 1, 7, 42, "ディスク１のテスト");
+        build_disc(&d2, 2, 8, 99, "ディスク２のテスト");
+
+        let mount = MultiDiscMount::open_discs(&[d1.clone(), d2.clone()], &[], true).unwrap();
+        let mut rt = SceneRuntime::open_multi_disc(mount, None).unwrap();
+        assert_eq!(rt.logical_series_id(), "NPJH-50568");
+        assert!(rt.can_switch_disc());
+
+        let mgr = SaveManager::new(&save_dir);
+        let mut sys = mgr
+            .load_or_init_system_save(rt.logical_series_id())
+            .unwrap();
+
+        // Execute Disc 1: sets G[7]=42 and marks Disc 1 msg #0 read
+        rt.update(0.05).unwrap();
+        assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+        assert_eq!(rt.vm().get_var(ogw_script::VarScope::Global, 7), 42);
+        assert!(rt.vm().state().read_messages.contains(&0));
+
+        // Hot-swap to Disc 2 and persist system.json
+        let new_disc = rt.switch_next_disc(None, &mut sys).unwrap();
+        assert_eq!(new_disc, "NPJH-50569");
+        mgr.save_system_save(&sys).unwrap();
+        assert_eq!(rt.vm().get_var(ogw_script::VarScope::Global, 7), 42);
+
+        // Execute Disc 2: sets G[8]=99 and marks Disc 2 msg #0 read
+        rt.update(0.05).unwrap();
+        assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+        assert_eq!(rt.vm().get_var(ogw_script::VarScope::Global, 8), 99);
+        sys = rt.export_system_save(Some(&sys));
+        mgr.save_system_save(&sys).unwrap();
+
+        // Reload system.json fresh from disk & hot-swap back to Disc 1
+        let mut reloaded_sys = mgr.load_system_save().unwrap().unwrap();
+        let back_disc = rt.switch_disc(0, None, &mut reloaded_sys).unwrap();
+        assert_eq!(back_disc, "NPJH-50568");
+        assert_eq!(rt.vm().get_var(ogw_script::VarScope::Global, 7), 42);
+        assert_eq!(rt.vm().get_var(ogw_script::VarScope::Global, 8), 99);
+        assert!(rt.vm().state().read_messages.contains(&0));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

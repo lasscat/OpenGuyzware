@@ -11,6 +11,7 @@ members = [
     "crates/ogw-engine",
     "crates/ogw-cli",
     "crates/ogw-desktop",
+    "crates/ogw-android",
 ]
 
 [workspace.package]

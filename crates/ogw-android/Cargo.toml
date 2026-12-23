@@ -1,0 +1,35 @@
+[package]
+name = "ogw-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Android native GameActivity + Vulkan/GLES wgpu + AAudio visual novel shell for OpenGuyzware."
+
+[lib]
+name = "ogw_android"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Default uses pure-Rust `native-activity` glue so `cargo check --target aarch64-linux-android`
+# passes on any host without an Android NDK C++ toolchain. Full Android APK builds via
+# `android/app/build.gradle.kts` (`cargo-ndk`) pass `--no-default-features --features game-activity`
+# to compile and link the AGDK GameActivity C++ glue cleanly.
+default = ["native-activity"]
+native-activity = ["android-activity/native-activity"]
+game-activity = ["android-activity/game-activity"]
+
+[dependencies]
+ogw-audio.workspace = true
+ogw-engine.workspace = true
+ogw-gfx.workspace = true
+ogw-vfs.workspace = true
+pollster = "0.4"
+wgpu.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", default-features = false }
+android_logger = "0.14"
+jni = "0.22"
+log = "0.4"
+ndk = { version = "0.9", default-features = false, features = ["audio", "nativewindow", "rwh_06"] }
+raw-window-handle = "0.6"

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ogw_audio::{AudioInfo, DecodedAudio, LoopPoints};
+use ogw_engine::AudioOutputBackend;
 use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 
 /// Shared playback telemetry updated atomically from the audio callback thread.
@@ -123,6 +124,7 @@ pub struct AudioPlayer {
     voice_telemetry: Arc<PlaybackTelemetry>,
     voice_info: Option<AudioInfo>,
     voice_rms_envelope: Vec<f32>,
+    movie_sink: Option<Sink>,
     pub master_volume: f32,
 }
 
@@ -156,6 +158,7 @@ impl AudioPlayer {
                 voice_telemetry,
                 voice_info: None,
                 voice_rms_envelope: Vec::new(),
+                movie_sink: None,
                 master_volume: 0.85,
             },
             Err(err) => Self {
@@ -175,6 +178,7 @@ impl AudioPlayer {
                 voice_telemetry,
                 voice_info: None,
                 voice_rms_envelope: Vec::new(),
+                movie_sink: None,
                 master_volume: 0.85,
             },
         }
@@ -340,12 +344,45 @@ impl AudioPlayer {
             .store(0, Ordering::Relaxed);
     }
 
-    /// Stops all VN playback channels (BGM ch0/ch1, SE, Voice).
+    /// Plays decoded PCM16 cutscene audio for an active `.pmf` movie.
+    pub fn play_movie_pcm(
+        &mut self,
+        samples: Vec<i16>,
+        channels: u16,
+        sample_rate: u32,
+    ) -> Result<(), String> {
+        self.stop_movie_audio();
+        let handle = self.handle.as_ref().ok_or_else(|| {
+            self.backend_error
+                .clone()
+                .unwrap_or_else(|| "No audio output".into())
+        })?;
+        let sink = Sink::try_new(handle).map_err(|e| e.to_string())?;
+        sink.set_volume(self.master_volume);
+        let tel = Arc::new(PlaybackTelemetry {
+            current_frame: AtomicU64::new(0),
+            loop_enabled: AtomicBool::new(false),
+        });
+        let source = LoopingPcmSource::new(Arc::new(samples), channels, sample_rate, None, tel);
+        sink.append(source);
+        sink.play();
+        self.movie_sink = Some(sink);
+        Ok(())
+    }
+
+    pub fn stop_movie_audio(&mut self) {
+        if let Some(sink) = self.movie_sink.take() {
+            sink.stop();
+        }
+    }
+
+    /// Stops all VN playback channels (BGM ch0/ch1, SE, Voice, Movie).
     pub fn stop_vn_all(&mut self) {
         self.stop_bgm(0);
         self.stop_bgm(1);
         self.stop_all_se();
         self.stop_voice();
+        self.stop_movie_audio();
     }
 
     /// Stops every active audio channel (Explorer preview + VN mixer).
@@ -412,6 +449,44 @@ impl AudioPlayer {
         let ms = self.playback_seconds() as f32 * 1000.0;
         let idx = ((ms / self.rms_window_ms) as usize).min(self.rms_envelope.len() - 1);
         self.rms_envelope[idx]
+    }
+}
+
+impl AudioOutputBackend for AudioPlayer {
+    fn play_bgm(&mut self, channel: u8, decoded: DecodedAudio, volume: f32) -> Result<(), String> {
+        AudioPlayer::play_bgm(self, channel, decoded, volume)
+    }
+
+    fn stop_bgm(&mut self, channel: u8) {
+        AudioPlayer::stop_bgm(self, channel);
+    }
+
+    fn play_se(&mut self, decoded: DecodedAudio, volume: f32) -> Result<(), String> {
+        AudioPlayer::play_se(self, decoded, volume)
+    }
+
+    fn stop_all_se(&mut self) {
+        AudioPlayer::stop_all_se(self);
+    }
+
+    fn play_voice(&mut self, decoded: DecodedAudio) -> Result<(), String> {
+        AudioPlayer::play_voice(self, decoded)
+    }
+
+    fn stop_voice(&mut self) {
+        AudioPlayer::stop_voice(self);
+    }
+
+    fn stop_vn_all(&mut self) {
+        AudioPlayer::stop_vn_all(self);
+    }
+
+    fn current_voice_rms(&self) -> f32 {
+        AudioPlayer::current_voice_rms(self)
+    }
+
+    fn is_voice_playing(&self) -> bool {
+        AudioPlayer::is_voice_playing(self)
     }
 }
 

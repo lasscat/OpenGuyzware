@@ -491,6 +491,75 @@ fn count_annexb_nals(data: &[u8]) -> u64 {
     count
 }
 
+/// Builds a 96-byte unencrypted Sony OpenMG (`EA3`) OMA container header for Sony PSP
+/// ATRAC3plus frames using the 2-byte config word extracted from a `0F D0 <c0> <c1>` frame header.
+pub fn build_atrac3plus_oma_header(config_bytes: [u8; 2]) -> [u8; 96] {
+    let mut hdr = [0u8; 96];
+    hdr[0..4].copy_from_slice(b"EA3\x01");
+    hdr[4..6].copy_from_slice(&96u16.to_be_bytes()); // header size = 96 bytes
+    hdr[6..8].copy_from_slice(&0xFFFFu16.to_be_bytes()); // unencrypted
+    hdr[32] = 0x01; // ATRAC3plus codec ID
+    hdr[33] = 0x00;
+    hdr[34] = config_bytes[0];
+    hdr[35] = config_bytes[1];
+    hdr
+}
+
+/// Computes the raw payload byte length of a single Sony ATRAC3plus frame from its
+/// 2-byte big-endian config word (after the `0x0F 0xD0` PSP sync word).
+pub fn atrac3plus_frame_bytes(config_bytes: [u8; 2]) -> usize {
+    let word = u16::from_be_bytes(config_bytes);
+    (usize::from(word & 0x03FF) + 1) * 8
+}
+
+/// Strips Sony PSP 8-byte per-frame headers (`0x0F 0xD0 <c0> <c1> 00 00 00 00`) from concatenated
+/// `StreamKind::AudioAtrac3Plus` elementary stream bytes and wraps them in a valid Sony `EA3` OMA
+/// container stream decodable by standard LGPL FFmpeg (`-f oma`).
+///
+/// Returns `None` if no valid `0F D0` ATRAC3plus sync header is found.
+pub fn wrap_psp_atrac3plus_as_oma(at3_stream: &[u8]) -> Option<Vec<u8>> {
+    // Locate first 0F D0 sync marker
+    let mut pos = 0usize;
+    while pos + 8 <= at3_stream.len() {
+        if at3_stream[pos] == 0x0F && at3_stream[pos + 1] == 0xD0 {
+            break;
+        }
+        pos += 1;
+    }
+    if pos + 8 > at3_stream.len() {
+        return None;
+    }
+
+    let config = [at3_stream[pos + 2], at3_stream[pos + 3]];
+    let frame_len = atrac3plus_frame_bytes(config);
+    if frame_len == 0 || frame_len > 8192 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(96 + at3_stream.len());
+    out.extend_from_slice(&build_atrac3plus_oma_header(config));
+
+    while pos + 8 + frame_len <= at3_stream.len() {
+        if at3_stream[pos] == 0x0F && at3_stream[pos + 1] == 0xD0 {
+            let f_cfg = [at3_stream[pos + 2], at3_stream[pos + 3]];
+            let f_len = atrac3plus_frame_bytes(f_cfg);
+            if pos + 8 + f_len <= at3_stream.len() {
+                out.extend_from_slice(&at3_stream[pos + 8..pos + 8 + f_len]);
+                pos += 8 + f_len;
+                continue;
+            }
+            break;
+        }
+        pos += 1;
+    }
+
+    if out.len() <= 96 {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 /// Builds a minimal valid synthetic Sony PSMF `.pmf` stream containing 1 H.264 video packet
 /// and 1 ATRAC3plus audio packet (for clean-room unit tests).
 pub fn build_synthetic_pmf(
@@ -587,5 +656,27 @@ mod tests {
         assert_eq!(stats.audio_packets, 1);
         assert_eq!(stats.h264_nal_starts, 2);
         assert_eq!(stats.atrac3plus_syncs, 1);
+    }
+
+    #[test]
+    fn wraps_psp_atrac3plus_frames_into_sony_ea3_oma_container() {
+        // Real PSP PMF config 0x285C -> (0x5C + 1) * 8 = 744 bytes per frame (752 stride with 8-byte header)
+        let cfg = [0x28u8, 0x5Cu8];
+        assert_eq!(atrac3plus_frame_bytes(cfg), 744);
+
+        let mut es = Vec::new();
+        for f in 0u8..2u8 {
+            es.extend_from_slice(&[0x0F, 0xD0, cfg[0], cfg[1], 0x00, 0x00, 0x00, 0x00]);
+            es.extend(std::iter::repeat_n(0xA0 + f, 744));
+        }
+
+        let oma = wrap_psp_atrac3plus_as_oma(&es).unwrap();
+        assert_eq!(&oma[0..4], b"EA3\x01");
+        assert_eq!(u16::from_be_bytes([oma[4], oma[5]]), 96);
+        assert_eq!(oma[32], 0x01);
+        assert_eq!(&oma[34..36], &cfg);
+        assert_eq!(oma.len(), 96 + 744 * 2);
+        assert_eq!(oma[96], 0xA0);
+        assert_eq!(oma[96 + 744], 0xA1);
     }
 }

@@ -128,6 +128,18 @@ pub fn lookup_known_game(disc_id: &str) -> Option<&'static KnownGame> {
         .find(|g| g.disc_id.replace('-', "").to_ascii_uppercase() == norm)
 }
 
+/// Resolves the canonical logical series save ID for a disc ID so multi-disc releases
+/// (e.g. *Oreimo Tsuzuku* Disc 1 `NPJH-50568` and Disc 2 `NPJH-50569`) and retail editions
+/// (`ULJS-00185` / `ULJS-00186`) share one local save & `system.json` directory.
+pub fn canonical_series_save_id(disc_id: &str) -> String {
+    let norm = ogw_vfs::normalize_disc_id(disc_id);
+    match norm.as_str() {
+        "NPJH50568" | "NPJH50569" => "NPJH-50568".to_string(),
+        "ULJS00185" | "ULJS00186" => "ULJS-00186".to_string(),
+        _ => ogw_vfs::format_disc_id(disc_id),
+    }
+}
+
 /// Unified portrait actor interface implemented by Live2D 1.x (M4),
 /// MotionPortrait (M5), and static sprite fallback renderers (M3).
 pub trait PortraitActor {

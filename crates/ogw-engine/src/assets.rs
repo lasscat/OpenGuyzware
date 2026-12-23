@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use ogw_audio::{decode_audio, inspect_audio, AfsReader, AudioInfo, AwbReader, DecodedAudio};
 use ogw_gfx::{decode_gim, DecodedGim, GIM_MAGIC};
-use ogw_live2d::{MocModel, MotionClip};
+use ogw_live2d::{HitMask, MocModel, MotionClip};
 use ogw_motionportrait::{
     AimScene, Fgeo2Geometry, FmdlModel, FmotClip, FsklSkeleton, ItomFaceData,
     MotionPortraitInstance, MpBundleAssets, MpChangeList, MpEmotionTable, RigManifest, RigPart,
@@ -117,6 +117,7 @@ pub struct SceneAssetResolver {
     live2d_model_cache: HashMap<usize, (String, Arc<MocModel>)>,
     live2d_motion_cache: HashMap<usize, (String, Arc<MotionClip>)>,
     live2d_texture_cache: HashMap<usize, (String, Arc<DecodedGim>)>,
+    hit_mask_cache: HashMap<usize, (String, Arc<HitMask>)>,
     fskl_cache: HashMap<String, Arc<FsklSkeleton>>,
     fmdl_cache: HashMap<String, Arc<FmdlModel>>,
     fgeo2_cache: HashMap<String, Arc<Fgeo2Geometry>>,
@@ -375,6 +376,7 @@ impl SceneAssetResolver {
             live2d_model_cache: HashMap::new(),
             live2d_motion_cache: HashMap::new(),
             live2d_texture_cache: HashMap::new(),
+            hit_mask_cache: HashMap::new(),
             fskl_cache: HashMap::new(),
             fmdl_cache: HashMap::new(),
             fgeo2_cache: HashMap::new(),
@@ -688,6 +690,76 @@ impl SceneAssetResolver {
     /// Lists indexed `hit*.txt` interaction mask entries.
     pub fn hit_mask_entries(&self) -> &[SeekmapEntry] {
         &self.hit_masks
+    }
+
+    /// Loads, parses, and caches a Live2D `hit*.txt` interaction mask by index.
+    pub fn resolve_hit_mask(
+        &mut self,
+        vfs: &mut MountedVfs,
+        mask_index: usize,
+    ) -> Result<Option<(String, Arc<HitMask>)>> {
+        if let Some(cached) = self.hit_mask_cache.get(&mask_index) {
+            return Ok(Some(cached.clone()));
+        }
+        let Some(entry) = self.hit_masks.get(mask_index).cloned() else {
+            return Ok(None);
+        };
+        let raw = vfs.read_seekmap_entry(&entry)?;
+        let mask =
+            Arc::new(HitMask::parse(&raw).map_err(|e| {
+                EngineError::Runtime(format!("Live2D hit mask {}: {e}", entry.path))
+            })?);
+        let pair = (entry.name, mask);
+        self.hit_mask_cache.insert(mask_index, pair.clone());
+        Ok(Some(pair))
+    }
+
+    /// Loads all `hit*.txt` interaction masks belonging to `character_id` (Oreimo convention:
+    /// `hit{char}{zone}.txt`, e.g. `hit00.txt`, `hit01.txt`, `hit02.txt`), falling back to the
+    /// first available zone masks when no exact prefix matches.
+    pub fn resolve_hit_masks_for_character(
+        &mut self,
+        vfs: &mut MountedVfs,
+        character_id: u32,
+    ) -> Result<Vec<(usize, String, Arc<HitMask>)>> {
+        if self.hit_masks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let char_digit = (character_id % 7) as usize;
+        let prefix = format!("hit{char_digit}");
+        let mut indices: Vec<(usize, usize)> = self
+            .hit_masks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let low = e.name.to_ascii_lowercase();
+                if let Some(rest) = low.strip_prefix(&prefix) {
+                    let zone = rest
+                        .strip_suffix(".txt")
+                        .and_then(|z| z.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    Some((zone, i))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if indices.is_empty() {
+            // Fallback for synthetic or differently-named masks: check up to 3 masks
+            for i in 0..self.hit_masks.len().min(3) {
+                indices.push((i, i));
+            }
+        }
+        indices.sort_by_key(|&(zone, _)| zone);
+
+        let mut out = Vec::with_capacity(indices.len());
+        for (zone, idx) in indices {
+            if let Some((name, mask)) = self.resolve_hit_mask(vfs, idx)? {
+                out.push((zone, name, mask));
+            }
+        }
+        Ok(out)
     }
 
     /// Loads, parses, and caches a Live2D `.moc` model by 0-based `model_id` in `live2d/live2d_model`.

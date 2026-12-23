@@ -540,6 +540,41 @@ impl Live2dPortraitActor {
         ]
     }
 
+    /// Maps a virtual `480×272` PSP pointer/touch coordinate `(vx, vy)` back to `.moc` canvas
+    /// coordinates `(cx, cy)`, returning `None` if scale is degenerate.
+    pub fn virtual_to_canvas(&self, vx: f32, vy: f32) -> Option<[f32; 2]> {
+        let sx = if self.mirror {
+            -self.scale_x
+        } else {
+            self.scale_x
+        };
+        let sy = self.scale_y;
+        if sx.abs() < 1e-5 || sy.abs() < 1e-5 {
+            return None;
+        }
+        let cx = self.pivot_x + (vx - self.x) / sx;
+        let cy = self.pivot_y + (vy - self.y) / sy;
+        Some([cx, cy])
+    }
+
+    /// Maps a virtual `480×272` coordinate `(vx, vy)` into normalized `[u, v]` in `0.0..=1.0`
+    /// over this `.moc` model's canvas dimensions for `hit*.txt` interaction mask hit-testing.
+    pub fn virtual_to_normalized_uv(&self, vx: f32, vy: f32) -> Option<[f32; 2]> {
+        let [cx, cy] = self.virtual_to_canvas(vx, vy)?;
+        let cw = self.instance.model().canvas_width as f32;
+        let ch = self.instance.model().canvas_height as f32;
+        if cw <= 0.0 || ch <= 0.0 {
+            return None;
+        }
+        let u = cx / cw;
+        let v = cy / ch;
+        if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+            Some([u, v])
+        } else {
+            None
+        }
+    }
+
     /// Evaluates the deformed Live2D triangle meshes and transforms their vertices into
     /// virtual `480×272` PSP space ready for HiDPI `wgpu` rasterization.
     pub fn evaluate_meshes_virtual(&mut self) -> Vec<DrawMesh> {

@@ -1,5 +1,6 @@
 pub mod assets;
 pub mod fingerprint;
+pub mod player;
 pub mod portrait;
 pub mod profile;
 pub mod save;
@@ -15,19 +16,27 @@ pub use fingerprint::{
     generate_fingerprint, EngineError, FirstDatEntrySummary, FirstDatSummary, GameFingerprint,
     Result, SeekmapSummary,
 };
+pub use player::{
+    dispatch_audio_cues, AudioOutputBackend, NullAudioBackend, PlayerAction, VnPlayerCore,
+};
 pub use portrait::{
     Live2dPortraitActor, MotionPortraitActor, MpTopicSlot, SavedLive2dPortraitState,
     SavedMotionPortraitState, SavedPortraitState, StaticSpritePortrait,
 };
 pub use profile::{
-    lookup_known_game, KnownGame, PortraitActor, KNOWN_GAMES, PSP_VIRTUAL_HEIGHT, PSP_VIRTUAL_WIDTH,
+    canonical_series_save_id, lookup_known_game, KnownGame, PortraitActor, KNOWN_GAMES,
+    PSP_VIRTUAL_HEIGHT, PSP_VIRTUAL_WIDTH,
 };
-pub use save::{BacklogEntry, SaveManager, SaveSlotInfo, SaveSnapshot};
+pub use save::{
+    BacklogEntry, InventoryItem, OreimoDocumentKind, OreimoDocumentPopup, SaveManager,
+    SaveSlotInfo, SaveSnapshot, SystemSave, TownMapPin,
+};
 pub use scene::{
-    count_visible_chars, decode_fade_rgb, AssetResolutionStats, AudioCue, CameraState,
-    ChoiceItemView, ChoicePresentation, DialoguePresentation, MovieHandoff, OisChoiceItemView,
-    OisChoicePresentation, RuntimeBlock, SceneHost, SceneRuntime, SceneState, ScreenOverlayState,
-    TsukkomiPresentation, VisualLayerState,
+    character_key_for_mp_bundle, count_visible_chars, decode_fade_rgb, AssetResolutionStats,
+    AudioCue, CameraState, ChoiceItemView, ChoicePresentation, DialoguePresentation,
+    Live2dHitResult, MovieHandoff, MpTopicPresentation, OisChoiceItemView, OisChoicePresentation,
+    RuntimeBlock, SceneHost, SceneRuntime, SceneState, ScreenOverlayState, TsukkomiPresentation,
+    VisualLayerState,
 };
 pub use script_host::{
     load_disc_text_tables, DiscTextTables, ResolvedScriptEntry, SmokeRunReport, VfsScriptHost,

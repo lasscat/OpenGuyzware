@@ -532,7 +532,14 @@ pub const ALL_OPCODES: &[OpcodeSpec] = &[
         mnemonic: "SLOT_MASK",
         category: OpcodeCategory::ScriptSystem,
         format: OperandFormat::FixedI16,
-        description: "Configure active slot / UI mask (6 i16 parameters)",
+        description: "Configure active slot / multi-speaker / UI mask (6 i16 parameters)",
+    },
+    OpcodeSpec {
+        code: 713,
+        mnemonic: "PLACE_DISPLAY",
+        category: OpcodeCategory::MapNavigation,
+        format: OperandFormat::FixedI32,
+        description: "Display or clear Toradora town map location banner (placename.txt.gz index)",
     },
     // --- 8xx: Toradora MotionPortrait 3D Rig & Eye-Contact ---
     OpcodeSpec {
@@ -813,14 +820,15 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn opcode_table_has_95_unique_entries() {
+    fn opcode_table_has_96_unique_entries() {
         let mut codes = BTreeSet::new();
         for spec in ALL_OPCODES {
             assert!(codes.insert(spec.code), "duplicate opcode {}", spec.code);
         }
-        assert_eq!(codes.len(), 95);
+        assert_eq!(codes.len(), 96);
         let tbl = OpcodeTable::for_generation(EngineGeneration::Gen2_1);
         assert_eq!(tbl.lookup(100).unwrap().mnemonic, "MSG");
+        assert_eq!(tbl.lookup(713).unwrap().mnemonic, "PLACE_DISPLAY");
         assert_eq!(tbl.lookup(1500).unwrap().mnemonic, "LIVE2D_CMD");
         assert!(tbl.lookup(9999).is_none());
     }

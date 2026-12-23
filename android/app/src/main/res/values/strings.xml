@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OpenGuyzware</string>
+    <string name="picker_title">Select Game Dump (.iso or UMD Folder)</string>
+    <string name="picker_open_iso">Open .iso Image</string>
+    <string name="picker_open_folder">Open Extracted UMD Folder</string>
+    <string name="picker_open_disc2">Attach Disc 2 (.iso)</string>
+</resources>

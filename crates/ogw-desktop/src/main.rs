@@ -1,5 +1,7 @@
 mod audio_player;
+mod gamepad;
 mod model;
+mod pmf_player;
 mod vn_player;
 
 use std::path::PathBuf;
@@ -8,6 +10,7 @@ use std::time::Instant;
 
 use clap::Parser;
 use egui::{Color32, RichText, TextureId, Vec2};
+use ogw_engine::PlayerAction;
 use ogw_gfx::{
     BlendMode, CameraTransform, DrawCommand, MeshCommand, MeshTransform, SceneCompositor,
     TextureRef, ViewportRect,
@@ -22,6 +25,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::audio_player::AudioPlayer;
+use crate::gamepad::GamepadController;
 use crate::model::{filter_seekmap_entries, AssetCatalog, DecodedLayer};
 use crate::vn_player::VnSession;
 
@@ -32,8 +36,12 @@ use crate::vn_player::VnSession;
     about = "OpenGuyzware cross-platform wgpu + winit Visual Novel player & UMD asset explorer"
 )]
 struct Args {
-    /// Path to a PSP UMD .iso file or extracted UMD directory
+    /// Path to a PSP UMD .iso file or extracted UMD directory (Disc 1)
     path: PathBuf,
+
+    /// Optional path to Disc 2 .iso or extracted UMD directory for seamless multi-disc switching
+    #[arg(long = "disc2")]
+    disc2: Option<PathBuf>,
 
     /// Launch directly in playable Visual Novel mode instead of Asset Explorer
     #[arg(long)]
@@ -43,7 +51,7 @@ struct Args {
     #[arg(long)]
     script: Option<String>,
 
-    /// Optional local directory for JSON save-state slots (defaults to platform user data dir)
+    /// Optional local directory for JSON save-state slots & shared system.json (defaults to platform user data dir)
     #[arg(long = "save-dir")]
     save_dir: Option<PathBuf>,
 
@@ -405,6 +413,7 @@ impl GpuState {
 
 struct DesktopApp {
     umd_path: PathBuf,
+    disc2_path: Option<PathBuf>,
     override_dirs: Vec<PathBuf>,
     verify_crc: bool,
     initial_script: Option<String>,
@@ -414,6 +423,8 @@ struct DesktopApp {
     catalog: AssetCatalog,
     vn: Option<VnSession>,
     audio: AudioPlayer,
+    gamepad: GamepadController,
+    last_gamepad_poll: Instant,
     gpu: Option<GpuState>,
 
     // Explorer state
@@ -452,6 +463,7 @@ impl DesktopApp {
         );
         Self {
             umd_path: args.path,
+            disc2_path: args.disc2,
             override_dirs: args.override_dirs,
             verify_crc: args.verify_crc,
             initial_script: args.script,
@@ -460,6 +472,8 @@ impl DesktopApp {
             catalog,
             vn,
             audio: AudioPlayer::new(),
+            gamepad: GamepadController::new(),
+            last_gamepad_poll: Instant::now(),
             gpu: None,
             tab: SidebarTab::Seekmap,
             search_query: String::new(),
@@ -485,6 +499,7 @@ impl DesktopApp {
         }
         match VnSession::open(
             &self.umd_path,
+            self.disc2_path.as_ref(),
             &self.override_dirs,
             self.verify_crc,
             self.initial_script.as_deref(),
@@ -513,6 +528,10 @@ impl DesktopApp {
                 }
             }
             AppMode::Explorer => {
+                if let Some(ref mut vn) = self.vn {
+                    vn.stop_movie(&mut self.audio);
+                    vn.core.persist_system_save();
+                }
                 self.audio.stop_vn_all();
                 self.mode = AppMode::Explorer;
             }
@@ -582,15 +601,37 @@ impl DesktopApp {
             self.mode = AppMode::Explorer;
             return;
         }
-        if let Some(ref mut vn) = self.vn {
-            if let Err(err) = vn.tick(&mut self.audio) {
-                self.status_message = format!("VN runtime error: {err}");
+
+        // Poll standard gamepad input alongside keyboard/mouse
+        let gp_now = Instant::now();
+        let gp_dt = gp_now
+            .duration_since(self.last_gamepad_poll)
+            .as_secs_f32()
+            .min(0.1);
+        self.last_gamepad_poll = gp_now;
+        let gp_actions = self.gamepad.poll_actions(gp_dt);
+        if !gp_actions.is_empty() {
+            if let Some(ref mut vn) = self.vn {
+                for act in gp_actions {
+                    vn.handle_action(act, &mut self.audio);
+                }
             }
         }
 
         let Some(gpu) = self.gpu.as_mut() else {
             return;
         };
+
+        if let Some(ref mut vn) = self.vn {
+            if let Err(err) = vn.tick(
+                &mut self.audio,
+                &gpu.device,
+                &gpu.queue,
+                &mut gpu.compositor,
+            ) {
+                self.status_message = format!("VN runtime error: {err}");
+            }
+        }
 
         let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
         let ctx = gpu.egui_ctx.clone();
@@ -602,15 +643,16 @@ impl DesktopApp {
         let mut req_save_slot: Option<usize> = None;
         let mut req_load_slot: Option<usize> = None;
         let mut req_jump_script: Option<usize> = None;
+        let mut req_switch_disc = false;
 
-        let ui_hidden = self.vn.as_ref().is_some_and(|v| v.runtime.ui_hidden);
+        let ui_hidden = self.vn.as_ref().is_some_and(|v| v.core.runtime.ui_hidden);
         let top_bar_logical_h = if ui_hidden { 0.0 } else { 30.0 };
 
         let full_output = ctx.run(raw_input, |ctx| {
             let Some(ref mut vn) = self.vn else {
                 return;
             };
-            if vn.runtime.ui_hidden {
+            if vn.core.runtime.ui_hidden {
                 return;
             }
 
@@ -627,8 +669,10 @@ impl DesktopApp {
                         }
                         ui.separator();
 
-                        let sid = vn.runtime.vm().state().script_id;
+                        let active_disc_id = vn.core.runtime.host().disc_id().to_string();
+                        let sid = vn.core.runtime.vm().state().script_id;
                         let sname = vn
+                            .core
                             .runtime
                             .host()
                             .resolved_scripts()
@@ -636,35 +680,52 @@ impl DesktopApp {
                             .map(|r| r.stem.as_str())
                             .unwrap_or("?");
                         ui.label(
-                            RichText::new(format!("{} [#{sid} {sname}]", self.catalog.disc_id))
-                                .strong(),
+                            RichText::new(format!("{active_disc_id} [#{sid} {sname}]")).strong(),
                         );
 
-                        if let Some(ref ch) = vn.runtime.state().chapter_title {
+                        if let Some(ref ch) = vn.core.runtime.state().chapter_title {
                             ui.label(RichText::new(format!("• {ch}")).weak());
                         }
                         ui.separator();
 
                         if ui
-                            .selectable_label(vn.runtime.auto_mode, "Auto (A)")
+                            .selectable_label(vn.core.runtime.auto_mode, "Auto (A)")
                             .clicked()
                         {
-                            vn.runtime.toggle_auto();
+                            vn.core.runtime.toggle_auto();
                         }
                         if ui
-                            .selectable_label(vn.runtime.skip_read_mode, "Skip-Read (S)")
+                            .selectable_label(vn.core.runtime.skip_read_mode, "Skip-Read (S)")
                             .clicked()
                         {
-                            vn.runtime.toggle_skip_read();
+                            vn.core.runtime.toggle_skip_read();
                         }
                         if ui
-                            .selectable_label(vn.runtime.backlog_open, "Backlog (B)")
+                            .selectable_label(vn.core.runtime.backlog_open, "Backlog (B)")
                             .clicked()
                         {
-                            vn.runtime.toggle_backlog();
+                            vn.core.runtime.toggle_backlog();
                         }
                         if ui.button("Hide UI (H)").clicked() {
-                            vn.runtime.toggle_ui_hidden();
+                            vn.core.runtime.toggle_ui_hidden();
+                        }
+                        if !vn.core.runtime.state().inventory.is_empty()
+                            && ui
+                                .selectable_label(vn.core.inventory_open, "Items (I)")
+                                .clicked()
+                        {
+                            vn.core.inventory_open = !vn.core.inventory_open;
+                        }
+                        if vn.core.runtime.can_switch_disc() {
+                            let dnum = vn.core.runtime.active_disc_index() + 1;
+                            let total = vn.core.runtime.disc_count();
+                            if ui
+                                .button(format!("Disc {dnum}/{total} (F8)"))
+                                .on_hover_text("Hot-swap Disc 1 ↔ Disc 2 preserving system.json")
+                                .clicked()
+                            {
+                                req_switch_disc = true;
+                            }
                         }
                         ui.separator();
 
@@ -693,7 +754,7 @@ impl DesktopApp {
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if let Some(ref bgm) = vn.runtime.state().active_bgm_label[0] {
+                            if let Some(ref bgm) = vn.core.runtime.state().active_bgm_label[0] {
                                 ui.colored_label(
                                     Color32::from_rgb(135, 210, 255),
                                     format!("♪ {bgm}"),
@@ -718,14 +779,15 @@ impl DesktopApp {
                         ui.separator();
                         let q = vn.chapter_filter.trim().to_ascii_lowercase();
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            for entry in vn.runtime.host().resolved_scripts() {
+                            for entry in vn.core.runtime.host().resolved_scripts() {
                                 if !q.is_empty()
                                     && !entry.stem.to_ascii_lowercase().contains(&q)
                                     && !entry.script_id.to_string().contains(&q)
                                 {
                                     continue;
                                 }
-                                let active = vn.runtime.vm().state().script_id == entry.script_id;
+                                let active =
+                                    vn.core.runtime.vm().state().script_id == entry.script_id;
                                 let label = format!("[{:03}] {}", entry.script_id, entry.stem);
                                 if ui.selectable_label(active, label).clicked() {
                                     req_jump_script = Some(entry.script_id);
@@ -739,15 +801,15 @@ impl DesktopApp {
             // Optional Save / Load Slots modal
             if vn.save_modal_open {
                 let mut open = vn.save_modal_open;
-                let existing = vn.save_manager.list_slots(10);
+                let existing = vn.core.save_manager.list_slots(10);
                 egui::Window::new("Save / Load Slots (F6)")
                     .open(&mut open)
-                    .default_width(420.0)
+                    .default_width(440.0)
                     .show(ctx, |ui| {
                         ui.label(
                             RichText::new(format!(
-                                "Save folder: {}",
-                                vn.save_manager.save_dir().display()
+                                "Save folder: {} (system.json shared across discs)",
+                                vn.core.save_manager.save_dir().display()
                             ))
                             .weak(),
                         );
@@ -767,9 +829,10 @@ impl DesktopApp {
                                 }
                                 if let Some(meta) = info {
                                     let preview: String =
-                                        meta.last_dialogue.chars().take(28).collect();
+                                        meta.last_dialogue.chars().take(24).collect();
                                     ui.label(format!(
-                                        "{} — {}",
+                                        "[{}] {} — {}",
+                                        meta.disc_id,
                                         meta.script_name,
                                         preview.replace('\n', " ")
                                     ));
@@ -883,14 +946,18 @@ impl DesktopApp {
                 vn.save_modal_open = false;
             }
             if let Some(sid) = req_jump_script {
+                vn.stop_movie(&mut self.audio);
                 self.audio.stop_vn_all();
-                match vn.runtime.start_script_id(sid) {
+                match vn.core.runtime.start_script_id(sid) {
                     Ok(()) => {
                         vn.chapter_picker_open = false;
                         vn.notify(format!("Jumped to script #{sid}"));
                     }
                     Err(err) => vn.notify(format!("Jump failed: {err}")),
                 }
+            }
+            if req_switch_disc {
+                vn.switch_next_disc(&mut self.audio);
             }
         }
     }
@@ -2601,60 +2668,55 @@ impl DesktopApp {
         };
         match code {
             KeyCode::Space | KeyCode::Enter => {
-                let _ = vn.runtime.advance();
-                vn.dispatch_audio_cues(&mut self.audio);
+                vn.handle_action(PlayerAction::Advance, &mut self.audio);
             }
             KeyCode::ArrowUp => {
-                if vn.runtime.backlog_open {
-                    vn.scroll_backlog(1);
-                } else {
-                    vn.runtime.move_choice_selection(-1);
-                }
+                vn.handle_action(PlayerAction::NavigateUp, &mut self.audio);
             }
             KeyCode::ArrowDown => {
-                if vn.runtime.backlog_open {
-                    vn.scroll_backlog(-1);
-                } else {
-                    vn.runtime.move_choice_selection(1);
-                }
+                vn.handle_action(PlayerAction::NavigateDown, &mut self.audio);
+            }
+            KeyCode::ArrowLeft => {
+                vn.handle_action(PlayerAction::NavigateLeft, &mut self.audio);
+            }
+            KeyCode::ArrowRight => {
+                vn.handle_action(PlayerAction::NavigateRight, &mut self.audio);
             }
             KeyCode::KeyA => {
-                vn.runtime.toggle_auto();
-                vn.notify(if vn.runtime.auto_mode {
-                    "Auto Mode: ON"
-                } else {
-                    "Auto Mode: OFF"
-                });
+                vn.handle_action(PlayerAction::ToggleAuto, &mut self.audio);
             }
             KeyCode::KeyS | KeyCode::Tab => {
-                vn.runtime.toggle_skip_read();
-                vn.notify(if vn.runtime.skip_read_mode {
-                    "Skip-Read Mode: ON"
-                } else {
-                    "Skip-Read Mode: OFF"
-                });
+                vn.handle_action(PlayerAction::ToggleSkipRead, &mut self.audio);
             }
             KeyCode::KeyB | KeyCode::KeyL => {
-                vn.runtime.toggle_backlog();
+                vn.handle_action(PlayerAction::ToggleBacklog, &mut self.audio);
             }
             KeyCode::KeyH => {
-                vn.runtime.toggle_ui_hidden();
+                vn.handle_action(PlayerAction::ToggleUiHidden, &mut self.audio);
+            }
+            KeyCode::KeyI => {
+                vn.handle_action(PlayerAction::ToggleInventory, &mut self.audio);
             }
             KeyCode::Escape => {
-                if vn.runtime.backlog_open {
-                    vn.runtime.backlog_open = false;
-                } else if vn.chapter_picker_open {
+                if vn.chapter_picker_open {
                     vn.chapter_picker_open = false;
                 } else if vn.save_modal_open {
                     vn.save_modal_open = false;
-                } else if vn.runtime.ui_hidden {
-                    vn.runtime.ui_hidden = false;
+                } else if vn.core.inventory_open {
+                    vn.core.inventory_open = false;
+                } else if vn.core.runtime.backlog_open {
+                    vn.core.runtime.backlog_open = false;
+                } else if vn.core.runtime.collapse_mp_topic() {
+                    // Closed OP 803 intensity submenu
+                } else if vn.core.runtime.ui_hidden {
+                    vn.core.runtime.ui_hidden = false;
                 }
             }
             KeyCode::F2 => {
+                vn.stop_movie(&mut self.audio);
                 self.audio.stop_vn_all();
-                if vn.runtime.host().resolved_scripts().len() > 1 {
-                    let _ = vn.runtime.start_script_id(1);
+                if vn.core.runtime.host().resolved_scripts().len() > 1 {
+                    let _ = vn.core.runtime.start_script_id(1);
                     vn.notify("Jumped to Script #1");
                 }
             }
@@ -2666,6 +2728,9 @@ impl DesktopApp {
             }
             KeyCode::F6 => {
                 vn.save_modal_open = !vn.save_modal_open;
+            }
+            KeyCode::F8 => {
+                vn.switch_next_disc(&mut self.audio);
             }
             KeyCode::F9 => {
                 vn.quick_load(&mut self.audio);
@@ -2691,9 +2756,7 @@ impl DesktopApp {
                     KeyCode::Digit9 => 8,
                     _ => 0,
                 };
-                if vn.runtime.choose(idx).is_ok() {
-                    vn.dispatch_audio_cues(&mut self.audio);
-                }
+                vn.handle_action(PlayerAction::ChooseIndex(idx), &mut self.audio);
             }
             _ => {}
         }
@@ -2746,6 +2809,10 @@ impl ApplicationHandler for DesktopApp {
 
         match event {
             WindowEvent::CloseRequested => {
+                if let Some(ref mut vn) = self.vn {
+                    vn.stop_movie(&mut self.audio);
+                    vn.core.persist_system_save();
+                }
                 self.audio.stop_all();
                 event_loop.exit();
             }
@@ -2779,7 +2846,7 @@ impl ApplicationHandler for DesktopApp {
                                 );
                             }
                             MouseButton::Right => {
-                                vn.runtime.toggle_ui_hidden();
+                                vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
                             }
                             _ => {}
                         }
@@ -2845,6 +2912,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vn = if args.play {
         Some(VnSession::open(
             &args.path,
+            args.disc2.as_ref(),
             &args.override_dirs,
             args.verify_crc,
             args.script.as_deref(),

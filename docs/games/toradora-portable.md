@@ -19,10 +19,14 @@
 - **Video**: 11 `.pmf` files (`Toradora_OP.pmf`, `Toradora_prlg.pmf`, character endings, etc.).
 - **Extras**: 6 PSP Custom Themes (`Toradora01..06.ptf`), `1flist.dir`, `3flist.dir`.
 
-## Game-Specific Subsystems (`profiles/toradora`)
+## Implemented Gameplay Subsystems (Milestone 6)
 
-- Daily town map & location selection (`placename.txt.gz`).
-- Inventory / item gifting (`ItemList.csv.gz`).
-- Interior / room cleaning minigame & action sequences (`Act.dat`).
-- Alarm clock mode (`clock.dat`), card album (`card.dat`), voice gallery (`albumvoice.dat`).
-- Community English fan-translation patch compatibility (Shift-JIS / Latin text wrapping).
+- **Interactive `OP 803` / `OP 804` MotionPortrait Conversation Topic & Intensity Menu**:
+  - `OP 803` (`MP_TOPIC_MENU`) registers topic cards and intensity options with 8 emotion branch targets (`喜①..楽②`); `OP 804` (`MP_SLOT_LIST`) presents the interactive topic selector via `ogw-gfx::push_mp_topic_menu_ui`.
+  - Selecting a topic + intensity option resolves the active character's emotion row in `first.dat/text/mptable.dat.gz` (e.g. `taiga.csv`, `ami_tiwawa.csv`, `minori.csv`) and jumps cleanly to the corresponding emotion branch instruction in `SceneRuntime`.
+- **Town Map Location Display (`OP 712`/`713`, `OP 1100`–`1102`, `BG_SET` + `placename.txt.gz`) & Calendar (`OP 1004`)**:
+  - Automatically matches loaded `BG_SET` (`OP 204`) filenames, `OP 712`/`713` place indices, and `OP 1102` (`MAP_PIN`) coordinates against `placename.txt.gz`, displaying a top-left calendar & location pill plus town map pins (`OP 1100`/`1101`/`1102`) in `ogw-gfx::push_toradora_hud_ui`.
+  - `OP 712` (`SLOT_MASK`) also drives multi-speaker simultaneous lip-sync when multiple character portrait slots speak together.
+- **Inventory / Item Tracking (`OP 904` + `ItemList.csv.gz`)**:
+  - `OP 904` (`ITEM_EVENT`, e.g. `D_ITM_004`) resolves item names and descriptions from `ItemList.csv.gz`, records acquired items in `SceneState` & `SaveSnapshot`, displays an acquisition banner, and provides a toggleable inventory drawer (`I` key / Gamepad `X` / HUD button).
+- **Planned Future Extras**: Room cleaning minigame sequences (`Act.dat`), alarm clock mode (`clock.dat`), card album (`card.dat`), and voice gallery (`albumvoice.dat`).
