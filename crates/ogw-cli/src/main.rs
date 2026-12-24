@@ -1,3 +1,5 @@
+mod audit_cmd;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -150,6 +152,10 @@ enum Commands {
         #[arg(long)]
         json_out: Option<PathBuf>,
     },
+    /// Automatically crawl one game or a folder of ROMs, capture screenshots, write a triage report, and optionally file deduplicated GitHub issues
+    Audit(audit_cmd::AuditArgs),
+    /// File deduplicated GitHub issues (with optional screenshots) from a saved `ogw-cli audit` JSON report
+    FileIssues(audit_cmd::FileIssuesArgs),
     /// Mount a multi-disc title (e.g. Oreimo Tsuzuku Disc 1 + Disc 2) and verify cross-disc hot-switching & shared system.json persistence
     MultiDiscSmoke {
         /// Path to Disc 1 .iso or extracted UMD directory
@@ -278,6 +284,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::VerifyMotionportrait { path } => cmd_verify_motionportrait(path),
         Commands::SceneSmoke(scene) => cmd_scene_smoke(scene),
         Commands::Diagnose { scene, json_out } => cmd_diagnose(scene, json_out),
+        Commands::Audit(audit) => audit_cmd::cmd_audit(audit),
+        Commands::FileIssues(file_issues) => audit_cmd::cmd_file_issues(file_issues),
         Commands::MultiDiscSmoke {
             disc1,
             disc2,

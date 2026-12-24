@@ -1,4 +1,5 @@
 pub mod assets;
+pub mod audit;
 pub mod diagnostics;
 pub mod fingerprint;
 pub mod flowchart;
@@ -19,6 +20,16 @@ pub use assets::{
     decode_gim_or_bundle, infer_live2d_textures_for_model, mp_bundle_name_for_model_id,
     DecodedTextureMap, MpBundleIndex, MpV1RigIndex, ResolvedAudioHeader, ResolvedAudioTrack,
     ResolvedGimAsset, SceneAssetResolver, UiSfxKind,
+};
+pub use audit::{
+    classify_confidence, compute_bug_key, discover_game_sources, extract_bug_key_from_issue_body,
+    finding_supports_screenshot, format_batch_markdown, format_finding_issue_body,
+    format_finding_issue_body_with_image, normalize_finding_signature, plan_issue_sync,
+    run_game_audit, run_game_audit_from_path, run_game_audit_player, sanitize_for_issue,
+    screenshot_filename, AuditBatchReport, AuditConfig, AuditSeverity, BugFinding,
+    DiscoveredGameSources, ExistingIssue, FindingConfidence, FindingLocation, GameAuditReport,
+    IssueSyncDecision, IssueSyncOptions, PlannedIssueAction, BUG_KEY_MARKER_PREFIX,
+    BUG_KEY_MARKER_SUFFIX,
 };
 pub use diagnostics::{
     DiagnosticCategory, DiagnosticConfig, DiagnosticCounters, DiagnosticEvent, DiagnosticReport,

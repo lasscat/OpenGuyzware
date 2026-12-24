@@ -6,6 +6,7 @@ decrypted/
 dumps/
 saves/
 diagnostics/
+audit-reports/
 ogw_diag_*.json
 ogw_diag_*.png
 *.jsonl

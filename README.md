@@ -123,6 +123,33 @@ Both `diagnose` and `scene-smoke` accept `--log-file` for append-only JSON Lines
 
 Desktop snapshots go to `<user-data>/OpenGuyzware/diagnostics/`. Inspect the report and trace before sharing them. They can contain paths, script text and game state. Keep screenshots and captured logs out of source control. A warning can reflect an intentional scene transition or an optional resource. Use the surrounding trace to check it.
 
+### Automated bug-finding audit & GitHub issue filing
+
+Use `ogw-cli audit` to automatically crawl scripts, choice branches, save/load round-trips, flowcharts, and galleries across a single ISO, extracted UMD directory, or an entire folder of ROMs. It clusters anomalies into deduplicated findings, captures live `960×544` GPU screenshots when applicable, and writes a local triage report (`audit-report.json`, `audit-report.md`, and `screenshots/`) to `diagnostics/audit/` by default.
+
+```bash
+# Audit one game (saves local report + screenshots to diagnostics/audit/)
+cargo run --release -p ogw-cli -- audit /path/to/game.iso
+
+# Audit every .iso / extracted UMD inside a ROMs directory
+cargo run --release -p ogw-cli -- audit ./roms
+
+# Deep crawl of 100% of scripts on disc
+cargo run --release -p ogw-cli -- audit /path/to/game.iso --all-scripts --steps 120
+
+# Preview deduplicated GitHub issues (and screenshot uploads) without modifying GitHub
+cargo run --release -p ogw-cli -- audit /path/to/game.iso --file-issues --dry-run
+
+# Create deduplicated GitHub issues via `gh` CLI (with embedded screenshots uploaded to the `audit-screenshots` prerelease)
+cargo run --release -p ogw-cli -- audit /path/to/game.iso --file-issues --max-issues 10
+
+# Or inspect the local report first and file GitHub issues afterward without re-crawling
+cargo run --release -p ogw-cli -- file-issues diagnostics/audit/audit-report.json --dry-run
+cargo run --release -p ogw-cli -- file-issues diagnostics/audit/audit-report.json
+```
+
+Each finding receives a deterministic `bug_key` embedded as `<!-- ogw-bug-key: ... -->` inside created GitHub issues so re-running `audit --file-issues` skips bugs that already have an issue. Low-confidence heuristic warnings (such as `blank_dialogue`) are recorded in the local report and skipped on GitHub unless `--include-low-confidence` is passed. Pass `--no-screenshots` to skip image capture/uploads, or `--screenshot-release-tag <tag>` to customize the GitHub prerelease used to host issue images.
+
 ### Fan-Translation, Library, Inspection & Verification CLI (`ogw-cli`)
 ```bash
 # Scan a directory of .iso / extracted UMD dumps, extract ICON0.PNG/PIC1.PNG covers, and verify auto multi-disc pairing
