@@ -2997,17 +2997,7 @@ fn psp_tex_to_gim(tex: DecodedPspTex, file_info: Option<String>) -> DecodedGim {
 fn is_ano_fullscreen_psp(name: &str) -> bool {
     let up = name.to_ascii_uppercase();
     [
-        "BG",
-        "EVE",
-        "SUB",
-        "END",
-        "LOG",
-        "MEM",
-        "OMA",
-        "TITLE_0",
-        "TODAY_BG",
-        "HOME",
-        "MAP_BG",
+        "BG", "EVE", "SUB", "END", "LOG", "MEM", "OMA", "TITLE_0", "TODAY_BG", "HOME", "MAP_BG",
         "EMOTION",
     ]
     .iter()
@@ -3102,7 +3092,12 @@ pub fn build_ano_portrait_asset(
     let layout = SpriteSheetLayout {
         canvas_size: [body_w as f32, body_h as f32],
         base_rect: [0.0, 0.0, body_w as f32, body_h as f32],
-        face_rect: [uv.eye_dst[0] as f32, uv.eye_dst[1] as f32, ew as f32, eh as f32],
+        face_rect: [
+            uv.eye_dst[0] as f32,
+            uv.eye_dst[1] as f32,
+            ew as f32,
+            eh as f32,
+        ],
         mouth_rect: [
             uv.mouth_dst[0] as f32,
             uv.mouth_dst[1] as f32,
@@ -3669,7 +3664,7 @@ fn extract_mp_bundle_prefix(path: &str) -> Option<(String, String, Option<String
             } else {
                 None
             };
-    return Some((prefix, bundle_name, script_stem));
+            return Some((prefix, bundle_name, script_stem));
         }
     }
     None
@@ -3816,6 +3811,9 @@ mod ano_tests {
         let l2 = p2.layout.as_ref().unwrap();
         assert_eq!(l2.canvas_size, [224.0, 288.0]);
         let e1_b2 = l2.expression_layers[&1].face[2];
-        assert_eq!(&p2.layers[e1_b2].rgba[0..4], &[152, 344u32 as u8, 0xAA, 0xFF]);
+        assert_eq!(
+            &p2.layers[e1_b2].rgba[0..4],
+            &[152, 344u32 as u8, 0xAA, 0xFF]
+        );
     }
 }

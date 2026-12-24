@@ -41,6 +41,10 @@
 
 ---
 
+- **Milestone 13 Verified Accuracy & Format Quirks**:
+  - **`.funi` 3D Skinning & Motion Resolution**: `FMDL` v2 meshes inside `.funi` bundles store bind-pose world vertices without bone nodes in `model.nodes`, requiring fallback inverse-bind matrices computed from `FSKL` and absolute bone-local `FMOT` position tracks. `OP 1706` action/blink/talk names resolve through `union.dat/Actor.csv` (`ON,ACTOR`/`ACTION`/`MOTION`/`BLINK`/`TALK`) and `.funi` `movements`/`motion_refs` (with `を`-particle-stripped fallback). Skeleton-less `.funi` bundles (`MG_BG*`/`MG_CG*`) resolve as static background/event GIM layers.
+  - **Audio, Clock & Opcodes**: `OP 602` (`BGM2_PLAY`, ch=1) routes to `se.awb` (260 entries); `OP 1400 sub=0` packs clock state as `(day << 24) | (hhmm << 8) | phase_sub`; `OP 1900`, `OP 1000`, and `OP 1002` are wired cleanly (0 high-confidence audit findings across 25 scripts / 3,466 yields).
+
 ## Verification Checklist
 
 - [x] Fingerprint PSP UMD dump (`ULJS-00371`) and document Gen 2.0b deltas in `docs/engine-versions.md`.

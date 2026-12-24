@@ -200,7 +200,10 @@ impl<'a> VfsScriptHost<'a> {
     pub fn open(vfs: &'a mut MountedVfs) -> Result<Self> {
         let generation = vfs.features().generation;
         let is_non_gpda = vfs.features().is_loose_filesystem
-            || matches!(generation, EngineGeneration::CpkAno | EngineGeneration::CpkSsb);
+            || matches!(
+                generation,
+                EngineGeneration::CpkAno | EngineGeneration::CpkSsb
+            );
         let tables = load_disc_text_tables(vfs)?;
 
         let (zz1, zz2, zz3) = if is_non_gpda {
@@ -336,9 +339,9 @@ impl<'a> VfsScriptHost<'a> {
             let cpk = CpkArchive::parse(&cpk_bytes)?;
             let cmd_name = format!("{stem}_CMD.DAT");
             let mes_name = format!("{stem}_MES.DAT");
-            let cmd_entry = cpk.find(&cmd_name).ok_or_else(|| {
-                EngineError::Vfs(ogw_vfs::VfsError::NotFound(cmd_name.clone()))
-            })?;
+            let cmd_entry = cpk
+                .find(&cmd_name)
+                .ok_or_else(|| EngineError::Vfs(ogw_vfs::VfsError::NotFound(cmd_name.clone())))?;
             let cmd_raw = cpk.read_entry_decompressed(&cpk_bytes, cmd_entry)?;
             let ano = AnoScript::parse(&cmd_raw)?;
             let mes = if let Some(mes_entry) = cpk.find(&mes_name) {
@@ -361,9 +364,9 @@ impl<'a> VfsScriptHost<'a> {
             let cpk_bytes = self.vfs.umd_mut().read_file("PSP_GAME/USRDIR/DATA.cpk")?;
             let cpk = CpkArchive::parse(&cpk_bytes)?;
             let ssb_name = format!("{stem}.ssb");
-            let ssb_entry = cpk.find(&ssb_name).ok_or_else(|| {
-                EngineError::Vfs(ogw_vfs::VfsError::NotFound(ssb_name.clone()))
-            })?;
+            let ssb_entry = cpk
+                .find(&ssb_name)
+                .ok_or_else(|| EngineError::Vfs(ogw_vfs::VfsError::NotFound(ssb_name.clone())))?;
             let ssb_raw = cpk.read_entry_decompressed(&cpk_bytes, ssb_entry)?;
             let ssb = SsbScript::parse(&ssb_raw)?;
             Ok(ssb.to_ir(script_id, &stem))
@@ -1163,14 +1166,14 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
             .map(VlFlagTable::parse)
             .transpose()?;
         // Gen 1.1b (*Ookami Kakushi*) Actpedia & album tables
-        let ookami_actpedia = read_opt(&["ap.dat.gz", "ap.dat"])
-            .and_then(|b| OokamiActpedia::parse(b).ok());
+        let ookami_actpedia =
+            read_opt(&["ap.dat.gz", "ap.dat"]).and_then(|b| OokamiActpedia::parse(b).ok());
         let ookami_actpedia_layout = read_opt(&["actpedia.txt.gz", "actpedia.txt"])
             .and_then(|b| OokamiActpediaLayout::parse(b).ok());
         let ookami_actpedia_links = read_opt(&["actpedialinklist.txt.gz", "actpedialinklist.txt"])
             .and_then(|b| OokamiActpediaLinks::parse(b).ok());
-        let ookami_actpedia_map = read_opt(&["apmap.dat.gz", "apmap.dat"])
-            .and_then(|b| OokamiActpediaMap::parse(b).ok());
+        let ookami_actpedia_map =
+            read_opt(&["apmap.dat.gz", "apmap.dat"]).and_then(|b| OokamiActpediaMap::parse(b).ok());
         let ookami_album_list = if generation == EngineGeneration::Gen1_1b {
             read_opt(&["albumlist.txt.gz", "albumlist.txt"])
                 .and_then(|b| OokamiAlbumList::parse(b).ok())
@@ -1178,14 +1181,14 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
             None
         };
         // Gen 2.2 (*Henneko*) text/CSV tables (absent on earlier generations)
-        let henneko_names = read_opt(&["Name.csv", "name.csv"])
-            .and_then(|b| HennekoNameTable::parse(b).ok());
-        let henneko_chara_faces = read_opt(&["chara_face.txt"])
-            .and_then(|b| HennekoCharaFaceTable::parse(b).ok());
+        let henneko_names =
+            read_opt(&["Name.csv", "name.csv"]).and_then(|b| HennekoNameTable::parse(b).ok());
+        let henneko_chara_faces =
+            read_opt(&["chara_face.txt"]).and_then(|b| HennekoCharaFaceTable::parse(b).ok());
         let henneko_chara_linq = read_opt(&["CharaLinqData.txt", "charalinqdata.txt"])
             .and_then(|b| HennekoCharaLinq::parse(b).ok());
-        let henneko_manpu_map = read_opt(&["ManpMap.csv", "manpmap.csv"])
-            .and_then(|b| HennekoManpuMap::parse(b).ok());
+        let henneko_manpu_map =
+            read_opt(&["ManpMap.csv", "manpmap.csv"]).and_then(|b| HennekoManpuMap::parse(b).ok());
         let mut henneko_flowcharts = Vec::new();
         for i in 0..=6 {
             let name = format!("flowchart_data_c{i:02}.csv");
@@ -1288,9 +1291,7 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
                 && low.starts_with("map")
                 && low.ends_with(".csv")
             {
-                if let Some(num_str) = low
-                    .strip_prefix("map")
-                    .and_then(|s| s.strip_suffix(".csv"))
+                if let Some(num_str) = low.strip_prefix("map").and_then(|s| s.strip_suffix(".csv"))
                 {
                     if let Ok(num) = num_str.parse::<u32>() {
                         map_csv_entries.push((num.to_string(), entry.clone()));
@@ -1999,7 +2000,9 @@ mod tests {
         assert_eq!(report.dialogues_seen, 1);
 
         let mut resolver = crate::assets::SceneAssetResolver::index(&vfs);
-        let tex = resolver.resolve_ano_psp_tex(&mut vfs, "EVE001.PSP").unwrap();
+        let tex = resolver
+            .resolve_ano_psp_tex(&mut vfs, "EVE001.PSP")
+            .unwrap();
         assert!(tex.is_some());
         let catalog = crate::gallery::GalleryCatalog::build(&mut vfs, &resolver);
         assert_eq!(catalog.cg_groups.len(), 1);

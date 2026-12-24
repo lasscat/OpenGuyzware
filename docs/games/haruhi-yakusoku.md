@@ -40,6 +40,11 @@ Unlike Gen 1.1+ titles (*Toradora!*, *Oreimo*, *Haruhi no Tsuisou*), **Gen 1.0 d
 
 ---
 
+- **Milestone 13 Verified Accuracy & Rendering Quirks**:
+  - **`ITOM` v1 Eye Compositing**: `*_shadow.gim` textures carry the opaque white sclera + eyelid shading and must draw **before** `*eye.gim` irises and `*_reflect*.gim` catchlights, masked behind `face.gim`'s transparent eye-socket cutouts (without duplicating front `hair.gim` as backhair).
+  - **Padded `512×512` `data/bg/*.gim` Framing & Saves**: Top-aligned `bg*.gim`/`cg*.gim` textures with transparent bottom padding crop cleanly to their opaque content height; `SaveSnapshot::scene_layer_paths` preserves loose Gen 1.0 BG/CG paths across save/load round-trips.
+  - **Opcode Parity**: All 28 Gen 1.0 script opcodes surfaced across 25-script crawls (`0x17`, `0x1a`–`0x1b`, `0x30`, `0x32`, `0x34`–`0x35`, `0x38`, `0x3c`–`0x3d`, `0x40`, `0x59`, `0x5c`–`0x5d`, `0x63`–`0x65`, `0x68`, `0x6c`, `0x73`, `0x76`–`0x7b`, `0x7d`–`0x7e`) are implemented (0 high-confidence audit findings across 25 scripts / 1,063 yields).
+
 ## Verification Checklist
 
 - [x] Fingerprint and catalog all 18,709 loose UMD files; update `docs/engine-versions.md` with exact Gen 1.0 layout.

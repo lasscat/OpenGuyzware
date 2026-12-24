@@ -158,7 +158,10 @@ Exact file breakdown of `SCRIPT.cpk`: **534** `ANO*_CMD.DAT` + **534** `ANO*_MES
 - **`dat_key.dat`** (980 B) & **`dat_key_doc.dat`** (9,446 B): 95 NUL-delimited Shift-JIS keyword titles + descriptions (terminated by `0xFFFF`; `dat_key.dat` carries 1 leftover trailing `"二番"` entry + `0xFFFF`).
 - **`dat_key_flag.dat`** (190 B = `95 × u16le`): exact bijection/permutation of **`0..94`** mapping keyword display order to flag IDs.
 - **`dat_map.dat`** (3,492 B): Chichibu interactive map pin coordinate records (4-byte header + variable groups of 10-byte `(u16 slot, u16 x, u16 y, u16 loc_id, u16 icon_type)` pins).
-- **`dat_uv.dat`** (1,260 B = `45 × 28` B): 45 character sprite overlay UV records `(u16 tex_id, u16 pad, 2 × (u16 x, u16 y, u16 w, u16 h, u16 flag, u16 pad))` (eye/mouth rects for `CHR*.PSP`).
+- **`dat_uv.dat`** (1,260 B = `45 × 28` B): 45 character sprite overlay UV records of 14 × `u16le` (`tex_id`, `mouth_rect[4]`, `mouth_dst[2]`, `eye_rect[4]`, `eye_dst[2]`, `layout_flag ∈ {0, 1, 2}`), matching 246/246 `CHR*.PSP` portraits (3 atlas layouts: 256×288 body + 4×3 eye/mouth grids, 224×288 body + 4×3 eyes + 1×12 vertical mouth strip, and 224×288 body + 3×4 `[blink, expr]` eyes + 1×12 mouth strip).
+- **Milestone 13 Verified Accuracy Quirks**:
+  - **`.PSP` Full-Screen Cropping**: `512×512` full-screen textures (`BG`, `EVE`, `SUB`, `END`, `LOG`, `MEM`, `OMA`, `TITLE_0`, `TODAY_BG`, `HOME`, `MAP_BG`, `EMOTION`) crop to their left-aligned `480×272` content rect to remove right/bottom `#00FF00` padding.
+  - **`ANO` Jump & Label Resolution (100% across 534 scripts)**: `(0x00, 0xFF)` defines 6-byte label anchors referenced by `0x00F5` (48/48), `0x00F4` (198/198), and `0x00F1` (154/154); `0x00F6` decodes hex script names `ANO{k0:02X}_{k1:02X}_{k2:02X}_{k3:02X}` (401/401); `0x00E7`/`0x00F9`/`0x00DB`/`0x00DF`/`0x00D8`/`0x00E0`/`0x00E4`/`0x00F0` are fully lowered and `SE.CPK` routes via `find_by_id` (0 errors, 0 high-confidence audit findings across 25 scripts / 3,007 yields).
 
 ---
 

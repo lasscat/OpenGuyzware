@@ -784,9 +784,10 @@ impl ScriptVm {
         host: &mut impl VmHost,
         option_index: usize,
     ) -> Result<Option<i32>> {
-        let pending = self.state.pending_branch.take().ok_or_else(|| {
-            ScriptError::VmError("no pending HennekoMapSelect to resolve".into())
-        })?;
+        let pending =
+            self.state.pending_branch.take().ok_or_else(|| {
+                ScriptError::VmError("no pending HennekoMapSelect to resolve".into())
+            })?;
         match pending {
             PendingBranch::HennekoMapSelect {
                 script_id,
@@ -2006,16 +2007,7 @@ mod tests {
         p_1012.extend_from_slice(&13996u32.to_le_bytes());
         p_1012.extend_from_slice(&3i32.to_le_bytes());
         p_1012.extend_from_slice(&utf16_prefixed("Bubble!"));
-        for w in [
-            1u32,
-            100,
-            120,
-            0.6f32.to_bits(),
-            2000,
-            200,
-            0,
-            1,
-        ] {
+        for w in [1u32, 100, 120, 0.6f32.to_bits(), 2000, 200, 0, 1] {
             p_1012.extend_from_slice(&w.to_le_bytes());
         }
         // OP 1010: targets = [5, 6, 7], default = 8
@@ -2031,10 +2023,10 @@ mod tests {
                 (1013, &p_1013_b),
                 (1012, &p_1012),
                 (1010, &p_1010),
-                (705, &[0; 4]), // @5
-                (705, &[0; 4]), // @6
+                (705, &[0; 4]),                    // @5
+                (705, &[0; 4]),                    // @6
                 (1004, &[7, 0, 0, 0, 0, 0, 0, 0]), // @7 (opt 2 target!)
-                (705, &[0; 4]), // @8 (default)
+                (705, &[0; 4]),                    // @8 (default)
             ],
         );
         let ir1 = IrScript::lower(
@@ -2126,7 +2118,8 @@ mod tests {
                     .ok_or_else(|| ScriptError::VmError(format!("missing {script_id}")))
             }
             fn on_actpedia_unlock(&mut self, ap_id: u32, update_level: u32, message: &str) {
-                self.actpedia.push((ap_id, update_level, message.to_string()));
+                self.actpedia
+                    .push((ap_id, update_level, message.to_string()));
             }
             fn on_manpu(&mut self, manpu_id: i32, slot: i32, _ox: i32, _oy: i32, _flag: i32) {
                 self.manpu.push((manpu_id, slot));
@@ -2237,10 +2230,7 @@ mod tests {
         assert_eq!(vm.run_until_yield(&mut host, 50).unwrap(), VmYield::Halted);
         assert_eq!(host.actpedia, vec![(1, 3, "AP1".into())]);
         assert_eq!(host.manpu, vec![(4, 2)]);
-        assert_eq!(
-            host.daihinmin,
-            vec![(1004, 8, None), (1005, 8, Some(276))]
-        );
+        assert_eq!(host.daihinmin, vec![(1004, 8, None), (1005, 8, Some(276))]);
     }
 
     #[test]
@@ -2365,7 +2355,10 @@ mod tests {
             }
         );
         assert!(vm.choose(0).is_err());
-        assert_eq!(vm.resolve_henneko_map_select(&mut host, 0).unwrap(), Some(3));
+        assert_eq!(
+            vm.resolve_henneko_map_select(&mut host, 0).unwrap(),
+            Some(3)
+        );
         assert_eq!(vm.state().script_id, 1);
         assert_eq!(vm.state().pc, 0);
 

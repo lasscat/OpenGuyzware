@@ -2536,8 +2536,7 @@ mod tests {
                 let e = 16 + i * 16;
                 out[e..e + 4].copy_from_slice(&(data_offs[i] as u32).to_le_bytes());
                 out[e + 8..e + 12].copy_from_slice(&(b.len() as u32).to_le_bytes());
-                out[e + 12..e + 16]
-                    .copy_from_slice(&((name_base + offs[i]) as u32).to_le_bytes());
+                out[e + 12..e + 16].copy_from_slice(&((name_base + offs[i]) as u32).to_le_bytes());
                 out[data_offs[i]..data_offs[i] + b.len()].copy_from_slice(b);
                 let _ = name;
             }

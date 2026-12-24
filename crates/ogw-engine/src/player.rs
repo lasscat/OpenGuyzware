@@ -4343,19 +4343,14 @@ impl VnPlayerCore {
             if let Some(ref toast) = state.keyword_toast {
                 let toast_alpha = toast.remaining_secs.clamp(0.0, 1.0);
                 let msg = format!("キーワード取得: {}", toast.display_name);
-                push_banner_ui(
-                    ui_quads,
-                    &mut self.glyph_atlas,
-                    &msg,
-                    toast_alpha,
-                    vp_scale,
-                );
+                push_banner_ui(ui_quads, &mut self.glyph_atlas, &msg, toast_alpha, vp_scale);
             }
 
             // Gen 2.0c (*Haganai Portable*) Neighbor's Club `AAA` floating speech bubbles (`OP 1012`).
             if !state.haganai.aaa_bubbles.is_empty() {
                 for bubble in &state.haganai.aaa_bubbles {
-                    let alpha = if bubble.fade_ms > 0 && bubble.remaining_ms < bubble.fade_ms as f32 {
+                    let alpha = if bubble.fade_ms > 0 && bubble.remaining_ms < bubble.fade_ms as f32
+                    {
                         (bubble.remaining_ms / bubble.fade_ms as f32).clamp(0.0, 1.0)
                     } else {
                         1.0

@@ -114,11 +114,7 @@ pub enum AnoOp {
         has_cancel_trailer: bool,
     },
     /// `(0x00, 0xF6)` jump to next script `(pad, chap_scene_hi, sub_lo)` (8 B).
-    JumpScript {
-        pad: u16,
-        chap_scene: u16,
-        sub: u16,
-    },
+    JumpScript { pad: u16, chap_scene: u16, sub: u16 },
     /// `(0x00, 0xF7)` wait `(frames)` (4 B).
     Wait(u16),
     /// `(0x00, 0xF8)` set speaker name (CP932 string).
@@ -768,7 +764,10 @@ fn ano_label_key(unk: u16, chap_scene: u16, sub: u16) -> [u8; 6] {
 }
 
 fn ano_script_stem_from_label(key: [u8; 6]) -> String {
-    format!("ANO{:02X}_{:02X}_{:02X}_{:02X}", key[0], key[1], key[2], key[3])
+    format!(
+        "ANO{:02X}_{:02X}_{:02X}_{:02X}",
+        key[0], key[1], key[2], key[3]
+    )
 }
 
 fn ensure_len(data: &[u8], pos: usize, need: usize) -> Result<()> {
@@ -868,9 +867,7 @@ impl Ano3dScript {
             if body[i].is_ascii_uppercase() {
                 let start = i;
                 while i < body.len()
-                    && (body[i].is_ascii_uppercase()
-                        || body[i].is_ascii_digit()
-                        || body[i] == b'_')
+                    && (body[i].is_ascii_uppercase() || body[i].is_ascii_digit() || body[i] == b'_')
                 {
                     i += 1;
                 }
@@ -1128,10 +1125,18 @@ mod tests {
         assert_eq!(mes.get(0), Some("じんたん、みーつけた"));
 
         let ir = script.to_ir(&mes, 0, "ANO00_00_01_01", &|_| None);
-        assert!(matches!(ir.instructions[1].op, IrOp::SetChapterTitle { ref title } if title == "永遠の夏"));
-        assert!(matches!(ir.instructions[2].op, IrOp::LoadBgByName { ref name, .. } if name == "BG051.PSP"));
-        assert!(matches!(ir.instructions[3].op, IrOp::SetSpeakerName { ref name } if name == "めんま"));
-        assert!(matches!(ir.instructions[4].op, IrOp::PlayVoiceByName { ref name } if name == "MNM_0001"));
+        assert!(
+            matches!(ir.instructions[1].op, IrOp::SetChapterTitle { ref title } if title == "永遠の夏")
+        );
+        assert!(
+            matches!(ir.instructions[2].op, IrOp::LoadBgByName { ref name, .. } if name == "BG051.PSP")
+        );
+        assert!(
+            matches!(ir.instructions[3].op, IrOp::SetSpeakerName { ref name } if name == "めんま")
+        );
+        assert!(
+            matches!(ir.instructions[4].op, IrOp::PlayVoiceByName { ref name } if name == "MNM_0001")
+        );
         assert!(matches!(ir.instructions[5].op, IrOp::ShowDialogue { .. }));
         assert_eq!(ir.instructions[6].op, IrOp::Return);
     }
@@ -1242,10 +1247,22 @@ mod tests {
             ir.instructions[0].op,
             IrOp::GameCommand { opcode: 0x00FF, .. }
         ));
-        assert!(matches!(ir.instructions[1].op, IrOp::GameCommand { opcode: 0x00DF, .. }));
-        assert!(matches!(ir.instructions[2].op, IrOp::GameCommand { opcode: 0x00DB, .. }));
-        assert!(matches!(ir.instructions[3].op, IrOp::GameCommand { opcode: 0x00E7, .. }));
-        assert!(matches!(ir.instructions[4].op, IrOp::GameCommand { opcode: 0x00F9, .. }));
+        assert!(matches!(
+            ir.instructions[1].op,
+            IrOp::GameCommand { opcode: 0x00DF, .. }
+        ));
+        assert!(matches!(
+            ir.instructions[2].op,
+            IrOp::GameCommand { opcode: 0x00DB, .. }
+        ));
+        assert!(matches!(
+            ir.instructions[3].op,
+            IrOp::GameCommand { opcode: 0x00E7, .. }
+        ));
+        assert!(matches!(
+            ir.instructions[4].op,
+            IrOp::GameCommand { opcode: 0x00F9, .. }
+        ));
         match &ir.instructions[5].op {
             IrOp::Choice { options, .. } => {
                 assert_eq!(options[0].target_insn, 6);
@@ -1253,20 +1270,27 @@ mod tests {
             }
             other => panic!("expected Choice, got {other:?}"),
         }
-        assert!(matches!(ir.instructions[7].op, IrOp::BranchIf { target_insn: 8, .. }));
+        assert!(matches!(
+            ir.instructions[7].op,
+            IrOp::BranchIf { target_insn: 8, .. }
+        ));
         match &ir.instructions[9].op {
             IrOp::Choice { options, .. } => {
                 let tramp = options[0].target_insn as usize;
                 assert!(matches!(
                     ir.instructions[tramp].op,
-                    IrOp::JumpScript { target_script_id: 4 }
+                    IrOp::JumpScript {
+                        target_script_id: 4
+                    }
                 ));
             }
             other => panic!("expected MapBranch lowered to Choice, got {other:?}"),
         }
         assert!(matches!(
             ir.instructions[10].op,
-            IrOp::JumpScript { target_script_id: 99 }
+            IrOp::JumpScript {
+                target_script_id: 99
+            }
         ));
         assert!(matches!(
             ir.instructions[11].op,

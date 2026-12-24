@@ -441,8 +441,7 @@ impl StaticSpritePortrait {
                 layout.base_rect[0].round() as i32,
                 layout.base_rect[1].round() as i32,
             ));
-            let (face_layer, mouth_layer) =
-                self.active_layout_overlay_layers(layout, layers.len());
+            let (face_layer, mouth_layer) = self.active_layout_overlay_layers(layout, layers.len());
             if let Some(face_layer) = face_layer {
                 placements.push((
                     face_layer,
@@ -474,10 +473,11 @@ impl StaticSpritePortrait {
         if base.width == 0 || base.height == 0 {
             return None;
         }
-        if !active
-            .iter()
-            .all(|&idx| layers.get(idx).is_some_and(|l| l.width == base.width && l.height == base.height))
-        {
+        if !active.iter().all(|&idx| {
+            layers
+                .get(idx)
+                .is_some_and(|l| l.width == base.width && l.height == base.height)
+        }) {
             return None;
         }
         let placements = active.into_iter().map(|idx| (idx, 0, 0)).collect();
@@ -613,9 +613,9 @@ fn compose_portrait_layers(
 
     let (mut rgba, start_idx) = match placements.first() {
         Some(&(idx, 0, 0))
-            if layers
-                .get(idx)
-                .is_some_and(|l| l.width == cw && l.height == ch && l.rgba.len() == (cw as usize) * (ch as usize) * 4) =>
+            if layers.get(idx).is_some_and(|l| {
+                l.width == cw && l.height == ch && l.rgba.len() == (cw as usize) * (ch as usize) * 4
+            }) =>
         {
             (layers[idx].rgba.clone(), 1)
         }
@@ -1513,11 +1513,7 @@ mod tests {
             file_info: None,
         };
         // Base cropped to 264x512; expression 4 has pre-cropped face/mouth frame layers.
-        let layers = Arc::new(vec![
-            dummy(264, 512),
-            dummy(88, 56),
-            dummy(28, 24),
-        ]);
+        let layers = Arc::new(vec![dummy(264, 512), dummy(88, 56), dummy(28, 24)]);
         let mut expression_layers = BTreeMap::new();
         expression_layers.insert(
             0,
@@ -1577,7 +1573,12 @@ mod tests {
         let solid = |w: u32, h: u32, px: [u8; 4]| DecodedGim {
             width: w,
             height: h,
-            rgba: px.iter().copied().cycle().take((w * h * 4) as usize).collect(),
+            rgba: px
+                .iter()
+                .copied()
+                .cycle()
+                .take((w * h * 4) as usize)
+                .collect(),
             pixel_format: ogw_gfx::GimPixelFormat::Rgba8888,
             swizzled: false,
             file_info: None,
@@ -1623,7 +1624,12 @@ mod tests {
         assert_eq!(c1.image.height, 8);
         let px = |img: &DecodedGim, x: usize, y: usize| -> [u8; 4] {
             let i = (y * img.width as usize + x) * 4;
-            [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2], img.rgba[i + 3]]
+            [
+                img.rgba[i],
+                img.rgba[i + 1],
+                img.rgba[i + 2],
+                img.rgba[i + 3],
+            ]
         };
         // Body outside face/mouth -> base blue
         assert_eq!(px(&c1.image, 0, 0), [0, 0, 200, 255]);

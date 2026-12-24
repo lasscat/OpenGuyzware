@@ -5015,7 +5015,12 @@ impl SceneHost {
                             .layout
                             .as_ref()
                             .map(|l| l.canvas_size[0])
-                            .or_else(|| p.layers.as_ref().and_then(|ls| ls.first()).map(|g| g.width as f32))
+                            .or_else(|| {
+                                p.layers
+                                    .as_ref()
+                                    .and_then(|ls| ls.first())
+                                    .map(|g| g.width as f32)
+                            })
                             .unwrap_or(256.0);
                         p.move_to(x_left + body_w * 0.5, y_top, dur_ms);
                     }
@@ -5024,11 +5029,7 @@ impl SceneHost {
                         let dur_ms = vals.get(2).copied().unwrap_or(0).max(0) as u32 * 16;
                         let end_x = vals.get(5).copied().unwrap_or(0) as u16 as i16 as f32;
                         let end_y = vals.get(6).copied().unwrap_or(0) as u16 as i16 as f32;
-                        let body_w = p
-                            .layout
-                            .as_ref()
-                            .map(|l| l.canvas_size[0])
-                            .unwrap_or(256.0);
+                        let body_w = p.layout.as_ref().map(|l| l.canvas_size[0]).unwrap_or(256.0);
                         p.move_to(end_x + body_w * 0.5, end_y, dur_ms);
                     }
                     // Reset/stop tween
@@ -7141,10 +7142,8 @@ impl SceneRuntime {
                     let mut p = StaticSpritePortrait::from_saved(saved_p);
                     if let Some(name) = actors.get(&saved_p.slot) {
                         if !name.to_ascii_lowercase().ends_with(".lbd") {
-                            let result = self
-                                .host
-                                .assets
-                                .resolve_toaru_gim(&mut self.host.vfs, name);
+                            let result =
+                                self.host.assets.resolve_toaru_gim(&mut self.host.vfs, name);
                             if let Some(asset) = self.host.resolved(
                                 Category::Portrait,
                                 format_args!("Sprite {name} slot {}", saved_p.slot),
@@ -10077,35 +10076,33 @@ mod tests {
             SaveSnapshot::now_unix()
         );
         let root = std::env::temp_dir().join(&unique);
-        let make_host = |subdir: &str,
-                         umd_id: &str,
-                         res_rel: &str,
-                         extra_files: &[(&str, &[u8])]| {
-            let dir = root.join(subdir);
-            std::fs::create_dir_all(dir.join("PSP_GAME/USRDIR")).unwrap();
-            std::fs::write(
-                dir.join("UMD_DATA.BIN"),
-                format!("{umd_id}|0000000000000000|0001|G             |"),
-            )
-            .unwrap();
-            let obj0 = build_synthetic_obj("2013/01/01", &[(705, &[0; 4])]);
-            let obj1 = build_synthetic_obj("2013/01/01", &[(705, &[0; 4])]);
-            let empty_vp = build_synthetic_gpda(&[]);
-            let sprite_gpda = build_synthetic_gpda(&[("", b"0,0,280,512,\r\n")]);
-            let mut archive = vec![0u8; 32768];
-            archive[2048..2048 + obj0.len()].copy_from_slice(&obj0);
-            archive[6144..6144 + empty_vp.len()].copy_from_slice(&empty_vp);
-            archive[10240..10240 + obj1.len()].copy_from_slice(&obj1);
-            archive[14336..14336 + empty_vp.len()].copy_from_slice(&empty_vp);
-            archive[18432..18432 + sprite_gpda.len()].copy_from_slice(&sprite_gpda);
-            let res_path = dir.join(res_rel);
-            if let Some(parent) = res_path.parent() {
-                std::fs::create_dir_all(parent).unwrap();
-            }
-            std::fs::write(&res_path, &archive).unwrap();
+        let make_host =
+            |subdir: &str, umd_id: &str, res_rel: &str, extra_files: &[(&str, &[u8])]| {
+                let dir = root.join(subdir);
+                std::fs::create_dir_all(dir.join("PSP_GAME/USRDIR")).unwrap();
+                std::fs::write(
+                    dir.join("UMD_DATA.BIN"),
+                    format!("{umd_id}|0000000000000000|0001|G             |"),
+                )
+                .unwrap();
+                let obj0 = build_synthetic_obj("2013/01/01", &[(705, &[0; 4])]);
+                let obj1 = build_synthetic_obj("2013/01/01", &[(705, &[0; 4])]);
+                let empty_vp = build_synthetic_gpda(&[]);
+                let sprite_gpda = build_synthetic_gpda(&[("", b"0,0,280,512,\r\n")]);
+                let mut archive = vec![0u8; 32768];
+                archive[2048..2048 + obj0.len()].copy_from_slice(&obj0);
+                archive[6144..6144 + empty_vp.len()].copy_from_slice(&empty_vp);
+                archive[10240..10240 + obj1.len()].copy_from_slice(&obj1);
+                archive[14336..14336 + empty_vp.len()].copy_from_slice(&empty_vp);
+                archive[18432..18432 + sprite_gpda.len()].copy_from_slice(&sprite_gpda);
+                let res_path = dir.join(res_rel);
+                if let Some(parent) = res_path.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                std::fs::write(&res_path, &archive).unwrap();
 
-            let sm = format!(
-                "resource.dat 0 32768 0 0 1 \r\n\
+                let sm = format!(
+                    "resource.dat 0 32768 0 0 1 \r\n\
                  \tactpedia.dat 0 0 0 0 1 \r\n\
                  \timage_charactor.dat 18432 4096 0 0 1 \r\n\
                  \t\tAN_A1.gim 18432 {} 0 \r\n\
@@ -10118,37 +10115,38 @@ mod tests {
                  \t\t\tS1.dat 10240 8192 0 0 2 \r\n\
                  \t\t\t\tS1.obj.gz 10240 {} 0 \r\n\
                  \t\t\t\tS1.dat.gz 14336 {} 0 \r\n",
-                sprite_gpda.len(),
-                obj0.len(),
-                empty_vp.len(),
-                obj1.len(),
-                empty_vp.len()
-            );
-            let text_gpda = build_synthetic_gpda(&[("scriptname.txt.gz", b"S0.txt\r\nS1.txt\r\n")]);
-            let mut z1 = Vec::new();
-            z1.extend_from_slice(&2u32.to_le_bytes());
-            z1.extend_from_slice(&1u32.to_le_bytes());
-            z1.extend_from_slice(&1u32.to_le_bytes());
-            let z2 = 0u32.to_le_bytes().to_vec();
-            let z3 = 0u32.to_le_bytes().to_vec();
-            let script_gpda =
-                build_synthetic_gpda(&[("zz1.tmp", &z1), ("zz2.tmp", &z2), ("zz3.tmp", &z3)]);
-            let first_dat = build_synthetic_gpda(&[
-                ("seekmap.dat", sm.as_bytes()),
-                ("text.dat", &text_gpda),
-                ("script.dat", &script_gpda),
-            ]);
-            std::fs::write(dir.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
-            for (rel, bytes) in extra_files {
-                let p = dir.join(rel);
-                if let Some(parent) = p.parent() {
-                    std::fs::create_dir_all(parent).unwrap();
+                    sprite_gpda.len(),
+                    obj0.len(),
+                    empty_vp.len(),
+                    obj1.len(),
+                    empty_vp.len()
+                );
+                let text_gpda =
+                    build_synthetic_gpda(&[("scriptname.txt.gz", b"S0.txt\r\nS1.txt\r\n")]);
+                let mut z1 = Vec::new();
+                z1.extend_from_slice(&2u32.to_le_bytes());
+                z1.extend_from_slice(&1u32.to_le_bytes());
+                z1.extend_from_slice(&1u32.to_le_bytes());
+                let z2 = 0u32.to_le_bytes().to_vec();
+                let z3 = 0u32.to_le_bytes().to_vec();
+                let script_gpda =
+                    build_synthetic_gpda(&[("zz1.tmp", &z1), ("zz2.tmp", &z2), ("zz3.tmp", &z3)]);
+                let first_dat = build_synthetic_gpda(&[
+                    ("seekmap.dat", sm.as_bytes()),
+                    ("text.dat", &text_gpda),
+                    ("script.dat", &script_gpda),
+                ]);
+                std::fs::write(dir.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+                for (rel, bytes) in extra_files {
+                    let p = dir.join(rel);
+                    if let Some(parent) = p.parent() {
+                        std::fs::create_dir_all(parent).unwrap();
+                    }
+                    std::fs::write(p, bytes).unwrap();
                 }
-                std::fs::write(p, bytes).unwrap();
-            }
-            let vfs = MountedVfs::open(&dir).unwrap();
-            SceneRuntime::open(vfs, Some("S0")).unwrap()
-        };
+                let vfs = MountedVfs::open(&dir).unwrap();
+                SceneRuntime::open(vfs, Some("S0")).unwrap()
+            };
 
         // 1. Gen 2.2 (Henneko): OP 900, OP 1007, OP 1008, channel 1 -> se.awb
         let mut env22 = Vec::new();
@@ -10190,9 +10188,11 @@ mod tests {
             rt22.host.assets.bgm_bank_path(0),
             Some("PSP_GAME/USRDIR/bgm.awb")
         );
-        assert!(rt22
-            .host
-            .dispatch_game_command(900, "FLOW_LINK", &ObjOperands::FixedI32(vec![1, 2])));
+        assert!(rt22.host.dispatch_game_command(
+            900,
+            "FLOW_LINK",
+            &ObjOperands::FixedI32(vec![1, 2])
+        ));
         assert!(rt22
             .host
             .state
@@ -10288,13 +10288,13 @@ mod tests {
         assert_eq!(rt11b.host.state.ookami.layer_group_stack, vec![26, 58]);
         assert!(rt11b.host.on_layer_group(false, 26));
         assert_eq!(rt11b.host.state.ookami.layer_group_stack, vec![58]);
-        assert!(rt11b
-            .host
-            .dispatch_game_command(708, "ALT_SCENE_MARK", &ObjOperands::FixedI32(vec![0, 0])));
+        assert!(rt11b.host.dispatch_game_command(
+            708,
+            "ALT_SCENE_MARK",
+            &ObjOperands::FixedI32(vec![0, 0])
+        ));
         assert!(rt11b.host.state.ookami.alt_scene);
-        rt11b
-            .host
-            .on_ir_step(0, 0, &IrOp::ScriptHeader { tag: 1 });
+        rt11b.host.on_ir_step(0, 0, &IrOp::ScriptHeader { tag: 1 });
         assert!(!rt11b.host.state.ookami.alt_scene);
 
         let _ = std::fs::remove_dir_all(&root);

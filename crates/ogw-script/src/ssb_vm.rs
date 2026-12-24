@@ -451,16 +451,8 @@ impl SsbScript {
                 }
                 // SYS 63: dialogue `(voice_hca, text, line_id)`
                 63 => {
-                    let voice = args
-                        .first()
-                        .and_then(Val::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let raw_text = args
-                        .get(1)
-                        .and_then(Val::as_str)
-                        .unwrap_or("")
-                        .to_string();
+                    let voice = args.first().and_then(Val::as_str).unwrap_or("").to_string();
+                    let raw_text = args.get(1).and_then(Val::as_str).unwrap_or("").to_string();
                     if !voice.is_empty() {
                         out.push(IrInstruction {
                             source_index: idx,
@@ -485,7 +477,8 @@ impl SsbScript {
                 13 => {
                     if let Some(name) = args.first().and_then(Val::as_str) {
                         if !name.is_empty() {
-                            let fade_ms = args.get(1).map(|v| v.as_i32().max(0) as u32).unwrap_or(0);
+                            let fade_ms =
+                                args.get(1).map(|v| v.as_i32().max(0) as u32).unwrap_or(0);
                             out.push(IrInstruction {
                                 source_index: idx,
                                 opcode: 13,
@@ -835,7 +828,9 @@ mod tests {
 
         let script = SsbScript::parse(&raw).unwrap();
         let ir = script.to_ir(0, "D1_TEST.ssb");
-        assert!(matches!(ir.instructions[0].op, IrOp::PlayVoiceByName { ref name } if name == "V_TEST.hca"));
+        assert!(
+            matches!(ir.instructions[0].op, IrOp::PlayVoiceByName { ref name } if name == "V_TEST.hca")
+        );
         match &ir.instructions[1].op {
             IrOp::ShowDialogue {
                 speaker_id, line, ..
@@ -863,7 +858,7 @@ mod tests {
         ];
         words[2] = 26;
         words.push(0x0f); // [25] RET 0
-        // Entry @26
+                          // Entry @26
         words.extend_from_slice(&[
             0x03, 0, // [26..28] PUSH_S "BG001A.gim" (patch @27)
             0x0d, 1, 4, 0x06, // [28..32] CALL fn=4(1); POP

@@ -128,6 +128,11 @@
 
 ---
 
+- **Milestone 13 Verified Runtime Quirks**:
+  - `OP 1003` Map Select jumps across scripts by `target_script_id` (not intra-script PC) with place labels from `sharing_data.csv`.
+  - `OP 602` (`BGM2_PLAY`, ch=1) routes to `se.awb` (384 tracks, covering ambient loops and cues such as `#101`).
+  - `OP 900` (`FLOW_LINK`), `OP 516` (`CHARA_MODE_516` accessories), `OP 1007`/`1008` (`LIVE2D_INTERACTIVE`/`LIVE2D_BRANCH`), and `OP 1010` checkpoints are wired in `ogw-engine` (0 errors, 0 high-confidence audit findings across 25 scripts / 5,029 yields).
+
 ## Recommended Engine & Crate Changes
 
 1. **`ogw-vfs`**: Add **`EngineGeneration::Gen2_2`** and detect via `USRDIR/Font.gf` + `hentai_psp` / `script_charactor.dat` / `OP 1` UTF-16LE signature (do **not** rely on `res.map.gz` or extensionless containers). Handle `USRDIR/Font.gf` (`FONT` magic, 5 `INDEX4` atlases + 10-byte glyph table) and `save_icon.dat` inside `RES.DAT`.

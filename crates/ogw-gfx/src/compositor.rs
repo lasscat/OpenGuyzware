@@ -1323,9 +1323,16 @@ impl SceneCompositor {
         self.cached_textures.insert(key.to_string(), entry);
     }
 
-    /// Drops all cached scene textures (e.g. when switching discs or scripts).
+    /// Drops all cached scene textures and transition render targets
+    /// (e.g. when switching games, discs, or scripts).
     pub fn clear_texture_cache(&mut self) {
         self.cached_textures.clear();
+        self.post_bind_group = None;
+        self.scene_rt = None;
+        self.prev_scene_rt = None;
+        self.group_rt = None;
+        self.group_bind_group = None;
+        self.has_rendered_scene_rt = false;
     }
 
     /// Uploads or updates the dynamic HiDPI glyph atlas texture.
@@ -1729,14 +1736,16 @@ impl SceneCompositor {
                                     store: wgpu::StoreOp::Store,
                                 },
                             })],
-                            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                                view: depth_view,
-                                depth_ops: Some(wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(1.0),
-                                    store: wgpu::StoreOp::Discard,
-                                }),
-                                stencil_ops: None,
-                            }),
+                            depth_stencil_attachment: Some(
+                                wgpu::RenderPassDepthStencilAttachment {
+                                    view: depth_view,
+                                    depth_ops: Some(wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(1.0),
+                                        store: wgpu::StoreOp::Discard,
+                                    }),
+                                    stencil_ops: None,
+                                },
+                            ),
                             occlusion_query_set: None,
                             timestamp_writes: None,
                         });
@@ -1757,14 +1766,16 @@ impl SceneCompositor {
                                     store: wgpu::StoreOp::Store,
                                 },
                             })],
-                            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                                view: depth_view,
-                                depth_ops: Some(wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(1.0),
-                                    store: wgpu::StoreOp::Discard,
-                                }),
-                                stencil_ops: None,
-                            }),
+                            depth_stencil_attachment: Some(
+                                wgpu::RenderPassDepthStencilAttachment {
+                                    view: depth_view,
+                                    depth_ops: Some(wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(1.0),
+                                        store: wgpu::StoreOp::Discard,
+                                    }),
+                                    stencil_ops: None,
+                                },
+                            ),
                             occlusion_query_set: None,
                             timestamp_writes: None,
                         });

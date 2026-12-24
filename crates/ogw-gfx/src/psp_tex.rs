@@ -260,28 +260,16 @@ mod tests {
         let mut linear = vec![0u8; 16 * 8];
         linear[0] = 1;
         linear[1] = 2;
-        let raw = build_synthetic_psp_tex(
-            PspTexFormat::Index8Rgba5551,
-            16,
-            8,
-            7,
-            &clut5551,
-            &linear,
-        );
+        let raw =
+            build_synthetic_psp_tex(PspTexFormat::Index8Rgba5551, 16, 8, 7, &clut5551, &linear);
         let tex = decode_psp_tex(&raw).unwrap();
         assert_eq!(&tex.rgba[0..4], &[255, 0, 0, 255]);
         assert_eq!(&tex.rgba[4..8], &[0, 255, 0, 0]);
 
         let mut clut8888 = vec![0u8; 1024];
         clut8888[4..8].copy_from_slice(&[12, 34, 56, 200]);
-        let raw2 = build_synthetic_psp_tex(
-            PspTexFormat::Index8Rgba8888,
-            16,
-            8,
-            99,
-            &clut8888,
-            &linear,
-        );
+        let raw2 =
+            build_synthetic_psp_tex(PspTexFormat::Index8Rgba8888, 16, 8, 99, &clut8888, &linear);
         let tex2 = decode_psp_tex(&raw2).unwrap();
         assert_eq!(&tex2.rgba[0..4], &[12, 34, 56, 200]);
     }

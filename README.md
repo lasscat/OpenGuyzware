@@ -41,7 +41,9 @@ See [docs/engine-versions.md](docs/engine-versions.md) for the full version matr
 
 ---
 
-## Quick Start (Milestone 12 — Runtime diagnostics and debug inspector)
+## Quick Start (Milestone 13 — Full-Catalog PSP Accuracy & Zero High-Confidence Audit Findings)
+
+> **Milestone 13 Verified:** Full 25-script × 120-step automated audit across all 8 catalog PSP ISOs (`ULJS-00124`, `ULJM-05413`, `ULJS-00358`, `ULJS-00371`, `ULJS-00459`, `ULJM-06115`, `NPJH-50700`, `ULJM-06305`; 26,215 total yields) completes with **0 errors and 0 high-confidence findings**, fixing `.funi` 3D skinning & `Actor.csv` motion lookup, `ITOM` v1 eye compositing, *Anohana* `.PSP` framing / `dat_uv.dat` portraits / 100% `ANO` jump-label resolution, *Toaru* `.ssb` local-helper execution, *Henneko* cross-script Map Select & BGM channel-1 routing, and full Gen 1.0 / 1.1b / 2.0 / 2.0b / 2.2 opcode parity.
 
 ### Prerequisites
 - Rust toolchain (`rustup` / `cargo`, stable 1.85+)
