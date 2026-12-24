@@ -57,6 +57,53 @@ pub(crate) fn layer_source_uv(img: &DecodedGim) -> [f32; 4] {
     }
 }
 
+/// Whether a visual layer slot belongs to the background composite (drawn behind
+/// character portraits) instead of the foreground pass.
+///
+/// Gen 1.1 (*Toradora! Portable!*) uses `OP 214` (`EFFECT_IMG_SET`) and `OP 215`
+/// (`BG_EXTRA_TD`) for background prop/scene extras from `image_event.dat`
+/// (e.g. the room lamp overlay `BG017E`, full-frame `EF*` weather/scene layers,
+/// `CG090A`/`CG091A`), which the PSP draws underneath the 2D character sprites.
+/// Gen 1.1b shares the slot mapping, while later generations use `OP 214` for
+/// foreground ornament/effect overlays, so those remain in the foreground pass.
+pub(crate) fn layer_renders_behind_portraits(
+    generation: EngineGeneration,
+    slot: LayerSlot,
+) -> bool {
+    matches!(
+        generation,
+        EngineGeneration::Gen1_1 | EngineGeneration::Gen1_1b
+    ) && matches!(slot, LayerSlot::EffectOverlay | LayerSlot::Auxiliary(215))
+}
+
+/// Ordered background-pass layer slots for `generation`.
+pub(crate) fn background_layer_slots(generation: EngineGeneration) -> Vec<LayerSlot> {
+    let mut slots = vec![
+        LayerSlot::Background,
+        LayerSlot::BackgroundOverlay,
+        LayerSlot::BackgroundSub,
+    ];
+    if layer_renders_behind_portraits(generation, LayerSlot::EffectOverlay) {
+        slots.push(LayerSlot::EffectOverlay);
+    }
+    if layer_renders_behind_portraits(generation, LayerSlot::Auxiliary(215)) {
+        slots.push(LayerSlot::Auxiliary(215));
+    }
+    slots.push(LayerSlot::EventCg);
+    slots.push(LayerSlot::EventCgDiff);
+    slots
+}
+
+/// Ordered foreground-pass layer slots for `generation` (excluding auxiliary slots,
+/// which callers filter separately when they are not part of the background composite).
+pub(crate) fn foreground_layer_slots(generation: EngineGeneration) -> Vec<LayerSlot> {
+    let mut slots = vec![LayerSlot::CutIn, LayerSlot::CutInAlt];
+    if !layer_renders_behind_portraits(generation, LayerSlot::EffectOverlay) {
+        slots.push(LayerSlot::EffectOverlay);
+    }
+    slots
+}
+
 /// Active visual layer state (`Background`, `BackgroundOverlay`, `EventCg`, `CutIn`, `EffectOverlay`, etc.).
 #[derive(Debug, Clone)]
 pub struct VisualLayerState {
@@ -6485,14 +6532,9 @@ impl SceneRuntime {
             }
         };
 
+        let generation = self.host.generation();
         // 1. Background & Event CG layers
-        for slot in [
-            LayerSlot::Background,
-            LayerSlot::BackgroundOverlay,
-            LayerSlot::BackgroundSub,
-            LayerSlot::EventCg,
-            LayerSlot::EventCgDiff,
-        ] {
+        for slot in background_layer_slots(generation) {
             if let Some(layer) = state.layers.get(&slot) {
                 if layer.visible && layer.alpha > 0.005 {
                     if let Some(img) = layer.textures.as_ref().and_then(|t| t.first()) {
@@ -6548,11 +6590,7 @@ impl SceneRuntime {
         }
 
         // 3. Foreground Cut-Ins / Effect overlays
-        for slot in [
-            LayerSlot::CutIn,
-            LayerSlot::CutInAlt,
-            LayerSlot::EffectOverlay,
-        ] {
+        for slot in foreground_layer_slots(generation) {
             if let Some(layer) = state.layers.get(&slot) {
                 if layer.visible && layer.alpha > 0.005 {
                     if let Some(img) = layer.textures.as_ref().and_then(|t| t.first()) {
@@ -8836,5 +8874,176 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&ovr_dir);
         let _ = std::fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn toradora_effect_and_bg_extra_layers_render_behind_portraits() {
+        let unique = format!(
+            "ogw_toradora_layer_order_test_{}_{}",
+            std::process::id(),
+            SaveSnapshot::now_unix()
+        );
+        let root = std::env::temp_dir().join(&unique);
+        std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+        std::fs::write(
+            root.join("UMD_DATA.BIN"),
+            b"ULJS-00186|0000000000000000|0001|G             |",
+        )
+        .unwrap();
+
+        // Distinct solid colors so final composite pixels identify layer order precisely.
+        let solid_gim = |rgba: [u8; 4]| -> Vec<u8> {
+            let mut g = build_synthetic_gim(16, 16);
+            let n = 16 * 16 * 4;
+            let start = g.len() - n;
+            for px in g[start..].chunks_exact_mut(4) {
+                px.copy_from_slice(&rgba);
+            }
+            g
+        };
+        let bg_gim = solid_gim([10, 20, 200, 255]); // blue background
+        let effect_gim = solid_gim([230, 30, 30, 255]); // red OP 214 lamp/effect overlay
+        let portrait_gim = solid_gim([30, 220, 30, 255]); // green character portrait
+
+        let pack_i32 = |vals: &[i32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let bg_cmd = pack_i32(&[0, 0, 255, 0, 0, 100]);
+        let effect_cmd = pack_i32(&[0, 0, 255, 0, 0, 100]);
+        let mut chara_pos = Vec::new();
+        chara_pos.extend_from_slice(&0u16.to_le_bytes());
+        chara_pos.extend_from_slice(&240i16.to_le_bytes());
+        chara_pos.extend_from_slice(&10i16.to_le_bytes());
+        let mut chara_show = Vec::new();
+        chara_show.extend_from_slice(&0u16.to_le_bytes());
+        chara_show.extend_from_slice(&0u32.to_le_bytes());
+        chara_show.extend_from_slice(&255u32.to_le_bytes());
+        chara_show.extend_from_slice(&0u32.to_le_bytes());
+        chara_show.extend_from_slice(&1u32.to_le_bytes());
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&0i16.to_le_bytes());
+        msg.extend_from_slice(&(-1i16).to_le_bytes());
+        msg.extend_from_slice(&utf16_prefixed("竜児「テスト」"));
+
+        // 0 BG_SET, 1 EFFECT_IMG_SET, 2 CHARA_POS, 3 CHARA_SHOW, 4 MSG, 5 end
+        let obj_bytes = build_synthetic_obj(
+            "2009/03/23 00:00:00",
+            &[
+                (204, &bg_cmd),
+                (214, &effect_cmd),
+                (501, &chara_pos),
+                (500, &chara_show),
+                (100, &msg),
+                (705, &[0; 4]),
+            ],
+        );
+        let vp_bytes = build_synthetic_gpda(&[("", b"1000,1111")]);
+
+        let mut archive = vec![0u8; 65536];
+        archive[2048..2048 + obj_bytes.len()].copy_from_slice(&obj_bytes);
+        archive[8192..8192 + vp_bytes.len()].copy_from_slice(&vp_bytes);
+        archive[12288..12288 + bg_gim.len()].copy_from_slice(&bg_gim);
+        archive[16384..16384 + effect_gim.len()].copy_from_slice(&effect_gim);
+        archive[20480..20480 + portrait_gim.len()].copy_from_slice(&portrait_gim);
+        std::fs::write(root.join("PSP_GAME/USRDIR/resource.dat"), &archive).unwrap();
+        std::fs::write(root.join("PSP_GAME/USRDIR/bgm.afs"), b"AFS\0").unwrap();
+
+        let sm_text = format!(
+            "resource.dat 0 65536 0 0 1 \r\n\
+             \tact.dat 24576 4096 0 0 1 \r\n\
+             \t\tMP_TAIGA03.fmdl 24576 4 0 0 1 \r\n\
+             \timage_bg.dat 12288 4096 0 0 1 \r\n\
+             \t\tBG00A.gim 12288 {} {} \r\n\
+             \timage_event.dat 16384 4096 0 0 1 \r\n\
+             \t\tBG017E.gim 16384 {} {} \r\n\
+             \timage_charactor.dat 20480 4096 0 0 1 \r\n\
+             \t\tTA_A1.gim 20480 {} {} \r\n\
+             \tscript.dat 2048 96256 0 0 1 \r\n\
+             \t\t_TEST.dat 2048 96256 0 0 2 \r\n\
+             \t\t\t_TEST.dat 2048 96256 0 0 2 \r\n\
+             \t\t\t\t_TEST.obj.gz 2048 {} {} \r\n\
+             \t\t\t\t_TEST.dat.gz 8192 {} {} \r\n",
+            bg_gim.len(),
+            crc32_mpeg2(&bg_gim),
+            effect_gim.len(),
+            crc32_mpeg2(&effect_gim),
+            portrait_gim.len(),
+            crc32_mpeg2(&portrait_gim),
+            obj_bytes.len(),
+            crc32_mpeg2(&obj_bytes),
+            vp_bytes.len(),
+            crc32_mpeg2(&vp_bytes),
+        );
+        let text_gpda = build_synthetic_gpda(&[
+            ("scriptlist.txt.gz", b"_TEST\r\n"),
+            ("scriptname.txt.gz", b"_TEST.txt\r\n"),
+        ]);
+        let mut z1 = Vec::new();
+        z1.extend_from_slice(&1u32.to_le_bytes());
+        z1.extend_from_slice(&6u32.to_le_bytes());
+        let z2 = 0u32.to_le_bytes().to_vec();
+        let mut z3 = Vec::new();
+        z3.extend_from_slice(&1u32.to_le_bytes());
+        z3.extend_from_slice(&0u32.to_le_bytes());
+        z3.extend_from_slice(&4u32.to_le_bytes());
+        let script_gpda =
+            build_synthetic_gpda(&[("zz1.tmp", &z1), ("zz2.tmp", &z2), ("zz3.tmp", &z3)]);
+        let first_dat = build_synthetic_gpda(&[
+            ("seekmap.dat", sm_text.as_bytes()),
+            ("text.dat", &text_gpda),
+            ("script.dat", &script_gpda),
+        ]);
+        std::fs::write(root.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+
+        let vfs = MountedVfs::open(&root).unwrap();
+        assert_eq!(vfs.features().generation, EngineGeneration::Gen1_1);
+        let mut rt = SceneRuntime::open(vfs, Some("_TEST")).unwrap();
+        rt.update(0.1).unwrap();
+        assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+        assert!(rt.state().layers.contains_key(&LayerSlot::Background));
+        assert!(rt.state().layers.contains_key(&LayerSlot::EffectOverlay));
+        assert!(rt.state().portraits.get(&0).is_some());
+
+        let thumb = rt.capture_thumbnail_rgba();
+        let pixel = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 160 + x) * 4;
+            [thumb[i], thumb[i + 1], thumb[i + 2], thumb[i + 3]]
+        };
+        // Inside the portrait footprint (virtual x=240,y=18 -> thumbnail 80,6), the green
+        // character must cover the red OP 214 overlay; before the fix this pixel was red.
+        let covered = pixel(80, 6);
+        assert!(
+            covered[1] > 180 && covered[0] < 80 && covered[2] < 80,
+            "expected portrait above EffectOverlay, got RGBA {covered:?}"
+        );
+        // Outside the portrait, the red overlay is visibly composited over the blue BG.
+        let overlay = pixel(10, 10);
+        assert!(
+            overlay[0] > 180 && overlay[1] < 80 && overlay[2] < 80,
+            "expected red EffectOverlay outside portrait, got RGBA {overlay:?}"
+        );
+
+        // Layer-order helpers: Gen 1.1 moves OP 214/215 behind portraits; Gen 2.x keeps
+        // OP 214 as a foreground overlay.
+        assert!(layer_renders_behind_portraits(
+            EngineGeneration::Gen1_1,
+            LayerSlot::EffectOverlay
+        ));
+        assert!(layer_renders_behind_portraits(
+            EngineGeneration::Gen1_1,
+            LayerSlot::Auxiliary(215)
+        ));
+        assert!(background_layer_slots(EngineGeneration::Gen1_1)
+            .contains(&LayerSlot::EffectOverlay));
+        assert!(!foreground_layer_slots(EngineGeneration::Gen1_1)
+            .contains(&LayerSlot::EffectOverlay));
+        assert!(!layer_renders_behind_portraits(
+            EngineGeneration::Gen2_0,
+            LayerSlot::EffectOverlay
+        ));
+        assert!(foreground_layer_slots(EngineGeneration::Gen2_0)
+            .contains(&LayerSlot::EffectOverlay));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

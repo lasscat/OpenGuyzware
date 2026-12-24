@@ -37,7 +37,10 @@ use crate::save::{
     format_play_time, OreimoDocumentKind, SaveManager, SystemSave, SAVE_THUMB_HEIGHT,
     SAVE_THUMB_WIDTH,
 };
-use crate::scene::{layer_source_uv, AudioCue, RuntimeBlock, SceneRuntime};
+use crate::scene::{
+    background_layer_slots, foreground_layer_slots, layer_renders_behind_portraits,
+    layer_source_uv, AudioCue, RuntimeBlock, SceneRuntime,
+};
 use crate::settings::UserSettings;
 
 /// Platform-agnostic multi-channel VN audio output backend implemented by
@@ -3930,13 +3933,8 @@ impl VnPlayerCore {
             // 1. Background & Event CG layers (world space, behind portraits)
             {
                 let state = self.runtime.state();
-                let bg_slots = [
-                    LayerSlot::Background,
-                    LayerSlot::BackgroundOverlay,
-                    LayerSlot::BackgroundSub,
-                    LayerSlot::EventCg,
-                    LayerSlot::EventCgDiff,
-                ];
+                let generation = self.runtime.host().generation();
+                let bg_slots = background_layer_slots(generation);
                 for slot in bg_slots {
                     if let Some(layer) = state.layers.get(&slot) {
                         if layer.visible && layer.alpha > 0.001 {
@@ -4184,16 +4182,13 @@ impl VnPlayerCore {
             let state = self.runtime.state();
 
             // 3. Foreground Cut-Ins, Effect Overlays, and Auxiliary layers
-            let fg_slots = [
-                LayerSlot::CutIn,
-                LayerSlot::CutInAlt,
-                LayerSlot::EffectOverlay,
-            ];
-            for (_, layer) in state
-                .layers
-                .iter()
-                .filter(|(s, _)| fg_slots.contains(s) || matches!(s, LayerSlot::Auxiliary(_)))
-            {
+            let generation = self.runtime.host().generation();
+            let fg_slots = foreground_layer_slots(generation);
+            for (_, layer) in state.layers.iter().filter(|(s, _)| {
+                fg_slots.contains(s)
+                    || (matches!(**s, LayerSlot::Auxiliary(_))
+                        && !layer_renders_behind_portraits(generation, **s))
+            }) {
                 if layer.visible && layer.alpha > 0.001 {
                     if let (Some(ref path), Some(ref textures)) =
                         (&layer.asset_path, &layer.textures)
