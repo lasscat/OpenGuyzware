@@ -25,8 +25,9 @@ pub use fmot::{
 };
 pub use fskl::{build_synthetic_fskl, FsklBone, FsklIkChain, FsklSkeleton, FSKL_MAGIC};
 pub use funi::{
-    build_synthetic_funi, FuniArchive, FuniEntry, FuniEntryKind, UnionActorBinding,
-    UnionBindingTable, FUNI_MAGIC, FUNI_VERSION,
+    build_synthetic_funi, FuniArchive, FuniEntry, FuniEntryKind, FuniMotionRef, FuniMovement,
+    FuniNamedRef, UnionActionMotion, UnionActorActionTable, UnionActorBinding, UnionBindingTable,
+    FUNI_MAGIC, FUNI_VERSION,
 };
 pub use gmo::{
     build_synthetic_gmo, GmoBone, GmoChunk, GmoFCurve, GmoFile, GmoMesh, GmoMotion, GmoPart,

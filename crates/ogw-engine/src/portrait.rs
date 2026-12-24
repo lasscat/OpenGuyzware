@@ -1740,6 +1740,7 @@ mod tests {
             zmap,
             change_list: cl,
             texture_keys: tex_keys,
+            eyes_behind_face: false,
         };
         let mut actor = MotionPortraitActor::from_mp_bundle(
             16,

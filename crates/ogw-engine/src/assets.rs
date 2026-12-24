@@ -14,10 +14,12 @@ use ogw_live2d::{HitMask, LbdBundle, MocModel, MotionClip};
 use ogw_motionportrait::{
     AimScene, Fgeo2Geometry, FmdlModel, FmotClip, FsklSkeleton, FuniArchive, FuniEntryKind,
     GmoFile, ItomFaceData, MotionPortraitInstance, MpBundleAssets, MpChangeList, MpEmotionTable,
-    MpExpressionPreset, RigManifest, RigPart, ZmapDepthGrid,
+    MpExpressionPreset, RigManifest, RigPart, UnionActorActionTable, ZmapDepthGrid,
 };
 use ogw_script::{BtdTopicTable, LayerSlot, SeList, YakusokuMapTable};
-use ogw_vfs::{maybe_gunzip, CpkArchive, EngineGeneration, GpdaArchive, MountedVfs, SeekmapEntry, TarArchive};
+use ogw_vfs::{
+    maybe_gunzip, CpkArchive, EngineGeneration, GpdaArchive, MountedVfs, SeekmapEntry, TarArchive,
+};
 
 use crate::fingerprint::{EngineError, Result};
 use crate::portrait::{ExpressionFrameLayers, SpriteSheetLayout};
@@ -148,6 +150,8 @@ pub struct SceneAssetResolver {
     funi_entries: Vec<SeekmapEntry>,
     funi_by_stem: HashMap<String, SeekmapEntry>,
     union_csv_entries: Vec<SeekmapEntry>,
+    union_actions_loaded: bool,
+    union_actions: UnionActorActionTable,
     loose_gim_by_stem: HashMap<String, String>,
     loose_bgm_by_stem: HashMap<String, String>,
     loose_se_by_stem: HashMap<String, String>,
@@ -396,9 +400,7 @@ impl SceneAssetResolver {
                     }
                     // Prefer data/bg, data/bu, data/obj over mp_* when indexing bare stems
                     if !rel_low.starts_with("data/mp_") {
-                        loose_gim_by_stem
-                            .entry(stem)
-                            .or_insert_with(|| rel.clone());
+                        loose_gim_by_stem.entry(stem).or_insert_with(|| rel.clone());
                     }
                 } else if rel_low.starts_with("sound/bgm/") && rel_low.ends_with(".adx") {
                     let stem = fname.strip_suffix(".adx").unwrap_or(fname).to_string();
@@ -409,9 +411,7 @@ impl SceneAssetResolver {
                     let stem = fname.strip_suffix(".adx").unwrap_or(fname).to_string();
                     loose_se_by_stem.insert(rel_low.clone(), rel.clone());
                     loose_se_by_stem.insert(fname.to_string(), rel.clone());
-                    loose_se_by_stem
-                        .entry(stem)
-                        .or_insert_with(|| rel.clone());
+                    loose_se_by_stem.entry(stem).or_insert_with(|| rel.clone());
                 } else if rel_low.starts_with("sound/voice/")
                     && (rel_low.ends_with(".dat") || rel_low.ends_with(".ahx"))
                 {
@@ -609,6 +609,8 @@ impl SceneAssetResolver {
             funi_entries,
             funi_by_stem,
             union_csv_entries,
+            union_actions_loaded: false,
+            union_actions: UnionActorActionTable::default(),
             loose_gim_by_stem,
             loose_bgm_by_stem,
             loose_se_by_stem,
@@ -688,7 +690,10 @@ impl SceneAssetResolver {
             .or_else(|| self.loose_gim_by_stem.get(q_no_ext))
             .or_else(|| self.loose_gim_by_stem.get(&format!("data/bg/{q_leaf}.gim")))
             .or_else(|| self.loose_gim_by_stem.get(&format!("data/bu/{q_leaf}.gim")))
-            .or_else(|| self.loose_gim_by_stem.get(&format!("data/obj/{q_leaf}.gim")))
+            .or_else(|| {
+                self.loose_gim_by_stem
+                    .get(&format!("data/obj/{q_leaf}.gim"))
+            })
             .or_else(|| self.loose_gim_by_stem.get(q_leaf))
             .cloned();
 
@@ -699,7 +704,16 @@ impl SceneAssetResolver {
             return Ok(Some(cached.clone()));
         }
         let raw = vfs.read_virtual(&usrdir_path)?;
-        let layers = decode_gim_or_bundle(&usrdir_path, &raw)?;
+        let mut layers = decode_gim_or_bundle(&usrdir_path, &raw)?;
+        if self.generation == EngineGeneration::Gen1_0
+            && usrdir_path.to_ascii_lowercase().contains("/data/bg/")
+        {
+            for layer in &mut layers {
+                if let Some(cropped) = crop_padded_512_top_layer(layer) {
+                    *layer = cropped;
+                }
+            }
+        }
         let asset = ResolvedGimAsset {
             path: usrdir_path.clone(),
             layers: Arc::new(layers),
@@ -1007,9 +1021,8 @@ impl SceneAssetResolver {
         };
         let zmap = if let Some(ref fz) = facez_raw {
             Arc::new(
-                ZmapDepthGrid::from_grayscale_tgas(fz, hairz_raw.as_deref()).map_err(|e| {
-                    EngineError::Runtime(format!("{} depthmap: {e}", rig.variant))
-                })?,
+                ZmapDepthGrid::from_grayscale_tgas(fz, hairz_raw.as_deref())
+                    .map_err(|e| EngineError::Runtime(format!("{} depthmap: {e}", rig.variant)))?,
             )
         } else {
             Arc::new(
@@ -1045,14 +1058,12 @@ impl SceneAssetResolver {
             let _ = load_tex(fname, p);
         }
 
-        // Build a synthetic default preset so MotionPortraitInstance renders face + hair + eyes cleanly
+        // Build a synthetic default preset so MotionPortraitInstance renders face + lip cleanly
+        // (front hair `hair.gim` is drawn last as `hair_zmap`, so do not duplicate it as backhair).
         let mut preset = MpExpressionPreset {
             preset_index: 0,
             layer_files: Default::default(),
         };
-        if texture_keys.contains_key("hair.gim") {
-            preset.layer_files[0].push("hair.gim".into());
-        }
         if texture_keys.contains_key("lip_eyelash.gim") {
             preset.layer_files[7].push("lip_eyelash.gim".into());
         }
@@ -1067,6 +1078,7 @@ impl SceneAssetResolver {
                 zmap,
                 change_list,
                 texture_keys,
+                eyes_behind_face: true,
             },
             decoded_textures,
         ))
@@ -1136,30 +1148,91 @@ impl SceneAssetResolver {
         self.load_funi_entry_rig(vfs, &entry, preferred_motion)
     }
 
-    /// Loads only a matching `.fmot` clip from an already-active `.funi` archive without
-    /// re-decoding its embedded GIM textures or re-parsing its FMDL meshes.
+    /// Lazily loads Gen 2.0b `Actor.csv` action & expression bindings from `union_csv_entries`.
+    fn ensure_union_actions_loaded(&mut self, vfs: &mut MountedVfs) {
+        if self.union_actions_loaded {
+            return;
+        }
+        self.union_actions_loaded = true;
+        let csv_entries: Vec<SeekmapEntry> = self
+            .union_csv_entries
+            .iter()
+            .filter(|e| e.name.eq_ignore_ascii_case("actor.csv"))
+            .cloned()
+            .collect();
+        for entry in csv_entries {
+            if let Ok(raw) = vfs.read_seekmap_entry(&entry) {
+                let _ = self.union_actions.merge_csv(&raw);
+            }
+        }
+    }
+
+    /// Returns `true` when `expr_name` is a known `ON,BLINK` / `ON,TALK` expression for `actor_id`
+    /// in Gen 2.0b `Actor.csv`.
+    pub fn has_union_expression(
+        &mut self,
+        vfs: &mut MountedVfs,
+        actor_id: &str,
+        expr_name: &str,
+    ) -> bool {
+        self.ensure_union_actions_loaded(vfs);
+        self.union_actions.has_expression(actor_id, expr_name)
+    }
+
+    /// Resolves a static background-only Gen 2.0b `.funi` (e.g. `MG_BG002A.funi`, which carries
+    /// a `background` `.fmdl` quad and a `.gim` texture with no `.fskl` skeleton) into a
+    /// `ResolvedGimAsset` suitable for `LayerSlot::Background`.
+    pub fn load_funi_bg_gim(
+        &mut self,
+        vfs: &mut MountedVfs,
+        entry: &SeekmapEntry,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        let raw = vfs.read_seekmap_entry(entry)?;
+        let funi = FuniArchive::parse(&raw)
+            .map_err(|e| EngineError::Runtime(format!(".funi {}: {e}", entry.path)))?;
+        if funi
+            .entries
+            .iter()
+            .any(|e| e.kind == FuniEntryKind::Fskl && e.size > 0)
+        {
+            return Ok(None);
+        }
+        for (idx, sub) in funi.entries.iter().enumerate() {
+            if sub.size > 0 && sub.kind == FuniEntryKind::Gim {
+                if let Some(sub_bytes) = funi.entry_bytes(idx) {
+                    let gim = decode_gim(sub_bytes)?;
+                    return Ok(Some(ResolvedGimAsset {
+                        path: format!("{}/{}", entry.path, sub.name),
+                        layers: Arc::new(vec![gim]),
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves and loads only a matching `.fmot` clip from an already-active `.funi` archive
+    /// without re-decoding its embedded GIM textures or re-parsing its FMDL meshes.
+    ///
+    /// Matches embedded `.fmot` stems, `.funi` `mot_refs` logical names, and `Actor.csv`
+    /// `ON,ACTION` -> `ON,MOTION` directives (preferring full-body `"全体"` tracks).
     pub fn load_funi_motion_only(
         &mut self,
         vfs: &mut MountedVfs,
         entry: &SeekmapEntry,
+        actor_query: &str,
         preferred_motion: &str,
     ) -> Result<Option<(String, Arc<FmotClip>)>> {
+        self.ensure_union_actions_loaded(vfs);
         let raw = vfs.read_seekmap_entry(entry)?;
         let funi = FuniArchive::parse(&raw)
             .map_err(|e| EngineError::Runtime(format!(".funi {}: {e}", entry.path)))?;
-        let pref_low = preferred_motion.trim().to_ascii_lowercase();
-        let pref_stem = pref_low.strip_suffix(".fmot").unwrap_or(&pref_low);
-        for (idx, sub) in funi.entries.iter().enumerate() {
-            if sub.size == 0 || sub.kind != FuniEntryKind::Fmot {
-                continue;
-            }
-            let low = sub.name.to_ascii_lowercase();
-            let mstem = low.strip_suffix(".fmot").unwrap_or(&low);
-            if mstem == pref_stem || mstem.contains(pref_stem) {
-                if let Some(bytes) = funi.entry_bytes(idx) {
-                    if let Ok(clip) = FmotClip::parse(bytes) {
-                        return Ok(Some((mstem.to_string(), Arc::new(clip))));
-                    }
+        let found =
+            resolve_funi_motion_entry(&funi, &self.union_actions, actor_query, preferred_motion);
+        if let Some((idx, label)) = found {
+            if let Some(bytes) = funi.entry_bytes(idx) {
+                if let Ok(clip) = FmotClip::parse(bytes) {
+                    return Ok(Some((label, Arc::new(clip))));
                 }
             }
         }
@@ -1174,6 +1247,7 @@ impl SceneAssetResolver {
         entry: &SeekmapEntry,
         preferred_motion: Option<&str>,
     ) -> Result<Option<Resolved3dRig>> {
+        self.ensure_union_actions_loaded(vfs);
         let raw = vfs.read_seekmap_entry(entry)?;
         let funi = FuniArchive::parse(&raw)
             .map_err(|e| EngineError::Runtime(format!(".funi {}: {e}", entry.path)))?;
@@ -1184,11 +1258,7 @@ impl SceneAssetResolver {
         let mut models: Vec<(String, Arc<FmdlModel>)> = Vec::new();
         let mut textures: DecodedTextureMap = HashMap::new();
         let mut tex_by_stem: HashMap<String, String> = HashMap::new();
-        let mut chosen_motion: Option<(String, Arc<FmotClip>)> = None;
-        let pref_mot_low = preferred_motion.map(|s| {
-            let l = s.trim().to_ascii_lowercase();
-            l.strip_suffix(".fmot").unwrap_or(&l).to_string()
-        });
+        let mut first_motion: Option<(String, Arc<FmotClip>)> = None;
 
         let stem_prefix = entry
             .name
@@ -1196,6 +1266,16 @@ impl SceneAssetResolver {
             .or_else(|| entry.name.strip_suffix(".funi"))
             .unwrap_or(&entry.name)
             .to_ascii_lowercase();
+
+        let preferred_entry = preferred_motion.and_then(|mot| {
+            resolve_funi_motion_entry(&funi, &self.union_actions, &stem_prefix, mot)
+        });
+        let mut chosen_motion: Option<(String, Arc<FmotClip>)> =
+            preferred_entry.as_ref().and_then(|(idx, label)| {
+                let bytes = funi.entry_bytes(*idx)?;
+                let clip = FmotClip::parse(bytes).ok()?;
+                Some((label.clone(), Arc::new(clip)))
+            });
 
         for (idx, sub) in funi.entries.iter().enumerate() {
             // Skip 0-byte external/shared reference placeholders (e.g. shared body textures in `03.funi`)
@@ -1213,7 +1293,10 @@ impl SceneAssetResolver {
                 }
                 FuniEntryKind::Fmdl => {
                     if let Ok(mdl) = FmdlModel::parse(sub_bytes) {
-                        models.push((sub.name.clone(), Arc::new(mdl)));
+                        // Skip degenerate placeholder meshes (e.g. `NoPoly`)
+                        if mdl.triangle_count() > 0 {
+                            models.push((sub.name.clone(), Arc::new(mdl)));
+                        }
                     }
                 }
                 FuniEntryKind::Gim => {
@@ -1226,20 +1309,18 @@ impl SceneAssetResolver {
                         textures.insert(gpu_key, Arc::new(gim));
                     }
                 }
-                FuniEntryKind::Fmot => {
+                FuniEntryKind::Fmot if chosen_motion.is_none() && first_motion.is_none() => {
                     let low = sub.name.to_ascii_lowercase();
                     let mstem = low.strip_suffix(".fmot").unwrap_or(&low).to_string();
-                    let matches_pref = pref_mot_low
-                        .as_deref()
-                        .is_some_and(|p| mstem == p || mstem.contains(p));
-                    if matches_pref || chosen_motion.is_none() {
-                        if let Ok(clip) = FmotClip::parse(sub_bytes) {
-                            chosen_motion = Some((mstem, Arc::new(clip)));
-                        }
+                    if let Ok(clip) = FmotClip::parse(sub_bytes) {
+                        first_motion = Some((mstem, Arc::new(clip)));
                     }
                 }
                 _ => {}
             }
+        }
+        if chosen_motion.is_none() {
+            chosen_motion = first_motion;
         }
 
         let Some(skeleton) = skeleton_opt else {
@@ -1494,6 +1575,7 @@ impl SceneAssetResolver {
                 zmap,
                 change_list,
                 texture_keys,
+                eyes_behind_face: false,
             },
             decoded_textures,
         ))
@@ -1969,7 +2051,11 @@ impl SceneAssetResolver {
             return Ok(None);
         }
         let idx = image_id as usize;
-        let Some(entry) = self.containers.get("image_event").and_then(|c| c.get(idx)).cloned()
+        let Some(entry) = self
+            .containers
+            .get("image_event")
+            .and_then(|c| c.get(idx))
+            .cloned()
         else {
             return Ok(None);
         };
@@ -2163,7 +2249,10 @@ impl SceneAssetResolver {
         }
         let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/SE.CPK")?;
         let cpk = CpkArchive::parse(&cpk_bytes)?;
-        let Some(entry) = cpk.find_by_id(se_id).or_else(|| cpk.entries().get(se_id as usize)) else {
+        let Some(entry) = cpk
+            .find_by_id(se_id)
+            .or_else(|| cpk.entries().get(se_id as usize))
+        else {
             return Ok(None);
         };
         let raw = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
@@ -2765,12 +2854,13 @@ impl SceneAssetResolver {
 
     fn pick_bgm_bank(&self, channel: u8) -> Option<&AudioBankRef> {
         if channel == 1 {
-            // Verified empirically on Gen 1.1b (*Ookami Kakushi*, ULJM-05413) and
-            // Gen 2.0c (*Haganai Portable*, ULJS-00459): OP 602 carries track IDs
-            // exceeding `bgm2.afs`/`music.awb` and matching `se.afs`/`se.awb` looping SE.
+            // Verified empirically on Gen 1.1b (*Ookami Kakushi*, ULJM-05413),
+            // Gen 2.0b (*Haruhi no Tsuisou*, ULJS-00371), and Gen 2.0c (*Haganai Portable*,
+            // ULJS-00459): OP 602 carries track IDs exceeding `bgm2.afs`/`music.awb` and
+            // matching `se.afs`/`se.awb` looping SE (`0..=259` in Tsuisou).
             if matches!(
                 self.generation,
-                EngineGeneration::Gen1_1b | EngineGeneration::Gen2_0c
+                EngineGeneration::Gen1_1b | EngineGeneration::Gen2_0b | EngineGeneration::Gen2_0c
             ) {
                 return self.se_bank.as_ref().or(self.bgm_bank_secondary.as_ref());
             }
@@ -2866,9 +2956,13 @@ fn parse_rect_list(text: &str) -> Vec<[f32; 4]> {
                 .filter(|s| !s.is_empty())
                 .filter_map(|s| s.parse::<f32>().ok())
                 .collect();
-            if vals.len() >= 4 && vals[0].is_finite() && vals[1].is_finite()
-                && vals[2].is_finite() && vals[3].is_finite()
-                && vals[2] > 0.0 && vals[3] > 0.0
+            if vals.len() >= 4
+                && vals[0].is_finite()
+                && vals[1].is_finite()
+                && vals[2].is_finite()
+                && vals[3].is_finite()
+                && vals[2] > 0.0
+                && vals[3] > 0.0
             {
                 Some([vals[0], vals[1], vals[2], vals[3]])
             } else {
@@ -2876,6 +2970,64 @@ fn parse_rect_list(text: &str) -> Vec<[f32; 4]> {
             }
         })
         .collect()
+}
+
+fn resolve_funi_motion_entry(
+    funi: &FuniArchive,
+    union_actions: &UnionActorActionTable,
+    actor_query: &str,
+    preferred_motion: &str,
+) -> Option<(usize, String)> {
+    let pref = preferred_motion.trim();
+    if pref.is_empty() {
+        return None;
+    }
+    if let Some(e) = funi.find_motion_entry(pref, None) {
+        return Some((e.index, pref.to_string()));
+    }
+    let directives = union_actions.action_motions(actor_query, pref);
+    // Prefer full-body movement track (`"全体"`) before secondary tracks (hair/ribbon/chest)
+    for pass in 0..2 {
+        for dir in directives {
+            let is_body = dir.movement_name == "全体";
+            if (pass == 0 && !is_body) || (pass == 1 && is_body) {
+                continue;
+            }
+            if let Some(e) = funi.find_motion_entry(&dir.motion_name, Some(&dir.movement_name)) {
+                return Some((e.index, pref.to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// Crops a `512×512` top-aligned Gen 1.0 background/CG texture whose bottom rows are 100%
+/// transparent padding (e.g. `cg001_0.gim` = `512×300`, `bg001_0.gim` = `512×405`).
+/// Returns `None` when the texture is not a padded `512×512` layer.
+pub(crate) fn crop_padded_512_top_layer(src: &DecodedGim) -> Option<DecodedGim> {
+    if src.width != 512 || src.height != 512 || src.rgba.len() != 512 * 512 * 4 {
+        return None;
+    }
+    let mut last_opaque_row: Option<u32> = None;
+    for y in (0..src.height).rev() {
+        let row_start = (y as usize) * 512 * 4;
+        let row_end = row_start + 512 * 4;
+        if src.rgba[row_start..row_end]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[3] > 0)
+        {
+            last_opaque_row = Some(y);
+            break;
+        }
+    }
+    let h = last_opaque_row? + 1;
+    if (200..508).contains(&h) {
+        Some(crop_gim(src, 0, 0, 512, h))
+    } else {
+        None
+    }
 }
 
 fn crop_gim(src: &DecodedGim, x: u32, y: u32, w: u32, h: u32) -> DecodedGim {
@@ -3314,4 +3466,45 @@ fn extract_mp_bundle_prefix(path: &str) -> Option<(String, String, Option<String
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crops_padded_512x512_top_aligned_layers_and_preserves_full_frames() {
+        let mut rgba = vec![0u8; 512 * 512 * 4];
+        for y in 0..300 {
+            for x in 0..512 {
+                let i = (y * 512 + x) * 4;
+                rgba[i] = 120;
+                rgba[i + 1] = 180;
+                rgba[i + 2] = 220;
+                rgba[i + 3] = 255;
+            }
+        }
+        let padded = DecodedGim {
+            width: 512,
+            height: 512,
+            rgba,
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        let cropped = crop_padded_512_top_layer(&padded).expect("crops 512x300 content");
+        assert_eq!(cropped.width, 512);
+        assert_eq!(cropped.height, 300);
+        assert_eq!(cropped.rgba.len(), 512 * 300 * 4);
+
+        let full = DecodedGim {
+            width: 512,
+            height: 512,
+            rgba: vec![255u8; 512 * 512 * 4],
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        assert!(crop_padded_512_top_layer(&full).is_none());
+    }
 }

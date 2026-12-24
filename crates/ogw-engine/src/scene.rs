@@ -1193,7 +1193,10 @@ impl SceneHost {
     pub fn open_with_diagnostics(mut vfs: MountedVfs, config: DiagnosticConfig) -> Result<Self> {
         let generation = vfs.features().generation;
         let is_non_gpda = vfs.features().is_loose_filesystem
-            || matches!(generation, EngineGeneration::CpkAno | EngineGeneration::CpkSsb);
+            || matches!(
+                generation,
+                EngineGeneration::CpkAno | EngineGeneration::CpkSsb
+            );
         let disc_id = vfs.disc_id().unwrap_or("UNKNOWN").to_string();
         let tables = load_disc_text_tables(&mut vfs)?;
 
@@ -1560,10 +1563,7 @@ impl SceneHost {
     }
 
     /// Decodes a named voice clip (Gen 1.0 loose `.dat`/`.ahx`, `CpkAno` `VOICE.acb`/`VOICE.AWB`, or `CpkSsb` `STRM.cpk`).
-    pub fn decode_named_voice(
-        &mut self,
-        path_or_stem: &str,
-    ) -> Result<Option<ResolvedAudioTrack>> {
+    pub fn decode_named_voice(&mut self, path_or_stem: &str) -> Result<Option<ResolvedAudioTrack>> {
         match self.generation {
             EngineGeneration::CpkAno => self.assets.decode_ano_voice(&mut self.vfs, path_or_stem),
             EngineGeneration::CpkSsb => self
@@ -1688,7 +1688,12 @@ impl SceneHost {
         }
         let flashback_active = [LayerSlot::EventCg, LayerSlot::EventCgDiff]
             .iter()
-            .any(|slot| self.state.layers.get(slot).is_some_and(|layer| layer.visible));
+            .any(|slot| {
+                self.state
+                    .layers
+                    .get(slot)
+                    .is_some_and(|layer| layer.visible)
+            });
         if flashback_active {
             if self.state.color_grading.kind != ColorFilterKind::Flashback
                 || self.state.color_grading.target_strength <= 0.001
@@ -2118,7 +2123,7 @@ impl SceneHost {
             return;
         }
         if self.generation == EngineGeneration::Gen2_0b {
-            self.load_funi_actor(&saved.bundle_name, None);
+            self.load_funi_actor(&saved.bundle_name, 0, None, &[]);
             if let Some(ref mut actor) = self.state.motion_portrait {
                 actor.apply_saved_state(saved);
                 actor.topics = self.state.mp_topics.clone();
@@ -2310,18 +2315,33 @@ impl SceneHost {
             (1704, ObjOperands::FixedI32(vals)) => {
                 self.state.sos2_state.active = true;
                 if self.state.motion_portrait.is_none() && !vals.is_empty() {
-                    self.load_funi_actor("MG_HARU", None);
+                    self.load_funi_actor("MG_HARU", 0, None, &[]);
                 }
             }
-            // Gen 2.0b OP 1705: SOS2_CAMERA — 3D Union camera (eye/rot/fov)
+            // Gen 2.0b OP 1705: SOS2_CAMERA — indexed camera channel update
             (1705, ObjOperands::MixedWords { words }) => {
-                if words.len() >= 3 {
-                    let a = f32::from_bits(words[0]);
-                    let b = f32::from_bits(words[1]);
-                    let c = f32::from_bits(words[2]);
-                    if a.is_finite() && b.is_finite() && c.is_finite() {
-                        if let Some(ref mut actor) = self.state.motion_portrait {
-                            actor.instance.set_camera_mp(a, b, c);
+                if let Some(ref mut actor) = self.state.motion_portrait {
+                    if let Some(&chan) = words.first() {
+                        match chan {
+                            0 if words.len() >= 4 => {
+                                let fov_or_dist = f32::from_bits(words[3]);
+                                if fov_or_dist.is_finite() && (1.0..=60.0).contains(&fov_or_dist) {
+                                    actor.instance.camera.fov_y_deg = fov_or_dist.max(18.0);
+                                }
+                            }
+                            1 if words.len() >= 3 => {
+                                let yaw = f32::from_bits(words[2]);
+                                if yaw.is_finite() {
+                                    actor.instance.camera.orbit_yaw_deg = yaw.clamp(-30.0, 30.0);
+                                }
+                            }
+                            2 | 3 if words.len() >= 2 => {
+                                let dist = f32::from_bits(words[1]);
+                                if dist.is_finite() && (1.0..=12.0).contains(&dist) {
+                                    actor.instance.camera.distance = dist.clamp(2.2, 8.0);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -2334,6 +2354,7 @@ impl SceneHost {
                     actor,
                     text_param,
                     floats,
+                    args_u32,
                     ..
                 },
             ) => {
@@ -2341,14 +2362,13 @@ impl SceneHost {
                 if !actor.is_empty() && !self.state.sos2_state.actor_slots.contains(actor) {
                     self.state.sos2_state.actor_slots.push(actor.clone());
                 }
-                if self.state.motion_portrait.is_none() || matches!(*subcmd, 0 | 3..=5) {
-                    self.load_funi_actor(actor, text_param.as_deref());
-                }
+                self.load_funi_actor(actor, *subcmd, text_param.as_deref(), args_u32);
                 if *subcmd == 0 && floats.len() >= 3 {
                     if let Some(ref mut mp) = self.state.motion_portrait {
                         let yaw = floats[0].clamp(-45.0, 45.0);
                         let pitch = floats[1].clamp(-25.0, 25.0);
-                        mp.instance.set_head_pose(pitch * 0.05, yaw * 0.05, 0.0, 180);
+                        mp.instance
+                            .set_head_pose(pitch * 0.05, yaw * 0.05, 0.0, 180);
                     }
                 }
             }
@@ -2356,7 +2376,13 @@ impl SceneHost {
         }
     }
 
-    fn load_funi_actor(&mut self, query: &str, preferred_motion: Option<&str>) {
+    fn load_funi_actor(
+        &mut self,
+        query: &str,
+        subcmd: u32,
+        preferred_motion: Option<&str>,
+        args_u32: &[u32],
+    ) {
         let Some(entry) = self.assets.find_funi_entry(query) else {
             self.missing(
                 Category::Portrait,
@@ -2364,11 +2390,84 @@ impl SceneHost {
             );
             return;
         };
+        // Slot declaration only (`subcmd=7`) or visibility toggle (`subcmd=6`): avoid reloading rigs.
+        if subcmd == 7 {
+            return;
+        }
+        if subcmd == 6 {
+            let visible = args_u32.first().copied().unwrap_or(1) != 0;
+            if let Some(ref mut mp) = self.state.motion_portrait {
+                if mp.bundle_name.eq_ignore_ascii_case(&entry.name) {
+                    mp.instance.visible = visible;
+                    if visible && mp.instance.alpha < 0.01 {
+                        mp.instance.set_alpha(1.0);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Static background-only `.funi` bundles (`MG_BG*`, no `.fskl` skeleton) supply a BG GIM
+        // texture and must not replace the active character actor.
+        let q_up = query.trim().to_ascii_uppercase();
+        if q_up.starts_with("MG_BG") || q_up.starts_with("MG_CG") {
+            match self.assets.load_funi_bg_gim(&mut self.vfs, &entry) {
+                Ok(Some(asset)) => {
+                    let is_cg = q_up.starts_with("MG_CG");
+                    let slot = if is_cg {
+                        LayerSlot::EventCg
+                    } else {
+                        LayerSlot::Background
+                    };
+                    if is_cg {
+                        self.state.stats.cg_resolved += 1;
+                    } else {
+                        self.state.stats.bg_resolved += 1;
+                    }
+                    let cmd = LayerImageCmd {
+                        layer: slot,
+                        image_id: 0,
+                        alpha_from: 255,
+                        alpha_to: 255,
+                        duration_ms: 0,
+                        mode: 0,
+                        scale_pct: 100,
+                    };
+                    self.state
+                        .layers
+                        .insert(slot, VisualLayerState::from_cmd(&cmd, Some(asset)));
+                    return;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    self.resolution_error(
+                        Category::Asset,
+                        format!("Gen 2.0b background .funi {query}: {err}"),
+                    );
+                    return;
+                }
+            }
+        }
+
         // Reuse the already-loaded `.funi` rig when the resolved archive matches so subcmds
-        // 3..=5 (play motion / pose updates) don't re-decode 90+ embedded GIM textures.
+        // 3..=5 (play action / blink / talk expressions) don't re-decode embedded GIM textures.
         if let Some(ref mut mp) = self.state.motion_portrait {
             if mp.bundle_name.eq_ignore_ascii_case(&entry.name) {
                 if let Some(mot) = preferred_motion.filter(|m| !m.trim().is_empty()) {
+                    if matches!(subcmd, 4 | 5) {
+                        // Blink / talk facial expression lookup in `Actor.csv`.
+                        if self.assets.has_union_expression(&mut self.vfs, query, mot) {
+                            return;
+                        }
+                        if let Ok(Some((mname, clip))) =
+                            self.assets
+                                .load_funi_motion_only(&mut self.vfs, &entry, query, mot)
+                        {
+                            mp.instance.play_fmot(clip, true);
+                            mp.active_motion_name = Some(mname);
+                        }
+                        return;
+                    }
                     let already_playing = mp
                         .active_motion_name
                         .as_deref()
@@ -2376,7 +2475,7 @@ impl SceneHost {
                     if !already_playing {
                         match self
                             .assets
-                            .load_funi_motion_only(&mut self.vfs, &entry, mot)
+                            .load_funi_motion_only(&mut self.vfs, &entry, query, mot)
                         {
                             Ok(Some((mname, clip))) => {
                                 mp.instance.play_fmot(clip, true);
@@ -2403,20 +2502,37 @@ impl SceneHost {
             Ok(Some((rig_name, mut rig_inst, rig_textures, active_mot))) => {
                 self.state.stats.mp_models_loaded += 1;
                 self.state.stats.mp_textures_loaded += rig_textures.len();
-                rig_inst.set_viewport(40.0, -32.0, 400.0, 320.0);
-                let mut mp_actor = MotionPortraitActor::from_3d_rig(
-                    0,
-                    rig_name,
-                    rig_inst,
-                    rig_textures,
-                );
+                rig_inst.set_viewport(40.0, 0.0, 400.0, 272.0);
+                rig_inst.camera.target = [0.0, 1.72, 0.0];
+                rig_inst.camera.distance = 2.85;
+                let mut mp_actor =
+                    MotionPortraitActor::from_3d_rig(0, rig_name, rig_inst, rig_textures);
                 mp_actor.active_motion_name = active_mot;
                 self.state.motion_portrait = Some(mp_actor);
             }
-            Ok(None) => self.missing(
-                Category::Portrait,
-                format!("MotionPortrait .funi {query} not found"),
-            ),
+            Ok(None) => {
+                if let Ok(Some(asset)) = self.assets.load_funi_bg_gim(&mut self.vfs, &entry) {
+                    self.state.stats.bg_resolved += 1;
+                    let cmd = LayerImageCmd {
+                        layer: LayerSlot::Background,
+                        image_id: 0,
+                        alpha_from: 255,
+                        alpha_to: 255,
+                        duration_ms: 0,
+                        mode: 0,
+                        scale_pct: 100,
+                    };
+                    self.state.layers.insert(
+                        LayerSlot::Background,
+                        VisualLayerState::from_cmd(&cmd, Some(asset)),
+                    );
+                } else {
+                    self.missing(
+                        Category::Portrait,
+                        format!("MotionPortrait .funi {query} not found"),
+                    );
+                }
+            }
             Err(err) => {
                 self.resolution_error(Category::Portrait, format!("Gen 2.0b .funi {query}: {err}"));
             }
@@ -2446,7 +2562,7 @@ impl SceneHost {
                     bundle,
                     textures,
                 );
-                actor.instance.set_viewport(40.0, -48.0, 400.0, 360.0);
+                actor.instance.set_viewport(90.0, -32.0, 300.0, 300.0);
                 self.state.motion_portrait = Some(actor);
             }
             Ok(None) => self.missing(
@@ -2946,13 +3062,16 @@ impl VmHost for SceneHost {
                 other => ScriptError::VmError(other.to_string()),
             })?;
             if let Some(ref map) = self.tables.toaru_map_data {
-                if map
-                    .entries
-                    .iter()
-                    .any(|e| e.ssb_name.to_ascii_uppercase().starts_with(&stem.to_ascii_uppercase()))
-                {
+                if map.entries.iter().any(|e| {
+                    e.ssb_name
+                        .to_ascii_uppercase()
+                        .starts_with(&stem.to_ascii_uppercase())
+                }) {
                     self.state.toaru.current_day_hour_tag = Some(stem.clone());
-                    self.state.toaru.unlocked_scenario_ids.insert(script_id as u32);
+                    self.state
+                        .toaru
+                        .unlocked_scenario_ids
+                        .insert(script_id as u32);
                 }
             }
             ssb.to_ir(script_id, &stem)
@@ -3444,7 +3563,12 @@ impl VmHost for SceneHost {
                     .unwrap_or_else(|| e.name.clone());
                 (e.name.clone(), disp)
             })
-            .unwrap_or_else(|| (format!("VL_KEYWORD_{keyword_id}"), format!("Keyword #{keyword_id}")));
+            .unwrap_or_else(|| {
+                (
+                    format!("VL_KEYWORD_{keyword_id}"),
+                    format!("Keyword #{keyword_id}"),
+                )
+            });
 
         if !self
             .state
@@ -3453,11 +3577,14 @@ impl VmHost for SceneHost {
             .iter()
             .any(|k| k.keyword_id == keyword_id)
         {
-            self.state.haganai.unlocked_keywords.push(HaganaiKeywordRecord {
-                keyword_id,
-                symbol: symbol.clone(),
-                display_name: display_name.clone(),
-            });
+            self.state
+                .haganai
+                .unlocked_keywords
+                .push(HaganaiKeywordRecord {
+                    keyword_id,
+                    symbol: symbol.clone(),
+                    display_name: display_name.clone(),
+                });
         }
         self.state.keyword_toast = Some(HaganaiKeywordToast {
             keyword_id,
@@ -3756,7 +3883,8 @@ impl VmHost for SceneHost {
 
     fn on_speaker_name(&mut self, name: &str) {
         let trimmed = name.trim();
-        self.state.anohana.current_speaker_name = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self.state.anohana.current_speaker_name =
+            (!trimmed.is_empty()).then(|| trimmed.to_string());
     }
 
     fn on_play_voice_by_name(&mut self, name: &str) {
@@ -4308,7 +4436,8 @@ impl SceneHost {
             // 0x03 PLAY_VOICE / 0x69 PLAY_MP_VOICE: loose `sound/voice/<name>.dat` (60 Hz lip-sync + AHX)
             (0x03 | 0x69, ObjOperands::NamedStringArgs { tag, .. }) => {
                 if !tag.trim().is_empty() {
-                    let lip_sync = match self.assets.inspect_loose_voice_header(&mut self.vfs, tag) {
+                    let lip_sync = match self.assets.inspect_loose_voice_header(&mut self.vfs, tag)
+                    {
                         Ok(Some((_, env_opt))) => {
                             if self.verify_audio_headers {
                                 self.state.stats.voice_headers_ok += 1;
@@ -4388,8 +4517,9 @@ impl SceneHost {
             (0x6a, ObjOperands::FixedI32(args)) => {
                 self.state.stats.mp_commands_handled += 1;
                 for (i, delta) in args.iter().take(4).enumerate() {
-                    self.state.sos_state.mood[i] =
-                        self.state.sos_state.mood[i].saturating_add(*delta).clamp(-100, 100);
+                    self.state.sos_state.mood[i] = self.state.sos_state.mood[i]
+                        .saturating_add(*delta)
+                        .clamp(-100, 100);
                 }
             }
             (0x6b, ObjOperands::FixedI32(args)) => {
@@ -4451,6 +4581,120 @@ impl SceneHost {
                     .cleared_endings
                     .insert(format!("{}:END_{end_id:03}", format_disc_id(&self.disc_id)));
             }
+            // 0x17 RETURN_SOS: exit S.O.S. interactive conversation mode
+            (0x17, _) => {
+                self.state.sos_state.active = false;
+            }
+            // 0x1a PRELOAD_BEGIN / 0x1b PRELOAD_END: asset preload batch brackets
+            (0x1a | 0x1b, _) => {}
+            // 0x30 MP_POSE_CMD: MotionPortrait v1 pose/expression preset
+            (0x30, ObjOperands::FixedI32(args)) => {
+                self.state.stats.mp_commands_handled += 1;
+                let preset = args.first().copied().unwrap_or(0).max(0) as usize;
+                if let Some(ref mut mp) = self.state.motion_portrait {
+                    mp.instance.set_preset(preset);
+                }
+            }
+            // 0x32 CHARA_SHOW (bytecode packed form): `[sub, chara_id, x, ...]`
+            (0x32, ObjOperands::FixedI32(args)) => {
+                let chara_id = args.get(1).copied().unwrap_or(0);
+                if let Some(ch) = yakusoku_chara_id_to_mp_name(chara_id) {
+                    self.state.sos_state.active_character = Some(ch.to_string());
+                    self.load_mp_v1_actor(ch);
+                    if let Some(ref mut mp) = self.state.motion_portrait {
+                        mp.instance.visible = true;
+                        mp.instance.set_alpha(1.0);
+                    }
+                }
+            }
+            // 0x34 CHARA_MOVE: adjust active portrait/MP horizontal placement
+            (0x34, ObjOperands::FixedI32(args)) => {
+                let x = args.get(2).copied().unwrap_or(240).clamp(0, 480) as f32;
+                let y = args.get(3).copied().unwrap_or(0).clamp(-120, 272) as f32;
+                if let Some(ref mut p) = self.state.portraits.get_mut(&0) {
+                    p.move_to(x, y, 250);
+                }
+                if let Some(ref mut mp) = self.state.motion_portrait {
+                    let [_, vy, vw, vh] = mp.instance.viewport;
+                    mp.instance.set_viewport(x - vw * 0.5, vy, vw, vh);
+                }
+            }
+            // 0x35 CHARA_RES: preload/release character MotionPortrait resource
+            (0x35, ObjOperands::FixedI32(args)) => {
+                let sub = args.first().copied().unwrap_or(0);
+                if sub == 2 {
+                    self.state.portraits.clear();
+                    self.state.motion_portrait = None;
+                }
+            }
+            // 0x38 BG_RES / 0x3c OBJ_RES: preload or release loose GIM resource
+            (0x38 | 0x3c, ObjOperands::NamedStringArgs { tag, .. }) => {
+                if !tag.trim().is_empty() {
+                    let _ = self.assets.resolve_loose_gim(&mut self.vfs, tag);
+                }
+            }
+            (0x38 | 0x3c, _) => {}
+            // 0x3d TEXTBOX_SPEAKER: update speaker indicator (`sub=3` clears)
+            (0x3d, ObjOperands::FixedI32(args)) => {
+                let sub = args.first().copied().unwrap_or(0);
+                if sub == 3 {
+                    self.state.sos_state.active_character = None;
+                } else if let Some(&spk_id) = args.get(1) {
+                    if let Some(ch) = yakusoku_chara_id_to_mp_name(spk_id) {
+                        self.state.sos_state.active_character = Some(ch.to_string());
+                    }
+                }
+            }
+            // 0x40 LAYER_TIME_CMD: layer timing/clock marker
+            (0x40, _) => {}
+            // 0x59 SCREEN_SHAKE: `[sub, intensity, ...]` (`sub=3` stops shake)
+            (0x59, ObjOperands::FixedI32(args)) => {
+                let sub = args.first().copied().unwrap_or(0);
+                if sub == 3 {
+                    self.state.camera.start_shake(0.0, 0.0, 0);
+                } else {
+                    let mag = (args.get(1).copied().unwrap_or(4).abs() as f32).clamp(2.0, 16.0);
+                    self.state.camera.start_shake(mag, mag * 0.5, 350);
+                }
+            }
+            // 0x5c EFFECT_MODE / 0x76 EFFECT_CMD_76: screen effect toggle/mode
+            (0x5c | 0x76, _) => {}
+            // 0x5d SE_CMD (bytecode numeric form): `[sub, se_id, ...]`
+            (0x5d, ObjOperands::FixedI32(args)) => {
+                let sub = args.first().copied().unwrap_or(0);
+                if matches!(sub, 2 | 3) {
+                    self.state
+                        .audio_cues
+                        .push(AudioCue::StopSe { fade_ms: 200 });
+                } else if let Some(&se_id) = args.get(1) {
+                    let tag = format!("se{se_id:03}");
+                    self.state.last_se_label = Some(tag.clone());
+                    self.state.audio_cues.push(AudioCue::PlayNamedSe {
+                        path: tag,
+                        volume: 0.9,
+                    });
+                }
+            }
+            // 0x65 VOICE_SYNC: voice completion synchronization barrier
+            (0x65, _) => {}
+            // 0x68 MP_FLAG: enable/disable MotionPortrait v1 auto-blink/overlay state
+            (0x68, ObjOperands::FixedI32(args)) => {
+                self.state.stats.mp_commands_handled += 1;
+                let enabled = args.first().copied().unwrap_or(0) != 0;
+                if let Some(ref mut mp) = self.state.motion_portrait {
+                    mp.instance.auto_blink = enabled;
+                }
+            }
+            // 0x6c MP_SYNC: MotionPortrait v1 transition sync barrier
+            (0x6c, _) => {
+                self.state.stats.mp_commands_handled += 1;
+            }
+            // 0x73 CG_MODE_73: toggle EventCG framing/viewer flag
+            (0x73, _) => {}
+            // 0x77 MSG_READ_ID: message read-tracking index
+            (0x77, _) => {}
+            // 0x63 / 0x64 / 0x78..=0x7b / 0x7d / 0x7e: scene/UI/movie sync markers
+            (0x63 | 0x64 | 0x78 | 0x79 | 0x7a | 0x7b | 0x7d | 0x7e, _) => {}
             _ => return false,
         }
         true
@@ -4555,7 +4799,14 @@ impl SceneHost {
                 true
             }
             // OP 1300: SOS2_ITEM_HINT — item acquisition & clue prompt backed by `itemlist.csv`
-            (1300, ObjOperands::Sos2ItemHint { subcmd, args, label }) => {
+            (
+                1300,
+                ObjOperands::Sos2ItemHint {
+                    subcmd,
+                    args,
+                    label,
+                },
+            ) => {
                 let item_id = args.first().copied().unwrap_or(0).max(0) as usize;
                 if let Some(ref lbl) = label {
                     if !lbl.trim().is_empty() {
@@ -4573,7 +4824,8 @@ impl SceneHost {
                                     name: entry.name.clone(),
                                     description: entry.description.clone(),
                                 });
-                                self.state.banner_text = Some(format!("アイテム入手: {}", entry.name));
+                                self.state.banner_text =
+                                    Some(format!("アイテム入手: {}", entry.name));
                                 self.state.banner_remaining_secs = 3.5;
                             }
                         }
@@ -4593,20 +4845,19 @@ impl SceneHost {
             ) => {
                 match *subcmd {
                     0 => {
-                        let day = ((*param / 10_000) as u8).max(1);
-                        let hhmm = *param % 10_000;
+                        // Verified across `ULJS-00371` scripts: packed `u32` is
+                        // `(day << 24) | (hhmm << 8) | phase_sub`
+                        // (e.g. `0x01038402` -> Day 1, 900 -> 09:00, sub=2).
+                        let raw = *param;
+                        let day = ((raw >> 24) & 0xFF).max(1) as u8;
+                        let hhmm = (raw >> 8) & 0xFFFF;
                         let hour = ((hhmm / 100) as u8).min(23);
                         let minute = ((hhmm % 100) as u8).min(59);
                         self.state.sos2_state.day = day;
                         self.state.sos2_state.hour = hour;
                         self.state.sos2_state.minute = minute;
                         self.state.calendar_date = Some((day, 12, (17 + day).min(31)));
-                        let phase_lbl = self
-                            .state
-                            .sos2_state
-                            .phase_id
-                            .as_deref()
-                            .unwrap_or("A01");
+                        let phase_lbl = self.state.sos2_state.phase_id.as_deref().unwrap_or("A01");
                         self.state.location_name = Some(format!(
                             "Phase {phase_lbl} • Day {day} {hour:02}:{minute:02}"
                         ));
@@ -4617,7 +4868,7 @@ impl SceneHost {
                             .or(scene_name.as_deref())
                             .unwrap_or("Union_MAP01");
                         self.state.sos2_state.active_scene_union = Some(target.to_string());
-                        self.load_funi_actor(target, scene_name.as_deref());
+                        self.load_funi_actor(target, 0, scene_name.as_deref(), &[]);
                     }
                     4 => {
                         self.state.sos2_state.active_scene_union = None;
@@ -4656,10 +4907,7 @@ impl SceneHost {
                 self.state.stats.mp_commands_handled += 1;
                 let sub = vals.first().copied().unwrap_or(0);
                 let topic_id = vals.get(1).copied().unwrap_or(0).max(0) as u32;
-                self.state
-                    .sos2_state
-                    .topic_flags
-                    .insert(topic_id, sub);
+                self.state.sos2_state.topic_flags.insert(topic_id, sub);
                 true
             }
             (1702, _) => {
@@ -4683,6 +4931,12 @@ impl SceneHost {
                 }
                 true
             }
+            // OP 1900: Gen 2.0b tutorial / overlay mode toggle (`[1, 0]` enable, `[0, 0]` disable)
+            (1900, ObjOperands::FixedI32(vals)) => {
+                let enabled = vals.first().copied().unwrap_or(0) != 0;
+                self.state.sos2_state.active = enabled;
+                true
+            }
             // OP 2200: ENDING_COMPLETE
             (2200, ObjOperands::FixedI32(vals)) => {
                 let end_id = vals.first().copied().unwrap_or(0);
@@ -4698,11 +4952,7 @@ impl SceneHost {
 }
 
 fn vol_envelope_to_voicepack_entry(name: &str, env: &ogw_audio::VolEnvelope) -> VoicePackEntry {
-    let steps: Vec<u8> = env
-        .steps
-        .iter()
-        .map(|&v| u8::from(v >= 0.12))
-        .collect();
+    let steps: Vec<u8> = env.steps.iter().map(|&v| u8::from(v >= 0.12)).collect();
     let duration_ms = if env.duration_ms > 0 {
         env.duration_ms
     } else {
@@ -4713,6 +4963,18 @@ fn vol_envelope_to_voicepack_entry(name: &str, env: &ogw_audio::VolEnvelope) -> 
         name: Some(name.to_string()),
         duration_ms,
         steps,
+    }
+}
+
+fn yakusoku_chara_id_to_mp_name(id: i32) -> Option<&'static str> {
+    match id {
+        2 => Some("haruhi"),
+        3 => Some("mikuru"),
+        4 => Some("nagato"),
+        5 => Some("koizumi"),
+        6 => Some("turuya"),
+        7 => Some("shamisen"),
+        _ => None,
     }
 }
 
@@ -6046,9 +6308,8 @@ impl SceneRuntime {
                             .clamp(-100, 100);
                     }
                     let delta_sum: i32 = deltas.iter().map(|&d| i32::from(d)).sum();
-                    self.host.state.sos_state.tension = (self.host.state.sos_state.tension
-                        + delta_sum)
-                        .clamp(0, 100);
+                    self.host.state.sos_state.tension =
+                        (self.host.state.sos_state.tension + delta_sum).clamp(0, 100);
                     if let Some(found) = self.host.find_script(target_script) {
                         let next_sid = found.script_id;
                         self.vm.start_script(&mut self.host, next_sid)?;
@@ -6331,6 +6592,14 @@ impl SceneRuntime {
             .filter(|(_, v)| v.visible)
             .map(|(&k, v)| (k, v.image_id))
             .collect();
+        let scene_layer_paths: BTreeMap<LayerSlot, String> = self
+            .host
+            .state
+            .layers
+            .iter()
+            .filter(|(_, v)| v.visible)
+            .filter_map(|(&k, v)| v.asset_path.clone().map(|p| (k, p)))
+            .collect();
 
         let portraits: Vec<SavedPortraitState> = self
             .host
@@ -6375,6 +6644,7 @@ impl SceneRuntime {
             saved_at_unix: SaveSnapshot::now_unix(),
             vm_state,
             scene_layers,
+            scene_layer_paths,
             portraits,
             live2d_portraits,
             motion_portrait,
@@ -6431,6 +6701,28 @@ impl SceneRuntime {
 
         self.host.state.layers.clear();
         for (layer, image_id) in snap.scene_layers {
+            if self.host.generation == EngineGeneration::Gen1_0 {
+                if let Some(path) = snap.scene_layer_paths.get(&layer) {
+                    if let Ok(Some(asset)) =
+                        self.host.assets.resolve_loose_gim(&mut self.host.vfs, path)
+                    {
+                        let cmd = LayerImageCmd {
+                            layer,
+                            image_id,
+                            alpha_from: 255,
+                            alpha_to: 255,
+                            duration_ms: 0,
+                            mode: 0,
+                            scale_pct: 100,
+                        };
+                        self.host
+                            .state
+                            .layers
+                            .insert(layer, VisualLayerState::from_cmd(&cmd, Some(asset)));
+                    }
+                }
+                continue;
+            }
             let cmd = LayerImageCmd {
                 layer,
                 image_id,
@@ -7832,10 +8124,10 @@ mod tests {
         let obj_bytes = build_synthetic_obj(
             "2012/05/17 00:00:00",
             &[
-                (204, &layer(0)),  // BG_SET img=0 -> image_bg[0]
-                (208, &layer(6)),  // EVENT_CG_SET img=6 -> image_bg[6] + flashback filter
+                (204, &layer(0)), // BG_SET img=0 -> image_bg[0]
+                (208, &layer(6)), // EVENT_CG_SET img=6 -> image_bg[6] + flashback filter
                 (100, &msg1),
-                (212, &layer(0)),  // CUTIN_SET img=0 -> image_event[0]
+                (212, &layer(0)), // CUTIN_SET img=0 -> image_event[0]
                 (100, &msg2),
                 (208, &layer(-1)), // clear flashback
                 (100, &msg3),
@@ -7863,7 +8155,12 @@ mod tests {
         std::fs::write(root.join("PSP_GAME/INSDIR/RES.DAT"), &archive).unwrap();
 
         let bg_names = [
-            "BG00A.gim", "BG00B.gim", "BG00C.gim", "BG00D.gim", "BG01A.gim", "BG01B.gim",
+            "BG00A.gim",
+            "BG00B.gim",
+            "BG00C.gim",
+            "BG00D.gim",
+            "BG01A.gim",
+            "BG01B.gim",
             "BG01C.gim",
         ];
         let mut sm = String::from("res.dat 0 131072 0 0 3 \r\n");
@@ -8406,7 +8703,8 @@ mod tests {
         assert_eq!(gallery.cg_groups.len(), 1);
         assert_eq!(gallery.bgm_tracks.len(), 1);
 
-        // Verify restore_snapshot reloads Gen 1.0 MP v1 actor cleanly
+        // Verify restore_snapshot reloads Gen 1.0 MP v1 actor and loose BG path cleanly
+        assert!(!loaded.scene_layer_paths.is_empty());
         rt.restore_snapshot(loaded).unwrap();
         assert_eq!(rt.state().sos_state.tension, 65);
         assert!(rt.state().motion_portrait.is_some());
@@ -8444,23 +8742,29 @@ mod tests {
         let fmot = ogw_motionportrait::build_synthetic_fmot("Face", 4);
         let gim = build_synthetic_gim(16, 16);
         let funi_bytes = ogw_motionportrait::build_synthetic_funi(&[
-            (ogw_motionportrait::FuniEntryKind::Fskl, "MG_HARU.fskl", &fskl),
+            (
+                ogw_motionportrait::FuniEntryKind::Fskl,
+                "MG_HARU.fskl",
+                &fskl,
+            ),
             (ogw_motionportrait::FuniEntryKind::Fmdl, "body.fmdl", &fmdl),
             (ogw_motionportrait::FuniEntryKind::Fmot, "idle.fmot", &fmot),
             (ogw_motionportrait::FuniEntryKind::Gim, "tex0", &gim),
             // 0-byte external placeholder (must be skipped cleanly, just like retail `03.funi`)
-            (ogw_motionportrait::FuniEntryKind::Gim, "shared_ext_ref", &[]),
+            (
+                ogw_motionportrait::FuniEntryKind::Gim,
+                "shared_ext_ref",
+                &[],
+            ),
         ]);
 
         // Synthetic Gen 2.0b RES.DAT CSV tables (Shift-JIS, matching exact retail schemas)
         let (charas_sjis, _, _) = encoding_rs::SHIFT_JIS.encode("ハルヒ,sg_name000\r\n");
-        let (items_sjis, _, _) =
-            encoding_rs::SHIFT_JIS.encode("0,腕章,select0,get0,list0\r\n");
+        let (items_sjis, _, _) = encoding_rs::SHIFT_JIS.encode("0,腕章,select0,get0,list0\r\n");
         let (mails_sjis, _, _) = encoding_rs::SHIFT_JIS.encode(
             "朝比奈みくる,キョン,北高,1日目,10:30,みくるからの連絡,\"部室に来てください\"\r\n",
         );
-        let (pamphlet_sjis, _, _) =
-            encoding_rs::SHIFT_JIS.encode("1030,A01_07AA0,北高文化祭\r\n");
+        let (pamphlet_sjis, _, _) = encoding_rs::SHIFT_JIS.encode("1030,A01_07AA0,北高文化祭\r\n");
         let (stamps_sjis, _, _) = encoding_rs::SHIFT_JIS.encode("0,1,120,80,32,7\r\n");
 
         // Debug script #0 (`A00_00AA0`): just returns
@@ -8485,7 +8789,8 @@ mod tests {
 
         let mut op1400 = Vec::new();
         op1400.extend_from_slice(&0u32.to_le_bytes()); // subcmd 0 = day/clock
-        op1400.extend_from_slice(&11030u32.to_le_bytes()); // Day 1 10:30
+        let packed_time = (1u32 << 24) | (1030u32 << 8); // Day 1 10:30
+        op1400.extend_from_slice(&packed_time.to_le_bytes());
 
         let mut op1706 = Vec::new();
         op1706.extend_from_slice(&0u32.to_le_bytes()); // subcmd 0
@@ -8574,9 +8879,8 @@ mod tests {
              \t\t\t000scriptA01_07AA0.obj.gz {off_s1} {len_s1} {crc_s1} \r\n\
              \t\t\t001voicepack.gz {off_vp} {len_vp} {crc_vp} \r\n"
         );
-        let text_gpda = build_synthetic_gpda(&[
-            ("scriptname.txt  ", b"A00_00AA0.txt\r\nA01_07AA0.txt\r\n"),
-        ]);
+        let text_gpda =
+            build_synthetic_gpda(&[("scriptname.txt  ", b"A00_00AA0.txt\r\nA01_07AA0.txt\r\n")]);
         let mut z1 = Vec::new();
         z1.extend_from_slice(&2u32.to_le_bytes());
         z1.extend_from_slice(&1u32.to_le_bytes());
@@ -8586,11 +8890,8 @@ mod tests {
         z3.extend_from_slice(&1u32.to_le_bytes());
         z3.extend_from_slice(&1u32.to_le_bytes());
         z3.extend_from_slice(&6u32.to_le_bytes());
-        let script_gpda = build_synthetic_gpda(&[
-            ("zz1.tmp ", &z1),
-            ("zz2.tmp ", &z2),
-            ("zz3.tmp ", &z3),
-        ]);
+        let script_gpda =
+            build_synthetic_gpda(&[("zz1.tmp ", &z1), ("zz2.tmp ", &z2), ("zz3.tmp ", &z3)]);
         let first_dat = build_synthetic_gpda(&[
             ("seekmap.dat ", sm_text.as_bytes()),
             ("text.dat    ", &text_gpda),
@@ -8636,7 +8937,11 @@ mod tests {
         // Second frame ticks the loaded `.funi` 3D Union rig and evaluates its skinned meshes
         rt.update(0.05).unwrap();
         assert_eq!(*rt.block(), RuntimeBlock::DocumentPopup);
-        assert!(rt.state().sos2_state.bookmarks.contains(&"PHASE_BM_005".to_string()));
+        assert!(rt
+            .state()
+            .sos2_state
+            .bookmarks
+            .contains(&"PHASE_BM_005".to_string()));
         assert_eq!(rt.state().inventory.len(), 1);
         assert_eq!(rt.state().inventory[0].name, "腕章");
         assert_eq!(rt.state().sos2_state.hour, 10);
@@ -8677,7 +8982,10 @@ mod tests {
             rt.advance().unwrap();
         }
         assert_eq!(*rt.block(), RuntimeBlock::Halted);
-        assert!(rt.state().cleared_endings.contains("ULJS-00371:SOS2_END_003"));
+        assert!(rt
+            .state()
+            .cleared_endings
+            .contains("ULJS-00371:SOS2_END_003"));
 
         // Verify Timeline / Phase-Jump FlowchartGraph skips `A00_00AA0` debug script
         let flowchart = crate::flowchart::FlowchartGraph::extract_from_host(rt.host_mut());
@@ -8770,7 +9078,11 @@ mod tests {
         std::fs::create_dir_all(&ins_dir).unwrap();
         std::fs::create_dir_all(ovr_dir.join("ULJS-00459/translations")).unwrap();
 
-        std::fs::write(root.join("UMD_DATA.BIN"), b"ULJS-00459|0000000000000000|0001|G").unwrap();
+        std::fs::write(
+            root.join("UMD_DATA.BIN"),
+            b"ULJS-00459|0000000000000000|0001|G",
+        )
+        .unwrap();
         std::fs::write(sys_dir.join("EBOOT.BIN"), b"\x7fELF").unwrap();
 
         // Minimal synthetic Live2D .moc v9 & .gim
@@ -8900,9 +9212,9 @@ mod tests {
                 (1013, &aaa_opt0),
                 (1012, &aaa_dlg),
                 (1010, &aaa_result),
-                (705, &[0u8; 4]), // @5 default timeout
+                (705, &[0u8; 4]),                   // @5 default timeout
                 (1004, &[22, 0, 0, 0, 0, 0, 0, 0]), // @6 selected opt0 -> keyword 22!
-                (705, &[0u8; 4]), // @7
+                (705, &[0u8; 4]),                   // @7
             ],
         );
 
@@ -9033,7 +9345,10 @@ mod tests {
         assert_eq!(rt.host().entry_script_id(), 1);
         // Leftover Oreimo 1 loadscriptimage.csv.gz ignored on Gen 2.0c!
         assert!(rt.host().tables().load_script_image.is_none());
-        assert_eq!(rt.host().tables().vl_flags.as_ref().unwrap().entries.len(), 2);
+        assert_eq!(
+            rt.host().tables().vl_flags.as_ref().unwrap().entries.len(),
+            2
+        );
         assert_eq!(rt.host().tables().map_csvs.len(), 1);
 
         // Execute _0011ess0 up to dialogue [13]
@@ -9044,7 +9359,10 @@ mod tests {
         assert_eq!(dlg.line.plain_text(), "隣人部(りんじんぶ)よ！");
         assert_eq!(rt.state().haganai.current_flowmap_node, Some(0));
         assert_eq!(rt.state().haganai.unlocked_keywords.len(), 1);
-        assert_eq!(rt.state().haganai.unlocked_keywords[0].display_name, "ビーチバレー");
+        assert_eq!(
+            rt.state().haganai.unlocked_keywords[0].display_name,
+            "ビーチバレー"
+        );
         assert_eq!(
             rt.state().keyword_toast.as_ref().unwrap().display_name,
             "ビーチバレー"
@@ -9103,7 +9421,10 @@ mod tests {
         rt.resolve_aaa_choice(0).unwrap();
         assert_eq!(*rt.block(), RuntimeBlock::Halted);
         assert_eq!(rt.state().haganai.unlocked_keywords.len(), 2);
-        assert_eq!(rt.state().haganai.unlocked_keywords[1].display_name, "部員の絆");
+        assert_eq!(
+            rt.state().haganai.unlocked_keywords[1].display_name,
+            "部員の絆"
+        );
 
         // Verify FlowchartGraph extracts Haganai flowmap.dat + OP 1800 script bindings
         let flowchart = crate::flowchart::FlowchartGraph::extract_from_host(rt.host_mut());
@@ -9112,7 +9433,10 @@ mod tests {
         assert_eq!(flowchart.edges.len(), 1);
         assert_eq!(flowchart.nodes[0].script_stem, "_0011ess0");
         assert_eq!(flowchart.nodes[1].script_stem, "_0021yoz0");
-        assert_eq!(flowchart.nodes[1].kind, crate::flowchart::FlowchartNodeKind::Ending);
+        assert_eq!(
+            flowchart.nodes[1].kind,
+            crate::flowchart::FlowchartNodeKind::Ending
+        );
 
         // Verify GalleryCatalog parses negated-ID AlbumList.txt cleanly
         let gallery = rt.host_mut().build_gallery_catalog();
@@ -9161,9 +9485,8 @@ mod tests {
         let effect_gim = solid_gim([230, 30, 30, 255]); // red OP 214 lamp/effect overlay
         let portrait_gim = solid_gim([30, 220, 30, 255]); // green character portrait
 
-        let pack_i32 = |vals: &[i32]| -> Vec<u8> {
-            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-        };
+        let pack_i32 =
+            |vals: &[i32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
         let bg_cmd = pack_i32(&[0, 0, 255, 0, 0, 100]);
         let effect_cmd = pack_i32(&[0, 0, 255, 0, 0, 100]);
         let mut chara_pos = Vec::new();
@@ -9289,16 +9612,19 @@ mod tests {
             EngineGeneration::Gen1_1,
             LayerSlot::Auxiliary(215)
         ));
-        assert!(background_layer_slots(EngineGeneration::Gen1_1)
-            .contains(&LayerSlot::EffectOverlay));
-        assert!(!foreground_layer_slots(EngineGeneration::Gen1_1)
-            .contains(&LayerSlot::EffectOverlay));
+        assert!(
+            background_layer_slots(EngineGeneration::Gen1_1).contains(&LayerSlot::EffectOverlay)
+        );
+        assert!(
+            !foreground_layer_slots(EngineGeneration::Gen1_1).contains(&LayerSlot::EffectOverlay)
+        );
         assert!(!layer_renders_behind_portraits(
             EngineGeneration::Gen2_0,
             LayerSlot::EffectOverlay
         ));
-        assert!(foreground_layer_slots(EngineGeneration::Gen2_0)
-            .contains(&LayerSlot::EffectOverlay));
+        assert!(
+            foreground_layer_slots(EngineGeneration::Gen2_0).contains(&LayerSlot::EffectOverlay)
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

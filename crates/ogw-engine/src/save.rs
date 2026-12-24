@@ -447,6 +447,9 @@ pub struct SaveSnapshot {
     pub saved_at_unix: u64,
     pub vm_state: VmState,
     pub scene_layers: BTreeMap<LayerSlot, i32>,
+    /// Optional loose-file asset paths (e.g. Gen 1.0 `data/bg/*.gim`) paired with `scene_layers`.
+    #[serde(default)]
+    pub scene_layer_paths: BTreeMap<LayerSlot, String>,
     pub portraits: Vec<SavedPortraitState>,
     #[serde(default)]
     pub live2d_portraits: Vec<SavedLive2dPortraitState>,
@@ -917,6 +920,7 @@ mod tests {
             saved_at_unix: 1_700_000_000,
             vm_state,
             scene_layers: BTreeMap::from([(LayerSlot::Background, 65)]),
+            scene_layer_paths: BTreeMap::new(),
             portraits: vec![SavedPortraitState {
                 slot: 28,
                 x: 240.0,
@@ -1047,6 +1051,7 @@ mod tests {
             saved_at_unix: 1_700_123_456,
             vm_state: VmState::default(),
             scene_layers: BTreeMap::new(),
+            scene_layer_paths: BTreeMap::new(),
             portraits: Vec::new(),
             live2d_portraits: Vec::new(),
             motion_portrait: None,
@@ -1142,9 +1147,7 @@ mod tests {
         let mut toaru = ToaruSubsystemState::default();
         toaru.current_day_hour_tag = Some("D1_0700_KMJ".into());
         toaru.unlocked_scenario_ids.insert(0);
-        toaru
-            .active_actors
-            .insert(0, "mikoto_model.lbd".into());
+        toaru.active_actors.insert(0, "mikoto_model.lbd".into());
         toaru.route_flags.insert("ESPER".into(), 1);
 
         let snap = SaveSnapshot {
@@ -1159,6 +1162,7 @@ mod tests {
             saved_at_unix: 1_700_000_000,
             vm_state: VmState::default(),
             scene_layers: BTreeMap::new(),
+            scene_layer_paths: BTreeMap::new(),
             portraits: Vec::new(),
             live2d_portraits: Vec::new(),
             motion_portrait: None,

@@ -280,6 +280,9 @@ pub struct MpBundleAssets {
     pub change_list: Arc<MpChangeList>,
     /// Lowercase `.gim` filename (e.g. `"face.gim"`, `"kuti011.gim"`) -> compositor texture key.
     pub texture_keys: HashMap<String, String>,
+    /// When `true` (MotionPortrait v1 bundles whose `face.gim` cuts transparent eye sockets),
+    /// renders the eye sclera/iris/highlight stack behind `face_zmap` so the socket masks cleanly.
+    pub eyes_behind_face: bool,
 }
 
 /// Backing representation evaluated by `MotionPortraitInstance`.
@@ -289,6 +292,9 @@ pub enum MotionPortraitSource {
     SkinnedRig3d {
         skeleton: Arc<FsklSkeleton>,
         topo_order: Vec<usize>,
+        /// Precomputed inverse bind matrices from the skeleton's bind-pose world transforms.
+        /// Used as fallback when an `.fmdl` part (e.g. `FMDL v2`) omits bone nodes from `model.nodes`.
+        skeleton_inv_bind: HashMap<String, Mat4>,
         parts: Vec<RigPart>,
     },
     /// 2.5D depth-displaced MotionPortrait head/bust (`MP_*.dat` `ITOM` + `zmap` + `changelist`).
@@ -382,10 +388,12 @@ impl MotionPortraitInstance {
     /// Instantiates a 3D skinned character rig evaluator (`.fskl` + `.fmdl` parts).
     pub fn from_rig(skeleton: Arc<FsklSkeleton>, parts: Vec<RigPart>) -> Self {
         let topo_order = skeleton.topological_order();
+        let skeleton_inv_bind = compute_fskl_inverse_bind_matrices(&skeleton, &topo_order);
         Self::new_inner(
             MotionPortraitSource::SkinnedRig3d {
                 skeleton,
                 topo_order,
+                skeleton_inv_bind,
                 parts,
             },
             [40.0, 0.0, 400.0, 272.0],
@@ -665,8 +673,9 @@ impl MotionPortraitInstance {
             MotionPortraitSource::SkinnedRig3d {
                 skeleton,
                 topo_order,
+                skeleton_inv_bind,
                 parts,
-            } => self.evaluate_skinned_rig_3d(skeleton, topo_order, parts),
+            } => self.evaluate_skinned_rig_3d(skeleton, topo_order, skeleton_inv_bind, parts),
             MotionPortraitSource::MotionPortrait25d(bundle) => {
                 self.evaluate_motion_portrait_25d(bundle)
             }
@@ -677,6 +686,7 @@ impl MotionPortraitInstance {
         &self,
         skeleton: &FsklSkeleton,
         topo_order: &[usize],
+        skeleton_inv_bind: &HashMap<String, Mat4>,
         parts: &[RigPart],
     ) -> Vec<RenderMesh> {
         let fmot_pose = self.fmot_player.sample();
@@ -756,6 +766,7 @@ impl MotionPortraitInstance {
                             let inv_b = part
                                 .inv_bind_matrices
                                 .get(bname)
+                                .or_else(|| skeleton_inv_bind.get(bname))
                                 .copied()
                                 .unwrap_or(Mat4::IDENTITY);
                             skin_mats[slot_i] = w_mat.mul(&inv_b);
@@ -1035,6 +1046,71 @@ impl MotionPortraitInstance {
             }
         }
 
+        // Helper: emit left & right eye sclera (`*_shadow.gim`), iris (`*eye.gim`), and specular
+        // reflections (`*_reflect*.gim`). Note that in MotionPortrait `*_shadow.gim` holds the
+        // opaque white sclera with eyelid shading, so it MUST draw behind the iris texture.
+        let blink_open = (1.0 - self.blink_closed()).clamp(0.05, 1.0);
+        let push_eyes = |meshes: &mut Vec<RenderMesh>, order: &mut i32, z_bias: f32| {
+            let eye_specs = [
+                (
+                    "leye",
+                    bundle.face.left_eye_center(),
+                    [
+                        self.gaze[0].clamp(-0.15, 0.15),
+                        self.gaze[1].clamp(-0.1, 0.1),
+                    ],
+                    [
+                        "leye_shadow.gim",
+                        "leye.gim",
+                        "leye_reflect.gim",
+                        "leye_reflect2.gim",
+                    ],
+                ),
+                (
+                    "reye",
+                    bundle.face.right_eye_center(),
+                    [
+                        self.gaze[2].clamp(-0.15, 0.15),
+                        self.gaze[3].clamp(-0.1, 0.1),
+                    ],
+                    [
+                        "reye_shadow.gim",
+                        "reye.gim",
+                        "reye_reflect.gim",
+                        "reye_reflect2.gim",
+                    ],
+                ),
+            ];
+            for (label, center, g_off, files) in eye_specs {
+                let z_eye = bundle.zmap.sample_face_z(center[0], 1.0 - center[1]) + z_bias;
+                for (fi, fname) in files.iter().enumerate() {
+                    if let Some(tk) = lookup_tex(fname) {
+                        let gaze_scale = if fi == 0 { 0.0 } else { 0.22 };
+                        let c = [
+                            center[0] + g_off[0] * gaze_scale,
+                            center[1] + g_off[1] * gaze_scale,
+                        ];
+                        push_layer_quad(
+                            meshes,
+                            &format!("{label}_{fi}"),
+                            tk,
+                            c,
+                            [0.14, 0.14 * blink_open],
+                            z_eye,
+                            &head_rot,
+                            self.alpha * blink_open.sqrt(),
+                            *order,
+                        );
+                        *order += 1;
+                    }
+                }
+            }
+        };
+
+        if bundle.eyes_behind_face {
+            push_eyes(&mut meshes, &mut order, -0.01);
+        }
+
         // Base Face 33×33 3D relief surface
         if let Some(tk) = lookup_tex("face.gim") {
             push_zmap_surface(
@@ -1050,61 +1126,8 @@ impl MotionPortraitInstance {
             order += 1;
         }
 
-        // Eyes (left & right iris + reflections + shadows) shifted by OP 811 gaze & scaled by blink
-        let blink_open = (1.0 - self.blink_closed()).clamp(0.05, 1.0);
-        let eye_specs = [
-            (
-                "leye",
-                bundle.face.left_eye_center(),
-                [
-                    self.gaze[0].clamp(-0.15, 0.15),
-                    self.gaze[1].clamp(-0.1, 0.1),
-                ],
-                [
-                    "leye.gim",
-                    "leye_shadow.gim",
-                    "leye_reflect.gim",
-                    "leye_reflect2.gim",
-                ],
-            ),
-            (
-                "reye",
-                bundle.face.right_eye_center(),
-                [
-                    self.gaze[2].clamp(-0.15, 0.15),
-                    self.gaze[3].clamp(-0.1, 0.1),
-                ],
-                [
-                    "reye.gim",
-                    "reye_shadow.gim",
-                    "reye_reflect.gim",
-                    "reye_reflect2.gim",
-                ],
-            ),
-        ];
-        for (label, center, g_off, files) in eye_specs {
-            let z_eye = bundle.zmap.sample_face_z(center[0], 1.0 - center[1]) + 0.02;
-            for (fi, fname) in files.iter().enumerate() {
-                if let Some(tk) = lookup_tex(fname) {
-                    let gaze_scale = if fi == 1 { 0.35 } else { 0.22 };
-                    let c = [
-                        center[0] + g_off[0] * gaze_scale,
-                        center[1] + g_off[1] * gaze_scale,
-                    ];
-                    push_layer_quad(
-                        &mut meshes,
-                        &format!("{label}_{fi}"),
-                        tk,
-                        c,
-                        [0.14, 0.14 * blink_open],
-                        z_eye,
-                        &head_rot,
-                        self.alpha * blink_open.sqrt(),
-                        order,
-                    );
-                    order += 1;
-                }
-            }
+        if !bundle.eyes_behind_face {
+            push_eyes(&mut meshes, &mut order, 0.02);
         }
 
         // Lip / eyelash base overlay on face mesh
@@ -1225,15 +1248,42 @@ impl MotionPortraitInstance {
     }
 }
 
+/// Computes exact bind-pose world matrices from `FsklSkeleton::bones` and inverts each bone.
+///
+/// Essential for `FMDL v2` parts (Gen 2.0b `.funi`), whose vertex positions live in bind-pose
+/// world space while `model.nodes` stores only the mesh root rather than individual bones.
+pub fn compute_fskl_inverse_bind_matrices(
+    skeleton: &FsklSkeleton,
+    topo_order: &[usize],
+) -> HashMap<String, Mat4> {
+    let n = skeleton.bones.len();
+    let mut world = vec![Mat4::IDENTITY; n];
+    for &idx in topo_order {
+        let bone = &skeleton.bones[idx];
+        let local = Mat4::from_basis_and_pos(bone.basis, bone.position);
+        world[idx] = match bone.parent {
+            Some(pidx) if pidx < n => world[pidx].mul(&local),
+            _ => local,
+        };
+    }
+    let mut out = HashMap::with_capacity(n);
+    for (i, bone) in skeleton.bones.iter().enumerate() {
+        out.insert(bone.name.clone(), world[i].inverse_affine());
+    }
+    out
+}
+
 fn apply_fmot_sample(
     pos: &mut [f32; 3],
     rot: &mut Mat4,
     scale: &mut Mat4,
     sample: &BonePoseSample,
 ) {
-    for (dst, dp_opt) in pos.iter_mut().zip(sample.pos.iter()) {
-        if let Some(dp) = dp_opt {
-            *dst += dp;
+    // `.fmot` position tracks store absolute bone-local coordinates matching `FsklBone::position`
+    // rather than additive deltas (verified across `FSKL` / `FMOT` pairs in `.funi` rigs).
+    for (dst, p_opt) in pos.iter_mut().zip(sample.pos.iter()) {
+        if let Some(p) = p_opt {
+            *dst = *p;
         }
     }
     let rx = sample.rot_deg[0].unwrap_or(0.0);
@@ -1320,6 +1370,7 @@ mod tests {
             zmap,
             change_list,
             texture_keys,
+            eyes_behind_face: false,
         });
         inst.set_viewport(40.0, -88.0, 400.0, 400.0);
         inst.set_head_pose(-1.5, 1.0, 2.0, 300);
@@ -1335,5 +1386,96 @@ mod tests {
         // Verify face zmap produced 32x32*2 = 2048 triangles (6144 indices)
         let face_mesh = meshes.iter().find(|m| m.name == "face_zmap").unwrap();
         assert_eq!(face_mesh.indices.len(), 32 * 32 * 6);
+    }
+
+    #[test]
+    fn skins_fmdl_without_bone_nodes_using_skeleton_inverse_bind_pose() {
+        // Synthetic model with only a root node (no bone nodes, matching FMDL v2 inside `.funi`)
+        let skl = Arc::new(FsklSkeleton::parse(&build_synthetic_fskl()).unwrap());
+        let mut mdl = FmdlModel::parse(&build_synthetic_fmdl("tex", "Face")).unwrap();
+        mdl.nodes.clear(); // Simulate mesh-only node list missing "Face"
+        let part = RigPart::new("face".into(), Arc::new(mdl), "tex".into(), 0);
+        assert!(!part.inv_bind_matrices.contains_key("Face"));
+
+        // Evaluate at bind pose (no motion, no head rotation):
+        // world(Face) * skl_inv_bind(Face) == IDENTITY, so output matches direct projection of bind verts
+        let mut inst_missing_nodes = MotionPortraitInstance::from_rig(Arc::clone(&skl), vec![part]);
+        inst_missing_nodes.camera.orbit_pitch_deg = 0.0;
+        inst_missing_nodes.camera.orbit_yaw_deg = 0.0;
+        let mesh_missing = inst_missing_nodes.evaluate_meshes();
+
+        let mdl_with_nodes =
+            Arc::new(FmdlModel::parse(&build_synthetic_fmdl("tex", "Face")).unwrap());
+        let part_with_nodes = RigPart::new("face".into(), mdl_with_nodes, "tex".into(), 0);
+        let mut inst_with_nodes = MotionPortraitInstance::from_rig(skl, vec![part_with_nodes]);
+        inst_with_nodes.camera.orbit_pitch_deg = 0.0;
+        inst_with_nodes.camera.orbit_yaw_deg = 0.0;
+        let mesh_with = inst_with_nodes.evaluate_meshes();
+
+        assert_eq!(mesh_missing.len(), 1);
+        for (a, b) in mesh_missing[0]
+            .positions
+            .iter()
+            .zip(mesh_with[0].positions.iter())
+        {
+            assert!((a[0] - b[0]).abs() < 1e-3);
+            assert!((a[1] - b[1]).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn draws_eye_sclera_before_iris_and_masks_behind_face_when_requested() {
+        let face = Arc::new(ItomFaceData::parse(&build_synthetic_itom()).unwrap());
+        let zmap = Arc::new(ZmapDepthGrid::parse(&build_synthetic_zmap()).unwrap());
+        let change_list = Arc::new(MpChangeList::default());
+        let mut texture_keys = HashMap::new();
+        for f in [
+            "face.gim",
+            "leye_shadow.gim",
+            "leye.gim",
+            "leye_reflect.gim",
+        ] {
+            texture_keys.insert(f.to_string(), format!("mp/{f}"));
+        }
+        let inst = MotionPortraitInstance::from_mp_bundle(MpBundleAssets {
+            bundle_name: "MPV1_TEST".into(),
+            face,
+            zmap,
+            change_list,
+            texture_keys,
+            eyes_behind_face: true,
+        });
+        let meshes = inst.evaluate_meshes();
+        let idx = |key: &str| {
+            meshes
+                .iter()
+                .position(|m| m.texture_key == key)
+                .unwrap_or_else(|| panic!("missing mesh {key}"))
+        };
+        let sclera = idx("mp/leye_shadow.gim");
+        let iris = idx("mp/leye.gim");
+        let reflect = idx("mp/leye_reflect.gim");
+        let face_i = idx("mp/face.gim");
+        assert!(sclera < iris, "sclera must draw behind iris");
+        assert!(iris < reflect, "iris must draw behind catchlight");
+        assert!(
+            reflect < face_i,
+            "v1 eye stack must draw behind face cutout"
+        );
+    }
+
+    #[test]
+    fn fmot_position_tracks_override_local_pos_without_doubling() {
+        let mut pos = [0.153, -0.183, 0.0];
+        let mut rot = Mat4::IDENTITY;
+        let mut scale = Mat4::IDENTITY;
+        let sample = BonePoseSample {
+            pos: [Some(0.153), Some(-0.183), None],
+            rot_deg: [None; 3],
+            scale: [None; 3],
+        };
+        apply_fmot_sample(&mut pos, &mut rot, &mut scale, &sample);
+        assert!((pos[0] - 0.153).abs() < 1e-5);
+        assert!((pos[1] + 0.183).abs() < 1e-5);
     }
 }

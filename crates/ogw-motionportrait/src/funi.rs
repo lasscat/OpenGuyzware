@@ -45,6 +45,29 @@ pub struct FuniEntry {
     pub abs_offset: usize,
 }
 
+/// Movement group parsed from a `.funi` metadata table, indexing into `mot_refs`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FuniMovement {
+    pub name: String,
+    pub mot_ref_start: usize,
+    pub mot_ref_count: usize,
+}
+
+/// Named motion reference inside a `.funi` metadata table mapping a localized/logical
+/// motion label (e.g. Japanese movement clip name) onto an embedded `.fmot` entry index.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FuniMotionRef {
+    pub name: String,
+    pub entry_index: usize,
+}
+
+/// Named texture or model reference inside a `.funi` metadata table.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FuniNamedRef {
+    pub name: String,
+    pub entry_index: usize,
+}
+
 /// Parsed Gen 2.0b (*Suzumiya Haruhi no Tsuisou*) `.funi` ("Union") 3D skinned rig bundle.
 ///
 /// Verified across 171/171 `.funi` bundles (1,608 `FMDL` v2, 168 `FSKL`, 29,494 `FMOT`, 4,666 `GIM`).
@@ -61,6 +84,10 @@ pub struct FuniArchive {
     pub motion_ref_count: u16,
     pub data_base: usize,
     pub entries: Vec<FuniEntry>,
+    pub movements: Vec<FuniMovement>,
+    pub motion_refs: Vec<FuniMotionRef>,
+    pub model_refs: Vec<FuniNamedRef>,
+    pub texture_refs: Vec<FuniNamedRef>,
     raw: Vec<u8>,
 }
 
@@ -160,6 +187,70 @@ impl FuniArchive {
             });
         }
 
+        // Parse Union metadata tables between `dir_end` and `data_base` so logical
+        // movement/motion/model/texture names map directly onto embedded entry indices.
+        let mut meta_cur = dir_end;
+        meta_cur += (unit_count as usize) * 14 + (part_count as usize) * 14;
+
+        let mut model_refs = Vec::with_capacity(model_ref_count as usize);
+        for _ in 0..model_ref_count as usize {
+            if meta_cur + 4 > data_base {
+                break;
+            }
+            let name_off = u16::from_le_bytes([raw[meta_cur], raw[meta_cur + 1]]) as usize;
+            let entry_index = u16::from_le_bytes([raw[meta_cur + 2], raw[meta_cur + 3]]) as usize;
+            meta_cur += 4;
+            if let Ok(name) = read_sjis_cstr(str_tbl, name_off) {
+                model_refs.push(FuniNamedRef { name, entry_index });
+            }
+        }
+
+        let mut texture_refs = Vec::with_capacity(texture_ref_count as usize);
+        for _ in 0..texture_ref_count as usize {
+            if meta_cur + 4 > data_base {
+                break;
+            }
+            let name_off = u16::from_le_bytes([raw[meta_cur], raw[meta_cur + 1]]) as usize;
+            let entry_index = u16::from_le_bytes([raw[meta_cur + 2], raw[meta_cur + 3]]) as usize;
+            meta_cur += 4;
+            if let Ok(name) = read_sjis_cstr(str_tbl, name_off) {
+                texture_refs.push(FuniNamedRef { name, entry_index });
+            }
+        }
+
+        meta_cur += (skeleton_ref_count as usize) * 4;
+
+        let mut movements = Vec::with_capacity(mvm_count as usize);
+        for _ in 0..mvm_count as usize {
+            if meta_cur + 6 > data_base {
+                break;
+            }
+            let name_off = u16::from_le_bytes([raw[meta_cur], raw[meta_cur + 1]]) as usize;
+            let mot_ref_start = u16::from_le_bytes([raw[meta_cur + 2], raw[meta_cur + 3]]) as usize;
+            let mot_ref_count = u16::from_le_bytes([raw[meta_cur + 4], raw[meta_cur + 5]]) as usize;
+            meta_cur += 6;
+            if let Ok(name) = read_sjis_cstr(str_tbl, name_off) {
+                movements.push(FuniMovement {
+                    name,
+                    mot_ref_start,
+                    mot_ref_count,
+                });
+            }
+        }
+
+        let mut motion_refs = Vec::with_capacity(motion_ref_count as usize);
+        for _ in 0..motion_ref_count as usize {
+            if meta_cur + 4 > data_base {
+                break;
+            }
+            let name_off = u16::from_le_bytes([raw[meta_cur], raw[meta_cur + 1]]) as usize;
+            let entry_index = u16::from_le_bytes([raw[meta_cur + 2], raw[meta_cur + 3]]) as usize;
+            meta_cur += 4;
+            if let Ok(name) = read_sjis_cstr(str_tbl, name_off) {
+                motion_refs.push(FuniMotionRef { name, entry_index });
+            }
+        }
+
         Ok(Self {
             version_bytes,
             crc32,
@@ -172,6 +263,10 @@ impl FuniArchive {
             motion_ref_count,
             data_base,
             entries,
+            movements,
+            motion_refs,
+            model_refs,
+            texture_refs,
             raw,
         })
     }
@@ -196,6 +291,79 @@ impl FuniArchive {
 
     pub fn entries_of_kind(&self, kind: FuniEntryKind) -> Vec<&FuniEntry> {
         self.entries.iter().filter(|e| e.kind == kind).collect()
+    }
+
+    /// Resolves an embedded `.fmot` entry by embedded filename/stem or by logical `mot_refs`
+    /// name (optionally constrained to a movement group name when `movement_hint` is given).
+    pub fn find_motion_entry(&self, name: &str, movement_hint: Option<&str>) -> Option<&FuniEntry> {
+        let target = name.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let target_low = target.to_ascii_lowercase();
+        let target_stem = target_low
+            .rsplit_once('.')
+            .map(|(s, _)| s)
+            .unwrap_or(target_low.as_str());
+
+        let is_valid_fmot = |idx: usize| -> Option<&FuniEntry> {
+            self.entries
+                .get(idx)
+                .filter(|e| e.size > 0 && e.kind == FuniEntryKind::Fmot)
+        };
+
+        // 1. Search within hinted movement group first (exact then substring)
+        if let Some(hint) = movement_hint.map(str::trim).filter(|h| !h.is_empty()) {
+            if let Some(mv) = self.movements.iter().find(|m| m.name == hint) {
+                let end = mv
+                    .mot_ref_start
+                    .saturating_add(mv.mot_ref_count)
+                    .min(self.motion_refs.len());
+                if let Some(mr) = self.motion_refs[mv.mot_ref_start.min(end)..end]
+                    .iter()
+                    .find(|mr| mr.name == target)
+                {
+                    if let Some(e) = is_valid_fmot(mr.entry_index) {
+                        return Some(e);
+                    }
+                }
+            }
+        }
+
+        // 2. Exact match on `motion_refs` logical names
+        if let Some(mr) = self.motion_refs.iter().find(|mr| mr.name == target) {
+            if let Some(e) = is_valid_fmot(mr.entry_index) {
+                return Some(e);
+            }
+        }
+
+        // 3. Exact match on embedded `.fmot` filename/stem
+        if let Some(e) = self.entries.iter().find(|e| {
+            if e.size == 0 || e.kind != FuniEntryKind::Fmot {
+                return false;
+            }
+            let low = e.name.to_ascii_lowercase();
+            let stem = low.rsplit_once('.').map(|(s, _)| s).unwrap_or(low.as_str());
+            low == target_low || stem == target_stem
+        }) {
+            return Some(e);
+        }
+
+        // 4. Substring fallback on `motion_refs` then embedded `.fmot` stems
+        self.motion_refs
+            .iter()
+            .find(|mr| mr.name.contains(target))
+            .and_then(|mr| is_valid_fmot(mr.entry_index))
+            .or_else(|| {
+                self.entries.iter().find(|e| {
+                    if e.size == 0 || e.kind != FuniEntryKind::Fmot {
+                        return false;
+                    }
+                    let low = e.name.to_ascii_lowercase();
+                    let stem = low.rsplit_once('.').map(|(s, _)| s).unwrap_or(low.as_str());
+                    stem.contains(target_stem)
+                })
+            })
     }
 
     pub fn parse_fmdl(&self, index: usize) -> Result<FmdlModel> {
@@ -279,6 +447,138 @@ impl UnionBindingTable {
         self.rows
             .iter()
             .find(|r| r.actor_id.eq_ignore_ascii_case(target))
+    }
+}
+
+/// One `(movement_name, motion_name)` track directive under an `ON,ACTION` block in `Actor.csv`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnionActionMotion {
+    pub movement_name: String,
+    pub motion_name: String,
+}
+
+/// Parsed declarative `Actor.csv` action & expression table used by Gen 2.0b `.funi` rigs.
+#[derive(Debug, Clone, Default)]
+pub struct UnionActorActionTable {
+    /// Lowercase `actor_id` -> `action_name` -> ordered `(movement, motion)` directives.
+    actions: std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, Vec<UnionActionMotion>>,
+    >,
+    /// Lowercase `actor_id` -> known `ON,BLINK` / `ON,TALK` expression names.
+    expressions: std::collections::HashMap<String, std::collections::HashSet<String>>,
+}
+
+impl UnionActorActionTable {
+    /// Merges one Shift-JIS (raw or gzipped) `Actor.csv` buffer into this lookup table.
+    pub fn merge_csv(&mut self, input: &[u8]) -> Result<()> {
+        let raw = maybe_gunzip(input)?;
+        let (decoded, _, _) = SHIFT_JIS.decode(&raw);
+        let mut current_actor: Option<String> = None;
+        let mut current_action: Option<String> = None;
+
+        for line in decoded.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+                continue;
+            }
+            let fields: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+            if fields.len() < 3 || !fields[0].eq_ignore_ascii_case("ON") {
+                continue;
+            }
+            match fields[1].to_ascii_uppercase().as_str() {
+                "ACTOR" => {
+                    let id = fields[2].to_ascii_lowercase();
+                    current_actor = (!id.is_empty()).then_some(id);
+                    current_action = None;
+                }
+                "ACTION" => {
+                    if let Some(ref actor) = current_actor {
+                        let name = fields[2].to_string();
+                        if !name.is_empty() {
+                            self.actions
+                                .entry(actor.clone())
+                                .or_default()
+                                .entry(name.clone())
+                                .or_default();
+                            current_action = Some(name);
+                        }
+                    }
+                }
+                "MOTION" if fields.len() >= 5 => {
+                    if let (Some(ref actor), Some(ref action)) = (&current_actor, &current_action) {
+                        let movement_name = fields[3].to_string();
+                        let motion_name = fields[4].to_string();
+                        if !motion_name.is_empty() {
+                            self.actions
+                                .entry(actor.clone())
+                                .or_default()
+                                .entry(action.clone())
+                                .or_default()
+                                .push(UnionActionMotion {
+                                    movement_name,
+                                    motion_name,
+                                });
+                        }
+                    }
+                }
+                "BLINK" | "TALK" => {
+                    if let Some(ref actor) = current_actor {
+                        let name = fields[2].to_string();
+                        if !name.is_empty() {
+                            self.expressions
+                                .entry(actor.clone())
+                                .or_default()
+                                .insert(name);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.actions.is_empty() && self.expressions.is_empty()
+    }
+
+    /// Returns `(movement, motion)` pairs declared for `(actor_id, action_name)`.
+    /// Falls back to matching with Japanese particle `を` stripped when a script name and
+    /// `Actor.csv` key differ only by that particle (e.g. `肩をすくませため息_通常` vs
+    /// `肩すくませため息_通常`).
+    pub fn action_motions(&self, actor_id: &str, action_name: &str) -> &[UnionActionMotion] {
+        let key = actor_id.trim().to_ascii_lowercase();
+        let act = action_name.trim();
+        let Some(map) = self.actions.get(&key) else {
+            return &[];
+        };
+        if let Some(exact) = map.get(act) {
+            return exact.as_slice();
+        }
+        let norm = act.replace('を', "");
+        map.iter()
+            .find(|(k, _)| k.replace('を', "") == norm)
+            .map(|(_, v)| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Returns `true` when `name` is a declared `ON,BLINK` / `ON,TALK` expression (or prefix
+    /// match stripping a 2-digit index prefix like `"01"`).
+    pub fn has_expression(&self, actor_id: &str, expr_name: &str) -> bool {
+        let key = actor_id.trim().to_ascii_lowercase();
+        let target = expr_name.trim();
+        if target.is_empty() {
+            return false;
+        }
+        let Some(set) = self.expressions.get(&key) else {
+            return false;
+        };
+        set.contains(target)
+            || set.iter().any(|e| {
+                let stripped = e.trim_start_matches(|c: char| c.is_ascii_digit());
+                stripped == target || e.contains(target)
+            })
     }
 }
 
@@ -396,5 +696,77 @@ mod tests {
         let tbl = UnionBindingTable::parse(csv).unwrap();
         assert_eq!(tbl.rows.len(), 2);
         assert_eq!(tbl.find_actor("MG_ASAH").unwrap().funi_name, "Union_ASAH");
+    }
+
+    #[test]
+    fn parses_union_actor_action_csv_and_resolves_funi_mot_refs() {
+        let csv = concat!(
+            "ON,ACTOR,MG_TEST,UnitTest\r\n",
+            "ON,ACTION,IdleAction,IDLE,120\r\n",
+            "ON,MOTION,0,Body,ClipIdle,1\r\n",
+            "ON,BLINK,01Smile\r\n",
+        );
+        let mut actions = UnionActorActionTable::default();
+        actions.merge_csv(csv.as_bytes()).unwrap();
+        let mots = actions.action_motions("MG_TEST", "IdleAction");
+        assert_eq!(mots.len(), 1);
+        assert_eq!(mots[0].movement_name, "Body");
+        assert_eq!(mots[0].motion_name, "ClipIdle");
+        assert!(actions.has_expression("MG_TEST", "Smile"));
+        assert!(!actions.has_expression("MG_TEST", "MissingExpr"));
+
+        // Build a synthetic `.funi` containing one movement and one `mot_ref` pointing to entry 0
+        let mot = build_synthetic_fmot("Face", 30);
+        let mut str_tbl = Vec::new();
+        let mut push_s = |s: &str| -> u16 {
+            let off = str_tbl.len() as u16;
+            str_tbl.extend_from_slice(s.as_bytes());
+            str_tbl.push(0);
+            off
+        };
+        let entry_name_off = push_s("idle_clip.fmot");
+        let mvm_name_off = push_s("Body");
+        let ref_name_off = push_s("ClipIdle");
+        let dir_end = 38 + str_tbl.len() + 15;
+        let data_base = (dir_end + 6 + 4).div_ceil(4) * 4;
+        let total_len = data_base + mot.len();
+        let mut raw = Vec::with_capacity(total_len);
+        raw.extend_from_slice(FUNI_MAGIC);
+        raw.extend_from_slice(&FUNI_VERSION);
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&((total_len - 16) as u32).to_le_bytes());
+        for c in [str_tbl.len() as u16, 1, 0, 0, 0, 0, 0, 1, 1] {
+            raw.extend_from_slice(&c.to_le_bytes());
+        }
+        raw.extend_from_slice(&((data_base - 16) as u32).to_le_bytes());
+        raw.extend_from_slice(&str_tbl);
+        raw.push(3); // Fmot
+        raw.extend_from_slice(&entry_name_off.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&(mot.len() as u32).to_le_bytes());
+        // movement (6B)
+        raw.extend_from_slice(&mvm_name_off.to_le_bytes());
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        raw.extend_from_slice(&1u16.to_le_bytes());
+        // mot_ref (4B)
+        raw.extend_from_slice(&ref_name_off.to_le_bytes());
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        raw.resize(data_base, 0);
+        raw.extend_from_slice(&mot);
+
+        let arc = FuniArchive::parse(&raw).unwrap();
+        assert_eq!(arc.movements.len(), 1);
+        assert_eq!(arc.motion_refs.len(), 1);
+        let found = arc
+            .find_motion_entry(&mots[0].motion_name, Some(&mots[0].movement_name))
+            .expect("resolves logical motion name via mot_refs");
+        assert_eq!(found.name, "idle_clip.fmot");
+
+        // Verify particle-stripped fallback matches action names differing by `を`
+        let csv_jp = "ON,ACTOR,MG_DEMO,Unit\r\nON,ACTION,ActionBase,BEHAVE,120\r\nON,MOTION,0,Body,Idle,1\r\n";
+        let (sjis_jp, _, _) = SHIFT_JIS.encode(csv_jp);
+        actions.merge_csv(&sjis_jp).unwrap();
+        assert_eq!(actions.action_motions("MG_DEMO", "ActionをBase").len(), 1);
     }
 }
