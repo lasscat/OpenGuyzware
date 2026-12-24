@@ -560,6 +560,15 @@ impl<'a> VfsScriptHost<'a> {
                         .map(|(_, p)| p.script_stem.clone());
                     vm.resolve_map_select(self, target_stem.as_deref())?;
                 }
+                VmYield::HennekoMapSelect { entries, .. } => {
+                    choices_seen += 1;
+                    final_yield = "HennekoMapSelect".into();
+                    if !entries.is_empty() {
+                        vm.resolve_henneko_map_select(self, 0)?;
+                    } else {
+                        break;
+                    }
+                }
                 VmYield::AaaDialogue { .. } => {
                     final_yield = "AaaDialogue".into();
                 }
@@ -642,6 +651,9 @@ impl<'a> VfsScriptHost<'a> {
                             .and_then(|m| m.visible_places(&hide_flags).into_iter().next())
                             .map(|(_, p)| p.script_stem.clone());
                         vm.resolve_map_select(self, target_stem.as_deref())?;
+                    }
+                    VmYield::HennekoMapSelect { entries, .. } if !entries.is_empty() => {
+                        vm.resolve_henneko_map_select(self, 0)?;
                     }
                     VmYield::AaaChoice { options, .. } => {
                         if !options.is_empty() {

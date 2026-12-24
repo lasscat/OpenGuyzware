@@ -800,6 +800,7 @@ fn crawl_script_with_branches<T: AuditTarget>(
         let mut last_pos: Option<(usize, usize, &'static str)> = None;
         let mut stuck_streak = 0usize;
         let mut visit_counts: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let mut debug_menu_tried: BTreeMap<(usize, usize), BTreeSet<usize>> = BTreeMap::new();
 
         for step_idx in 0..max_steps {
             if let Some(action) = forced_first.take() {
@@ -951,26 +952,45 @@ fn crawl_script_with_branches<T: AuditTarget>(
                 }
                 RuntimeBlock::Choice => {
                     let rt = target.runtime_mut();
-                    let enabled: Vec<usize> = rt
+                    let (enabled, is_debug_menu): (Vec<usize>, bool) = rt
                         .state()
                         .choice
                         .as_ref()
                         .map(|c| {
-                            c.options
+                            let opts = c
+                                .options
                                 .iter()
                                 .enumerate()
                                 .filter(|(_, o)| o.enabled)
                                 .map(|(i, _)| i)
-                                .collect()
+                                .collect();
+                            (opts, c.is_debug_menu)
                         })
                         .unwrap_or_default();
-                    let primary = enabled.first().copied().unwrap_or(0);
+                    let primary = if is_debug_menu {
+                        // Developer jump/test menus (OP 105) intentionally loop options back to
+                        // the menu header; step through untried entries instead of stalling.
+                        let tried = debug_menu_tried.entry((pos.0, pos.1)).or_default();
+                        let Some(&next) = enabled.iter().find(|idx| !tried.contains(idx)) else {
+                            break;
+                        };
+                        tried.insert(next);
+                        next
+                    } else {
+                        enabled.first().copied().unwrap_or(0)
+                    };
                     if config.branch_choices
                         && enabled.len() > 1
                         && branches_scheduled < max_branches
                     {
                         let snap = rt.save_snapshot();
-                        for &alt in enabled.iter().skip(1) {
+                        for &alt in enabled.iter().filter(|&&idx| {
+                            idx != primary
+                                && (!is_debug_menu
+                                    || !debug_menu_tried
+                                        .get(&(pos.0, pos.1))
+                                        .is_some_and(|s| s.contains(&idx)))
+                        }) {
                             if branches_scheduled >= max_branches {
                                 break;
                             }
@@ -2439,5 +2459,174 @@ mod tests {
             ".funi motion <NAME> not found"
         );
         assert_eq!(findings[0].sample_messages.len(), 4);
+    }
+
+    #[test]
+    fn debug_menu_self_loop_steps_through_options_while_gameplay_flags_stuck_loop() {
+        let unique = format!(
+            "ogw_audit_debug_menu_test_{}_{}",
+            std::process::id(),
+            SaveSnapshot::now_unix()
+        );
+        let root = std::env::temp_dir().join(&unique);
+        std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+        std::fs::write(
+            root.join("UMD_DATA.BIN"),
+            b"ULJS-00358|0000000000000000|0001|G             |",
+        )
+        .unwrap();
+        let make_choice = |target0: u32, target1: u32| -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(&2u32.to_le_bytes());
+            for (t, label) in [(target0, "A"), (target1, "B")] {
+                p.extend_from_slice(&t.to_le_bytes());
+                let units: Vec<u16> = label.encode_utf16().collect();
+                p.extend_from_slice(&(units.len() as u32).to_le_bytes());
+                for u in units {
+                    p.extend_from_slice(&u.to_le_bytes());
+                }
+                p.extend_from_slice(&0u32.to_le_bytes()); // no cond
+            }
+            p.extend_from_slice(&0u32.to_le_bytes()); // no cancel
+            p
+        };
+        let pack_obj = |insns: &[(u16, &[u8])]| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&(insns.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0x30u32.to_le_bytes());
+            let mut ts = [0u16; 20];
+            for (i, u) in "2011/01/01".encode_utf16().enumerate() {
+                ts[i] = u;
+            }
+            for u in ts {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            for (op, pay) in insns {
+                let raw = 6 + pay.len();
+                let rsz = raw.div_ceil(16) * 16;
+                out.extend_from_slice(&(rsz as u32).to_le_bytes());
+                out.extend_from_slice(&op.to_le_bytes());
+                out.extend_from_slice(pay);
+                out.resize(out.len() + (rsz - raw), 0);
+            }
+            out
+        };
+        let build_gpda = |entries: &[(&str, &[u8])]| -> Vec<u8> {
+            let mut names = Vec::new();
+            let mut offs = Vec::new();
+            for (name, _) in entries {
+                offs.push(names.len());
+                names.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                names.extend_from_slice(name.as_bytes());
+            }
+            let tbl_sz = 16 + entries.len() * 16;
+            let name_base = tbl_sz;
+            let mut data_off = (name_base + names.len()).div_ceil(2048) * 2048;
+            let mut data_offs = Vec::new();
+            for (_, b) in entries {
+                data_offs.push(data_off);
+                data_off += b.len().div_ceil(2048) * 2048;
+            }
+            let mut out = vec![0u8; data_off.max(2048)];
+            let out_len = out.len() as u32;
+            out[..4].copy_from_slice(b"GPDA");
+            out[4..8].copy_from_slice(&out_len.to_le_bytes());
+            out[12..16].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+            for (i, (name, b)) in entries.iter().enumerate() {
+                let e = 16 + i * 16;
+                out[e..e + 4].copy_from_slice(&(data_offs[i] as u32).to_le_bytes());
+                out[e + 8..e + 12].copy_from_slice(&(b.len() as u32).to_le_bytes());
+                out[e + 12..e + 16]
+                    .copy_from_slice(&((name_base + offs[i]) as u32).to_le_bytes());
+                out[data_offs[i]..data_offs[i] + b.len()].copy_from_slice(b);
+                let _ = name;
+            }
+            out[name_base..name_base + names.len()].copy_from_slice(&names);
+            out
+        };
+        let obj_debug = pack_obj(&[(105, &make_choice(0, 1)), (705, &[0; 4])]);
+        let obj_play = pack_obj(&[(103, &make_choice(0, 1)), (705, &[0; 4])]);
+        let empty_vp = build_gpda(&[]);
+        let mut res = vec![0u8; 32768];
+        res[2048..2048 + obj_debug.len()].copy_from_slice(&obj_debug);
+        res[6144..6144 + empty_vp.len()].copy_from_slice(&empty_vp);
+        res[10240..10240 + obj_play.len()].copy_from_slice(&obj_play);
+        res[14336..14336 + empty_vp.len()].copy_from_slice(&empty_vp);
+        std::fs::create_dir_all(root.join("PSP_GAME/INSDIR")).unwrap();
+        std::fs::write(root.join("PSP_GAME/INSDIR/RES.DAT"), &res).unwrap();
+        std::fs::write(root.join("PSP_GAME/USRDIR/bgm.awb"), b"CPK ").unwrap();
+        let sm = format!(
+            "resource.dat 0 32768 0 0 1 \r\n\
+             \tscript.dat 2048 16384 0 0 1 \r\n\
+             \t\tDBG.dat 2048 8192 0 0 2 \r\n\
+             \t\t\tDBG.dat 2048 8192 0 0 2 \r\n\
+             \t\t\t\tDBG.obj.gz 2048 {} 0 \r\n\
+             \t\t\t\tDBG.dat.gz 6144 {} 0 \r\n\
+             \t\tPLAY.dat 10240 8192 0 0 2 \r\n\
+             \t\t\tPLAY.dat 10240 8192 0 0 2 \r\n\
+             \t\t\t\tPLAY.obj.gz 10240 {} 0 \r\n\
+             \t\t\t\tPLAY.dat.gz 14336 {} 0 \r\n",
+            obj_debug.len(),
+            empty_vp.len(),
+            obj_play.len(),
+            empty_vp.len()
+        );
+        let text_gpda = build_gpda(&[("scriptname.txt.gz", b"DBG.txt\r\nPLAY.txt\r\n")]);
+        let mut z1 = Vec::new();
+        z1.extend_from_slice(&2u32.to_le_bytes());
+        z1.extend_from_slice(&2u32.to_le_bytes());
+        z1.extend_from_slice(&2u32.to_le_bytes());
+        let z2 = 0u32.to_le_bytes().to_vec();
+        let z3 = 0u32.to_le_bytes().to_vec();
+        let script_gpda = build_gpda(&[("zz1.tmp", &z1), ("zz2.tmp", &z2), ("zz3.tmp", &z3)]);
+        let first = build_gpda(&[
+            ("seekmap.dat", sm.as_bytes()),
+            ("text.dat", &text_gpda),
+            ("script.dat", &script_gpda),
+        ]);
+        std::fs::write(root.join("PSP_GAME/USRDIR/first.dat"), &first).unwrap();
+
+        let run_script = |stem: &str| {
+            let vfs = MountedVfs::open(&root).unwrap();
+            let mut rt = SceneRuntime::open(vfs, Some(stem)).unwrap();
+            struct Wrap<'a>(&'a mut SceneRuntime);
+            impl AuditTarget for Wrap<'_> {
+                fn runtime(&self) -> &SceneRuntime {
+                    self.0
+                }
+                fn runtime_mut(&mut self) -> &mut SceneRuntime {
+                    self.0
+                }
+                fn capture_png(&mut self) -> Option<Vec<u8>> {
+                    None
+                }
+            }
+            let mut acc = FindingAccumulator::new("ULJS-00358", None, "Gen2_0");
+            let mut audio = NullAudioBackend::default();
+            let mut cursor = 0usize;
+            let mut checked = false;
+            let mut ok = true;
+            let cfg = AuditConfig {
+                steps_per_script: 25,
+                stuck_threshold: 5,
+                branch_choices: false,
+                ..Default::default()
+            };
+            crawl_script_with_branches(
+                &mut Wrap(&mut rt),
+                &cfg,
+                &mut audio,
+                &mut cursor,
+                &mut acc,
+                &mut checked,
+                &mut ok,
+                None,
+            );
+            acc.into_findings(&cfg)
+        };
+        assert!(run_script("DBG").iter().all(|f| f.code != "stuck_loop"));
+        assert!(run_script("PLAY").iter().any(|f| f.code == "stuck_loop"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -4461,7 +4461,13 @@ impl VnPlayerCore {
                 let labels: Vec<String> = ms
                     .places
                     .iter()
-                    .map(|p| format!("{} — {} ({},{})", p.map_name, p.place_name, p.x, p.y))
+                    .map(|p| {
+                        if p.map_name.is_empty() {
+                            p.place_name.clone()
+                        } else {
+                            format!("{} — {} ({},{})", p.map_name, p.place_name, p.x, p.y)
+                        }
+                    })
                     .collect();
                 let btns: Vec<ChoiceButtonView<'_>> = labels
                     .iter()

@@ -65,6 +65,13 @@ pub enum PendingBranch {
         hide_flags: Vec<u32>,
         fallthrough_pc: usize,
     },
+    /// Gen 2.2 (*Henneko*) `OP 1003` map select `(target_script_id, place_id, char_icon_id)`.
+    HennekoMapSelect {
+        script_id: usize,
+        insn_index: usize,
+        entries: Vec<(i32, i32, i32)>,
+        fallthrough_pc: usize,
+    },
     /// Gen 2.0c `OP 1010` Neighbor's Club AAA real-time choice prompt.
     AaaChoice {
         script_id: usize,
@@ -184,6 +191,12 @@ pub enum VmYield {
         insn_index: usize,
         map_id: String,
         hide_flags: Vec<u32>,
+    },
+    /// Gen 2.2 (*Henneko*) `OP 1003` map select (call `ScriptVm::resolve_henneko_map_select`).
+    HennekoMapSelect {
+        script_id: usize,
+        insn_index: usize,
+        entries: Vec<(i32, i32, i32)>,
     },
     /// Gen 2.0c `OP 1012` Neighbor's Club AAA timed floating speech bubble.
     AaaDialogue {
@@ -336,6 +349,11 @@ pub trait VmHost {
     /// Returns an optional rank score written into `L[997]` (`VL_TOMO_CHECK`) on `OP 1901`.
     fn on_tomo_rank_check(&mut self) -> Option<i32> {
         None
+    }
+    /// Gen 1.1b `OP 222` / `OP 224`: paired layer setup group bracket begin/end.
+    /// Return `true` when handled so default hosts keep reporting unhandled stubs.
+    fn on_layer_group(&mut self, _begin: bool, _group_id: i32) -> bool {
+        false
     }
     /// Gen 1.1b `OP 709`: Ookami Kakushi Actpedia entry unlock/update.
     fn on_actpedia_unlock(&mut self, _ap_id: u32, _update_level: u32, _message: &str) {}
@@ -680,6 +698,12 @@ impl ScriptVm {
                     "pending branch is MapSelect; call resolve_map_select()".into(),
                 ))
             }
+            PendingBranch::HennekoMapSelect { .. } => {
+                self.state.pending_branch = Some(pending);
+                Err(ScriptError::VmError(
+                    "pending branch is HennekoMapSelect; call resolve_henneko_map_select()".into(),
+                ))
+            }
             PendingBranch::AaaChoice {
                 options,
                 default_target,
@@ -748,6 +772,54 @@ impl ScriptVm {
                 self.state.pending_branch = Some(other);
                 Err(ScriptError::VmError(
                     "pending branch is not MapSelect".into(),
+                ))
+            }
+        }
+    }
+
+    /// Resolves a pending Gen 2.2 `HennekoMapSelect` (`OP 1003`) by jumping to the selected
+    /// entry's `target_script_id` and returning its `place_id`.
+    pub fn resolve_henneko_map_select(
+        &mut self,
+        host: &mut impl VmHost,
+        option_index: usize,
+    ) -> Result<Option<i32>> {
+        let pending = self.state.pending_branch.take().ok_or_else(|| {
+            ScriptError::VmError("no pending HennekoMapSelect to resolve".into())
+        })?;
+        match pending {
+            PendingBranch::HennekoMapSelect {
+                script_id,
+                insn_index,
+                entries,
+                fallthrough_pc,
+            } => {
+                let Some(&(target_script_id, place_id, _icon)) = entries.get(option_index) else {
+                    self.state.pending_branch = Some(PendingBranch::HennekoMapSelect {
+                        script_id,
+                        insn_index,
+                        entries,
+                        fallthrough_pc,
+                    });
+                    return Err(ScriptError::VmError(format!(
+                        "Henneko map select option {option_index} out of bounds"
+                    )));
+                };
+                if target_script_id >= 0 {
+                    let target_sid = target_script_id as usize;
+                    let next_script = host.load_script(target_sid)?;
+                    self.state.script_id = target_sid;
+                    self.state.pc = 0;
+                    self.current_script = Some(next_script);
+                } else {
+                    self.state.pc = fallthrough_pc;
+                }
+                Ok(Some(place_id))
+            }
+            other => {
+                self.state.pending_branch = Some(other);
+                Err(ScriptError::VmError(
+                    "pending branch is not HennekoMapSelect".into(),
                 ))
             }
         }
@@ -842,6 +914,16 @@ impl ScriptVm {
                     insn_index,
                     map_id,
                     hide_flags,
+                },
+                PendingBranch::HennekoMapSelect {
+                    script_id,
+                    insn_index,
+                    entries,
+                    ..
+                } => VmYield::HennekoMapSelect {
+                    script_id,
+                    insn_index,
+                    entries,
                 },
                 PendingBranch::AaaChoice {
                     script_id,
@@ -1338,8 +1420,10 @@ impl ScriptVm {
                 self.state.pc = cur_pc + 1;
                 Ok(VmYield::Continue)
             }
-            IrOp::LayerGroup { .. } => {
-                host.on_unhandled_op(cur_script_id, cur_pc, insn.opcode, "LAYER_GROUP");
+            IrOp::LayerGroup { begin, group_id } => {
+                if !host.on_layer_group(begin, group_id) {
+                    host.on_unhandled_op(cur_script_id, cur_pc, insn.opcode, "LAYER_GROUP");
+                }
                 self.state.pc = cur_pc + 1;
                 Ok(VmYield::Continue)
             }
@@ -1359,29 +1443,16 @@ impl ScriptVm {
                 Ok(VmYield::Continue)
             }
             IrOp::MapSelectChoice { entries } => {
-                let options: Vec<ChoiceOption> = entries
-                    .iter()
-                    .map(|&(script_id, place_id, _icon)| ChoiceOption {
-                        target_insn: script_id.max(0) as u32,
-                        text: format!("place:{place_id}"),
-                        condition: None,
-                    })
-                    .collect();
-                self.state.pending_branch = Some(PendingBranch::Choice {
+                self.state.pending_branch = Some(PendingBranch::HennekoMapSelect {
                     script_id: cur_script_id,
                     insn_index: insn.source_index,
-                    global_choice_id: None,
-                    options: options.clone(),
-                    cancel_option: None,
-                    is_debug_menu: false,
+                    entries: entries.clone(),
+                    fallthrough_pc: cur_pc + 1,
                 });
-                Ok(VmYield::Choice {
+                Ok(VmYield::HennekoMapSelect {
                     script_id: cur_script_id,
                     insn_index: insn.source_index,
-                    global_choice_id: None,
-                    options,
-                    cancel_option: None,
-                    is_debug_menu: false,
+                    entries,
                 })
             }
             IrOp::DaihinminLaunch { match_id } => {
@@ -1428,8 +1499,51 @@ impl ScriptVm {
                     } else {
                         "LIVE2D_BRANCH"
                     },
-                    &ObjOperands::FixedI32(words),
+                    &ObjOperands::FixedI32(words.clone()),
                 );
+                if opcode == 1008 {
+                    let count = words.first().copied().unwrap_or(0).max(0) as usize;
+                    let max_items = count.min(words.len().saturating_sub(1));
+                    let script_len = self
+                        .current_script
+                        .as_ref()
+                        .map_or(usize::MAX, |s| s.instructions.len());
+                    let options: Vec<ChoiceOption> = words
+                        .get(1..1 + max_items)
+                        .unwrap_or(&[])
+                        .iter()
+                        .copied()
+                        .filter(|&t| t >= 0 && (t as usize) < script_len)
+                        .enumerate()
+                        .map(|(i, t)| ChoiceOption {
+                            target_insn: t as u32,
+                            text: format!("反応 {}", i + 1),
+                            condition: None,
+                        })
+                        .collect();
+                    if !options.is_empty() {
+                        let global_choice_id = self
+                            .zz2_index
+                            .get(&(cur_script_id as u32, insn.source_index as u32))
+                            .copied();
+                        self.state.pending_branch = Some(PendingBranch::Choice {
+                            script_id: cur_script_id,
+                            insn_index: insn.source_index,
+                            global_choice_id,
+                            options: options.clone(),
+                            cancel_option: None,
+                            is_debug_menu: false,
+                        });
+                        return Ok(VmYield::Choice {
+                            script_id: cur_script_id,
+                            insn_index: insn.source_index,
+                            global_choice_id,
+                            options,
+                            cancel_option: None,
+                            is_debug_menu: false,
+                        });
+                    }
+                }
                 self.state.pc = cur_pc + 1;
                 Ok(VmYield::Continue)
             }
@@ -2127,5 +2241,145 @@ mod tests {
             host.daihinmin,
             vec![(1004, 8, None), (1005, 8, Some(276))]
         );
+    }
+
+    #[test]
+    fn henneko_map_select_and_live2d_branch_and_layer_group() {
+        struct BranchHost {
+            scripts: HashMap<usize, IrScript>,
+            layer_groups: Vec<(bool, i32)>,
+            game_cmds: Vec<u16>,
+            unhandled: Vec<u16>,
+        }
+        impl VmHost for BranchHost {
+            fn load_script(&mut self, script_id: usize) -> Result<IrScript> {
+                self.scripts
+                    .get(&script_id)
+                    .cloned()
+                    .ok_or_else(|| ScriptError::VmError(format!("missing script {script_id}")))
+            }
+            fn on_layer_group(&mut self, begin: bool, group_id: i32) -> bool {
+                self.layer_groups.push((begin, group_id));
+                true
+            }
+            fn dispatch_game_command(
+                &mut self,
+                opcode: u16,
+                _mnemonic: &str,
+                _operands: &ObjOperands,
+            ) -> bool {
+                self.game_cmds.push(opcode);
+                matches!(opcode, 1007 | 1008)
+            }
+            fn on_unhandled_op(
+                &mut self,
+                _script_id: usize,
+                _pc: usize,
+                opcode: u16,
+                _detail: &str,
+            ) {
+                self.unhandled.push(opcode);
+            }
+        }
+
+        let s0 = IrScript {
+            script_id: Some(0),
+            name: Some("MAP".into()),
+            generation: EngineGeneration::Gen2_2,
+            compile_timestamp: String::new(),
+            instructions: vec![
+                crate::ir::IrInstruction {
+                    source_index: 0,
+                    opcode: 222,
+                    op: IrOp::LayerGroup {
+                        begin: true,
+                        group_id: 26,
+                    },
+                },
+                crate::ir::IrInstruction {
+                    source_index: 1,
+                    opcode: 224,
+                    op: IrOp::LayerGroup {
+                        begin: false,
+                        group_id: 26,
+                    },
+                },
+                crate::ir::IrInstruction {
+                    source_index: 2,
+                    opcode: 1003,
+                    op: IrOp::MapSelectChoice {
+                        entries: vec![(1, 3, -1), (2, 7, 1)],
+                    },
+                },
+            ],
+        };
+        let s1 = IrScript {
+            script_id: Some(1),
+            name: Some("DST".into()),
+            generation: EngineGeneration::Gen2_2,
+            compile_timestamp: String::new(),
+            instructions: vec![
+                crate::ir::IrInstruction {
+                    source_index: 0,
+                    opcode: 1007,
+                    op: IrOp::Live2dInteractive {
+                        opcode: 1007,
+                        words: vec![1, 1, 2, 0, 0, 0],
+                    },
+                },
+                crate::ir::IrInstruction {
+                    source_index: 1,
+                    opcode: 1008,
+                    op: IrOp::Live2dInteractive {
+                        opcode: 1008,
+                        words: vec![2, 2, 3, 0, 0, 0],
+                    },
+                },
+                crate::ir::IrInstruction {
+                    source_index: 2,
+                    opcode: 705,
+                    op: IrOp::Return,
+                },
+                crate::ir::IrInstruction {
+                    source_index: 3,
+                    opcode: 705,
+                    op: IrOp::Return,
+                },
+            ],
+        };
+        let mut host = BranchHost {
+            scripts: HashMap::from([(0, s0), (1, s1)]),
+            layer_groups: Vec::new(),
+            game_cmds: Vec::new(),
+            unhandled: Vec::new(),
+        };
+        let mut vm = ScriptVm::new(None, None);
+        vm.start_script(&mut host, 0).unwrap();
+        let y = vm.run_until_yield(&mut host, 20).unwrap();
+        assert_eq!(
+            y,
+            VmYield::HennekoMapSelect {
+                script_id: 0,
+                insn_index: 2,
+                entries: vec![(1, 3, -1), (2, 7, 1)],
+            }
+        );
+        assert!(vm.choose(0).is_err());
+        assert_eq!(vm.resolve_henneko_map_select(&mut host, 0).unwrap(), Some(3));
+        assert_eq!(vm.state().script_id, 1);
+        assert_eq!(vm.state().pc, 0);
+
+        let y2 = vm.run_until_yield(&mut host, 20).unwrap();
+        assert!(matches!(
+            y2,
+            VmYield::Choice { ref options, .. }
+                if options.len() == 2 && options[0].target_insn == 2 && options[1].target_insn == 3
+        ));
+        vm.choose(1).unwrap();
+        assert_eq!(vm.state().pc, 3);
+        assert_eq!(vm.run_until_yield(&mut host, 20).unwrap(), VmYield::Halted);
+        assert_eq!(host.layer_groups, vec![(true, 26), (false, 26)]);
+        assert_eq!(host.game_cmds, vec![1007, 1008]);
+        assert!(host.unhandled.is_empty());
     }
 }

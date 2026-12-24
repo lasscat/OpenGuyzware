@@ -2855,12 +2855,15 @@ impl SceneAssetResolver {
     fn pick_bgm_bank(&self, channel: u8) -> Option<&AudioBankRef> {
         if channel == 1 {
             // Verified empirically on Gen 1.1b (*Ookami Kakushi*, ULJM-05413),
-            // Gen 2.0b (*Haruhi no Tsuisou*, ULJS-00371), and Gen 2.0c (*Haganai Portable*,
-            // ULJS-00459): OP 602 carries track IDs exceeding `bgm2.afs`/`music.awb` and
-            // matching `se.afs`/`se.awb` looping SE (`0..=259` in Tsuisou).
+            // Gen 2.0b (*Haruhi no Tsuisou*, ULJS-00371), Gen 2.0c (*Haganai Portable*,
+            // ULJS-00459), and Gen 2.2 (*Henneko*, ULJM-06305): OP 602 carries track IDs
+            // matching `se.afs`/`se.awb` ambient/looping SE.
             if matches!(
                 self.generation,
-                EngineGeneration::Gen1_1b | EngineGeneration::Gen2_0b | EngineGeneration::Gen2_0c
+                EngineGeneration::Gen1_1b
+                    | EngineGeneration::Gen2_0b
+                    | EngineGeneration::Gen2_0c
+                    | EngineGeneration::Gen2_2
             ) {
                 return self.se_bank.as_ref().or(self.bgm_bank_secondary.as_ref());
             }
@@ -2870,6 +2873,11 @@ impl SceneAssetResolver {
         } else {
             self.bgm_bank_primary.as_ref()
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bgm_bank_path(&self, channel: u8) -> Option<&str> {
+        self.pick_bgm_bank(channel).map(|b| b.umd_path.as_str())
     }
 
     pub fn generation(&self) -> EngineGeneration {
@@ -3462,7 +3470,7 @@ fn extract_mp_bundle_prefix(path: &str) -> Option<(String, String, Option<String
             } else {
                 None
             };
-            return Some((prefix, bundle_name, script_stem));
+    return Some((prefix, bundle_name, script_stem));
         }
     }
     None

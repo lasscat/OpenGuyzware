@@ -859,10 +859,10 @@ pub enum AudioCue {
     StopVoice,
 }
 
-/// Single visible destination pin inside a Gen 2.0c `OP 1005` Map Select prompt.
+/// Single visible destination pin inside a Gen 2.0c `OP 1005` or Gen 2.2 `OP 1003` Map Select prompt.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapSelectPlaceView {
-    /// Original 0-based `SET_PLACE` index in `map*.csv`.
+    /// Original 0-based `SET_PLACE` index in `map*.csv` (or entry index in Gen 2.2 `OP 1003`).
     pub raw_index: usize,
     pub map_name: String,
     pub place_name: String,
@@ -871,6 +871,10 @@ pub struct MapSelectPlaceView {
     pub script_stem: String,
     pub chara_image: String,
     pub scale: f32,
+    /// Populated on Gen 2.2 (*Henneko*) `OP 1003` where targets are numeric script IDs.
+    pub target_script_id: Option<usize>,
+    /// Populated on Gen 2.2 (*Henneko*) `OP 1003` (`sharing_data.csv` `data_id`).
+    pub place_id: Option<i32>,
 }
 
 /// Active Gen 2.0c `OP 1005` interactive destination map selection overlay.
@@ -1001,6 +1005,12 @@ pub struct SceneState {
     pub unlocked_bgms: BTreeSet<String>,
     pub cleared_endings: BTreeSet<String>,
     pub visited_flowchart_nodes: BTreeSet<String>,
+    /// Gen 2.x `OP 1002` (`SYS_SAVE_ALLOW`) save/backlog/skip permission flags.
+    pub sys_save_flags: [i32; 3],
+    /// Gen 2.x `OP 1000` / `OP 1003` UI/cut-in transition speed parameter.
+    pub sys_transition_speed: f32,
+    /// Most recent Gen 2.x `OP 1000` (`SYS_TRANSITION`) raw operand words.
+    pub last_sys_transition: Option<Vec<u32>>,
     pub portrait_tint: [f32; 3],
     pub screen_overlay: ScreenOverlayState,
     pub scene_transition: SceneTransitionState,
@@ -1062,6 +1072,9 @@ impl Default for SceneState {
             unlocked_bgms: BTreeSet::new(),
             cleared_endings: BTreeSet::new(),
             visited_flowchart_nodes: BTreeSet::new(),
+            sys_save_flags: [0, 1, 1],
+            sys_transition_speed: 1.0,
+            last_sys_transition: None,
             portrait_tint: [1.0, 1.0, 1.0],
             screen_overlay: ScreenOverlayState::default(),
             scene_transition: SceneTransitionState::default(),
@@ -2957,6 +2970,9 @@ impl SceneHost {
 
 impl VmHost for SceneHost {
     fn on_ir_step(&mut self, script_id: usize, pc: usize, op: &IrOp) {
+        if matches!(op, IrOp::ScriptHeader { .. }) && self.generation == EngineGeneration::Gen1_1b {
+            self.state.ookami.alt_scene = false;
+        }
         let opcode = self
             .ir_cache
             .get(&script_id)
@@ -3847,6 +3863,21 @@ impl VmHost for SceneHost {
         Some(rank)
     }
 
+    fn on_layer_group(&mut self, begin: bool, group_id: i32) -> bool {
+        if begin {
+            self.state.ookami.layer_group_stack.push(group_id);
+        } else if let Some(pos) = self
+            .state
+            .ookami
+            .layer_group_stack
+            .iter()
+            .rposition(|&id| id == group_id)
+        {
+            self.state.ookami.layer_group_stack.remove(pos);
+        }
+        true
+    }
+
     fn on_actpedia_unlock(&mut self, ap_id: u32, update_level: u32, message: &str) {
         self.state
             .ookami
@@ -4065,6 +4096,24 @@ impl VmHost for SceneHost {
                 let place_idx = vals.first().copied().unwrap_or(-1);
                 self.set_location_by_place_index(place_idx);
             }
+            // OP 516: CHARA_MODE_516 — Gen 2.2 (*Henneko*) Stony Cat accessory toggle `[slot, 0, enable, 0, acc_id, 0]`.
+            (516, ObjOperands::FixedI16(vals)) if self.generation == EngineGeneration::Gen2_2 => {
+                let slot = vals.first().copied().unwrap_or(0);
+                let enable = vals.get(2).copied().unwrap_or(0) != 0;
+                let acc_id = vals.get(4).copied().unwrap_or(0);
+                let key = format!("slot{slot}_acc{acc_id}");
+                if enable {
+                    if !self.state.henneko.active_accessories.contains(&key) {
+                        self.state.henneko.active_accessories.push(key);
+                    }
+                } else {
+                    self.state.henneko.active_accessories.retain(|k| k != &key);
+                }
+            }
+            // OP 708: ALT_SCENE_MARK — Gen 1.1b alternate-branch/variant scene marker.
+            (708, _) if self.generation == EngineGeneration::Gen1_1b => {
+                self.state.ookami.alt_scene = true;
+            }
             // OP 900: FLOW_LINK — Toradora flowchart edge visited.
             (900, ObjOperands::DualStringTag { first, second, .. }) => {
                 if !first.trim().is_empty() {
@@ -4077,6 +4126,17 @@ impl VmHost for SceneHost {
                         .visited_flowchart_nodes
                         .insert(second.trim().to_string());
                 }
+            }
+            // OP 900: FLOW_LINK — Gen 2.2 (*Henneko*) numeric flowchart checkpoint `[group, node]`.
+            (900, ObjOperands::FixedI32(vals)) if self.generation == EngineGeneration::Gen2_2 => {
+                let group = vals.first().copied().unwrap_or(0);
+                let node = vals.get(1).copied().unwrap_or(-1);
+                let key = if node >= 0 {
+                    format!("HENNEKO_FLOW_{group}_{node}")
+                } else {
+                    format!("HENNEKO_FLOW_{group}")
+                };
+                self.state.visited_flowchart_nodes.insert(key);
             }
             // OP 901: FLOW_NODE — Toradora flowchart node reached.
             (901, ObjOperands::SingleString { text, .. }) => {
@@ -4101,6 +4161,46 @@ impl VmHost for SceneHost {
             (904, ObjOperands::SingleString { text, .. }) => {
                 self.record_toradora_item_event(text);
             }
+            // OP 1000: SYS_TRANSITION — Gen 2.x UI/cut-in transition parameters (word[4] = f32 speed in Oreimo).
+            (1000, ObjOperands::MixedWords { words }) => {
+                if let Some(&bits) = words.get(4) {
+                    let speed = f32::from_bits(bits);
+                    if speed.is_finite() && speed > 0.0 {
+                        self.state.sys_transition_speed = speed;
+                    }
+                }
+                self.state.last_sys_transition = Some(words.clone());
+            }
+            (1000, ObjOperands::FixedI32(vals)) => {
+                self.state.last_sys_transition = Some(vals.iter().map(|&v| v as u32).collect());
+            }
+            // OP 1002: SYS_SAVE_ALLOW — configure save/backlog/skip permission flags.
+            (1002, ObjOperands::FixedI32(vals)) => {
+                self.state.sys_save_flags = [
+                    vals.first().copied().unwrap_or(0),
+                    vals.get(1).copied().unwrap_or(1),
+                    vals.get(2).copied().unwrap_or(1),
+                ];
+            }
+            // OP 1003: SYS_MODE — Gen 2.0/2.x float transition speed (distinct from Gen 2.2 OP 1003 map select).
+            (1003, ObjOperands::MixedWords { words })
+                if self.generation != EngineGeneration::Gen2_2 =>
+            {
+                if let Some(&bits) = words.first() {
+                    let speed = f32::from_bits(bits);
+                    if speed.is_finite() && speed > 0.0 {
+                        self.state.sys_transition_speed = speed;
+                    }
+                }
+            }
+            (1003, ObjOperands::FixedI32(vals)) if self.generation != EngineGeneration::Gen2_2 => {
+                if let Some(&raw) = vals.first() {
+                    let speed = f32::from_bits(raw as u32);
+                    if speed.is_finite() && speed > 0.0 {
+                        self.state.sys_transition_speed = speed;
+                    }
+                }
+            }
             // OP 1004: SYS_CALENDAR — Toradora calendar date `[period, month, day, ...]`.
             (1004, ObjOperands::FixedI32(vals)) => {
                 let period = vals.first().copied().unwrap_or(0).clamp(0, 255) as u8;
@@ -4118,6 +4218,24 @@ impl VmHost for SceneHost {
                             .cleared_endings
                             .insert(format!("{}:ROUTE_{flag:03}", format_disc_id(&self.disc_id)));
                     }
+                }
+            }
+            // OP 1007: LIVE2D_INTERACTIVE — Gen 2.2 (*Henneko*) enter/exit Live2D interactive mode.
+            (1007, ObjOperands::FixedI32(vals)) if self.generation == EngineGeneration::Gen2_2 => {
+                let enable = vals.first().copied().unwrap_or(0) != 0;
+                self.state.henneko.live2d_interactive_active = enable;
+            }
+            // OP 1008: LIVE2D_BRANCH — Gen 2.2 (*Henneko*) marks Live2D interactive branch active.
+            (1008, ObjOperands::FixedI32(_)) if self.generation == EngineGeneration::Gen2_2 => {
+                self.state.henneko.live2d_interactive_active = true;
+            }
+            // OP 1010: Henneko event/bonus checkpoint `[checkpoint_id, 0]`.
+            (1010, ObjOperands::FixedI32(vals)) if self.generation == EngineGeneration::Gen2_2 => {
+                let checkpoint_id = vals.first().copied().unwrap_or(0);
+                if checkpoint_id >= 0 {
+                    self.state
+                        .visited_flowchart_nodes
+                        .insert(format!("HENNEKO_CHECKPOINT_{checkpoint_id:02}"));
                 }
             }
             // OP 1100: MAP_COMMIT — activates Toradora town map pin display.
@@ -6008,6 +6126,8 @@ impl SceneRuntime {
                                     script_stem: p.script_stem.clone(),
                                     chara_image: p.chara_image.clone(),
                                     scale: p.scale,
+                                    target_script_id: None,
+                                    place_id: None,
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -6015,6 +6135,60 @@ impl SceneRuntime {
                     self.host.state.map_select = Some(MapSelectPresentation {
                         map_id,
                         hide_flags,
+                        places,
+                        selected: 0,
+                    });
+                    self.block = RuntimeBlock::MapSelect;
+                    return Ok(());
+                }
+                VmYield::HennekoMapSelect { entries, .. } => {
+                    let places = entries
+                        .into_iter()
+                        .enumerate()
+                        .map(|(raw_index, (target_sid, place_id, _icon))| {
+                            let place_name = self
+                                .host
+                                .tables
+                                .henneko_map_select
+                                .as_ref()
+                                .and_then(|t| {
+                                    t.places
+                                        .iter()
+                                        .find(|p| p.data_id == place_id as u32)
+                                        .map(|p| p.name.clone())
+                                })
+                                .unwrap_or_else(|| format!("place:{place_id}"));
+                            let script_stem = (target_sid >= 0)
+                                .then(|| {
+                                    self.host
+                                        .resolved_scripts
+                                        .get(target_sid as usize)
+                                        .map(|r| r.stem.clone())
+                                })
+                                .flatten()
+                                .unwrap_or_default();
+                            MapSelectPlaceView {
+                                raw_index,
+                                map_name: String::new(),
+                                place_name,
+                                x: 0,
+                                y: 0,
+                                script_stem,
+                                chara_image: String::new(),
+                                scale: 1.0,
+                                target_script_id: (target_sid >= 0).then_some(target_sid as usize),
+                                place_id: Some(place_id),
+                            }
+                        })
+                        .collect();
+                    self.host.state.map_select = Some(MapSelectPresentation {
+                        map_id: self
+                            .host
+                            .state
+                            .chapter_title
+                            .clone()
+                            .unwrap_or_else(|| "MAP".into()),
+                        hide_flags: Vec::new(),
                         places,
                         selected: 0,
                     });
@@ -6428,17 +6602,30 @@ impl SceneRuntime {
         self.step_until_blocked(256)
     }
 
-    /// Resolves an active Gen 2.0c `OP 1005` Map Select prompt by picking visible destination index.
+    /// Resolves an active Gen 2.0c `OP 1005` or Gen 2.2 `OP 1003` Map Select prompt by picking visible destination index.
     pub fn select_map_place(&mut self, visible_index: usize) -> Result<()> {
-        let target_stem = self
+        let selected = self
             .host
             .state
             .map_select
             .as_ref()
             .and_then(|m| m.places.get(visible_index))
-            .map(|p| p.script_stem.clone());
-        self.vm
-            .resolve_map_select(&mut self.host, target_stem.as_deref())?;
+            .cloned();
+        if selected
+            .as_ref()
+            .is_some_and(|p| p.place_id.is_some() || p.target_script_id.is_some())
+        {
+            if let Some(pid) = self
+                .vm
+                .resolve_henneko_map_select(&mut self.host, visible_index)?
+            {
+                self.host.state.henneko.visited_map_places.insert(pid);
+            }
+        } else {
+            let target_stem = selected.map(|p| p.script_stem);
+            self.vm
+                .resolve_map_select(&mut self.host, target_stem.as_deref())?;
+        }
         self.host.state.map_select = None;
         self.block = RuntimeBlock::Ready;
         self.step_until_blocked(256)
@@ -9625,6 +9812,238 @@ mod tests {
         assert!(
             foreground_layer_slots(EngineGeneration::Gen2_0).contains(&LayerSlot::EffectOverlay)
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn handles_gen22_gen20_and_gen11b_opcodes_without_unhandled_warnings() {
+        // Test via direct SceneHost dispatch + VmHost callbacks using synthetic VFS stubs.
+        let unique = format!(
+            "ogw_m13_w2_opcodes_test_{}_{}",
+            std::process::id(),
+            SaveSnapshot::now_unix()
+        );
+        let root = std::env::temp_dir().join(&unique);
+        let make_host = |subdir: &str,
+                         umd_id: &str,
+                         res_rel: &str,
+                         extra_files: &[(&str, &[u8])]| {
+            let dir = root.join(subdir);
+            std::fs::create_dir_all(dir.join("PSP_GAME/USRDIR")).unwrap();
+            std::fs::write(
+                dir.join("UMD_DATA.BIN"),
+                format!("{umd_id}|0000000000000000|0001|G             |"),
+            )
+            .unwrap();
+            let obj0 = build_synthetic_obj("2013/01/01", &[(705, &[0; 4])]);
+            let obj1 = build_synthetic_obj("2013/01/01", &[(705, &[0; 4])]);
+            let empty_vp = build_synthetic_gpda(&[]);
+            let sprite_gpda = build_synthetic_gpda(&[("", b"0,0,280,512,\r\n")]);
+            let mut archive = vec![0u8; 32768];
+            archive[2048..2048 + obj0.len()].copy_from_slice(&obj0);
+            archive[6144..6144 + empty_vp.len()].copy_from_slice(&empty_vp);
+            archive[10240..10240 + obj1.len()].copy_from_slice(&obj1);
+            archive[14336..14336 + empty_vp.len()].copy_from_slice(&empty_vp);
+            archive[18432..18432 + sprite_gpda.len()].copy_from_slice(&sprite_gpda);
+            let res_path = dir.join(res_rel);
+            if let Some(parent) = res_path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&res_path, &archive).unwrap();
+
+            let sm = format!(
+                "resource.dat 0 32768 0 0 1 \r\n\
+                 \tactpedia.dat 0 0 0 0 1 \r\n\
+                 \timage_charactor.dat 18432 4096 0 0 1 \r\n\
+                 \t\tAN_A1.gim 18432 {} 0 \r\n\
+                 \tscript.dat 2048 16384 0 0 1 \r\n\
+                 \t\tS0.dat 2048 8192 0 0 2 \r\n\
+                 \t\t\tS0.dat 2048 8192 0 0 2 \r\n\
+                 \t\t\t\tS0.obj.gz 2048 {} 0 \r\n\
+                 \t\t\t\tS0.dat.gz 6144 {} 0 \r\n\
+                 \t\tS1.dat 10240 8192 0 0 2 \r\n\
+                 \t\t\tS1.dat 10240 8192 0 0 2 \r\n\
+                 \t\t\t\tS1.obj.gz 10240 {} 0 \r\n\
+                 \t\t\t\tS1.dat.gz 14336 {} 0 \r\n",
+                sprite_gpda.len(),
+                obj0.len(),
+                empty_vp.len(),
+                obj1.len(),
+                empty_vp.len()
+            );
+            let text_gpda = build_synthetic_gpda(&[("scriptname.txt.gz", b"S0.txt\r\nS1.txt\r\n")]);
+            let mut z1 = Vec::new();
+            z1.extend_from_slice(&2u32.to_le_bytes());
+            z1.extend_from_slice(&1u32.to_le_bytes());
+            z1.extend_from_slice(&1u32.to_le_bytes());
+            let z2 = 0u32.to_le_bytes().to_vec();
+            let z3 = 0u32.to_le_bytes().to_vec();
+            let script_gpda =
+                build_synthetic_gpda(&[("zz1.tmp", &z1), ("zz2.tmp", &z2), ("zz3.tmp", &z3)]);
+            let first_dat = build_synthetic_gpda(&[
+                ("seekmap.dat", sm.as_bytes()),
+                ("text.dat", &text_gpda),
+                ("script.dat", &script_gpda),
+            ]);
+            std::fs::write(dir.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+            for (rel, bytes) in extra_files {
+                let p = dir.join(rel);
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                std::fs::write(p, bytes).unwrap();
+            }
+            let vfs = MountedVfs::open(&dir).unwrap();
+            SceneRuntime::open(vfs, Some("S0")).unwrap()
+        };
+
+        // 1. Gen 2.2 (Henneko): OP 900, OP 1007, OP 1008, channel 1 -> se.awb
+        let mut env22 = Vec::new();
+        env22.extend_from_slice(&1u16.to_le_bytes());
+        env22.extend_from_slice(&[1u8, 0u8]);
+        for s in ["ULJM06305", "Henneko", "Save", "Detail"] {
+            env22.extend_from_slice(&utf16_prefixed(s));
+        }
+        env22.extend_from_slice(&5u32.to_le_bytes());
+        for s in [
+            "ULJM06305",
+            "ULJM06305",
+            "ULJM06305",
+            "Henneko",
+            "Save",
+            "Detail",
+        ] {
+            env22.extend_from_slice(&utf16_prefixed(s));
+        }
+        env22.extend_from_slice(&7u32.to_le_bytes());
+        let mut rt22 = make_host(
+            "gen22",
+            "ULJM-06305",
+            "PSP_GAME/INSDIR/RES.DAT",
+            &[
+                ("PSP_GAME/USRDIR/envpsp.dat", &env22),
+                ("PSP_GAME/USRDIR/Font.gf", b"FONT"),
+                ("PSP_GAME/USRDIR/se.awb", b"AFS2"),
+                ("PSP_GAME/USRDIR/bgm.awb", b"AFS2"),
+                ("PSP_GAME/USRDIR/music.awb", b"AFS2"),
+            ],
+        );
+        assert_eq!(rt22.host.generation, EngineGeneration::Gen2_2);
+        assert_eq!(
+            rt22.host.assets.bgm_bank_path(1),
+            Some("PSP_GAME/USRDIR/se.awb")
+        );
+        assert_eq!(
+            rt22.host.assets.bgm_bank_path(0),
+            Some("PSP_GAME/USRDIR/bgm.awb")
+        );
+        assert!(rt22
+            .host
+            .dispatch_game_command(900, "FLOW_LINK", &ObjOperands::FixedI32(vec![1, 2])));
+        assert!(rt22
+            .host
+            .state
+            .visited_flowchart_nodes
+            .contains("HENNEKO_FLOW_1_2"));
+        assert!(rt22.host.dispatch_game_command(
+            1007,
+            "LIVE2D_INTERACTIVE",
+            &ObjOperands::FixedI32(vec![1, 1, 2, 0, 0, 0])
+        ));
+        assert!(rt22.host.state.henneko.live2d_interactive_active);
+        assert!(rt22.host.dispatch_game_command(
+            1007,
+            "LIVE2D_INTERACTIVE",
+            &ObjOperands::FixedI32(vec![0, -1, -1, -1, -1, 0])
+        ));
+        assert!(!rt22.host.state.henneko.live2d_interactive_active);
+        assert!(rt22.host.dispatch_game_command(
+            1008,
+            "LIVE2D_BRANCH",
+            &ObjOperands::FixedI32(vec![2, 49, 68, 0, 0, 0])
+        ));
+        assert!(rt22.host.state.henneko.live2d_interactive_active);
+        assert!(rt22.host.dispatch_game_command(
+            516,
+            "CHARA_MODE_516",
+            &ObjOperands::FixedI16(vec![1, 0, 1, 0, 2, 0])
+        ));
+        assert_eq!(
+            rt22.host.state.henneko.active_accessories,
+            vec!["slot1_acc2".to_string()]
+        );
+        assert!(rt22.host.dispatch_game_command(
+            516,
+            "CHARA_MODE_516",
+            &ObjOperands::FixedI16(vec![1, 0, 0, 0, 2, 0])
+        ));
+        assert!(rt22.host.state.henneko.active_accessories.is_empty());
+        assert!(rt22.host.dispatch_game_command(
+            1010,
+            "AAA_RESULT_SCORE",
+            &ObjOperands::FixedI32(vec![10, 0])
+        ));
+        assert!(rt22
+            .host
+            .state
+            .visited_flowchart_nodes
+            .contains("HENNEKO_CHECKPOINT_10"));
+
+        // 2. Gen 2.0 (Oreimo): OP 1002, OP 1000, OP 1003 (distinct from Gen 2.2 OP 1003 map select)
+        let mut rt20 = make_host(
+            "gen20",
+            "ULJS-00358",
+            "PSP_GAME/INSDIR/RES.DAT",
+            &[("PSP_GAME/USRDIR/bgm.awb", b"CPK ")],
+        );
+        assert!(rt20.host.dispatch_game_command(
+            1002,
+            "SYS_SAVE_ALLOW",
+            &ObjOperands::FixedI32(vec![0, 1, 0, 0, 0, 0])
+        ));
+        assert_eq!(rt20.host.state.sys_save_flags, [0, 1, 0]);
+        assert!(rt20.host.dispatch_game_command(
+            1000,
+            "SYS_TRANSITION",
+            &ObjOperands::MixedWords {
+                words: vec![66, 116, 512, 108, 4.0f32.to_bits()],
+            }
+        ));
+        assert!((rt20.host.state.sys_transition_speed - 4.0).abs() < 1e-5);
+        assert!(rt20.host.dispatch_game_command(
+            1003,
+            "SYS_MODE",
+            &ObjOperands::MixedWords {
+                words: vec![8.0f32.to_bits()],
+            }
+        ));
+        assert!((rt20.host.state.sys_transition_speed - 8.0).abs() < 1e-5);
+
+        // 3. Gen 1.1b (Ookami Kakushi): OP 222, OP 224, OP 708
+        let mut rt11b = make_host(
+            "gen11b",
+            "ULJM-05413",
+            "PSP_GAME/USRDIR/resource.dat",
+            &[
+                ("PSP_GAME/USRDIR/bgm.afs", b"AFS\0"),
+                ("PSP_GAME/USRDIR/1flist.dir", b"bgm.afs\r\n"),
+            ],
+        );
+        assert_eq!(rt11b.host.generation, EngineGeneration::Gen1_1b);
+        assert!(rt11b.host.on_layer_group(true, 26));
+        assert!(rt11b.host.on_layer_group(true, 58));
+        assert_eq!(rt11b.host.state.ookami.layer_group_stack, vec![26, 58]);
+        assert!(rt11b.host.on_layer_group(false, 26));
+        assert_eq!(rt11b.host.state.ookami.layer_group_stack, vec![58]);
+        assert!(rt11b
+            .host
+            .dispatch_game_command(708, "ALT_SCENE_MARK", &ObjOperands::FixedI32(vec![0, 0])));
+        assert!(rt11b.host.state.ookami.alt_scene);
+        rt11b
+            .host
+            .on_ir_step(0, 0, &IrOp::ScriptHeader { tag: 1 });
+        assert!(!rt11b.host.state.ookami.alt_scene);
 
         let _ = std::fs::remove_dir_all(&root);
     }
