@@ -13,7 +13,7 @@ use ogw_motionportrait::{
     MpExpressionPreset, RigManifest, RigPart, ZmapDepthGrid,
 };
 use ogw_script::{BtdTopicTable, LayerSlot, SeList, YakusokuMapTable};
-use ogw_vfs::{maybe_gunzip, GpdaArchive, MountedVfs, SeekmapEntry};
+use ogw_vfs::{maybe_gunzip, EngineGeneration, GpdaArchive, MountedVfs, SeekmapEntry};
 
 use crate::fingerprint::{EngineError, Result};
 
@@ -124,6 +124,7 @@ struct AssetCacheKey {
 /// Tsukkomi cut-ins, UI atlases, BGM, SE, voice tracks, Gen 1.0 loose files, and Gen 2.0b
 /// `.funi` Union 3D rigs) across Gen 1.0 / 1.1 / 2.0 / 2.0b / 2.1 discs.
 pub struct SceneAssetResolver {
+    generation: EngineGeneration,
     containers: HashMap<String, Vec<SeekmapEntry>>,
     live2d_models: Vec<SeekmapEntry>,
     live2d_motions: Vec<SeekmapEntry>,
@@ -583,6 +584,7 @@ impl SceneAssetResolver {
         }
 
         Self {
+            generation: vfs.features().generation,
             containers,
             live2d_models,
             live2d_motions,
@@ -1818,7 +1820,7 @@ impl SceneAssetResolver {
             .map_or(0, Vec::len)
     }
 
-    /// Looks up the seekmap entry for a `(LayerSlot, image_id)` pair across Gen 1.1 / 2.0 / 2.1.
+    /// Looks up the seekmap entry for a `(LayerSlot, image_id)` pair across Gen 1.1–2.1.
     pub fn locate_layer_entry(
         &self,
         layer: LayerSlot,
@@ -1828,14 +1830,33 @@ impl SceneAssetResolver {
             return None;
         }
         let idx = image_id as usize;
-        let candidates: &[&str] = match layer {
-            LayerSlot::Background | LayerSlot::BackgroundOverlay | LayerSlot::BackgroundSub => {
-                &["image_bg"]
+        let candidates: &[&str] = if self.generation == EngineGeneration::Gen2_0c {
+            // Verified empirically on ULJS-00459 (_a171ess0 & all 674 scripts):
+            // OP 204/205/206/208 index into `image_bg.dat` (114 entries);
+            // OP 212/213 index into `image_event.dat` (119 entries; `image_cutin.dat` has only 1 file).
+            match layer {
+                LayerSlot::Background
+                | LayerSlot::BackgroundOverlay
+                | LayerSlot::BackgroundSub
+                | LayerSlot::EventCg => &["image_bg"],
+                LayerSlot::EventCgDiff | LayerSlot::CutIn | LayerSlot::CutInAlt => {
+                    &["image_event", "image_cutin"]
+                }
+                LayerSlot::EffectOverlay => &["image_main", "image_event"],
+                LayerSlot::Auxiliary(_) => &["image_main", "image_event", "image_bg"],
             }
-            LayerSlot::EventCg | LayerSlot::EventCgDiff => &["image_event"],
-            LayerSlot::CutIn | LayerSlot::CutInAlt => &["image_cutin", "image_event"],
-            LayerSlot::EffectOverlay => &["image_ornament", "image_main"],
-            LayerSlot::Auxiliary(_) => &["image_ornament", "image_main", "image_event", "image_bg"],
+        } else {
+            match layer {
+                LayerSlot::Background | LayerSlot::BackgroundOverlay | LayerSlot::BackgroundSub => {
+                    &["image_bg"]
+                }
+                LayerSlot::EventCg | LayerSlot::EventCgDiff => &["image_event"],
+                LayerSlot::CutIn | LayerSlot::CutInAlt => &["image_cutin", "image_event"],
+                LayerSlot::EffectOverlay => &["image_ornament", "image_main"],
+                LayerSlot::Auxiliary(_) => {
+                    &["image_ornament", "image_main", "image_event", "image_bg"]
+                }
+            }
         };
 
         for &container in candidates {
@@ -2361,12 +2382,22 @@ impl SceneAssetResolver {
 
     fn pick_bgm_bank(&self, channel: u8) -> Option<&AudioBankRef> {
         if channel == 1 {
+            // Verified empirically on Gen 2.0c (*Haganai Portable*, ULJS-00459):
+            // OP 602 carries track IDs 49..=199 matching `se.awb` (221 entries / `selist.txt.gz`),
+            // NOT `music.awb` (21 entries).
+            if self.generation == EngineGeneration::Gen2_0c {
+                return self.se_bank.as_ref().or(self.bgm_bank_secondary.as_ref());
+            }
             self.bgm_bank_secondary
                 .as_ref()
                 .or(self.bgm_bank_primary.as_ref())
         } else {
             self.bgm_bank_primary.as_ref()
         }
+    }
+
+    pub fn generation(&self) -> EngineGeneration {
+        self.generation
     }
 
     fn read_system_se(

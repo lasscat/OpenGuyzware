@@ -180,6 +180,10 @@ pub enum ObjOperands {
         scope: VarScope,
         var_id: u32,
         op: AssignOp,
+        /// Optional RHS variable scope (used by Gen 2.0c 6-word `VAR_SET` when copying
+        /// from another variable, e.g. `L[703] = L[704]`); `None` means immediate constant `value`.
+        #[serde(default)]
+        rhs_scope: Option<VarScope>,
         value: i32,
     },
     CondGuard {
@@ -327,6 +331,52 @@ pub enum ObjOperands {
         asset_name: String,
         params: Vec<i32>,
         duration_f: f32,
+    },
+    /// Gen 2.0c `OP 1005`: Haganai interactive destination map selector.
+    HaganaiMapSelect {
+        map_id: String,
+        hide_flags: Vec<u32>,
+    },
+    /// Gen 2.0c `OP 1010`: Haganai Neighbor's Club AAA prompt branch table & timeout target.
+    HaganaiAaaResult {
+        mode: u32,
+        /// Instruction index jumped to on timeout / default (no choice made).
+        default_target: u32,
+        flag: u32,
+        /// Voice/sequence ID in `voice.awb`.
+        voice_id: u32,
+        /// Per-option jump target instruction indices indexed by `OP 1013::option_idx`.
+        targets: Vec<u32>,
+    },
+    /// Gen 2.0c `OP 1012`: Haganai Neighbor's Club AAA timed floating speech bubble.
+    HaganaiAaaDialogue {
+        voice_id: u32,
+        speaker_id: i32,
+        text: String,
+        parsed: DialogueLine,
+        bubble_count: u32,
+        pos_x: u32,
+        pos_y: u32,
+        scale: f32,
+        duration_ms: u32,
+        fade_ms: u32,
+        bubble_slot: u32,
+        bubble_style: u32,
+    },
+    /// Gen 2.0c `OP 1013`: Haganai Neighbor's Club AAA conversation choice option.
+    HaganaiAaaChoice {
+        /// Index into the matching `OP 1010::targets` array.
+        option_idx: u32,
+        flag0: u32,
+        flag1: u32,
+        target_char: u32,
+        text: String,
+    },
+    /// Gen 2.0c `OP 1014`: Haganai Neighbor's Club AAA character expression preset table.
+    HaganaiAaaExprPreset {
+        slot: u32,
+        base_expr: u32,
+        expr_ids: Vec<u32>,
     },
     /// Gen 1.0 loose asset / named command `(string tag, integer args)`.
     NamedStringArgs {
@@ -537,6 +587,8 @@ fn decode_operands(
             1800 => OperandFormat::Sos2ChapterBanner,
             _ => fmt,
         }
+    } else if table.is_gen20c() && opcode == 1005 {
+        OperandFormat::HaganaiMapSelect
     } else {
         fmt
     };
@@ -545,11 +597,25 @@ fn decode_operands(
             let scope = VarScope::from_raw(read_u32(pay, 0)?);
             let var_id = read_u32(pay, 4)?;
             let op = AssignOp::from_raw(read_u32(pay, 8)?);
-            let value = read_i32(pay, 12)?;
+            let (rhs_scope, value) = if table.is_gen20c() && pay.len() >= 20 {
+                // Empirically verified across all 674 Haganai scripts:
+                // word[3] == -1 => immediate constant in word[4];
+                // word[3] == 0/1 => Local/Global variable ID in word[4].
+                let raw_rhs_scope = read_i32(pay, 12)?;
+                let rhs_val = read_i32(pay, 16)?;
+                if raw_rhs_scope < 0 {
+                    (None, rhs_val)
+                } else {
+                    (Some(VarScope::from_raw(raw_rhs_scope as u32)), rhs_val)
+                }
+            } else {
+                (None, read_i32(pay, 12)?)
+            };
             Ok(ObjOperands::VarAssign {
                 scope,
                 var_id,
                 op,
+                rhs_scope,
                 value,
             })
         }
@@ -608,15 +674,19 @@ fn decode_operands(
                 let target_insn = read_u32(pay, pos)?;
                 pos += 4;
                 let text = read_utf16_prefixed(pay, &mut pos)?;
-                let has_cond = if pos + 4 <= pay.len() {
+                let cond_count = if pos + 4 <= pay.len() {
                     let f = read_u32(pay, pos)?;
                     pos += 4;
-                    f
+                    f as usize
                 } else {
                     0
                 };
-                let condition = if has_cond != 0 {
-                    Some(read_utf16_prefixed(pay, &mut pos)?)
+                let condition = if cond_count > 0 {
+                    let mut parts = Vec::with_capacity(cond_count);
+                    for _ in 0..cond_count {
+                        parts.push(read_utf16_prefixed(pay, &mut pos)?);
+                    }
+                    Some(parts.join(" "))
                 } else {
                     None
                 };
@@ -1075,6 +1145,94 @@ fn decode_operands(
                 duration_f,
             })
         }
+        OperandFormat::HaganaiMapSelect => {
+            let mut pos = 0usize;
+            let map_id = read_utf16_prefixed(pay, &mut pos)?;
+            let count = read_u32(pay, pos)? as usize;
+            pos += 4;
+            let mut hide_flags = Vec::with_capacity(count);
+            for _ in 0..count {
+                hide_flags.push(read_u32(pay, pos)?);
+                pos += 4;
+            }
+            Ok(ObjOperands::HaganaiMapSelect { map_id, hide_flags })
+        }
+        OperandFormat::HaganaiAaaResult => {
+            let mode = read_u32(pay, 0)?;
+            let default_target = read_u32(pay, 4)?;
+            let flag = read_u32(pay, 8)?;
+            let voice_id = read_u32(pay, 12)?;
+            let count = read_u32(pay, 16)? as usize;
+            let mut targets = Vec::with_capacity(count);
+            for k in 0..count {
+                targets.push(read_u32(pay, 20 + k * 4)?);
+            }
+            Ok(ObjOperands::HaganaiAaaResult {
+                mode,
+                default_target,
+                flag,
+                voice_id,
+                targets,
+            })
+        }
+        OperandFormat::HaganaiAaaDialogue => {
+            let voice_id = read_u32(pay, 0)?;
+            let speaker_id = read_i32(pay, 4)?;
+            let mut pos = 8usize;
+            let text = read_utf16_prefixed(pay, &mut pos)?;
+            let bubble_count = read_u32(pay, pos)?;
+            let pos_x = read_u32(pay, pos + 4)?;
+            let pos_y = read_u32(pay, pos + 8)?;
+            let scale = f32::from_bits(read_u32(pay, pos + 12)?);
+            let duration_ms = read_u32(pay, pos + 16)?;
+            let fade_ms = read_u32(pay, pos + 20)?;
+            let bubble_slot = read_u32(pay, pos + 24)?;
+            let bubble_style = read_u32(pay, pos + 28)?;
+            let parsed = DialogueLine::parse(&text);
+            Ok(ObjOperands::HaganaiAaaDialogue {
+                voice_id,
+                speaker_id,
+                text,
+                parsed,
+                bubble_count,
+                pos_x,
+                pos_y,
+                scale,
+                duration_ms,
+                fade_ms,
+                bubble_slot,
+                bubble_style,
+            })
+        }
+        OperandFormat::HaganaiAaaChoice => {
+            let option_idx = read_u32(pay, 0)?;
+            let flag0 = read_u32(pay, 4)?;
+            let flag1 = read_u32(pay, 8)?;
+            let target_char = read_u32(pay, 12)?;
+            let mut pos = 16usize;
+            let text = read_utf16_prefixed(pay, &mut pos)?;
+            Ok(ObjOperands::HaganaiAaaChoice {
+                option_idx,
+                flag0,
+                flag1,
+                target_char,
+                text,
+            })
+        }
+        OperandFormat::HaganaiAaaExprPreset => {
+            let slot = read_u32(pay, 0)?;
+            let base_expr = read_u32(pay, 4)?;
+            let count = read_u32(pay, 8)? as usize;
+            let mut expr_ids = Vec::with_capacity(count);
+            for k in 0..count {
+                expr_ids.push(read_u32(pay, 12 + k * 4)?);
+            }
+            Ok(ObjOperands::HaganaiAaaExprPreset {
+                slot,
+                base_expr,
+                expr_ids,
+            })
+        }
         OperandFormat::MixedWords => {
             let words: Vec<u32> = pay
                 .as_chunks::<4>()
@@ -1101,6 +1259,7 @@ fn format_operands(ops: &ObjOperands) -> String {
             scope,
             var_id,
             op,
+            rhs_scope,
             value,
         } => {
             let sym = match op {
@@ -1109,7 +1268,14 @@ fn format_operands(ops: &ObjOperands) -> String {
                 AssignOp::Sub => "-=",
                 AssignOp::Unknown(_) => "?=",
             };
-            format!("{}[{var_id}] {sym} {value}", format_scope(*scope))
+            match rhs_scope {
+                Some(rs) => format!(
+                    "{}[{var_id}] {sym} {}[{value}]",
+                    format_scope(*scope),
+                    format_scope(*rs)
+                ),
+                None => format!("{}[{var_id}] {sym} {value}", format_scope(*scope)),
+            }
         }
         ObjOperands::CondGuard { clauses } => {
             let parts: Vec<String> = clauses
@@ -1239,7 +1405,13 @@ fn format_operands(ops: &ObjOperands) -> String {
             args_u32,
             args_f32,
         } => {
-            if args_f32.is_empty() {
+            if *subcmd == 24 {
+                let r = args_u32.first().copied().unwrap_or(255);
+                let g = args_u32.get(1).copied().unwrap_or(255);
+                let b = args_u32.get(2).copied().unwrap_or(255);
+                let dur = args_u32.get(3).copied().unwrap_or(0);
+                format!("sub=24 slot={} rgb=({r},{g},{b}) dur={dur}ms", *slot as i32)
+            } else if args_f32.is_empty() {
                 let trim_end = args_u32
                     .iter()
                     .rposition(|&w| w != 0)
@@ -1299,6 +1471,45 @@ fn format_operands(ops: &ObjOperands) -> String {
             duration_f,
             ..
         } => format!("banner={asset_name:?} dur={duration_f}"),
+        ObjOperands::HaganaiMapSelect { map_id, hide_flags } => {
+            format!("map={map_id:?} hide={hide_flags:?}")
+        }
+        ObjOperands::HaganaiAaaResult {
+            mode,
+            default_target,
+            flag,
+            voice_id,
+            targets,
+        } => format!(
+            "mode={mode} default=@{default_target} flag={flag} voice={voice_id} targets={targets:?}"
+        ),
+        ObjOperands::HaganaiAaaDialogue {
+            voice_id,
+            speaker_id,
+            text,
+            pos_x,
+            pos_y,
+            scale,
+            duration_ms,
+            fade_ms,
+            bubble_slot,
+            bubble_style,
+            ..
+        } => format!(
+            "voice={voice_id} spk={speaker_id} pos=({pos_x},{pos_y}) scale={scale:.2} dur={duration_ms}ms fade={fade_ms}ms bubble=({bubble_slot},{bubble_style}) {text:?}"
+        ),
+        ObjOperands::HaganaiAaaChoice {
+            option_idx,
+            flag0,
+            flag1,
+            target_char,
+            text,
+        } => format!("opt={option_idx} f=({flag0},{flag1}) char={target_char} {text:?}"),
+        ObjOperands::HaganaiAaaExprPreset {
+            slot,
+            base_expr,
+            expr_ids,
+        } => format!("slot={slot} base={base_expr} exprs={expr_ids:?}"),
         ObjOperands::NamedStringArgs { tag, args } => format!("{tag:?} args={args:?}"),
         ObjOperands::MixedWords { words } => {
             let trim_end = words
@@ -1390,6 +1601,219 @@ mod tests {
         assert!(matches!(
             err,
             ScriptError::UnknownOpcode { opcode: 9999, .. }
+        ));
+    }
+
+    #[test]
+    fn dispatches_op_1005_and_op_0_by_generation() {
+        // Gen 1.1 OP 1005 stays FixedI32
+        let mut p1005_g11 = Vec::new();
+        p1005_g11.extend_from_slice(&1i32.to_le_bytes());
+        p1005_g11.extend_from_slice(&2i32.to_le_bytes());
+        let b11 = build_synthetic_obj("2009/03/23", &[(1005, &p1005_g11)]);
+        let s11 = ObjScript::parse(&b11, EngineGeneration::Gen1_1).unwrap();
+        assert!(matches!(s11.instructions[0].operands, ObjOperands::FixedI32(ref v) if v[0] == 1 && v[1] == 2));
+
+        // Gen 2.0c OP 1005 decodes HaganaiMapSelect
+        let mut p1005_g20c = encode_utf16_str("12");
+        p1005_g20c.extend_from_slice(&2u32.to_le_bytes());
+        p1005_g20c.extend_from_slice(&0u32.to_le_bytes());
+        p1005_g20c.extend_from_slice(&3u32.to_le_bytes());
+
+        // Gen 2.0c OP 0 6-word VAR_SET (immediate rhs_scope=-1 and var rhs_scope=0)
+        let mut op0_imm = Vec::new();
+        for w in [0i32, 803, 0, -1, 1, 0] {
+            op0_imm.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut op0_copy = Vec::new();
+        for w in [0i32, 703, 0, 0, 704, 0] {
+            op0_copy.extend_from_slice(&w.to_le_bytes());
+        }
+
+        // Gen 2.0c OP 1500 sub=24 (signed slot_or_all = -1)
+        let mut l2d_24 = Vec::new();
+        for w in [24i32, -1, 200, 220, 255, 0] {
+            l2d_24.extend_from_slice(&w.to_le_bytes());
+        }
+
+        let b20c = build_synthetic_obj(
+            "2012/01/12",
+            &[
+                (1005, &p1005_g20c),
+                (0, &op0_imm),
+                (0, &op0_copy),
+                (1500, &l2d_24),
+            ],
+        );
+        let s20c = ObjScript::parse(&b20c, EngineGeneration::Gen2_0c).unwrap();
+        assert_eq!(
+            s20c.instructions[0].operands,
+            ObjOperands::HaganaiMapSelect {
+                map_id: "12".into(),
+                hide_flags: vec![0, 3],
+            }
+        );
+        assert_eq!(
+            s20c.instructions[1].operands,
+            ObjOperands::VarAssign {
+                scope: VarScope::Local,
+                var_id: 803,
+                op: AssignOp::Set,
+                rhs_scope: None,
+                value: 1,
+            }
+        );
+        assert_eq!(
+            s20c.instructions[2].operands,
+            ObjOperands::VarAssign {
+                scope: VarScope::Local,
+                var_id: 703,
+                op: AssignOp::Set,
+                rhs_scope: Some(VarScope::Local),
+                value: 704,
+            }
+        );
+        assert!(s20c.disassemble(None).contains("sub=24 slot=-1 rgb=(200,220,255)"));
+    }
+
+    #[test]
+    fn parses_all_17_haganai_opcodes() {
+        let p_226: Vec<u8> = [0i32, 3, 2, 14, 15, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let p_227: Vec<u8> = [14i32, 15]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let p_229: Vec<u8> = [245i32, 400, 0, 0, 0, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let p_1007: Vec<u8> = [0i32, 4].into_iter().flat_map(i32::to_le_bytes).collect();
+        let p_1008: Vec<u8> = [1i32, 0].into_iter().flat_map(i32::to_le_bytes).collect();
+        let p_1010: Vec<u8> = [0u32, 145, 0, 16959, 3, 95, 105, 115]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let p_1011: Vec<u8> = [0i32, 255, 12, 1, 0, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+
+        let mut p_1012 = Vec::new();
+        p_1012.extend_from_slice(&13996u32.to_le_bytes());
+        p_1012.extend_from_slice(&3i32.to_le_bytes());
+        p_1012.extend_from_slice(&encode_utf16_str("≪RUBY≫隣人部≪RT COLOR=#FFFFFF≫りんじんぶ≪/RUBY≫"));
+        p_1012.extend_from_slice(&2u32.to_le_bytes()); // bubble_count
+        p_1012.extend_from_slice(&340u32.to_le_bytes()); // pos_x
+        p_1012.extend_from_slice(&200u32.to_le_bytes()); // pos_y
+        p_1012.extend_from_slice(&0.6f32.to_bits().to_le_bytes()); // scale
+        p_1012.extend_from_slice(&3320u32.to_le_bytes()); // duration_ms
+        p_1012.extend_from_slice(&200u32.to_le_bytes()); // fade_ms
+        p_1012.extend_from_slice(&0u32.to_le_bytes()); // bubble_slot
+        p_1012.extend_from_slice(&1u32.to_le_bytes()); // bubble_style
+
+        let mut p_1013 = Vec::new();
+        for w in [2u32, 1, 0, 4] {
+            p_1013.extend_from_slice(&w.to_le_bytes());
+        }
+        p_1013.extend_from_slice(&encode_utf16_str("それな"));
+
+        let p_1014: Vec<u8> = [1u32, 22, 3, 45, 47, 49]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let p_1015: Vec<u8> = [4i32, 2, 0, 0, 0, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let p_1016: Vec<u8> = [0i32, -94, -31, 0, 0, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let p_1017: Vec<u8> = [2i32, 103].into_iter().flat_map(i32::to_le_bytes).collect();
+        let p_1019: Vec<u8> = [0u32, 0.22f32.to_bits(), 0.22f32.to_bits(), 0, 0, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let p_1026: Vec<u8> = [3i32, 140, 3320, 0, 0, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let p_1027: Vec<u8> = [3i32, 2, 3320, 0, 0, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let p_1901: Vec<u8> = [0i32, 0].into_iter().flat_map(i32::to_le_bytes).collect();
+
+        let blob = build_synthetic_obj(
+            "2012/01/12",
+            &[
+                (226, &p_226),
+                (227, &p_227),
+                (229, &p_229),
+                (1007, &p_1007),
+                (1008, &p_1008),
+                (1010, &p_1010),
+                (1011, &p_1011),
+                (1012, &p_1012),
+                (1013, &p_1013),
+                (1014, &p_1014),
+                (1015, &p_1015),
+                (1016, &p_1016),
+                (1017, &p_1017),
+                (1019, &p_1019),
+                (1026, &p_1026),
+                (1027, &p_1027),
+                (1901, &p_1901),
+            ],
+        );
+
+        let script = ObjScript::parse(&blob, EngineGeneration::Gen2_0c).unwrap();
+        assert_eq!(script.instructions.len(), 17);
+        assert!(matches!(
+            script.instructions[5].operands,
+            ObjOperands::HaganaiAaaResult {
+                mode: 0,
+                default_target: 145,
+                voice_id: 16959,
+                ref targets,
+                ..
+            } if targets == &[95, 105, 115]
+        ));
+        assert!(matches!(
+            script.instructions[7].operands,
+            ObjOperands::HaganaiAaaDialogue {
+                voice_id: 13996,
+                speaker_id: 3,
+                ref parsed,
+                scale,
+                ..
+            } if parsed.has_ruby() && (scale - 0.6).abs() < 1e-5
+        ));
+        assert!(matches!(
+            script.instructions[8].operands,
+            ObjOperands::HaganaiAaaChoice {
+                option_idx: 2,
+                flag0: 1,
+                flag1: 0,
+                target_char: 4,
+                ref text,
+            } if text == "それな"
+        ));
+        assert!(matches!(
+            script.instructions[9].operands,
+            ObjOperands::HaganaiAaaExprPreset {
+                slot: 1,
+                base_expr: 22,
+                ref expr_ids,
+            } if expr_ids == &[45, 47, 49]
+        ));
+        assert!(matches!(
+            script.instructions[13].operands,
+            ObjOperands::MixedWords { ref words }
+                if (f32::from_bits(words[1]) - 0.22).abs() < 1e-5
         ));
     }
 }

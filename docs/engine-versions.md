@@ -46,9 +46,19 @@ Guyzware (ガイズウェア, 2006–2019; later merged into Colorful Inc.) iter
   - Audio: 6 CRI **`CPK `-wrapped `.awb`** banks (`bgm`, `efbgm`, `efvoice`, `music`, `se`, `voice`) + 967 embedded `.hca` files inside `RES.DAT`, 100% unencrypted (`ciph = 0`).
   - Scripts: 542 `.obj` scripts (65 unique opcodes; uses Gen 1.1 `OP 100`/`104` layout without `u8 mode`, plus 11 new `S.O.S. II` / Phase-Jump opcodes `107, 405, 408, 1200, 1701–1706, 2200`). Entry script: `A01_07AA0` (index `2`).
 
+### Gen 2.0c — Mixed `CPK`/`AFS2` + Live2D v9 + Neighbor's Club `AAA` Era (Feb 2012)
+- **Verified Title**: *Boku wa Tomodachi ga Sukunai Portable* (*Haganai Portable*, `ULJS-00459`, PSP, Feb 2012, v1.03)
+- **Verified Structure**:
+  - Retains **Gen 2.0 packaging**: `INSDIR/RES.DAT` (402 MB, 14 GPDA containers with `.dat` extensions & trailing spaces, incl. 158.6 MB zero-filled `dummy.dat`), `USRDIR/envpsp.dat`, and direct gzip `seekmap.dat` (root `resource.dat`, 15,698 entries).
+  - `first.dat` expands to **9 containers** (all with trailing spaces): adds raw `font_location.dat` (3,713 × 8 B glyph coords paired with `USRDIR/font.dat`'s 6 `512×512` `INDEX4` atlases) and `text.dat/vl_flg.txt.gz` (133 `?L` + 52 `?G` flag defines); `loadscriptimage.csv.gz` is an uncleaned *Oreimo 1* leftover.
+  - **Un-suffixed gzip quirk**: all **1,900 `.gim` files** inside `RES.DAT` begin with `1F 8B 08 00` despite lacking `.gz`.
+  - **Mixed `.awb` containers**: `bgm.awb` (21) & `music.awb` (21) use **`CPK `**; `comment.awb` (79), `se.awb` (221) & `voice.awb` (17,010) use **`AFS2`** (`v1`, `ciph=0`, HCA `0x0103`). `first.dat/systemse.dat` includes HCA `0x0101`/`0x0102`/`0x0103`.
+  - **Live2D 1.x (`moc\x09`)**: 57 models (4,278 deformers, 4,002 drawables, single orphan-vertex quirk in `CG067.moc` `D_MOUTH_UN`), 175 global + 6,453 script-local `.mtn`, 114 atlases; `OP 1500` adds subcmds `15, 19, 22, 24`. Zero MotionPortrait / 3D assets.
+  - **Scripts**: 674 `.obj.gz` + voicepacks (99,708 insns, 58 opcodes, 17 new opcodes `226, 227, 229, 1004, 1005, 1007–1008, 1010–1017, 1019, 1026–1027, 1901`, new `≪RUBY≫...≪RT COLOR=#FFFFFF≫...≪/RUBY≫` inline ruby). Entry script: `_0011ess0` (index `1`; `_0000Index` is a debug menu).
+
 ### Gen 2.1 — Stripped Extensions + Multi-Disc Live2D Era (2012)
 - **Verified Titles**: *Oreimo Portable ga Tsuzuku Wake ga Nai* (`NPJH-50568` Disc 1 & `NPJH-50569` Disc 2, PSP, May 2012)
-- **Other Expected Gen 2.1 Titles**: *Boku wa Tomodachi ga Sukunai Portable* (*Haganai*, Feb 2012), *Anohana* (Aug 2012, 5pb.)
+- **Other Expected Gen 2.1 Titles**: *Anohana* (Aug 2012, 5pb.)
 - **Verified Structure**:
   - `first.dat` top-level GPDA entries **dropped `.dat`** (`image_sharing`, `logo`, `save`, `script`, `seekmap`, `systemse`, `text`, `voice`) and `RES.DAT` containers likewise dropped `.dat` (`image_bg`, `live2d`, `script`, etc.).
   - `seekmap` became a **nested GPDA** containing a single entry `res.map.gz` (root named `res.dat`).
@@ -70,16 +80,16 @@ Guyzware (ガイズウェア, 2006–2019; later merged into Colorful Inc.) iter
 
 OpenGuyzware detects an engine profile from UMD layout and file headers rather than hardcoding game titles everywhere:
 
-| Capability Flag | Gen 1.0 (Yakusoku) | Gen 1.1 (Toradora) | Gen 2.0 (Oreimo 1) | Gen 2.0b (Tsuisou) | Gen 2.1 (Oreimo 2) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `is_loose_filesystem` | **yes** (`USRDIR/data/`) | no | no | no | no |
-| `resource_path` | *(none — loose files)* | `USRDIR/resource.dat` | `INSDIR/RES.DAT` | `INSDIR/RES.DAT` | `INSDIR/RES.DAT` |
-| `gpda_trim_trailing_spaces` | n/a | safe (none) | **required** | **required** | safe (none) |
-| `gpda_extensionless_dirs` | n/a | no | no | no | **yes** |
-| `seekmap_nested_in_gpda` | n/a | no (`seekmap.dat`) | no (`seekmap.dat`) | no (`seekmap.dat`) | **yes** (`seekmap/res.map.gz`) |
-| `unsuffixed_gzip_members` | no | partial (`.fmdl`/`.fskl`) | partial | partial | **yes** |
-| `script_format` | `OBJ\0` (Shift-JIS) | `.obj` v1 (UTF-16LE) | `.obj` v2 (UTF-16LE) | `.obj` v1+2.0b (UTF-16LE) | `.obj` v2.1 (UTF-16LE) |
-| `audio_backend` | `CriLoose (ADX/AHX)` | `CriAfs (ADX/AHX)` | `CriAwb/CPK (HCA)` | `CriAwb/CPK (HCA)` | `CriAwb/AFS2 (HCA)` |
-| `portrait_backend` | `MotionPortrait v1` | `MotionPortrait v2 + FMDL v1` | `Live2D v1` | `MotionPortrait Union (.funi + FMDL v2)` | `Live2D v1` |
-| `config_file` | *(none)* | `1flist.dir` + `text/utf*.txt` | `USRDIR/envpsp.dat` | `USRDIR/envpsp.dat` | `USRDIR/envpsp.dat` |
-| `multi_disc` | no | no | no | no | **yes (2 discs)** |
+| Capability Flag | Gen 1.0 (Yakusoku) | Gen 1.1 (Toradora) | Gen 2.0 (Oreimo 1) | Gen 2.0b (Tsuisou) | Gen 2.0c (Haganai) | Gen 2.1 (Oreimo 2) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `is_loose_filesystem` | **yes** (`USRDIR/data/`) | no | no | no | no | no |
+| `resource_path` | *(none — loose files)* | `USRDIR/resource.dat` | `INSDIR/RES.DAT` | `INSDIR/RES.DAT` | `INSDIR/RES.DAT` | `INSDIR/RES.DAT` |
+| `gpda_trim_trailing_spaces` | n/a | safe (none) | **required** | **required** | **required** | safe (none) |
+| `gpda_extensionless_dirs` | n/a | no | no | no | no | **yes** |
+| `seekmap_nested_in_gpda` | n/a | no (`seekmap.dat`) | no (`seekmap.dat`) | no (`seekmap.dat`) | no (`seekmap.dat`) | **yes** (`seekmap/res.map.gz`) |
+| `unsuffixed_gzip_members` | no | partial (`.fmdl`/`.fskl`) | partial | partial | **yes** (1,900 `.gim`) | **yes** |
+| `script_format` | `OBJ\0` (Shift-JIS) | `.obj` v1 (UTF-16LE) | `.obj` v2 (UTF-16LE) | `.obj` v1+2.0b (UTF-16LE) | `.obj` v2+2.0c (UTF-16LE) | `.obj` v2.1 (UTF-16LE) |
+| `audio_backend` | `CriLoose (ADX/AHX)` | `CriAfs (ADX/AHX)` | `CriAwb/CPK (HCA)` | `CriAwb/CPK (HCA)` | `CriAwb/CPK+AFS2 (HCA)` | `CriAwb/AFS2 (HCA)` |
+| `portrait_backend` | `MotionPortrait v1` | `MotionPortrait v2 + FMDL v1` | `Live2D v1` | `MotionPortrait Union (.funi + FMDL v2)` | `Live2D v1 (v9)` | `Live2D v1` |
+| `config_file` | *(none)* | `1flist.dir` + `text/utf*.txt` | `USRDIR/envpsp.dat` | `USRDIR/envpsp.dat` | `USRDIR/envpsp.dat` | `USRDIR/envpsp.dat` |
+| `multi_disc` | no | no | no | no | no | **yes (2 discs)** |

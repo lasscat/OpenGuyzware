@@ -28,7 +28,8 @@ Target platforms: **Windows**, **macOS** (Apple Silicon & Intel), **Linux** (inc
 | **Gen 1.1** | 2009 | *Toradora! Portable!* (`ULJS-00186`) | `resource.dat` (GPDA) + CRI `AFS/ADX/AHX` | MotionPortrait 2.5D (`MP_*.dat`) & Animated 3D Rig (`.fmdl`/`.fgeo2`/`.fskl`/`.fmot`/`.aim`) | Playable + Library, Save Thumbnails, GPU FX, Title, Flowchart (`OP 900`–`902`), CG/BGM/Movie/3D Card Viewer/Voice/MP Clock, `OP 803` topics, map/inventory |
 | **Gen 2.0** | 2011 | *Oreimo Portable* (`ULJS-00358`) | `INSDIR/RES.DAT` (GPDA, trailing spaces) + CRI `AWB/HCA` | Live2D 1.x (`.moc`/`.mtn`/`hit*.txt`, `O.I.S.`) | Playable + Library, Save Thumbnails, GPU FX, Title, Flowchart (`OP 1800`), CG (`AlbumList.txt`) + `comment.awb` + Movie Theater, Live2D `hit*.txt` O.I.S., `OP 1600`/`1700` UI |
 | **Gen 2.0b** | 2011 | *Suzumiya Haruhi no Tsuisou* (`ULJS-00371` / `NPJH-50401`, PSP/PS3) | `INSDIR/RES.DAT` (GPDA, trailing spaces, `saveicon.dat`) + CRI `CPK `-AWB/HCA | MotionPortrait 3D Union (`.funi` bundles: `FMDL` v2 / `FSKL` / `FMOT` / `GIM`, `S.O.S. II`) | Playable + Library, Save Thumbnails, GPU FX, Title, Timeline / Phase-Jump Flowchart (`pamphlet.dat`, `stamp.csv`, `OP 1100`/`1400`), CG (`AlbumList.txt`) + BGM + Movie Gallery, `S.O.S. II` (`OP 1700`–`1706`), Mikuru Hint Mail (`OP 1600`), 542/542 `.obj` scripts & 171/171 `.funi` rigs verified |
-| **Gen 2.1** | 2012 | *Oreimo Tsuzuku* (`NPJH-50568`/`50569`), *Haganai*, *Anohana* | `INSDIR/RES.DAT` (extension-less GPDA, un-suffixed gzip) + CRI `AWB/HCA` | Live2D 1.x (Auto-Paired Multi-Disc) | Playable + Auto-Paired Library Card, Multi-Disc hot-swap & shared `system.json`, Save Thumbnails, GPU FX, Flowchart (`OP 1800` + `envpsp.dat`), CG + `comment.awb` + Movie Theater |
+| **Gen 2.0c** | 2012 | *Boku wa Tomodachi ga Sukunai Portable* (*Haganai*, `ULJS-00459`) | `INSDIR/RES.DAT` (GPDA, trailing spaces, un-suffixed gzip `.gim`, `font.dat`/`font_location.dat`, `vl_flg.txt`) + mixed CRI `CPK `+`AFS2`-AWB/HCA | Live2D 1.x (`.moc` v9 / `.mtn` / `hit*.txt`, `OP 1500` `sub=15/19/22/24` + RGB tint, Neighbor's Club `AAA`) | Playable + Library, Save Thumbnails, GPU FX, Title, `flowmap.dat` Route Flowchart (442 nodes / 552 edges, `OP 1800`), CG (`AlbumList.txt`) + `comment.awb` + Movie Theater, Neighbor's Club `AAA` (`OP 1007`–`1027`), Interactive Maps (`OP 1005`), Keyword Unlocks (`OP 1004`), `≪RUBY≫`, 674/674 `.obj` scripts & 57/57 `.moc` verified |
+| **Gen 2.1** | 2012 | *Oreimo Tsuzuku* (`NPJH-50568`/`50569`), *Anohana* | `INSDIR/RES.DAT` (extension-less GPDA, un-suffixed gzip) + CRI `AWB/HCA` | Live2D 1.x (Auto-Paired Multi-Disc) | Playable + Auto-Paired Library Card, Multi-Disc hot-swap & shared `system.json`, Save Thumbnails, GPU FX, Flowchart (`OP 1800` + `envpsp.dat`), CG + `comment.awb` + Movie Theater |
 | **Gen 2.2** | 2013 | *Toaru Ensemble*, *Henneko* | Late PSP GPDA + CRI `AWB/HCA` | Live2D 1.x | Planned |
 | **Gen 3.0** | 2013–2016 | *Oreimo Happy End* (PS3), *Oregairu* / *Saekano* (Vita) | `GPDA64BY` + HD / GXT | Live2D 1.x–2.x | Future (Phase 7+) |
 
@@ -36,7 +37,7 @@ See [docs/engine-versions.md](docs/engine-versions.md) for the full version matr
 
 ---
 
-## Quick Start (Milestone 9 — Full Gen 1.0 & Gen 2.0b Support: *Haruhi no Yakusoku* & *Haruhi no Tsuisou*)
+## Quick Start (Milestone 10 — Full Gen 2.0c Support: *Boku wa Tomodachi ga Sukunai Portable* / *Haganai Portable*)
 
 ### Prerequisites
 - Rust toolchain (`rustup` / `cargo`, stable 1.85+)

@@ -62,8 +62,13 @@ Offset  Type            Field
 
 Note: In Gen 2.1 (*Oreimo Tsuzuku*), entries drop the `.gz` filename extension (`scriptname.txt`, `loadscriptimage.csv`, `selist.txt`) yet remain gzip-compressed (`1F 8B`); all parsers transparently gunzip by magic bytes.
 
-| File | Oreimo 1 (Gen 2.0) | Oreimo 2 D1 (Gen 2.1) | Oreimo 2 D2 (Gen 2.1) | Format |
-| :--- | :---: | :---: | :---: | :--- |
-| `scriptname.txt(.gz)` | 300 lines | 300 lines | 269 lines | Ordered `.txt` scenario stems matching `zz1` / `OP 703` IDs |
-| `loadscriptimage.csv(.gz)` | 300 lines | 300 lines | 269 lines | `stem.txt,f0,f1,f2,f3` preload flags |
-| `selist.txt(.gz)` | 164 lines | 166 lines | 276 lines | Indexed `.hca` sound effect filenames (`SAY_003.hca`, `SE000.hca`, ...) |
+| File | Oreimo 1 (Gen 2.0) | Haganai (Gen 2.0c) | Oreimo 2 D1 (Gen 2.1) | Oreimo 2 D2 (Gen 2.1) | Format |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| `scriptname.txt(.gz)` | 300 lines | 674 lines | 300 lines | 269 lines | Ordered `.txt` scenario stems matching `zz1` / `OP 703` IDs |
+| `loadscriptimage.csv(.gz)` | 300 lines | 300 lines *(Oreimo 1 leftover!)* | 300 lines | 269 lines | `stem.txt,f0,f1,f2,f3` preload flags |
+| `selist.txt(.gz)` | 164 lines | 221 lines | 166 lines | 276 lines | Indexed `.hca` sound effect filenames (`SAY_003.hca`, `SE000.hca`, ...) |
+| `vl_flg.txt.gz` | — | 225 lines | — | — | Shift-JIS `#define` mapping 133 `?L` + 52 `?G` keyword/event flags |
+
+### Gen 2.0c Bitmap Font Table (`USRDIR/font.dat` + `first.dat/font_location.dat`)
+- **`USRDIR/font.dat`** (`477,184` B GPDA): 6 gzipped `512×512` `INDEX4` swizzled glyph atlases (`01.gim.gz`..`06.gim.gz`, `131,312` B each).
+- **`first.dat/font_location.dat`** (`29,704` B raw): `3,713` × 8-byte `(u16 utf16_code, u16 x, u16 y, u16 page)` records (`page 0..4`: 625 cells each, `page 5`: 588 cells).

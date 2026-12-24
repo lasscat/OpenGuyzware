@@ -46,10 +46,12 @@ Offset  Size  Type       Field
 2. **Dropped `.dat` Suffixes (Gen 2.1 — *Oreimo Tsuzuku*)**:
    - Nested container names dropped `.dat` entirely: `image_sharing`, `logo`, `save`, `script`, `seekmap`, `systemse`, `text`, `voice`, `image_bg`, `live2d`, etc.
    - **Rule**: Lookup helpers should resolve logical container names both with and without `.dat` (e.g., `"script"` matches `"script"` or `"script.dat"`).
-3. **Un-Suffixed Gzip Payloads (Gen 2.1)**:
-   - Payloads named `ef_light.gim`, `tt_guyzware.gim`, `scriptname.txt` begin with gzip magic `1F 8B 08 00` despite lacking a `.gz` suffix.
+3. **Un-Suffixed Gzip Payloads (Gen 2.0c / Gen 2.1)**:
+   - Payloads named `BG01A.gim` (*Haganai*, **all 1,900 `.gim` files in `RES.DAT`**), or `ef_light.gim`, `tt_guyzware.gim`, `scriptname.txt` (*Oreimo 2*), begin with gzip magic `1F 8B 08 00` despite lacking a `.gz` suffix.
    - **Rule**: Always inspect the first 2 bytes (`[0x1F, 0x8B]`) to transparently gunzip payload streams.
-4. **Recursive Nesting**:
+4. **Zero-Filled Padding Entry (Gen 2.0c — *Haganai Portable*)**:
+   - `INSDIR/RES.DAT` contains a 166,295,488-byte (~158.6 MB) raw zero-filled `dummy.dat` entry at slot 0 (`magic = 00 00 00 00`).
+5. **Recursive Nesting**:
    - Entries whose payload starts with `GPDA` are nested child archives (offsets inside a nested GPDA are **relative to the start of that nested GPDA**, whereas offsets in `seekmap` are **absolute from the start of the root `resource.dat`/`RES.DAT`**).
 5. **Anonymous Index-Only GPDAs (`name_offset == 0`)**:
    - Character sprite bundles stored under `image_charactor/*.gim` (in *Toradora*, *Oreimo 1*, and *Oreimo 2*) decompress to nested `GPDA` containers whose entries have `name_offset == 0` (no filename table). These pack multiple `MIG.00.1PSP` body/face layers alongside small layout blobs indexed purely by slot number.

@@ -109,6 +109,9 @@ pub enum IrOp {
         scope: VarScope,
         var_id: u32,
         op: AssignOp,
+        /// Optional RHS variable scope (Gen 2.0c 6-word `VAR_SET` var-to-var copy).
+        #[serde(default)]
+        rhs_scope: Option<VarScope>,
         value: i32,
     },
     /// Evaluates `clauses` (logical AND); if false, skips the immediately following IR instruction.
@@ -182,6 +185,80 @@ pub enum IrOp {
     Sos2TopicMenu {
         groups: Vec<Sos2TopicGroup>,
     },
+    /// Gen 2.0c `OP 226` dual background effect/transition.
+    DualBgEffect {
+        mode_a: i32,
+        mode_b: i32,
+        mode_c: i32,
+        id_a: i32,
+        id_b: i32,
+    },
+    /// Gen 2.0c `OP 227` dual background preload/clear slot IDs.
+    BgPreload {
+        bg_id_a: i32,
+        bg_id_b: i32,
+    },
+    /// Gen 2.0c `OP 229` layer overlay FX transition.
+    LayerFx229 {
+        mode: i32,
+        duration_ms: u32,
+    },
+    /// Gen 2.0c `OP 1004` keyword unlock notification.
+    KeywordUnlock {
+        keyword_id: u32,
+    },
+    /// Gen 2.0c `OP 1005` interactive destination map selector.
+    MapSelect {
+        map_id: String,
+        hide_flags: Vec<u32>,
+    },
+    /// Gen 2.0c `OP 1012` Neighbor's Club AAA timed floating dialogue bubble.
+    AaaDialogue {
+        voice_id: u32,
+        speaker_id: i32,
+        line: DialogueLine,
+        bubble_count: u32,
+        pos_x: u32,
+        pos_y: u32,
+        scale: f32,
+        duration_ms: u32,
+        fade_ms: u32,
+        bubble_slot: u32,
+        bubble_style: u32,
+    },
+    /// Gen 2.0c `OP 1013` register AAA real-time choice option.
+    AaaChoiceOption {
+        option_idx: u32,
+        flag0: u32,
+        flag1: u32,
+        target_char: u32,
+        text: String,
+    },
+    /// Gen 2.0c `OP 1010` finalize AAA prompt with per-option jump targets & default target.
+    AaaResult {
+        mode: u32,
+        default_target: usize,
+        flag: u32,
+        voice_id: u32,
+        targets: Vec<usize>,
+    },
+    /// Gen 2.0c `OP 1007/1008/1011/1014..1017/1019/1026/1027` Neighbor's Club AAA rig/cue command.
+    AaaCommand {
+        opcode: u16,
+        mnemonic: String,
+        operands: ObjOperands,
+    },
+    /// Gen 2.0c `OP 1800` flowmap node index (`0..441`).
+    FlowmapNode {
+        node_id: u32,
+    },
+    /// Gen 2.0c `OP 1900` Haganai mode flag toggle `(enable, mode_id)`.
+    HaganaiMode {
+        enable: bool,
+        mode_id: u32,
+    },
+    /// Gen 2.0c `OP 1901` Tomo-chan Zannen-do rank check (writes host score into `L[997]`).
+    TomoRankCheck,
     ScreenFade {
         color_idx: i32,
         alpha_from: i32,
@@ -264,7 +341,7 @@ impl IrScript {
             .map(|insn| IrInstruction {
                 source_index: insn.index,
                 opcode: insn.opcode,
-                op: lower_instruction(insn),
+                op: lower_instruction(insn, obj.generation),
             })
             .collect();
 
@@ -282,7 +359,8 @@ fn first_u32(v: &[i32], idx: usize) -> u32 {
     v.get(idx).copied().unwrap_or(0).max(0) as u32
 }
 
-fn lower_instruction(insn: &ObjInstruction) -> IrOp {
+fn lower_instruction(insn: &ObjInstruction, generation: EngineGeneration) -> IrOp {
+    let is_gen20c = matches!(generation, EngineGeneration::Gen2_0c);
     match (insn.opcode, &insn.operands) {
         (
             0,
@@ -290,12 +368,14 @@ fn lower_instruction(insn: &ObjInstruction) -> IrOp {
                 scope,
                 var_id,
                 op,
+                rhs_scope,
                 value,
             },
         ) => IrOp::SetVar {
             scope: *scope,
             var_id: *var_id,
             op: *op,
+            rhs_scope: *rhs_scope,
             value: *value,
         },
         (1, ObjOperands::CondGuard { clauses }) => IrOp::CondGuard {
@@ -554,6 +634,103 @@ fn lower_instruction(insn: &ObjInstruction) -> IrOp {
             args_u32: args_u32.clone(),
             args_f32: args_f32.clone(),
         }),
+        // --- Gen 2.0c (Haganai Portable) ---
+        (226, ObjOperands::FixedI32(v)) => IrOp::DualBgEffect {
+            mode_a: v.first().copied().unwrap_or(0),
+            mode_b: v.get(1).copied().unwrap_or(0),
+            mode_c: v.get(2).copied().unwrap_or(0),
+            id_a: v.get(3).copied().unwrap_or(-1),
+            id_b: v.get(4).copied().unwrap_or(-1),
+        },
+        (227, ObjOperands::FixedI32(v)) => IrOp::BgPreload {
+            bg_id_a: v.first().copied().unwrap_or(-1),
+            bg_id_b: v.get(1).copied().unwrap_or(-1),
+        },
+        (229, ObjOperands::FixedI32(v)) => IrOp::LayerFx229 {
+            mode: v.first().copied().unwrap_or(0),
+            duration_ms: first_u32(v, 1),
+        },
+        (1004, ObjOperands::FixedI32(v)) if is_gen20c => IrOp::KeywordUnlock {
+            keyword_id: first_u32(v, 0),
+        },
+        (1005, ObjOperands::HaganaiMapSelect { map_id, hide_flags }) => IrOp::MapSelect {
+            map_id: map_id.clone(),
+            hide_flags: hide_flags.clone(),
+        },
+        (
+            1010,
+            ObjOperands::HaganaiAaaResult {
+                mode,
+                default_target,
+                flag,
+                voice_id,
+                targets,
+            },
+        ) => IrOp::AaaResult {
+            mode: *mode,
+            default_target: *default_target as usize,
+            flag: *flag,
+            voice_id: *voice_id,
+            targets: targets.iter().map(|&t| t as usize).collect(),
+        },
+        (
+            1012,
+            ObjOperands::HaganaiAaaDialogue {
+                voice_id,
+                speaker_id,
+                parsed,
+                bubble_count,
+                pos_x,
+                pos_y,
+                scale,
+                duration_ms,
+                fade_ms,
+                bubble_slot,
+                bubble_style,
+                ..
+            },
+        ) => IrOp::AaaDialogue {
+            voice_id: *voice_id,
+            speaker_id: *speaker_id,
+            line: parsed.clone(),
+            bubble_count: *bubble_count,
+            pos_x: *pos_x,
+            pos_y: *pos_y,
+            scale: *scale,
+            duration_ms: *duration_ms,
+            fade_ms: *fade_ms,
+            bubble_slot: *bubble_slot,
+            bubble_style: *bubble_style,
+        },
+        (
+            1013,
+            ObjOperands::HaganaiAaaChoice {
+                option_idx,
+                flag0,
+                flag1,
+                target_char,
+                text,
+            },
+        ) => IrOp::AaaChoiceOption {
+            option_idx: *option_idx,
+            flag0: *flag0,
+            flag1: *flag1,
+            target_char: *target_char,
+            text: text.clone(),
+        },
+        (1007 | 1008 | 1011 | 1014..=1017 | 1019 | 1026 | 1027, _) => IrOp::AaaCommand {
+            opcode: insn.opcode,
+            mnemonic: insn.mnemonic.clone(),
+            operands: insn.operands.clone(),
+        },
+        (1800, ObjOperands::FixedI32(v)) if is_gen20c => IrOp::FlowmapNode {
+            node_id: first_u32(v, 0),
+        },
+        (1900, ObjOperands::FixedI32(v)) if is_gen20c => IrOp::HaganaiMode {
+            enable: v.first().copied().unwrap_or(0) != 0,
+            mode_id: first_u32(v, 1),
+        },
+        (1901, _) => IrOp::TomoRankCheck,
         _ => IrOp::GameCommand {
             opcode: insn.opcode,
             mnemonic: insn.mnemonic.clone(),

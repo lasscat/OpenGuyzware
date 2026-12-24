@@ -5,9 +5,10 @@ use std::sync::Arc;
 use ogw_gfx::{ColorFilterKind, DecodedGim, PostEffectState, TransitionKind};
 use ogw_motionportrait::MpEmotionLevel;
 use ogw_script::{
-    ChoiceOption, DialogueLine, IrOp, IrScript, LayerImageCmd, LayerSlot, ObjOperands, ObjScript,
-    ObjV1Script, OisChoiceOption, PortraitOp, ScriptError, ScriptVm, Sos2TopicGroup, TextSegment,
-    TopicMenuOption, VmHost, VmYield, VoicePack, VoicePackEntry, Zz1Table, Zz2Table, Zz3Table,
+    AaaChoiceEntry, ChoiceOption, DialogueLine, IrOp, IrScript, LayerImageCmd, LayerSlot,
+    ObjOperands, ObjScript, ObjV1Script, OisChoiceOption, PortraitOp, ScriptError, ScriptVm,
+    Sos2TopicGroup, TextSegment, TopicMenuOption, VmHost, VmYield, VoicePack, VoicePackEntry,
+    Zz1Table, Zz2Table, Zz3Table,
 };
 use ogw_vfs::{format_disc_id, DiscSlot, EngineGeneration, MountedVfs, MultiDiscMount};
 use serde::{Deserialize, Serialize};
@@ -24,9 +25,10 @@ use crate::profile::{
     canonical_series_save_id, PortraitActor, PSP_VIRTUAL_HEIGHT, PSP_VIRTUAL_WIDTH,
 };
 use crate::save::{
-    build_dialogue_preview, BacklogEntry, InventoryItem, OreimoDocumentKind, OreimoDocumentPopup,
-    SaveSnapshot, Sos2State, SosState, SystemSave, TownMapPin, SAVE_THUMB_HEIGHT,
-    SAVE_THUMB_WIDTH,
+    build_dialogue_preview, BacklogEntry, HaganaiAaaBubbleState, HaganaiAaaSlotBinding,
+    HaganaiKeywordRecord, HaganaiSubsystemState, InventoryItem, OreimoDocumentKind,
+    OreimoDocumentPopup, SaveSnapshot, Sos2State, SosState, SystemSave, TownMapPin,
+    SAVE_THUMB_HEIGHT, SAVE_THUMB_WIDTH,
 };
 use crate::script_host::{
     load_disc_text_tables, resolve_disc_scripts, DiscTextTables, ResolvedScriptEntry,
@@ -793,6 +795,54 @@ pub enum AudioCue {
     StopVoice,
 }
 
+/// Single visible destination pin inside a Gen 2.0c `OP 1005` Map Select prompt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapSelectPlaceView {
+    /// Original 0-based `SET_PLACE` index in `map*.csv`.
+    pub raw_index: usize,
+    pub map_name: String,
+    pub place_name: String,
+    pub x: i32,
+    pub y: i32,
+    pub script_stem: String,
+    pub chara_image: String,
+    pub scale: f32,
+}
+
+/// Active Gen 2.0c `OP 1005` interactive destination map selection overlay.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapSelectPresentation {
+    pub map_id: String,
+    pub hide_flags: Vec<u32>,
+    pub places: Vec<MapSelectPlaceView>,
+    pub selected: usize,
+}
+
+/// Active Gen 2.0c `OP 1010` Neighbor's Club `AAA` real-time choice prompt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AaaChoicePresentation {
+    pub script_id: usize,
+    pub insn_index: usize,
+    pub options: Vec<AaaChoiceEntry>,
+    pub default_target: usize,
+    pub targets: Vec<usize>,
+    pub mode: u32,
+    pub flag: u32,
+    pub voice_id: u32,
+    pub selected: usize,
+    pub timeout_secs: f32,
+    pub remaining_secs: f32,
+}
+
+/// Transient toast notification displayed when Gen 2.0c `OP 1004` unlocks a keyword.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HaganaiKeywordToast {
+    pub keyword_id: u32,
+    pub symbol: String,
+    pub display_name: String,
+    pub remaining_secs: f32,
+}
+
 /// Current blocking presentation state of `SceneRuntime`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuntimeBlock {
@@ -808,6 +858,10 @@ pub enum RuntimeBlock {
     MpTopicMenu,
     /// Oreimo `OP 1600` (Clue/Chat) or `OP 1700` (Mail/BBS) document popup waiting confirmation.
     DocumentPopup,
+    /// Gen 2.0c (*Haganai Portable*) `OP 1005` interactive destination map selector.
+    MapSelect,
+    /// Gen 2.0c (*Haganai Portable*) `OP 1010` Neighbor's Club `AAA` timed choice prompt.
+    AaaChoice,
     Movie,
     Halted,
 }
@@ -863,6 +917,14 @@ pub struct SceneState {
     pub sos_state: SosState,
     /// Gen 2.0b (*Suzumiya Haruhi no Tsuisou*) S.O.S. II & Phase-Jump timeline state.
     pub sos2_state: Sos2State,
+    /// Gen 2.0c (*Haganai Portable*) keywords, Neighbor's Club AAA, flowmap, and rank state.
+    pub haganai: HaganaiSubsystemState,
+    /// Active Gen 2.0c `OP 1005` interactive destination map overlay.
+    pub map_select: Option<MapSelectPresentation>,
+    /// Active Gen 2.0c `OP 1010` Neighbor's Club `AAA` timed choice overlay.
+    pub aaa_choice: Option<AaaChoicePresentation>,
+    /// Active transient toast banner for `OP 1004` keyword unlocks.
+    pub keyword_toast: Option<HaganaiKeywordToast>,
     pub unlocked_cgs: BTreeSet<String>,
     pub unlocked_bgms: BTreeSet<String>,
     pub cleared_endings: BTreeSet<String>,
@@ -915,6 +977,10 @@ impl Default for SceneState {
             document_popup: None,
             sos_state: SosState::default(),
             sos2_state: Sos2State::default(),
+            haganai: HaganaiSubsystemState::default(),
+            map_select: None,
+            aaa_choice: None,
+            keyword_toast: None,
             unlocked_cgs: BTreeSet::new(),
             unlocked_bgms: BTreeSet::new(),
             cleared_endings: BTreeSet::new(),
@@ -1147,6 +1213,11 @@ impl SceneHost {
                 return found.script_id;
             }
         }
+        if self.generation == EngineGeneration::Gen2_0c {
+            if let Some(found) = self.tables.script_list.find("_0011ess0") {
+                return found.script_id;
+            }
+        }
         for candidate in ["STARTPOINT", "AASTARTPOINT", "_AASTARTPOINT"] {
             if let Some(found) = self.tables.script_list.find(candidate) {
                 return found.script_id;
@@ -1158,12 +1229,13 @@ impl SceneHost {
     /// Returns the first playable story script ID:
     /// - Gen 1.0 (*Yakusoku*): `s_0000ess0`
     /// - Gen 2.0b (*Tsuisou*): `A01_07AA0`
+    /// - Gen 2.0c (*Haganai Portable*): `_0011ess0`
     /// - Gen 1.1 / 2.0 / 2.1: script `1` when script `0` is a debug jump menu `STARTPOINT`/`AASTARTPOINT`
     pub fn first_story_script_id(&self) -> usize {
         let entry = self.entry_script_id();
         if matches!(
             self.generation,
-            EngineGeneration::Gen1_0 | EngineGeneration::Gen2_0b
+            EngineGeneration::Gen1_0 | EngineGeneration::Gen2_0b | EngineGeneration::Gen2_0c
         ) {
             return entry;
         }
@@ -1249,12 +1321,17 @@ impl SceneHost {
         pack.entries.get(ordinal).cloned()
     }
 
-    /// Resolves a speaker display name from inline prefix or Gen 1.1 `charaname.txt`.
+    /// Resolves a speaker display name from inline prefix, Gen 2.0c speaker IDs, or Gen 1.1 `charaname.txt`.
     pub fn resolve_speaker_name(&self, speaker_id: i16, line: &DialogueLine) -> Option<String> {
         if let Some(ref name) = line.speaker_name {
             return Some(name.clone());
         }
         if speaker_id >= 0 {
+            if self.generation == EngineGeneration::Gen2_0c {
+                if let Some(name) = haganai_speaker_name(speaker_id) {
+                    return Some(name.to_string());
+                }
+            }
             if let Some(ref charas) = self.tables.chara_names {
                 if let Some(entry) = charas.entries.get(speaker_id as usize) {
                     return Some(entry.name.clone());
@@ -1306,6 +1383,20 @@ impl SceneHost {
             .decode_seekmap_gim_path(&mut self.vfs, path)
             .ok()
             .flatten()
+    }
+
+    /// Reads raw bytes for Gen 2.0c `main_resource.dat/main_resource_data.dat/flowmap.dat/map.dat`.
+    pub fn read_haganai_flowmap_dat(&mut self) -> Option<Vec<u8>> {
+        let entry = self
+            .vfs
+            .seekmap()?
+            .leaf_entries()
+            .find(|e| {
+                let p = e.path.to_ascii_lowercase();
+                p.contains("flowmap.dat/") && e.name.eq_ignore_ascii_case("map.dat")
+            })
+            .cloned()?;
+        self.vfs.read_seekmap_entry(&entry).ok()
     }
 
     pub fn decode_seekmap_audio_asset(&mut self, path: &str) -> Option<ogw_audio::DecodedAudio> {
@@ -2253,6 +2344,12 @@ impl SceneHost {
                     }
                 }
             }
+            // Subcmd 15: RESET_STATE (Gen 2.0c *Haganai Portable*)
+            15 => {
+                if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    actor.reset_state();
+                }
+            }
             // Subcmd 16: SET_IDLE_MOTION (`args_u32[0]` = looping idle motion in `live2d_motion`)
             16 => {
                 let motion_id = args_u32.first().copied().unwrap_or(0) as usize;
@@ -2277,6 +2374,13 @@ impl SceneHost {
                     }
                 }
             }
+            // Subcmd 19: SET_SPECIAL_STATE (Gen 2.0c)
+            19 => {
+                let enabled = args_u32.first().copied().unwrap_or(0) != 0;
+                if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    actor.set_special_state(enabled);
+                }
+            }
             // Subcmd 20: SET_TWO_SHOT_MODE
             20 => {
                 let enabled = args_u32.first().copied().unwrap_or(0) != 0;
@@ -2292,6 +2396,27 @@ impl SceneHost {
                 let a = args_u32.get(3).copied().unwrap_or(255);
                 if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
                     actor.set_tint_rgba8(r, g, b, a);
+                }
+            }
+            // Subcmd 22: SET_LAYER_FLAG (Gen 2.0c)
+            22 => {
+                let flag = args_u32.first().copied().unwrap_or(0);
+                if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    actor.set_layer_flag(flag);
+                }
+            }
+            // Subcmd 24: SET_TINT_RGB `(r, g, b, duration_ms)` (Gen 2.0c; `slot_or_all < 0` tints all active slots)
+            24 => {
+                let r = args_u32.first().copied().unwrap_or(255).min(255) as u8;
+                let g = args_u32.get(1).copied().unwrap_or(255).min(255) as u8;
+                let b = args_u32.get(2).copied().unwrap_or(255).min(255) as u8;
+                let duration_ms = args_u32.get(3).copied().unwrap_or(0);
+                if (slot as i32) < 0 {
+                    for actor in self.state.live2d_portraits.values_mut() {
+                        actor.set_tint_u8(r, g, b, duration_ms);
+                    }
+                } else if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    actor.set_tint_u8(r, g, b, duration_ms);
                 }
             }
             _ => {}
@@ -2501,26 +2626,49 @@ impl VmHost for SceneHost {
         {
             Ok(asset) => {
                 if let Some(ref resolved) = asset {
-                    match cmd.layer {
-                        LayerSlot::Background
-                        | LayerSlot::BackgroundOverlay
-                        | LayerSlot::BackgroundSub => {
-                            self.state.stats.bg_resolved += 1;
-                            if cmd.layer == LayerSlot::Background {
-                                self.update_location_from_bg_path(&resolved.path);
+                    if self.generation == EngineGeneration::Gen2_0c {
+                        match cmd.layer {
+                            LayerSlot::Background
+                            | LayerSlot::BackgroundOverlay
+                            | LayerSlot::BackgroundSub
+                            | LayerSlot::EventCg => {
+                                self.state.stats.bg_resolved += 1;
+                                if cmd.layer == LayerSlot::Background {
+                                    self.update_location_from_bg_path(&resolved.path);
+                                }
+                            }
+                            LayerSlot::EventCgDiff | LayerSlot::CutIn | LayerSlot::CutInAlt => {
+                                self.state.stats.cg_resolved += 1;
+                                let cg_key =
+                                    format!("{}:{}", format_disc_id(&self.disc_id), cmd.image_id);
+                                self.state.unlocked_cgs.insert(cg_key);
+                            }
+                            LayerSlot::EffectOverlay | LayerSlot::Auxiliary(_) => {
+                                self.state.stats.effect_resolved += 1
                             }
                         }
-                        LayerSlot::EventCg | LayerSlot::EventCgDiff => {
-                            self.state.stats.cg_resolved += 1;
-                            let cg_key =
-                                format!("{}:{}", format_disc_id(&self.disc_id), cmd.image_id);
-                            self.state.unlocked_cgs.insert(cg_key);
-                        }
-                        LayerSlot::CutIn | LayerSlot::CutInAlt => {
-                            self.state.stats.cutin_resolved += 1
-                        }
-                        LayerSlot::EffectOverlay | LayerSlot::Auxiliary(_) => {
-                            self.state.stats.effect_resolved += 1
+                    } else {
+                        match cmd.layer {
+                            LayerSlot::Background
+                            | LayerSlot::BackgroundOverlay
+                            | LayerSlot::BackgroundSub => {
+                                self.state.stats.bg_resolved += 1;
+                                if cmd.layer == LayerSlot::Background {
+                                    self.update_location_from_bg_path(&resolved.path);
+                                }
+                            }
+                            LayerSlot::EventCg | LayerSlot::EventCgDiff => {
+                                self.state.stats.cg_resolved += 1;
+                                let cg_key =
+                                    format!("{}:{}", format_disc_id(&self.disc_id), cmd.image_id);
+                                self.state.unlocked_cgs.insert(cg_key);
+                            }
+                            LayerSlot::CutIn | LayerSlot::CutInAlt => {
+                                self.state.stats.cutin_resolved += 1
+                            }
+                            LayerSlot::EffectOverlay | LayerSlot::Auxiliary(_) => {
+                                self.state.stats.effect_resolved += 1
+                            }
                         }
                     }
                 }
@@ -2758,6 +2906,313 @@ impl VmHost for SceneHost {
             filename: filename.to_string(),
             skippable,
         });
+    }
+
+    fn on_bg_preload(&mut self, bg_id_a: i32, bg_id_b: i32) {
+        self.state.haganai.preloaded_bgs = [bg_id_a, bg_id_b];
+    }
+
+    fn on_dual_bg_effect(
+        &mut self,
+        _mode_a: i32,
+        _mode_b: i32,
+        _mode_c: i32,
+        id_a: i32,
+        id_b: i32,
+    ) {
+        self.state.haganai.last_dual_bg_ids = [id_a, id_b];
+    }
+
+    fn on_layer_fx_229(&mut self, mode: i32, duration_ms: u32) {
+        self.state.haganai.last_layer_fx_229 = Some((mode, duration_ms));
+    }
+
+    fn on_keyword_unlock(&mut self, keyword_id: u32) {
+        let (symbol, display_name) = self
+            .tables
+            .vl_flags
+            .as_ref()
+            .and_then(|vl| {
+                vl.entries
+                    .iter()
+                    .find(|e| !e.is_global && e.var_id == keyword_id)
+            })
+            .map(|e| {
+                let disp = e
+                    .comment
+                    .clone()
+                    .filter(|c| !c.trim().is_empty())
+                    .unwrap_or_else(|| e.name.clone());
+                (e.name.clone(), disp)
+            })
+            .unwrap_or_else(|| (format!("VL_KEYWORD_{keyword_id}"), format!("Keyword #{keyword_id}")));
+
+        if !self
+            .state
+            .haganai
+            .unlocked_keywords
+            .iter()
+            .any(|k| k.keyword_id == keyword_id)
+        {
+            self.state.haganai.unlocked_keywords.push(HaganaiKeywordRecord {
+                keyword_id,
+                symbol: symbol.clone(),
+                display_name: display_name.clone(),
+            });
+        }
+        self.state.keyword_toast = Some(HaganaiKeywordToast {
+            keyword_id,
+            symbol,
+            display_name,
+            remaining_secs: 3.5,
+        });
+    }
+
+    fn on_aaa_command(&mut self, opcode: u16, _mnemonic: &str, operands: &ObjOperands) {
+        self.state.haganai.aaa_active = true;
+        match (opcode, operands) {
+            // OP 1007: bind AAA slot -> character_id
+            (1007, ObjOperands::FixedI32(vals)) => {
+                let slot = vals.first().copied().unwrap_or(0).max(0) as u32;
+                let char_id = vals.get(1).copied().unwrap_or(0).max(0) as u32;
+                let entry = self
+                    .state
+                    .haganai
+                    .aaa_slots
+                    .entry(slot)
+                    .or_insert_with(|| default_aaa_slot(slot, char_id));
+                entry.character_id = char_id;
+                entry.visible = true;
+                if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    actor.character_id = char_id;
+                    actor.set_visible(true);
+                }
+            }
+            // OP 1008: hide AAA slot
+            (1008, ObjOperands::FixedI32(vals)) => {
+                let slot = vals.first().copied().unwrap_or(0).max(0) as u32;
+                if let Some(entry) = self.state.haganai.aaa_slots.get_mut(&slot) {
+                    entry.visible = false;
+                }
+                if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    actor.set_visible(false);
+                }
+            }
+            // OP 1011: AAA slot alpha fade
+            (1011, ObjOperands::FixedI32(vals)) => {
+                let slot = vals.first().copied().unwrap_or(0).max(0) as u32;
+                let alpha = (vals.get(1).copied().unwrap_or(255).clamp(0, 255) as f32) / 255.0;
+                if let Some(entry) = self.state.haganai.aaa_slots.get_mut(&slot) {
+                    entry.alpha = alpha;
+                    entry.visible = alpha > 0.001;
+                }
+                if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    actor.tint[3] = alpha;
+                    actor.set_visible(alpha > 0.001);
+                }
+            }
+            // OP 1014: AAA model/texture pack preset (slot, base_model_id, tex_ids...)
+            (
+                1014,
+                ObjOperands::HaganaiAaaExprPreset {
+                    slot,
+                    base_expr,
+                    expr_ids,
+                },
+            ) => {
+                let char_id = self
+                    .state
+                    .haganai
+                    .aaa_slots
+                    .get(slot)
+                    .map(|s| s.character_id)
+                    .unwrap_or(*slot);
+                let _ = (base_expr, expr_ids);
+                self.state
+                    .haganai
+                    .aaa_slots
+                    .entry(*slot)
+                    .or_insert_with(|| default_aaa_slot(*slot, char_id));
+            }
+            // OP 1015: AAA lip-sync / character binding
+            (1015, ObjOperands::FixedI32(vals)) => {
+                let slot = vals.first().copied().unwrap_or(0).max(0) as u32;
+                let char_id = vals.get(1).copied().unwrap_or(0).max(0) as u32;
+                let entry = self
+                    .state
+                    .haganai
+                    .aaa_slots
+                    .entry(slot)
+                    .or_insert_with(|| default_aaa_slot(slot, char_id));
+                entry.character_id = char_id;
+                if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    actor.character_id = char_id;
+                }
+            }
+            // OP 1016: AAA slot position offset
+            (1016, ObjOperands::FixedI32(vals)) => {
+                let slot = vals.first().copied().unwrap_or(0).max(0) as u32;
+                let px = vals.get(1).copied().unwrap_or(0);
+                let py = vals.get(2).copied().unwrap_or(0);
+                let entry = self
+                    .state
+                    .haganai
+                    .aaa_slots
+                    .entry(slot)
+                    .or_insert_with(|| default_aaa_slot(slot, slot));
+                entry.pos_x = px;
+                entry.pos_y = py;
+            }
+            // OP 1017: AAA slot idle motion
+            (1017, ObjOperands::FixedI32(vals)) => {
+                let slot = vals.first().copied().unwrap_or(0).max(0) as u32;
+                let motion_id = vals.get(1).copied().unwrap_or(0).max(0) as usize;
+                let entry = self
+                    .state
+                    .haganai
+                    .aaa_slots
+                    .entry(slot)
+                    .or_insert_with(|| default_aaa_slot(slot, slot));
+                entry.idle_motion_id = Some(motion_id as u32);
+                if let Ok(Some((_p, clip))) =
+                    self.assets.resolve_live2d_motion(&mut self.vfs, motion_id)
+                {
+                    if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                        actor.set_idle_motion_clip(motion_id, clip);
+                    }
+                }
+            }
+            // OP 1019: AAA slot scale (f32 bits in words 1 & 2)
+            (1019, ObjOperands::MixedWords { words }) => {
+                let slot = words.first().copied().unwrap_or(0);
+                let sx = words.get(1).map(|&w| f32::from_bits(w)).unwrap_or(1.0);
+                let sy = words.get(2).map(|&w| f32::from_bits(w)).unwrap_or(sx);
+                let entry = self
+                    .state
+                    .haganai
+                    .aaa_slots
+                    .entry(slot)
+                    .or_insert_with(|| default_aaa_slot(slot, slot));
+                if sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0 {
+                    entry.scale_x = sx;
+                    entry.scale_y = sy;
+                }
+            }
+            // OP 1026: AAA timed motion cue
+            (1026, ObjOperands::FixedI32(vals)) => {
+                let slot = vals.first().copied().unwrap_or(0).max(0) as u32;
+                let motion_id = vals.get(1).copied().unwrap_or(0).max(0) as usize;
+                if let Ok(Some((path, clip))) =
+                    self.assets.resolve_live2d_motion(&mut self.vfs, motion_id)
+                {
+                    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                    if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                        actor.play_motion_clip(motion_id, name, clip, false);
+                    }
+                }
+            }
+            // OP 1027: AAA timed expression cue
+            (1027, ObjOperands::FixedI32(vals)) => {
+                let slot = vals.first().copied().unwrap_or(0).max(0) as u32;
+                let expr_id = vals.get(1).copied().unwrap_or(0).max(0) as u32;
+                if let Some(entry) = self.state.haganai.aaa_slots.get_mut(&slot) {
+                    entry.expr_id = Some(expr_id);
+                }
+                if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    actor.set_expression_id(expr_id, 1.0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_aaa_dialogue(
+        &mut self,
+        script_id: usize,
+        insn_index: usize,
+        voice_id: u32,
+        speaker_id: i32,
+        line: &DialogueLine,
+        pos_x: u32,
+        pos_y: u32,
+        scale: f32,
+        duration_ms: u32,
+        fade_ms: u32,
+    ) {
+        self.state.haganai.aaa_active = true;
+        let speaker_name = if speaker_id >= 0 {
+            haganai_speaker_name(speaker_id as i16).map(str::to_string)
+        } else {
+            None
+        };
+        let dur = duration_ms.max(800);
+        let bubble = HaganaiAaaBubbleState {
+            voice_id,
+            speaker_id,
+            speaker_name: speaker_name.clone(),
+            text: line.plain_text(),
+            pos_x,
+            pos_y,
+            scale: if scale.is_finite() && scale > 0.05 {
+                scale
+            } else {
+                1.0
+            },
+            remaining_ms: dur as f32,
+            duration_ms: dur,
+            fade_ms,
+            bubble_slot: self.state.haganai.aaa_bubbles.len() as u32,
+            bubble_style: 0,
+        };
+        // Keep floating bubbles bounded (max 4 concurrent)
+        if self.state.haganai.aaa_bubbles.len() >= 4 {
+            self.state.haganai.aaa_bubbles.remove(0);
+        }
+        self.state.haganai.aaa_bubbles.push(bubble);
+
+        // Record in backlog and trigger voice cue
+        self.state.backlog.push_back(BacklogEntry {
+            script_id,
+            insn_index,
+            speaker: speaker_name,
+            line: line.clone(),
+            voice_id: voice_id as i16,
+        });
+        while self.state.backlog.len() > MAX_BACKLOG_ENTRIES {
+            self.state.backlog.pop_front();
+        }
+        if voice_id > 0 {
+            self.state.audio_cues.push(AudioCue::PlayVoice {
+                voice_id,
+                script_id,
+                insn_index,
+                lip_sync: None,
+            });
+        }
+    }
+
+    fn on_flowmap_node(&mut self, node_id: u32) {
+        self.state.haganai.current_flowmap_node = Some(node_id);
+        self.state.haganai.visited_flowmap_nodes.insert(node_id);
+        self.state
+            .visited_flowchart_nodes
+            .insert(format!("HAGANAI_NODE_{node_id:03}"));
+    }
+
+    fn on_haganai_mode(&mut self, enable: bool, mode_id: u32) {
+        self.state.haganai.active_mode_enabled = enable;
+        self.state.haganai.active_mode_id = Some(mode_id);
+        if !enable && mode_id == 3 {
+            self.state.haganai.aaa_active = false;
+            self.state.haganai.aaa_bubbles.clear();
+        }
+    }
+
+    fn on_tomo_rank_check(&mut self) -> Option<i32> {
+        let rank = self.state.haganai.compute_tomo_rank();
+        self.state.haganai.last_tomo_rank = Some(rank);
+        Some(rank)
     }
 
     fn on_game_command(&mut self, opcode: u16, _mnemonic: &str, operands: &ObjOperands) {
@@ -4065,6 +4520,24 @@ impl SceneRuntime {
                 self.host.state.last_ois_hit = None;
             }
         }
+        // Tick Gen 2.0c keyword unlock toast & floating AAA bubbles
+        if let Some(ref mut toast) = self.host.state.keyword_toast {
+            toast.remaining_secs = (toast.remaining_secs - dt).max(0.0);
+            if toast.remaining_secs <= 0.0 {
+                self.host.state.keyword_toast = None;
+            }
+        }
+        if !self.host.state.haganai.aaa_bubbles.is_empty() {
+            let dt_ms = dt * 1000.0;
+            for b in &mut self.host.state.haganai.aaa_bubbles {
+                b.remaining_ms = (b.remaining_ms - dt_ms).max(0.0);
+            }
+            self.host
+                .state
+                .haganai
+                .aaa_bubbles
+                .retain(|b| b.remaining_ms > 0.0);
+        }
 
         // 2. Update portrait animations & audio-synced lip-sync mouth openness.
         let (speaker_slot, mouth_open) = if let Some(ref dlg) = self.host.state.dialogue {
@@ -4106,16 +4579,33 @@ impl SceneRuntime {
             Some((speaker_slot - 200) as u32)
         } else if speaker_slot >= 0 {
             Some(speaker_slot as u32)
+        } else if let Some(b) = self.host.state.haganai.aaa_bubbles.last() {
+            (b.speaker_id >= 0).then_some(b.speaker_id as u32)
         } else {
             None
         };
-        let target_l2d_exists =
-            target_l2d_slot.is_some_and(|tgt| self.host.state.live2d_portraits.contains_key(&tgt));
+        let is_gen20c = self.host.generation == EngineGeneration::Gen2_0c;
+        let target_char_exists = is_gen20c
+            && target_l2d_slot.is_some_and(|tgt| {
+                self.host
+                    .state
+                    .live2d_portraits
+                    .values()
+                    .any(|p| p.visible && p.character_id == tgt)
+            });
+        let target_l2d_exists = target_char_exists
+            || target_l2d_slot
+                .is_some_and(|tgt| self.host.state.live2d_portraits.contains_key(&tgt));
         let mut meshes_evaluated = 0usize;
         for (&slot, actor) in self.host.state.live2d_portraits.iter_mut() {
             let is_speaking = match target_l2d_slot {
                 Some(tgt) => {
-                    tgt == slot || (visible_l2d_count == 1 && actor.visible && !target_l2d_exists)
+                    if target_char_exists {
+                        actor.visible && actor.character_id == tgt
+                    } else {
+                        tgt == slot
+                            || (visible_l2d_count == 1 && actor.visible && !target_l2d_exists)
+                    }
                 }
                 None => false,
             };
@@ -4177,11 +4667,23 @@ impl SceneRuntime {
                     self.resolve_tsukkomi(false)?;
                 }
             }
+            RuntimeBlock::AaaChoice => {
+                let timed_out = if let Some(ref mut aaa) = self.host.state.aaa_choice {
+                    aaa.remaining_secs = (aaa.remaining_secs - dt).max(0.0);
+                    aaa.remaining_secs <= 0.0
+                } else {
+                    false
+                };
+                if timed_out {
+                    self.resolve_aaa_timeout()?;
+                }
+            }
             RuntimeBlock::Ready
             | RuntimeBlock::Choice
             | RuntimeBlock::OisChoice
             | RuntimeBlock::MpTopicMenu
             | RuntimeBlock::DocumentPopup
+            | RuntimeBlock::MapSelect
             | RuntimeBlock::Movie
             | RuntimeBlock::Halted => {}
         }
@@ -4436,6 +4938,70 @@ impl SceneRuntime {
                     }
                     self.vm.choose(0)?;
                 }
+                VmYield::MapSelect {
+                    map_id, hide_flags, ..
+                } => {
+                    let places = self
+                        .host
+                        .tables
+                        .map_csvs
+                        .get(&map_id)
+                        .map(|m| {
+                            m.visible_places(&hide_flags)
+                                .into_iter()
+                                .map(|(raw_index, p)| MapSelectPlaceView {
+                                    raw_index,
+                                    map_name: p.map_name.clone(),
+                                    place_name: p.place_name.clone(),
+                                    x: p.x,
+                                    y: p.y,
+                                    script_stem: p.script_stem.clone(),
+                                    chara_image: p.chara_image.clone(),
+                                    scale: p.scale,
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    self.host.state.map_select = Some(MapSelectPresentation {
+                        map_id,
+                        hide_flags,
+                        places,
+                        selected: 0,
+                    });
+                    self.block = RuntimeBlock::MapSelect;
+                    return Ok(());
+                }
+                VmYield::AaaDialogue { .. } => {
+                    // Non-blocking floating bubble already pushed via `on_aaa_dialogue`; keep stepping.
+                    continue;
+                }
+                VmYield::AaaChoice {
+                    script_id,
+                    insn_index,
+                    options,
+                    default_target,
+                    targets,
+                    mode,
+                    flag,
+                    voice_id,
+                } => {
+                    let timeout_secs = 12.0f32;
+                    self.host.state.aaa_choice = Some(AaaChoicePresentation {
+                        script_id,
+                        insn_index,
+                        options,
+                        default_target,
+                        targets,
+                        mode,
+                        flag,
+                        voice_id,
+                        selected: 0,
+                        timeout_secs,
+                        remaining_secs: timeout_secs,
+                    });
+                    self.block = RuntimeBlock::AaaChoice;
+                    return Ok(());
+                }
                 VmYield::Movie {
                     filename,
                     skippable,
@@ -4527,6 +5093,30 @@ impl SceneRuntime {
             RuntimeBlock::DocumentPopup => {
                 self.block = RuntimeBlock::Ready;
                 self.step_until_blocked(256)
+            }
+            RuntimeBlock::MapSelect => {
+                let sel = self
+                    .host
+                    .state
+                    .map_select
+                    .as_ref()
+                    .map(|m| m.selected)
+                    .unwrap_or(0);
+                self.select_map_place(sel)
+            }
+            RuntimeBlock::AaaChoice => {
+                let (sel, has_opts) = self
+                    .host
+                    .state
+                    .aaa_choice
+                    .as_ref()
+                    .map(|a| (a.selected, !a.options.is_empty()))
+                    .unwrap_or((0, false));
+                if has_opts {
+                    self.resolve_aaa_choice(sel)
+                } else {
+                    self.resolve_aaa_timeout()
+                }
             }
             RuntimeBlock::Tsukkomi => self.resolve_tsukkomi(true),
             RuntimeBlock::Movie => self.skip_movie(),
@@ -4780,6 +5370,38 @@ impl SceneRuntime {
         self.step_until_blocked(256)
     }
 
+    /// Resolves an active Gen 2.0c `OP 1005` Map Select prompt by picking visible destination index.
+    pub fn select_map_place(&mut self, visible_index: usize) -> Result<()> {
+        let target_stem = self
+            .host
+            .state
+            .map_select
+            .as_ref()
+            .and_then(|m| m.places.get(visible_index))
+            .map(|p| p.script_stem.clone());
+        self.vm
+            .resolve_map_select(&mut self.host, target_stem.as_deref())?;
+        self.host.state.map_select = None;
+        self.block = RuntimeBlock::Ready;
+        self.step_until_blocked(256)
+    }
+
+    /// Resolves an active Gen 2.0c `OP 1010` Neighbor's Club `AAA` choice prompt by option index.
+    pub fn resolve_aaa_choice(&mut self, option_index: usize) -> Result<()> {
+        self.vm.choose(option_index)?;
+        self.host.state.aaa_choice = None;
+        self.block = RuntimeBlock::Ready;
+        self.step_until_blocked(256)
+    }
+
+    /// Resolves an active Gen 2.0c `OP 1010` Neighbor's Club `AAA` choice prompt via timeout fallback.
+    pub fn resolve_aaa_timeout(&mut self) -> Result<()> {
+        self.vm.resolve_aaa_timeout()?;
+        self.host.state.aaa_choice = None;
+        self.block = RuntimeBlock::Ready;
+        self.step_until_blocked(256)
+    }
+
     /// Checks whether a virtual `480×272` click lands inside the active Tsukkomi hit rectangle.
     pub fn click_tsukkomi_virtual(&mut self, vx: f32, vy: f32) -> Result<bool> {
         let Some(ref tsuk) = self.host.state.tsukkomi else {
@@ -4823,6 +5445,18 @@ impl SceneRuntime {
             if total > 0 {
                 let next = (ois.selected as isize + delta).rem_euclid(total as isize) as usize;
                 ois.selected = next;
+            }
+        } else if let Some(ref mut ms) = self.host.state.map_select {
+            let total = ms.places.len();
+            if total > 0 {
+                let next = (ms.selected as isize + delta).rem_euclid(total as isize) as usize;
+                ms.selected = next;
+            }
+        } else if let Some(ref mut aaa) = self.host.state.aaa_choice {
+            let total = aaa.options.len();
+            if total > 0 {
+                let next = (aaa.selected as isize + delta).rem_euclid(total as isize) as usize;
+                aaa.selected = next;
             }
         } else if let Some(ref mut mp) = self.host.state.mp_topic_menu {
             if let Some(topic_idx) = mp.expanded_topic {
@@ -4965,6 +5599,11 @@ impl SceneRuntime {
             } else {
                 None
             },
+            haganai_state: if self.host.generation == EngineGeneration::Gen2_0c {
+                Some(self.host.state.haganai.clone())
+            } else {
+                None
+            },
         }
     }
 
@@ -5025,6 +5664,10 @@ impl SceneRuntime {
         self.host.state.document_popup = snap.document_popup;
         self.host.state.sos_state = snap.sos_state.unwrap_or_default();
         self.host.state.sos2_state = snap.sos2_state.unwrap_or_default();
+        self.host.state.haganai = snap.haganai_state.unwrap_or_default();
+        self.host.state.map_select = None;
+        self.host.state.aaa_choice = None;
+        self.host.state.keyword_toast = None;
         self.host.state.mp_topic_menu = None;
         self.host.state.dialogue = None;
         self.host.state.choice = None;
@@ -5269,6 +5912,36 @@ fn build_sos2_topic_presentation(
 
 fn clean_choice_label(opt: &ChoiceOption) -> String {
     opt.text.trim_start_matches('\t').trim().to_string()
+}
+
+/// Empirically verified speaker names for Gen 2.0c (*Boku wa Tomodachi ga Sukunai Portable*).
+pub fn haganai_speaker_name(speaker_id: i16) -> Option<&'static str> {
+    match speaker_id {
+        0 => Some("夜空"),
+        1 => Some("星奈"),
+        2 => Some("幸村"),
+        3 => Some("理科"),
+        4 => Some("小鳩"),
+        5 => Some("マリア"),
+        6 => Some("天馬"),
+        7 => Some("小鷹"),
+        _ => None,
+    }
+}
+
+fn default_aaa_slot(slot: u32, character_id: u32) -> HaganaiAaaSlotBinding {
+    HaganaiAaaSlotBinding {
+        slot,
+        character_id,
+        visible: true,
+        alpha: 1.0,
+        pos_x: 0,
+        pos_y: 0,
+        scale_x: 1.0,
+        scale_y: 1.0,
+        idle_motion_id: None,
+        expr_id: None,
+    }
 }
 
 /// Derives the `mptable.dat.gz` character CSV key from a MotionPortrait bundle name
@@ -6953,6 +7626,443 @@ mod tests {
         assert_eq!(rt.state().sos2_state.hour, 10);
         assert!(rt.state().motion_portrait.is_some());
         assert!(rt.state().stats.resolution_errors.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&ovr_dir);
+        let _ = std::fs::remove_dir_all(&save_dir);
+    }
+
+    fn push_u16_str(buf: &mut Vec<u8>, s: &str) {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        buf.extend_from_slice(&(units.len() as u32).to_le_bytes());
+        for u in units {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+
+    fn build_synthetic_haganai_flowmap_dat() -> Vec<u8> {
+        let mut out = Vec::new();
+        for w in [1u32, 1, 1] {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        push_u16_str(&mut out, "header");
+        for w in [1u32, 1] {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        push_u16_str(&mut out, "header");
+        out.extend_from_slice(&2u32.to_le_bytes()); // 2 nodes
+
+        // Node 0: Start
+        out.push(1); // kind
+        out.push(24); // grid_y
+        out.extend_from_slice(&1u16.to_be_bytes()); // grid_x
+        out.push(0); // flag
+        out.extend_from_slice(&1u16.to_le_bytes()); // 1 CG id
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // 1 keyword id
+        out.extend_from_slice(&9u16.to_le_bytes());
+        push_u16_str(&mut out, "プロローグ");
+        push_u16_str(&mut out, "南の島で");
+        push_u16_str(&mut out, "");
+        push_u16_str(&mut out, "");
+        push_u16_str(&mut out, "");
+        push_u16_str(&mut out, "共通ルート");
+
+        // Node 1: Ending
+        out.push(4); // kind = ending
+        out.push(13); // grid_y
+        out.extend_from_slice(&2u16.to_be_bytes()); // grid_x
+        out.push(0);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        push_u16_str(&mut out, "夜空ルートED");
+        push_u16_str(&mut out, "エンディング");
+        push_u16_str(&mut out, "選択肢A");
+        push_u16_str(&mut out, "");
+        push_u16_str(&mut out, "");
+        push_u16_str(&mut out, "夜空ルート");
+
+        // 1 edge: 0 -> 1
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn haganai_gen20c_full_subsystem_live2d_flowmap_gallery_translation_and_save_roundtrip() {
+        let unique = format!(
+            "ogw_haganai_full_{}_{}",
+            std::process::id(),
+            SaveSnapshot::now_unix()
+        );
+        let root = std::env::temp_dir().join(&unique);
+        let ovr_dir = std::env::temp_dir().join(format!("{unique}_ovr"));
+        let save_dir = std::env::temp_dir().join(format!("{unique}_saves"));
+        let sys_dir = root.join("PSP_GAME/SYSDIR");
+        let usr_dir = root.join("PSP_GAME/USRDIR");
+        let ins_dir = root.join("PSP_GAME/INSDIR");
+        std::fs::create_dir_all(&sys_dir).unwrap();
+        std::fs::create_dir_all(&usr_dir).unwrap();
+        std::fs::create_dir_all(&ins_dir).unwrap();
+        std::fs::create_dir_all(ovr_dir.join("ULJS-00459/translations")).unwrap();
+
+        std::fs::write(root.join("UMD_DATA.BIN"), b"ULJS-00459|0000000000000000|0001|G").unwrap();
+        std::fs::write(sys_dir.join("EBOOT.BIN"), b"\x7fELF").unwrap();
+
+        // Minimal synthetic Live2D .moc v9 & .gim
+        let moc_bytes = ogw_live2d::build_synthetic_moc(1280, 1380, ogw_live2d::BlendMode::Alpha);
+        let gim_bytes = build_synthetic_gim(4, 4);
+
+        // Script 0: `_0000Index` (developer jump menu — must be skipped!)
+        let s0_raw = build_synthetic_obj("2012/01/12", &[(705, &[0u8; 4])]);
+
+        // Script 1: `_0011ess0` (real entry!)
+        //   [0] OP 1800 flowmap node 0
+        //   [1] OP 1004 keyword 9 (ビーチバレー)
+        //   [2] OP 1900 mode (1, 2)
+        //   [3] OP 1901 tomo rank check -> L[997]
+        //   [4] OP 227  bg preload (14, 15)
+        //   [5] OP 226  dual bg effect (0, 3, 2, 14, 15)
+        //   [6] OP 229  layer fx 229 (245, 400)
+        //   [7] OP 1500 sub=2 load model 0 into slot 0
+        //   [8] OP 1500 sub=3 visible slot 0 = 1
+        //   [9] OP 1500 sub=7 slot 0 char_id = 1 (星奈)
+        //  [10] OP 1500 sub=19 special_state slot 0 = 1
+        //  [11] OP 1500 sub=22 layer_flag slot 0 = 2
+        //  [12] OP 1500 sub=24 tint_u8 all slots (-1) -> (128, 192, 255, 0)
+        //  [13] OP 100  dialogue with ≪RUBY≫ markup & speaker_id=1 (星奈)
+        //  [14] OP 1005 map select "0", hide [0]
+        //  [15] OP 705  return
+        let l2d_load: Vec<u8> = [2i32, 1, 0, 0, 0, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let l2d_vis: Vec<u8> = [3i32, 0, 1, 0, 0, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let l2d_char: Vec<u8> = [7i32, 0, 1, 0, 0, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let l2d_spec: Vec<u8> = [19i32, 0, 1]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let l2d_lflag: Vec<u8> = [22i32, 0, 2, 0, 0, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let l2d_tint_all: Vec<u8> = [24i32, -1, 128, 192, 255, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+
+        let mut op100_msg = vec![0u8];
+        op100_msg.extend_from_slice(&(-1i16).to_le_bytes());
+        op100_msg.extend_from_slice(&1i16.to_le_bytes()); // 星奈
+        push_u16_str(
+            &mut op100_msg,
+            "≪RUBY≫隣人部≪RT COLOR=#FFFFFF≫りんじんぶ≪/RUBY≫よ！",
+        );
+
+        let mut op1005 = Vec::new();
+        push_u16_str(&mut op1005, "0");
+        op1005.extend_from_slice(&1u32.to_le_bytes());
+        op1005.extend_from_slice(&0u32.to_le_bytes()); // hide index 0
+
+        let s1_raw = build_synthetic_obj(
+            "2012/01/12",
+            &[
+                (1800, &[0u8; 8]),
+                (1004, &[9, 0, 0, 0, 0, 0, 0, 0]),
+                (1900, &[1, 0, 0, 0, 2, 0, 0, 0]),
+                (1901, &[0u8; 8]),
+                (
+                    227,
+                    &[14i32, 15]
+                        .into_iter()
+                        .flat_map(i32::to_le_bytes)
+                        .collect::<Vec<_>>(),
+                ),
+                (
+                    226,
+                    &[0i32, 3, 2, 14, 15, 0]
+                        .into_iter()
+                        .flat_map(i32::to_le_bytes)
+                        .collect::<Vec<_>>(),
+                ),
+                (
+                    229,
+                    &[245i32, 400, 0, 0, 0, 0]
+                        .into_iter()
+                        .flat_map(i32::to_le_bytes)
+                        .collect::<Vec<_>>(),
+                ),
+                (1500, &l2d_load),
+                (1500, &l2d_vis),
+                (1500, &l2d_char),
+                (1500, &l2d_spec),
+                (1500, &l2d_lflag),
+                (1500, &l2d_tint_all),
+                (100, &op100_msg),
+                (1005, &op1005),
+                (705, &[0u8; 4]),
+            ],
+        );
+
+        // Script 2: `_0021yoz0` (destination jumped to by MapSelect -> runs AAA conversation!)
+        let mut aaa_opt0 = Vec::new();
+        for w in [0u32, 0, 0, 0] {
+            aaa_opt0.extend_from_slice(&w.to_le_bytes());
+        }
+        push_u16_str(&mut aaa_opt0, "夜空に話す");
+        let mut aaa_dlg = Vec::new();
+        aaa_dlg.extend_from_slice(&0u32.to_le_bytes()); // voice_id = 0
+        aaa_dlg.extend_from_slice(&0i32.to_le_bytes()); // speaker_id = 0 (夜空)
+        push_u16_str(&mut aaa_dlg, "ふっ、おせーぞ。");
+        for w in [1u32, 80, 60, 0.7f32.to_bits(), 2500, 250, 0, 1] {
+            aaa_dlg.extend_from_slice(&w.to_le_bytes());
+        }
+        let aaa_result: Vec<u8> = [0u32, 5, 0, 0, 1, 6]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let s2_raw = build_synthetic_obj(
+            "2012/01/12",
+            &[
+                (1800, &[1u8, 0, 0, 0, 0, 0, 0, 0]),
+                (1007, &[0, 0, 0, 0, 0, 0, 0, 0]),
+                (1013, &aaa_opt0),
+                (1012, &aaa_dlg),
+                (1010, &aaa_result),
+                (705, &[0u8; 4]), // @5 default timeout
+                (1004, &[22, 0, 0, 0, 0, 0, 0, 0]), // @6 selected opt0 -> keyword 22!
+                (705, &[0u8; 4]), // @7
+            ],
+        );
+
+        let (map_csv_sjis, _, _) = encoding_rs::SHIFT_JIS.encode(
+            "ON,SET_MAP,無人島,mujin_hiru,0,0,480,272\r\n\
+             ON,SET_PLACE,無人島,波打ち際,355,210,_0000Index,1,yozo_03,52,80,2,2,0.8,0,1,2,2,1\r\n\
+             ON,SET_PLACE,無人島,海,400,135,_0021yoz0,1,sena_02,55,80,2,1,0.8,0,2,0,0,2\r\n",
+        );
+        let settings_raw = b"SET_MAP, 3\r\nSET_PLACE, 3\r\n";
+        let flowmap_bytes = build_synthetic_haganai_flowmap_dat();
+        let (album_sjis, _, _) = encoding_rs::SHIFT_JIS.encode(
+            "\"#line 1 \"\"temp2.txt\"\"\"\r\n\
+             隣人部活動中,0,-1,,,,0,,,,,,\r\n\
+             合宿だ！,-2,,,,,-1,,,,,,\r\n",
+        );
+        let vp_bytes = build_synthetic_gpda(&[]);
+
+        let mut archive = vec![0u8; 131072];
+        let mut cursor = 2048usize;
+        let mut put = |bytes: &[u8]| -> (usize, usize, u32) {
+            let off = cursor;
+            archive[off..off + bytes.len()].copy_from_slice(bytes);
+            cursor = (off + bytes.len() + 2047) & !2047;
+            (off, bytes.len(), crc32_mpeg2(bytes))
+        };
+        let (o_moc, l_moc, c_moc) = put(&moc_bytes);
+        let (o_tex, l_tex, c_tex) = put(&gim_bytes);
+        let (o_s0, l_s0, c_s0) = put(&s0_raw);
+        let (o_s1, l_s1, c_s1) = put(&s1_raw);
+        let (o_s2, l_s2, c_s2) = put(&s2_raw);
+        let (o_vp, l_vp, c_vp) = put(&vp_bytes);
+        let (o_mp, l_mp, c_mp) = put(map_csv_sjis.as_ref());
+        let (o_ms, l_ms, c_ms) = put(settings_raw);
+        let (o_fm, l_fm, c_fm) = put(&flowmap_bytes);
+        let (o_al, l_al, c_al) = put(album_sjis.as_ref());
+        std::fs::write(ins_dir.join("RES.DAT"), &archive).unwrap();
+
+        let sm_text = format!(
+            "resource.dat 0 131072 0 0 5 \r\n\
+             \tlive2d.dat  2048 8192 0 0 2 \r\n\
+             \t\tlive2d_model.dat  2048 4096 0 0 1 \r\n\
+             \t\t\tCG022.moc {o_moc} {l_moc} {c_moc} \r\n\
+             \t\tlive2d_texture.dat  4096 4096 0 0 1 \r\n\
+             \t\t\tCG022_texture_00.gim {o_tex} {l_tex} {c_tex} \r\n\
+             \tscript.dat  8192 32768 0 0 3 \r\n\
+             \t\t_0000Index.dat  8192 8192 0 0 2 \r\n\
+             \t\t\t_0000Index.obj.gz {o_s0} {l_s0} {c_s0} \r\n\
+             \t\t\t_0000Index.dat.gz {o_vp} {l_vp} {c_vp} \r\n\
+             \t\t_0011ess0.dat  16384 8192 0 0 2 \r\n\
+             \t\t\t_0011ess0.obj.gz {o_s1} {l_s1} {c_s1} \r\n\
+             \t\t\t_0011ess0.dat.gz {o_vp} {l_vp} {c_vp} \r\n\
+             \t\t_0021yoz0.dat  24576 8192 0 0 2 \r\n\
+             \t\t\t_0021yoz0.obj.gz {o_s2} {l_s2} {c_s2} \r\n\
+             \t\t\t_0021yoz0.dat.gz {o_vp} {l_vp} {c_vp} \r\n\
+             \timage_map.dat  40960 8192 0 0 1 \r\n\
+             \t\tcsv.dat  40960 8192 0 0 2 \r\n\
+             \t\t\tmap00.csv {o_mp} {l_mp} {c_mp} \r\n\
+             \t\t\tsettings.txt {o_ms} {l_ms} {c_ms} \r\n\
+             \tmain_resource.dat  49152 8192 0 0 1 \r\n\
+             \t\tmain_resource_data.dat  49152 8192 0 0 1 \r\n\
+             \t\t\tflowmap.dat  49152 8192 0 0 1 \r\n\
+             \t\t\t\tmap.dat {o_fm} {l_fm} {c_fm} \r\n\
+             \tomake.dat  57344 8192 0 0 1 \r\n\
+             \t\tomake_cg.dat  57344 8192 0 0 1 \r\n\
+             \t\t\tdata.dat  57344 8192 0 0 1 \r\n\
+             \t\t\t\tAlbumList.txt {o_al} {l_al} {c_al} \r\n"
+        );
+
+        // first.dat with trailing spaces, vl_flg.txt.gz, AND leftover Oreimo loadscriptimage.csv.gz
+        let (vl_sjis, _, _) = encoding_rs::SHIFT_JIS.encode(
+            "#define VL_KEYWORD_BEACHVOLLEY ?L9 //ビーチバレー\r\n\
+             #define VL_KEYWORD_BUINNOKIZUNA ?L22 //部員の絆\r\n",
+        );
+        let text_gpda = build_synthetic_gpda(&[
+            (
+                "scriptname.txt.gz",
+                b"_0000Index.txt\r\n_0011ess0.txt\r\n_0021yoz0.txt\r\n",
+            ),
+            ("selist.txt.gz", b"se001.hca\r\n"),
+            ("loadscriptimage.csv.gz", b"AASTARTPOINT.txt,0,0,0,1\r\n"),
+            ("vl_flg.txt.gz", vl_sjis.as_ref()),
+        ]);
+        let zz1_bytes: Vec<u8> = [3u32, 0, 0, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let zz2_bytes = 0u32.to_le_bytes().to_vec();
+        let zz3_bytes = 0u32.to_le_bytes().to_vec();
+        let script_meta = build_synthetic_gpda(&[
+            ("zz1.tmp", &zz1_bytes),
+            ("zz2.tmp", &zz2_bytes),
+            ("zz3.tmp", &zz3_bytes),
+        ]);
+        let first_bytes = build_synthetic_gpda(&[
+            ("text.dat ", &text_gpda),
+            ("script.dat ", &script_meta),
+            ("seekmap.dat ", sm_text.as_bytes()),
+        ]);
+        std::fs::write(usr_dir.join("first.dat"), &first_bytes).unwrap();
+        std::fs::write(usr_dir.join("bgm.awb"), &build_synthetic_afs2(&[], 32)).unwrap();
+        std::fs::write(usr_dir.join("se.awb"), &build_synthetic_afs2(&[], 32)).unwrap();
+        std::fs::write(usr_dir.join("voice.awb"), &build_synthetic_afs2(&[], 32)).unwrap();
+        std::fs::write(usr_dir.join("comment.awb"), &build_synthetic_afs2(&[], 32)).unwrap();
+
+        // Loose-file JSON translation overrides for `_0021yoz0` (OP 1012 + OP 1013!)
+        std::fs::write(
+            ovr_dir.join("ULJS-00459/translations/_0021yoz0.json"),
+            r#"{
+                "2": "Talk to Yozora",
+                "3": "Heh, you're late."
+            }"#,
+        )
+        .unwrap();
+
+        let vfs = MountedVfs::open(&root)
+            .unwrap()
+            .with_override_dir(ovr_dir.clone());
+        assert_eq!(vfs.features().generation, EngineGeneration::Gen2_0c);
+        assert_eq!(
+            crate::profile::lookup_known_game("ULJS-00459")
+                .unwrap()
+                .expected_generation,
+            EngineGeneration::Gen2_0c
+        );
+
+        let mut rt = SceneRuntime::open(vfs, None).unwrap();
+        // Skips _0000Index (0) and boots _0011ess0 (1)!
+        assert_eq!(rt.host().entry_script_id(), 1);
+        // Leftover Oreimo 1 loadscriptimage.csv.gz ignored on Gen 2.0c!
+        assert!(rt.host().tables().load_script_image.is_none());
+        assert_eq!(rt.host().tables().vl_flags.as_ref().unwrap().entries.len(), 2);
+        assert_eq!(rt.host().tables().map_csvs.len(), 1);
+
+        // Execute _0011ess0 up to dialogue [13]
+        rt.update(0.05).unwrap();
+        assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+        let dlg = rt.state().dialogue.as_ref().unwrap();
+        assert_eq!(dlg.speaker_name.as_deref(), Some("星奈"));
+        assert_eq!(dlg.line.plain_text(), "隣人部(りんじんぶ)よ！");
+        assert_eq!(rt.state().haganai.current_flowmap_node, Some(0));
+        assert_eq!(rt.state().haganai.unlocked_keywords.len(), 1);
+        assert_eq!(rt.state().haganai.unlocked_keywords[0].display_name, "ビーチバレー");
+        assert_eq!(
+            rt.state().keyword_toast.as_ref().unwrap().display_name,
+            "ビーチバレー"
+        );
+        assert_eq!(rt.state().haganai.active_mode_id, Some(2));
+        assert_eq!(rt.vm().get_var(ogw_script::VarScope::Local, 997), 4);
+        assert_eq!(rt.state().haganai.preloaded_bgs, [14, 15]);
+        assert_eq!(rt.state().haganai.last_dual_bg_ids, [14, 15]);
+        assert_eq!(rt.state().haganai.last_layer_fx_229, Some((245, 400)));
+
+        // Verify Live2D subcmds 15/19/22/24 + effective_tint()
+        let actor = rt.state().live2d_portraits.get(&0).unwrap();
+        assert_eq!(actor.character_id, 1);
+        assert!(actor.special_state());
+        assert_eq!(actor.layer_flag(), 2);
+        let eff = actor.effective_tint();
+        assert!((eff[0] - 128.0 / 255.0).abs() < 0.02);
+        assert!((eff[1] - 192.0 / 255.0).abs() < 0.02);
+        assert!((eff[2] - 1.0).abs() < 0.02);
+
+        // SaveManager JSON + 160x90 PNG thumbnail round-trip
+        let mgr = SaveManager::new(&save_dir);
+        let snap = rt.save_snapshot();
+        assert!(snap.haganai_state.is_some());
+        let thumb_rgba = vec![200u8; 4 * 4 * 4];
+        mgr.save_slot_with_thumbnail(0, &snap, Some((4, 4, &thumb_rgba)))
+            .unwrap();
+        let slots = mgr.list_slots(2);
+        assert!(slots[0].thumbnail_path.is_some());
+        let loaded = mgr.load_slot(0).unwrap();
+        assert_eq!(loaded, snap);
+
+        // Advance past dialogue -> OP 1005 MapSelect (index 0 hidden, only 海 -> _0021yoz0 visible!)
+        rt.advance().unwrap();
+        if *rt.block() == RuntimeBlock::Dialogue {
+            rt.advance().unwrap();
+        }
+        assert_eq!(*rt.block(), RuntimeBlock::MapSelect);
+        let ms = rt.state().map_select.as_ref().unwrap();
+        assert_eq!(ms.places.len(), 1);
+        assert_eq!(ms.places[0].place_name, "海");
+        assert_eq!(ms.places[0].script_stem, "_0021yoz0");
+
+        // Select destination -> jumps to _0021yoz0, runs AAA bubble + AAA choice with translations!
+        rt.select_map_place(0).unwrap();
+        assert_eq!(*rt.block(), RuntimeBlock::AaaChoice);
+        assert_eq!(rt.state().haganai.aaa_bubbles.len(), 1);
+        assert_eq!(rt.state().haganai.aaa_bubbles[0].text, "Heh, you're late.");
+        assert_eq!(
+            rt.state().aaa_choice.as_ref().unwrap().options[0].text,
+            "Talk to Yozora"
+        );
+        assert!(rt.state().stats.translation_overrides_applied >= 2);
+
+        // Resolve AAA choice option 0 -> unlocks keyword 22 (部員の絆) and halts!
+        rt.resolve_aaa_choice(0).unwrap();
+        assert_eq!(*rt.block(), RuntimeBlock::Halted);
+        assert_eq!(rt.state().haganai.unlocked_keywords.len(), 2);
+        assert_eq!(rt.state().haganai.unlocked_keywords[1].display_name, "部員の絆");
+
+        // Verify FlowchartGraph extracts Haganai flowmap.dat + OP 1800 script bindings
+        let flowchart = crate::flowchart::FlowchartGraph::extract_from_host(rt.host_mut());
+        assert_eq!(flowchart.generation, EngineGeneration::Gen2_0c);
+        assert_eq!(flowchart.nodes.len(), 2);
+        assert_eq!(flowchart.edges.len(), 1);
+        assert_eq!(flowchart.nodes[0].script_stem, "_0011ess0");
+        assert_eq!(flowchart.nodes[1].script_stem, "_0021yoz0");
+        assert_eq!(flowchart.nodes[1].kind, crate::flowchart::FlowchartNodeKind::Ending);
+
+        // Verify GalleryCatalog parses negated-ID AlbumList.txt cleanly
+        let gallery = rt.host_mut().build_gallery_catalog();
+        assert_eq!(gallery.cg_groups.len(), 2);
+        assert_eq!(gallery.cg_groups[0].event_image_ids, vec![0, 1]);
+        assert_eq!(gallery.cg_groups[1].event_image_ids, vec![2]);
+        assert_eq!(gallery.cg_groups[1].commentary_ids, vec![1]);
+
+        // Verify restore_snapshot brings back pre-MapSelect state cleanly
+        rt.restore_snapshot(loaded).unwrap();
+        assert_eq!(rt.state().haganai.unlocked_keywords.len(), 1);
+        assert!(rt.state().live2d_portraits.get(&0).unwrap().special_state());
+        assert_eq!(rt.state().live2d_portraits.get(&0).unwrap().layer_flag(), 2);
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&ovr_dir);

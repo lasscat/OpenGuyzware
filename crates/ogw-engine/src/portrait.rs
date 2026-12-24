@@ -301,6 +301,19 @@ pub struct SavedLive2dPortraitState {
     pub yandere: bool,
     pub idle_motion_id: Option<usize>,
     pub active_motion_id: Option<usize>,
+    /// Gen 2.0c `OP 1500 sub=19` special state flag.
+    #[serde(default)]
+    pub special_state: bool,
+    /// Gen 2.0c `OP 1500 sub=22` layer/fade flag.
+    #[serde(default)]
+    pub layer_flag: u32,
+    /// Gen 2.0c `OP 1500 sub=24` RGB tint multiplier.
+    #[serde(default = "default_tint_rgb")]
+    pub instance_tint_rgb: [f32; 3],
+}
+
+fn default_tint_rgb() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
 }
 
 /// Live2D 1.x `PortraitActor` backed by `ogw-live2d::Live2dModelInstance` and `.gim` texture atlases
@@ -511,6 +524,60 @@ impl Live2dPortraitActor {
         self.instance.set_yandere(enabled);
     }
 
+    /// Resets transient expression, pose, direction, hint, blush, yandere, special state,
+    /// layer flag, tint, and motion playback (`OP 1500 subcmd 15`).
+    pub fn reset_state(&mut self) {
+        self.expression_id = 0;
+        self.expression_weight = 0.0;
+        self.pose_id = 0;
+        self.pose_weight = 0.0;
+        self.direction_id = 0;
+        self.direction_weight = 0.0;
+        self.hint_id = 0;
+        self.blush = false;
+        self.yandere = false;
+        self.active_motion_id = None;
+        self.active_motion_name = None;
+        self.motion_looping = false;
+        self.tint = [1.0, 1.0, 1.0, 1.0];
+        self.instance.reset_state();
+    }
+
+    /// Sets the Gen 2.0c special slot state flag (`OP 1500 subcmd 19`).
+    pub fn set_special_state(&mut self, enabled: bool) {
+        self.instance.set_special_state(enabled);
+    }
+
+    pub fn special_state(&self) -> bool {
+        self.instance.special_state()
+    }
+
+    /// Sets the Gen 2.0c layer/fade flag (`OP 1500 subcmd 22`).
+    pub fn set_layer_flag(&mut self, flag: u32) {
+        self.instance.set_layer_flag(flag);
+    }
+
+    pub fn layer_flag(&self) -> u32 {
+        self.instance.layer_flag()
+    }
+
+    /// Sets 8-bit RGB tint with optional transition duration in ms (`OP 1500 subcmd 24`).
+    pub fn set_tint_u8(&mut self, r: u8, g: u8, b: u8, duration_ms: u32) {
+        self.instance.set_tint_u8(r, g, b, duration_ms);
+    }
+
+    /// Returns the combined straight-alpha RGBA tint multiplying `self.tint` (`sub=21`)
+    /// with `self.instance.tint_rgb()` (`sub=24`).
+    pub fn effective_tint(&self) -> [f32; 4] {
+        let ir = self.instance.tint_rgb();
+        [
+            (self.tint[0] * ir[0]).clamp(0.0, 2.0),
+            (self.tint[1] * ir[1]).clamp(0.0, 2.0),
+            (self.tint[2] * ir[2]).clamp(0.0, 2.0),
+            self.tint[3].clamp(0.0, 1.0),
+        ]
+    }
+
     pub fn set_idle_motion_clip(&mut self, motion_id: usize, clip: Arc<MotionClip>) {
         self.idle_motion_id = Some(motion_id);
         self.instance.set_idle_motion(clip);
@@ -615,6 +682,9 @@ impl Live2dPortraitActor {
             yandere: self.yandere,
             idle_motion_id: self.idle_motion_id,
             active_motion_id: self.active_motion_id,
+            special_state: self.instance.special_state(),
+            layer_flag: self.instance.layer_flag(),
+            instance_tint_rgb: self.instance.tint_rgb(),
         }
     }
 
@@ -634,6 +704,14 @@ impl Live2dPortraitActor {
         self.set_yandere(saved.yandere);
         self.idle_motion_id = saved.idle_motion_id;
         self.active_motion_id = saved.active_motion_id;
+        self.instance.set_special_state(saved.special_state);
+        self.instance.set_layer_flag(saved.layer_flag);
+        self.instance.set_tint_rgb(
+            saved.instance_tint_rgb[0],
+            saved.instance_tint_rgb[1],
+            saved.instance_tint_rgb[2],
+            0.0,
+        );
     }
 }
 

@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use ogw_script::{
     decode_shift_jis, yakusoku_speaker_name, CharaNameEntry, CharaNameTable, DialogueLine,
-    EnvPspConfig, FlistDir, IrScript, ItemListEntry, ItemListTable, LayerImageCmd,
-    LoadScriptImageTable, ObjScript, ObjV1Script, PlaceNameTable, PortraitOp, ScriptError,
-    ScriptList, ScriptListEntry, ScriptVm, SeList, Utf16Table, Utf8Table, VmHost, VmYield,
-    VoicePack, Zz1Table, Zz2Table, Zz3Table,
+    EnvPspConfig, FlistDir, HaganaiMapCsv, HaganaiMapSettings, IrScript, ItemListEntry,
+    ItemListTable, LayerImageCmd, LoadScriptImageTable, ObjScript, ObjV1Script, PlaceNameTable,
+    PortraitOp, ScriptError, ScriptList, ScriptListEntry, ScriptVm, SeList, Utf16Table, Utf8Table,
+    VlFlagTable, VmHost, VmYield, VoicePack, Zz1Table, Zz2Table, Zz3Table,
 };
 use ogw_vfs::{maybe_gunzip, EngineGeneration, MountedVfs, SeekmapEntry};
 
@@ -69,6 +69,12 @@ pub struct DiscTextTables {
     pub pamphlet_phases: Vec<TsuisouPhaseTable>,
     /// Gen 2.0b `stamp.dat/stamp.csv` collectible stamps.
     pub stamps: Vec<TsuisouStampEntry>,
+    /// Gen 2.0c `first.dat/text.dat/vl_flg.txt.gz` local/global flag definitions (keyword names, etc.).
+    pub vl_flags: Option<VlFlagTable>,
+    /// Gen 2.0c `image_map.dat/csv.dat/settings.txt` map UI configuration.
+    pub map_settings: Option<HaganaiMapSettings>,
+    /// Gen 2.0c `image_map.dat/csv.dat/map*.csv` interactive destination maps keyed by map ID (`"0".."21"`).
+    pub map_csvs: BTreeMap<String, HaganaiMapCsv>,
 }
 
 /// Resolved script location (seekmap entry or Gen 1.0 loose UMD path) and optional voicepack.
@@ -283,6 +289,7 @@ impl<'a> VfsScriptHost<'a> {
     /// Finds the disc's entry-point script across Gen 1.0–2.1:
     /// - Gen 1.0 (*Yakusoku*): `s_0000ess0`
     /// - Gen 2.0b (*Tsuisou*): `A01_07AA0` (skipping developer debug menus `A00_00AA0`/`A00_00AA1`)
+    /// - Gen 2.0c (*Haganai Portable*): `_0011ess0` (skipping developer jump menu `_0000Index`)
     /// - Gen 1.1 / 2.0 / 2.1: `STARTPOINT`, `AASTARTPOINT`, or `_AASTARTPOINT` (fallback `0`)
     pub fn entry_script_id(&self) -> usize {
         if self.generation == EngineGeneration::Gen1_0 {
@@ -295,6 +302,11 @@ impl<'a> VfsScriptHost<'a> {
         }
         if self.generation == EngineGeneration::Gen2_0b {
             if let Some(found) = self.tables.script_list.find("A01_07AA0") {
+                return found.script_id;
+            }
+        }
+        if self.generation == EngineGeneration::Gen2_0c {
+            if let Some(found) = self.tables.script_list.find("_0011ess0") {
                 return found.script_id;
             }
         }
@@ -386,6 +398,31 @@ impl<'a> VfsScriptHost<'a> {
                     final_yield = "OisTsukkomi".into();
                     vm.resolve_tsukkomi(true)?;
                 }
+                VmYield::MapSelect {
+                    map_id, hide_flags, ..
+                } => {
+                    choices_seen += 1;
+                    final_yield = format!("MapSelect({map_id})");
+                    let target_stem = self
+                        .tables
+                        .map_csvs
+                        .get(&map_id)
+                        .and_then(|m| m.visible_places(&hide_flags).into_iter().next())
+                        .map(|(_, p)| p.script_stem.clone());
+                    vm.resolve_map_select(self, target_stem.as_deref())?;
+                }
+                VmYield::AaaDialogue { .. } => {
+                    final_yield = "AaaDialogue".into();
+                }
+                VmYield::AaaChoice { options, .. } => {
+                    choices_seen += 1;
+                    final_yield = "AaaChoice".into();
+                    if !options.is_empty() {
+                        vm.choose(0)?;
+                    } else {
+                        vm.resolve_aaa_timeout()?;
+                    }
+                }
                 VmYield::Wait { .. } => {
                     final_yield = "Wait".into();
                 }
@@ -405,10 +442,10 @@ impl<'a> VfsScriptHost<'a> {
         }
 
         // Also smoke-step the first narrative scenario script (script #1 on Gen 1.1/2.0/2.1,
-        // or entry_script_id on Gen 1.0/2.0b where script #0/#1 may be debug menus).
+        // or entry_script_id on Gen 1.0/2.0b/2.0c where script #0 may be a debug menu).
         let narrative_sid = if matches!(
             self.generation,
-            EngineGeneration::Gen1_0 | EngineGeneration::Gen2_0b
+            EngineGeneration::Gen1_0 | EngineGeneration::Gen2_0b | EngineGeneration::Gen2_0c
         ) {
             start_id
         } else {
@@ -439,6 +476,24 @@ impl<'a> VfsScriptHost<'a> {
                     }
                     VmYield::OisTsukkomi { .. } => {
                         vm.resolve_tsukkomi(true)?;
+                    }
+                    VmYield::MapSelect {
+                        map_id, hide_flags, ..
+                    } => {
+                        let target_stem = self
+                            .tables
+                            .map_csvs
+                            .get(&map_id)
+                            .and_then(|m| m.visible_places(&hide_flags).into_iter().next())
+                            .map(|(_, p)| p.script_stem.clone());
+                        vm.resolve_map_select(self, target_stem.as_deref())?;
+                    }
+                    VmYield::AaaChoice { options, .. } => {
+                        if !options.is_empty() {
+                            vm.choose(0)?;
+                        } else {
+                            vm.resolve_aaa_timeout()?;
+                        }
                     }
                     VmYield::Halted | VmYield::StepLimitReached => break,
                     _ => {}
@@ -592,6 +647,9 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
             hint_mails: Vec::new(),
             pamphlet_phases: Vec::new(),
             stamps: Vec::new(),
+            vl_flags: None,
+            map_settings: None,
+            map_csvs: BTreeMap::new(),
         });
     }
 
@@ -616,6 +674,7 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
         None
     };
 
+    let generation = vfs.features().generation;
     let (
         utf8_table,
         utf16_table,
@@ -625,6 +684,7 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
         se_list,
         load_script_image,
         mut item_list,
+        vl_flags,
     ) = {
         let first = vfs.first_dat()?;
         let text_gpda = first.open_nested("text")?;
@@ -668,11 +728,20 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
         let se_list = read_opt(&["selist.txt.gz", "selist.txt"])
             .map(SeList::parse)
             .transpose()?;
-        let load_script_image = read_opt(&["loadscriptimage.csv.gz", "loadscriptimage.csv"])
-            .map(LoadScriptImageTable::parse)
-            .transpose()?;
+        // On Gen 2.0c (*Haganai Portable*), `first.dat/text.dat/loadscriptimage.csv.gz` is an
+        // uncleaned Oreimo 1 leftover (300 lines vs 674 Haganai scripts) — ignore it.
+        let load_script_image = if generation == EngineGeneration::Gen2_0c {
+            None
+        } else {
+            read_opt(&["loadscriptimage.csv.gz", "loadscriptimage.csv"])
+                .map(LoadScriptImageTable::parse)
+                .transpose()?
+        };
         let item_list = read_opt(&["ItemList.csv.gz", "ItemList.csv"])
             .map(ItemListTable::parse)
+            .transpose()?;
+        let vl_flags = read_opt(&["vl_flg.txt.gz", "vl_flg.txt"])
+            .map(VlFlagTable::parse)
             .transpose()?;
         (
             utf8_table,
@@ -683,6 +752,7 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
             se_list,
             load_script_image,
             item_list,
+            vl_flags,
         )
     };
 
@@ -691,6 +761,8 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
     let mut hint_mails = Vec::new();
     let mut pamphlet_phases = Vec::new();
     let mut stamps = Vec::new();
+    let mut map_settings: Option<HaganaiMapSettings> = None;
+    let mut map_csvs: BTreeMap<String, HaganaiMapCsv> = BTreeMap::new();
 
     if let Some(map) = vfs.seekmap().cloned() {
         let mut chara_csv_entry = None;
@@ -698,6 +770,8 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
         let mut hint_csv_entry = None;
         let mut stamp_csv_entry = None;
         let mut pamphlet_entries: Vec<(String, SeekmapEntry)> = Vec::new();
+        let mut map_settings_entry = None;
+        let mut map_csv_entries: Vec<(String, SeekmapEntry)> = Vec::new();
 
         for entry in map.leaf_entries() {
             let low = entry.name.to_ascii_lowercase();
@@ -718,6 +792,33 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
                     .unwrap_or(&entry.name)
                     .to_ascii_uppercase();
                 pamphlet_entries.push((phase_id, entry.clone()));
+            } else if path_low.contains("image_map.dat/") && low == "settings.txt" {
+                map_settings_entry = Some(entry.clone());
+            } else if path_low.contains("image_map.dat/")
+                && low.starts_with("map")
+                && low.ends_with(".csv")
+            {
+                if let Some(num_str) = low
+                    .strip_prefix("map")
+                    .and_then(|s| s.strip_suffix(".csv"))
+                {
+                    if let Ok(num) = num_str.parse::<u32>() {
+                        map_csv_entries.push((num.to_string(), entry.clone()));
+                    }
+                }
+            }
+        }
+
+        if let Some(entry) = map_settings_entry {
+            if let Ok(raw) = vfs.read_seekmap_entry(&entry) {
+                map_settings = HaganaiMapSettings::parse(&raw).ok();
+            }
+        }
+        for (map_id, entry) in map_csv_entries {
+            if let Ok(raw) = vfs.read_seekmap_entry(&entry) {
+                if let Ok(parsed) = HaganaiMapCsv::parse(&raw) {
+                    map_csvs.insert(map_id, parsed);
+                }
             }
         }
 
@@ -768,6 +869,9 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
         hint_mails,
         pamphlet_phases,
         stamps,
+        vl_flags,
+        map_settings,
+        map_csvs,
     })
 }
 

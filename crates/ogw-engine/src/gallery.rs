@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ogw_audio::{AfsReader, AwbReader};
-use ogw_script::decode_shift_jis;
-use ogw_vfs::{format_disc_id, maybe_gunzip, MountedVfs, SeekmapEntry};
+use ogw_script::{decode_shift_jis, HaganaiAlbumList};
+use ogw_vfs::{format_disc_id, maybe_gunzip, EngineGeneration, MountedVfs, SeekmapEntry};
 use ogw_video::PsmfDemuxer;
 use serde::{Deserialize, Serialize};
 
@@ -206,6 +206,27 @@ impl GalleryCatalog {
     }
 }
 
+/// Parses Gen 2.0c (*Haganai Portable*) `omake.dat/omake_cg.dat/data.dat/AlbumList.txt`
+/// (Shift-JIS `#line`-prefixed CSV with negated CG/commentary IDs) into [`CgGalleryGroup`]s.
+pub fn parse_haganai_album_list(raw: &[u8]) -> Vec<CgGalleryGroup> {
+    let Ok(album) = HaganaiAlbumList::parse(raw) else {
+        return Vec::new();
+    };
+    album
+        .entries
+        .into_iter()
+        .map(|e| CgGalleryGroup {
+            index: e.index,
+            title: e.title,
+            event_image_ids: e.event_image_ids,
+            commentary_ids: e.commentary_ids,
+            thumbnail_path: None,
+            album_voice_path: None,
+            loose_gim_paths: Vec::new(),
+        })
+        .collect()
+}
+
 /// Parses Oreimo `omake/omake_cg/AlbumList.txt` (Shift-JIS C-preprocessed CSV) into [`CgGalleryGroup`]s.
 ///
 /// Handles both Gen 2.0 (*Oreimo Portable*, 11..14 cols: cols `1..6` = `image_event` IDs, cols `6..` =
@@ -357,10 +378,14 @@ fn build_cg_gallery_groups(
     });
     if let Some(entry) = oreimo_album_entry {
         if let Ok(raw) = vfs.read_seekmap_entry(&entry) {
-            let mut groups = parse_oreimo_album_list(&raw);
+            let mut groups = if vfs.features().generation == EngineGeneration::Gen2_0c {
+                parse_haganai_album_list(&raw)
+            } else {
+                parse_oreimo_album_list(&raw)
+            };
             // Attach `cg_thumbNNN.gim` thumbnails when present in `omake/omake_cg/thumb/`
             if let Some(map) = vfs.seekmap() {
-                let thumbs: Vec<String> = map
+                let mut thumbs: Vec<String> = map
                     .leaf_entries()
                     .filter(|e| {
                         let low = e.name.to_ascii_lowercase();
@@ -369,6 +394,7 @@ fn build_cg_gallery_groups(
                     })
                     .map(|e| e.path.clone())
                     .collect();
+                thumbs.sort_by_key(|p| p.to_ascii_lowercase());
                 for (i, g) in groups.iter_mut().enumerate() {
                     if let Some(tp) = thumbs.get(i) {
                         g.thumbnail_path = Some(tp.clone());
@@ -483,14 +509,24 @@ fn build_music_and_commentary_tracks(
         return (bgm, commentary);
     }
 
+    let has_bgm_awb = vfs.umd().list_files().iter().any(|f| {
+        f.path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&f.path)
+            .eq_ignore_ascii_case("bgm.awb")
+    });
     for f in vfs.umd().list_files() {
         let base = f.path.rsplit('/').next().unwrap_or(&f.path);
         let low = base.to_ascii_lowercase();
         let is_comment = low == "comment.awb";
-        let is_bgm_bank = matches!(
-            low.as_str(),
-            "bgm.afs" | "bgm2.afs" | "bgm.awb" | "music.awb"
-        );
+        let is_bgm_bank = match low.as_str() {
+            "bgm.afs" | "bgm2.afs" | "bgm.awb" => true,
+            // On Gen 2.0c (*Haganai Portable*), `music.awb` mirrors `bgm.awb` (21 tracks);
+            // avoid duplicating all 21 BGM entries when `bgm.awb` is present.
+            "music.awb" => !(vfs.features().generation == EngineGeneration::Gen2_0c && has_bgm_awb),
+            _ => false,
+        };
         if !is_bgm_bank && !is_comment {
             continue;
         }

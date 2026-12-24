@@ -2311,6 +2311,22 @@ impl VnPlayerCore {
                     }
                 }
             }
+            RuntimeBlock::MapSelect => {
+                if let Some(hit) = self.choice_hit_rects.iter().find(|r| r.contains(vx, vy)) {
+                    let idx = hit.index;
+                    let _ = self.runtime.select_map_place(idx);
+                    self.dispatch_audio(audio);
+                    return None;
+                }
+            }
+            RuntimeBlock::AaaChoice => {
+                if let Some(hit) = self.choice_hit_rects.iter().find(|r| r.contains(vx, vy)) {
+                    let idx = hit.index;
+                    let _ = self.runtime.resolve_aaa_choice(idx);
+                    self.dispatch_audio(audio);
+                    return None;
+                }
+            }
             RuntimeBlock::Tsukkomi => {
                 let _ = self.runtime.click_tsukkomi_virtual(vx, vy);
                 self.dispatch_audio(audio);
@@ -3763,7 +3779,7 @@ impl VnPlayerCore {
                         .ensure_texture(device, queue, &key, img.width, img.height, &img.rgba);
                     tex_keys.push(key);
                 }
-                let actor_tint = actor.tint;
+                let actor_tint = actor.effective_tint();
                 for mesh in actor.evaluate_meshes_virtual() {
                     let Some(tex_key) = tex_keys.get(mesh.texture_index as usize) else {
                         continue;
@@ -4001,6 +4017,56 @@ impl VnPlayerCore {
                 );
             }
 
+            // Gen 2.0c (*Haganai Portable*) keyword unlock toast (`OP 1004`).
+            if let Some(ref toast) = state.keyword_toast {
+                let toast_alpha = toast.remaining_secs.clamp(0.0, 1.0);
+                let msg = format!("キーワード取得: {}", toast.display_name);
+                push_banner_ui(
+                    ui_quads,
+                    &mut self.glyph_atlas,
+                    &msg,
+                    toast_alpha,
+                    vp_scale,
+                );
+            }
+
+            // Gen 2.0c (*Haganai Portable*) Neighbor's Club `AAA` floating speech bubbles (`OP 1012`).
+            if !state.haganai.aaa_bubbles.is_empty() {
+                for bubble in &state.haganai.aaa_bubbles {
+                    let alpha = if bubble.fade_ms > 0 && bubble.remaining_ms < bubble.fade_ms as f32 {
+                        (bubble.remaining_ms / bubble.fade_ms as f32).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let bx = (bubble.pos_x as f32).clamp(24.0, 320.0);
+                    let by = (bubble.pos_y as f32).clamp(18.0, 185.0);
+                    let label = match bubble.speaker_name.as_deref() {
+                        Some(sp) => format!("{sp}: {}", bubble.text),
+                        None => bubble.text.clone(),
+                    };
+                    let bw = (label.chars().count().clamp(6, 26) as f32 * 8.5 + 14.0).min(240.0);
+                    let bh = 22.0f32;
+                    ui_quads.push(QuadCommand::solid_hud(
+                        [bx, by, bw, bh],
+                        [0.08, 0.12, 0.24, 0.86 * alpha],
+                    ));
+                    ui_quads.push(QuadCommand::solid_hud(
+                        [bx, by + bh - 1.5, bw, 1.5],
+                        [0.98, 0.62, 0.22, 0.95 * alpha],
+                    ));
+                    self.glyph_atlas.push_plain_text(
+                        ui_quads,
+                        &label,
+                        bx + 6.0,
+                        by + 5.0,
+                        9.0,
+                        vp_scale,
+                        [1.0, 1.0, 1.0, alpha],
+                        true,
+                    );
+                }
+            }
+
             if let Some(ref dlg) = state.dialogue {
                 let mouth = dlg.sample_mouth_open(self.runtime.external_voice_rms());
                 push_dialogue_box_ui(
@@ -4066,6 +4132,59 @@ impl VnPlayerCore {
                     .collect();
                 self.choice_hit_rects =
                     push_ois_choice_ui(ui_quads, &mut self.glyph_atlas, &btns, vp_scale);
+            }
+
+            // Gen 2.0c (*Haganai Portable*) `OP 1005` interactive Map Select overlay.
+            if let Some(ref ms) = state.map_select {
+                let labels: Vec<String> = ms
+                    .places
+                    .iter()
+                    .map(|p| format!("{} — {} ({},{})", p.map_name, p.place_name, p.x, p.y))
+                    .collect();
+                let btns: Vec<ChoiceButtonView<'_>> = labels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, lbl)| ChoiceButtonView {
+                        index: i,
+                        label: lbl.as_str(),
+                        visited: false,
+                        enabled: true,
+                        selected: ms.selected == i,
+                    })
+                    .collect();
+                self.choice_hit_rects =
+                    push_choice_menu_ui(ui_quads, &mut self.glyph_atlas, &btns, false, vp_scale);
+            }
+
+            // Gen 2.0c (*Haganai Portable*) `OP 1010` Neighbor's Club `AAA` timed choice overlay.
+            if let Some(ref aaa) = state.aaa_choice {
+                let pct = if aaa.timeout_secs > 0.0 {
+                    (aaa.remaining_secs / aaa.timeout_secs).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                ui_quads.push(QuadCommand::solid_hud(
+                    [120.0, 22.0, 240.0, 6.0],
+                    [0.08, 0.10, 0.18, 0.85],
+                ));
+                ui_quads.push(QuadCommand::solid_hud(
+                    [120.0, 22.0, 240.0 * pct, 6.0],
+                    [0.98, 0.45, 0.25, 0.95],
+                ));
+                let btns: Vec<ChoiceButtonView<'_>> = aaa
+                    .options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, opt)| ChoiceButtonView {
+                        index: i,
+                        label: opt.text.as_str(),
+                        visited: false,
+                        enabled: true,
+                        selected: aaa.selected == i,
+                    })
+                    .collect();
+                self.choice_hit_rects =
+                    push_choice_menu_ui(ui_quads, &mut self.glyph_atlas, &btns, false, vp_scale);
             }
 
             if let Some(ref mp_menu) = state.mp_topic_menu {

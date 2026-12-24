@@ -18,6 +18,7 @@ pub enum OpcodeCategory {
     MapNavigation,
     OreimoOis,
     Live2D,
+    NeighborsClub,
     GameUi,
 }
 
@@ -81,7 +82,17 @@ pub enum OperandFormat {
     Sos2ItemHint,
     /// Gen 2.0b `OP 1800`: Chapter title banner (`u32 0, utf16 asset_name, i32[6], f32`)
     Sos2ChapterBanner,
-    /// Fixed float/int mixed records (`OP 407`, `OP 408`, `OP 811`, `OP 813`, `OP 815`, `OP 821`, `OP 1705`)
+    /// Gen 2.0c `OP 1005`: Haganai interactive destination map select (`utf16 map_id, u32 cnt, u32 hide_flags[cnt]`)
+    HaganaiMapSelect,
+    /// Gen 2.0c `OP 1010`: Haganai Neighbor's Club AAA result branch table (`mode, default_tgt, flag, voice_id, u32 cnt, u32 targets[cnt]`)
+    HaganaiAaaResult,
+    /// Gen 2.0c `OP 1012`: Haganai Neighbor's Club AAA timed floating dialogue bubble
+    HaganaiAaaDialogue,
+    /// Gen 2.0c `OP 1013`: Haganai Neighbor's Club AAA real-time choice option
+    HaganaiAaaChoice,
+    /// Gen 2.0c `OP 1014`: Haganai Neighbor's Club AAA character expression preset table
+    HaganaiAaaExprPreset,
+    /// Fixed float/int mixed records (`OP 407`, `OP 408`, `OP 811`, `OP 813`, `OP 815`, `OP 821`, `OP 1019`, `OP 1705`)
     MixedWords,
 }
 
@@ -112,7 +123,7 @@ impl OpcodeTable {
     pub const fn has_gen2_dialogue_header(&self) -> bool {
         matches!(
             self.generation,
-            EngineGeneration::Gen2_0 | EngineGeneration::Gen2_1
+            EngineGeneration::Gen2_0 | EngineGeneration::Gen2_0c | EngineGeneration::Gen2_1
         )
     }
 
@@ -128,12 +139,19 @@ impl OpcodeTable {
         matches!(self.generation, EngineGeneration::Gen2_0b)
     }
 
+    /// Returns true if this engine generation uses the Gen 2.0c (*Haganai Portable*)
+    /// dialect (`OP 0` 6-word VAR_SET, `OP 1004` keyword unlock, `OP 1005` map select,
+    /// Neighbor's Club `AAA` `1007..1027`, `OP 1800` flowmap node, `OP 1900`/`1901`).
+    pub const fn is_gen20c(&self) -> bool {
+        matches!(self.generation, EngineGeneration::Gen2_0c)
+    }
+
     /// Looks up the specification for `code`. Returns `None` only for genuinely unmapped opcodes.
     pub fn lookup(&self, code: u16) -> Option<&'static OpcodeSpec> {
         ALL_OPCODES.iter().find(|spec| spec.code == code)
     }
 
-    /// Returns all 95 registered opcode specifications.
+    /// Returns all 124 registered opcode specifications.
     pub fn all_specs() -> &'static [OpcodeSpec] {
         ALL_OPCODES
     }
@@ -906,6 +924,126 @@ pub const ALL_OPCODES: &[OpcodeSpec] = &[
         format: OperandFormat::FixedI32,
         description: "Gen 2.0b ending / timeline completion marker",
     },
+    // --- Gen 2.0c (Haganai Portable) BG FX, Neighbor's Club AAA & Mode Opcodes ---
+    OpcodeSpec {
+        code: 226,
+        mnemonic: "DUAL_BG_EFFECT",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.0c dual background transition/effect (0, 3, 2, id_a, id_b, 0)",
+    },
+    OpcodeSpec {
+        code: 227,
+        mnemonic: "BG_PRELOAD",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.0c preload/clear dual background slot IDs (bg_id_a, bg_id_b)",
+    },
+    OpcodeSpec {
+        code: 229,
+        mnemonic: "LAYER_FX_229",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.0c layer overlay FX transition (mode, duration_ms, ...)",
+    },
+    OpcodeSpec {
+        code: 1007,
+        mnemonic: "AAA_SLOT_BIND",
+        category: OpcodeCategory::NeighborsClub,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.0c bind Neighbor's Club AAA slot to character ID (slot, char_id)",
+    },
+    OpcodeSpec {
+        code: 1008,
+        mnemonic: "AAA_SLOT_CLEAR",
+        category: OpcodeCategory::NeighborsClub,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.0c clear Neighbor's Club AAA character slot (slot, 0)",
+    },
+    OpcodeSpec {
+        code: 1010,
+        mnemonic: "AAA_RESULT_SCORE",
+        category: OpcodeCategory::NeighborsClub,
+        format: OperandFormat::HaganaiAaaResult,
+        description: "Gen 2.0c finalize AAA prompt with per-option jump targets & default target",
+    },
+    OpcodeSpec {
+        code: 1011,
+        mnemonic: "AAA_SLOT_VIS",
+        category: OpcodeCategory::NeighborsClub,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.0c set AAA slot visibility/alpha (slot, alpha, param, flag)",
+    },
+    OpcodeSpec {
+        code: 1012,
+        mnemonic: "AAA_DIALOGUE",
+        category: OpcodeCategory::NeighborsClub,
+        format: OperandFormat::HaganaiAaaDialogue,
+        description: "Gen 2.0c timed floating AAA speech bubble synced to voice/motion",
+    },
+    OpcodeSpec {
+        code: 1013,
+        mnemonic: "AAA_CHOICE",
+        category: OpcodeCategory::NeighborsClub,
+        format: OperandFormat::HaganaiAaaChoice,
+        description: "Gen 2.0c register AAA real-time conversation choice option",
+    },
+    OpcodeSpec {
+        code: 1014,
+        mnemonic: "AAA_EXPR_PRESET",
+        category: OpcodeCategory::NeighborsClub,
+        format: OperandFormat::HaganaiAaaExprPreset,
+        description: "Gen 2.0c configure AAA character expression preset table",
+    },
+    OpcodeSpec {
+        code: 1015,
+        mnemonic: "AAA_L2D_BIND",
+        category: OpcodeCategory::NeighborsClub,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.0c bind AAA character slot to Live2D model slot",
+    },
+    OpcodeSpec {
+        code: 1016,
+        mnemonic: "AAA_SLOT_OFFSET",
+        category: OpcodeCategory::NeighborsClub,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.0c set AAA character slot screen offset (slot, ox, oy)",
+    },
+    OpcodeSpec {
+        code: 1017,
+        mnemonic: "AAA_SLOT_ORDER",
+        category: OpcodeCategory::NeighborsClub,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.0c set AAA character slot draw/voice order parameter",
+    },
+    OpcodeSpec {
+        code: 1019,
+        mnemonic: "AAA_SLOT_SCALE",
+        category: OpcodeCategory::NeighborsClub,
+        format: OperandFormat::MixedWords,
+        description: "Gen 2.0c set AAA character slot scale factors (slot, f32 sx, f32 sy)",
+    },
+    OpcodeSpec {
+        code: 1026,
+        mnemonic: "AAA_MOTION_CUE",
+        category: OpcodeCategory::NeighborsClub,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.0c trigger AAA Live2D motion cue (slot, motion_id, duration_ms)",
+    },
+    OpcodeSpec {
+        code: 1027,
+        mnemonic: "AAA_EXPR_CUE",
+        category: OpcodeCategory::NeighborsClub,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.0c trigger AAA Live2D expression cue (slot, expr_id, duration_ms)",
+    },
+    OpcodeSpec {
+        code: 1901,
+        mnemonic: "TOMO_RANK_CHECK",
+        category: OpcodeCategory::GameUi,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.0c populate Tomo-chan Zannen-do rank score into L[997]",
+    },
 ];
 
 #[cfg(test)]
@@ -914,12 +1052,12 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn opcode_table_has_107_unique_entries() {
+    fn opcode_table_has_124_unique_entries() {
         let mut codes = BTreeSet::new();
         for spec in ALL_OPCODES {
             assert!(codes.insert(spec.code), "duplicate opcode {}", spec.code);
         }
-        assert_eq!(codes.len(), 107);
+        assert_eq!(codes.len(), 124);
         let tbl = OpcodeTable::for_generation(EngineGeneration::Gen2_1);
         assert_eq!(tbl.lookup(100).unwrap().mnemonic, "MSG");
         assert_eq!(tbl.lookup(713).unwrap().mnemonic, "PLACE_DISPLAY");
@@ -927,8 +1065,18 @@ mod tests {
         let tbl20b = OpcodeTable::for_generation(EngineGeneration::Gen2_0b);
         assert!(!tbl20b.has_gen2_dialogue_header());
         assert!(tbl20b.is_gen20b());
+        assert!(!tbl20b.is_gen20c());
         assert_eq!(tbl20b.lookup(1706).unwrap().mnemonic, "SOS2_ACTOR_CMD");
         assert_eq!(tbl20b.lookup(2200).unwrap().mnemonic, "ENDING_COMPLETE");
+        let tbl20c = OpcodeTable::for_generation(EngineGeneration::Gen2_0c);
+        assert!(tbl20c.has_gen2_dialogue_header());
+        assert!(tbl20c.is_gen20c());
+        assert!(!tbl20c.is_gen20b());
+        assert_eq!(tbl20c.lookup(226).unwrap().mnemonic, "DUAL_BG_EFFECT");
+        assert_eq!(tbl20c.lookup(1010).unwrap().mnemonic, "AAA_RESULT_SCORE");
+        assert_eq!(tbl20c.lookup(1012).unwrap().mnemonic, "AAA_DIALOGUE");
+        assert_eq!(tbl20c.lookup(1019).unwrap().mnemonic, "AAA_SLOT_SCALE");
+        assert_eq!(tbl20c.lookup(1901).unwrap().mnemonic, "TOMO_RANK_CHECK");
         assert!(tbl.lookup(9999).is_none());
     }
 }

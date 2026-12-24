@@ -72,8 +72,22 @@ impl MotionClip {
             data
         };
 
-        let text = std::str::from_utf8(bytes)
-            .map_err(|e| Live2dError::InvalidMotion(format!("invalid UTF-8: {e}")))?;
+        let text_owned;
+        let text: &str = match std::str::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(utf8_err) => {
+                // Legacy Japanese Live2D 1.x `.mtn` exports can carry Shift-JIS bytes
+                // (e.g., Haganai `CG040_mtn02.mtn`: `VISIBLE:PARTS_HOHO_\x82\x83=1`).
+                let (decoded, _, had_errors) = encoding_rs::SHIFT_JIS.decode(bytes);
+                if had_errors {
+                    return Err(Live2dError::InvalidMotion(format!(
+                        "invalid UTF-8 ({utf8_err}) and invalid Shift-JIS"
+                    )));
+                }
+                text_owned = decoded.into_owned();
+                &text_owned
+            }
+        };
 
         let mut fps: f32 = 30.0;
         let mut fade_in_ms: u32 = 500;
@@ -443,7 +457,25 @@ mod tests {
             "PARAM_EYE_L_OPEN" => Some(1),
             _ => None,
         });
-        assert_eq!(driven.len(), 2);
+        assert!(driven.len() == 2);
         assert!(params[0] > 0.0);
+    }
+
+    #[test]
+    fn parses_shift_jis_non_utf8_mtn_and_still_validates_numbers() {
+        // Mirrors Haganai CG040_mtn02.mtn line 79: `VISIBLE:PARTS_HOHO_\x82\x83=1`
+        let sjis_mtn = b"# Live2D Animator Motion Data\r\n$fps=30\r\nVISIBLE:PARTS_HOHO_\x82\x83=1\r\nPARAM_ANGLE_X=0,1.5,3.0\r\n";
+        let clip = MotionClip::parse(sjis_mtn).unwrap();
+        assert_eq!(clip.curves.len(), 2);
+        assert_eq!(clip.curves[0].param_id, "VISIBLE:PARTS_HOHO_\u{FF43}");
+        assert_eq!(clip.curves[0].values, vec![1.0]);
+        assert_eq!(clip.curves[1].values, vec![0.0, 1.5, 3.0]);
+
+        // Bad numeric value still rejected even with Shift-JIS text
+        let bad_num = b"$fps=30\r\nVISIBLE:PARTS_HOHO_\x82\x83=1\r\nPARAM_ANGLE_X=0,nope,3.0\r\n";
+        assert!(MotionClip::parse(bad_num).is_err());
+
+        // Invalid UTF-8 + invalid Shift-JIS rejected
+        assert!(MotionClip::parse(b"\xFF\xFE\xFF").is_err());
     }
 }

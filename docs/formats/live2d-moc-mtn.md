@@ -11,6 +11,7 @@ Verified with **0 errors** across **100% of all 48 `.moc` models (3,352 deformer
 | Game | `.moc` Models (`live2d_model`) | `.mtn` Motions (Global + Script-Local) | `live2d_texture` `.gim` Atlases | `hit*.txt` Masks (`block_data`) |
 | :--- | :---: | :---: | :---: | :---: |
 | **Oreimo 1** (`ULJS-00358`) | 11 (`v9`, 827 deformers, 761 drawables) | 201 (`54` global + `147` script-local) | 21 (all `512×512` `INDEX8` swizzled, gzipped) | 21 (`hit00..62.txt`, `32×33` grid) |
+| **Haganai** (`ULJS-00459`) | 57 (`v9`, 4,278 deformers, 4,002 drawables) | 6,628 (`175` global + `6,453` script-local) | 114 (un-suffixed gzip `.gim`) | 21 (`hit00..62.txt`, `32×33` grid) |
 | **Oreimo 2 D1** (`NPJH-50568`) | 13 (`v9`, 973 deformers, 908 drawables) | 689 (`105` global + `584` script-local) | 26 (all `512×512` `INDEX8` swizzled, gzipped) | 21 (`hit00..62.txt`, `32×33` grid) |
 | **Oreimo 2 D2** (`NPJH-50569`) | 24 (`v9`, 1,552 deformers, 1,740 drawables) | 381 (`82` global + `299` script-local) | 42 (all `512×512` `INDEX8` swizzled, gzipped) | 21 (`hit00..62.txt`, `32×33` grid) |
 
@@ -73,7 +74,8 @@ EOF-4   4     u32BE  eof_sentinel  0x88888888
 - **`DDTexture` (Art Mesh)**:
   - UVs are direct top-down `[u, v]` in `[0.0, 1.0]` (`v = 0` at top of decoded `.gim` texture).
   - Draw orders span `50..=1000` (sorted ascending with stable drawable index tie-breaker).
-  - `option_flag` bits `1..=4` encode blend mode: `0 = Alpha`, `1 = Additive`, `2 = Multiply` (all 48 Oreimo models use `option_flag = 0` / `Alpha`; `ogw-live2d` and `ogw-gfx` support all three).
+- **`option_flag` bits `1..=4`** encode blend mode: `0 = Alpha`, `1 = Additive`, `2 = Multiply` (all 48 Oreimo models and all 57 Haganai models use `option_flag = 0` / `Alpha`; `ogw-live2d` and `ogw-gfx` support all three).
+- **Orphan-Vertex Quirk (*Haganai Portable* `CG067.moc`)**: Drawable `"D_MOUTH_UN"` declares `num_points = 67` (`len(uvs) = 134`), while all 12 `pivot_points` arrays hold only `132` floats (66 vertices) and triangle indices span `[0..65]`. Parsers should accept `pivot_points[i].len() < num_points * 2` when even and strictly greater than `max_index * 2`.
 
 ---
 
@@ -118,9 +120,13 @@ Confirmed via live O.I.S. scripts (`AKYO_0020T`, `_BKIR_0004T`, `FAYA_0034T`) an
 | `12` | `SET_POSITION` | `slot`, `x: f32, y: f32` in `480×272` virtual PSP space, optional `duration_ms: u32` |
 | `13` | `SET_SCALE` | `slot`, `sx: f32, sy: f32` (typically `0.32..0.36`), optional `duration_ms: u32` |
 | `14` | `SET_PIVOT` | `slot`, `px: f32, py: f32` in `.moc` canvas pixels (maps `(cx, cy) -> pos + (c - pivot) * scale`) |
+| `15` | `SLOT_RESET` *(2.0c)* | `slot` (1,872× in Haganai; paired right after `sub=22`) |
 | `16` | `SET_IDLE_MOTION` | `slot`, `motion_id: u32` (looping idle motion index into `live2d/live2d_motion`) |
+| `19` | `SLOT_SPECIAL_19` *(2.0c)* | `slot` (116× in Haganai) |
 | `20` | `SET_TWO_SHOT_MODE` | `slot`, `enabled: u32 != 0` |
 | `21` | `SET_TINT` | `slot`, `r: u32, g: u32, b: u32, a: u32` (`0..=255`) |
+| `22` | `SLOT_LAYER_22` *(2.0c)* | `slot`, `flag: u32 [0..2]`, `0, 0, 0` (1,836× in Haganai) |
+| `24` | `GLOBAL_TINT` *(2.0c)* | `slot_or_all: i32 [-1]`, `r: u32, g: u32, b: u32, duration_ms: u32` (955× in Haganai) |
 
 - **Lip-Sync Speaker Mapping**: In Oreimo 1 / Oreimo 2 D1, `OP 100` `speaker_id` `0`/`1` targets Live2D slot `0`/`1`; in Oreimo 2 D2, `speaker_id` `200`/`201` targets Live2D slot `0`/`1` (`slot = speaker_id - 200`), driving `PARAM_MOUTH_OPEN_Y` from companion `VoicePack` `.wav.vol` envelopes blended with live PCM RMS.
 

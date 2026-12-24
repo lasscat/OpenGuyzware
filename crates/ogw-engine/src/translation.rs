@@ -181,6 +181,39 @@ pub fn extract_translation_template(
                     },
                 );
             }
+            IrOp::AaaDialogue { line, .. } => {
+                let ruby_tags = collect_ruby_tags(line);
+                entries.insert(
+                    insn.source_index,
+                    TranslationEntry {
+                        kind: TranslationEntryKind::Dialogue,
+                        speaker: line.speaker_name.clone(),
+                        original: Some(line.raw.clone()),
+                        translation: Some(String::new()),
+                        original_options: Vec::new(),
+                        options: Vec::new(),
+                        original_cancel: None,
+                        cancel: None,
+                        ruby_tags,
+                    },
+                );
+            }
+            IrOp::AaaChoiceOption { text, .. } if !text.is_empty() => {
+                entries.insert(
+                    insn.source_index,
+                    TranslationEntry {
+                        kind: TranslationEntryKind::Choice,
+                        speaker: None,
+                        original: Some(text.clone()),
+                        translation: Some(String::new()),
+                        original_options: Vec::new(),
+                        options: Vec::new(),
+                        original_cancel: None,
+                        cancel: None,
+                        ruby_tags: Vec::new(),
+                    },
+                );
+            }
             IrOp::Choice {
                 options,
                 cancel_option,
@@ -317,10 +350,18 @@ pub fn apply_translation_overrides(
     for insn in &mut ir.instructions {
         let idx = insn.source_index;
         match &mut insn.op {
-            IrOp::ShowDialogue { line, .. } => {
+            IrOp::ShowDialogue { line, .. } | IrOp::AaaDialogue { line, .. } => {
                 if let Some(tr) = overrides.text_overrides.get(&idx) {
                     if !tr.is_empty() {
                         *line = DialogueLine::parse(tr);
+                        applied += 1;
+                    }
+                }
+            }
+            IrOp::AaaChoiceOption { text, .. } => {
+                if let Some(tr) = overrides.text_overrides.get(&idx) {
+                    if !tr.is_empty() {
+                        *text = tr.clone();
                         applied += 1;
                     }
                 }

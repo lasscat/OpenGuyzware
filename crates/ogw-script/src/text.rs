@@ -622,6 +622,362 @@ impl ItemListTable {
     }
 }
 
+/// Variable flag definition entry parsed from Gen 2.0c `first.dat/text.dat/vl_flg.txt.gz`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VlFlagEntry {
+    /// Macro name (e.g. `"VL_KEYWORD_BEACHVOLLEY"`, `"VG_KEYWORD_BEACHVOLLEY"`).
+    pub name: String,
+    /// `true` if global (`?G*`), `false` if local (`?L*`).
+    pub is_global: bool,
+    /// Variable index (`9` for `?L9`, `40` for `?G40`).
+    pub var_id: u32,
+    /// Optional trailing `//` comment text.
+    pub comment: Option<String>,
+}
+
+/// Parsed Gen 2.0c `first.dat/text.dat/vl_flg.txt.gz` Shift-JIS `#define` flag table.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VlFlagTable {
+    pub entries: Vec<VlFlagEntry>,
+}
+
+impl VlFlagTable {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let raw = maybe_gunzip(data)?;
+        let text = decode_shift_jis(&raw);
+        let mut entries = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("//") {
+                continue;
+            }
+            let (code_part, comment) = match trimmed.split_once("//") {
+                Some((c, cmt)) => {
+                    let cmt_trimmed = cmt.trim();
+                    let opt = if cmt_trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(cmt_trimmed.to_string())
+                    };
+                    (c.trim(), opt)
+                }
+                None => (trimmed, None),
+            };
+            let rest = match code_part.strip_prefix("#define") {
+                Some(r) => r.trim(),
+                None => continue,
+            };
+            let mut parts = rest.split_whitespace();
+            let name = match parts.next() {
+                Some(n) => n.to_string(),
+                None => continue,
+            };
+            let target = match parts.next() {
+                Some(t) => t,
+                None => continue,
+            };
+            let body = match target.strip_prefix('?') {
+                Some(b) => b,
+                None => continue,
+            };
+            let (is_global, num_str) = if let Some(s) = body.strip_prefix('G').or_else(|| body.strip_prefix('g')) {
+                (true, s)
+            } else if let Some(s) = body.strip_prefix('L').or_else(|| body.strip_prefix('l')) {
+                (false, s)
+            } else {
+                continue;
+            };
+            if let Ok(var_id) = num_str.parse::<u32>() {
+                entries.push(VlFlagEntry {
+                    name,
+                    is_global,
+                    var_id,
+                    comment,
+                });
+            }
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn find_by_name(&self, name: &str) -> Option<&VlFlagEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn name_for(&self, is_global: bool, var_id: u32) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|e| e.is_global == is_global && e.var_id == var_id)
+            .map(|e| e.name.as_str())
+    }
+}
+
+/// Map background/region definition (`SET_MAP`) from Gen 2.0c `image_map.dat/csv.dat/map*.csv`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HaganaiMapDef {
+    pub enabled: bool,
+    pub name: String,
+    pub image_name: String,
+    pub crop_x: i32,
+    pub crop_y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Interactive destination entry (`SET_PLACE`) from Gen 2.0c `image_map.dat/csv.dat/map*.csv`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HaganaiMapPlace {
+    pub enabled: bool,
+    pub map_name: String,
+    pub place_name: String,
+    pub x: i32,
+    pub y: i32,
+    pub script_stem: String,
+    pub chara_enabled: bool,
+    pub chara_image: String,
+    pub chara_crop_x: i32,
+    pub chara_crop_y: i32,
+    pub anim1: i32,
+    pub anim2: i32,
+    pub scale: f32,
+    pub priority: i32,
+    /// D-pad navigation target indices `[up, down, left, right]`.
+    pub nav: [i32; 4],
+}
+
+/// Parsed Gen 2.0c `image_map.dat/csv.dat/map*.csv` interactive destination map table.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HaganaiMapCsv {
+    pub maps: Vec<HaganaiMapDef>,
+    pub places: Vec<HaganaiMapPlace>,
+    pub charas: Vec<String>,
+    pub bgs: Vec<String>,
+}
+
+impl HaganaiMapCsv {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let raw = maybe_gunzip(data)?;
+        let text = decode_shift_jis(&raw);
+        let mut maps = Vec::new();
+        let mut places = Vec::new();
+        let mut charas = Vec::new();
+        let mut bgs = Vec::new();
+
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim_end_matches('\r');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split(',').collect();
+            if cols.len() < 3 {
+                continue;
+            }
+            let enabled = match cols[0].trim() {
+                "ON" => true,
+                "OFF" => false,
+                _ => continue,
+            };
+            let kind = cols[1].trim();
+            match kind {
+                "SET_MAP" => {
+                    if cols.len() < 8 {
+                        return Err(ScriptError::InvalidTable {
+                            table: "map*.csv",
+                            reason: format!("line {}: SET_MAP requires >=8 columns", idx + 1),
+                        });
+                    }
+                    maps.push(HaganaiMapDef {
+                        enabled,
+                        name: cols[2].trim().to_string(),
+                        image_name: cols[3].trim().to_string(),
+                        crop_x: parse_i32_col(cols[4], "map*.csv", idx + 1)?,
+                        crop_y: parse_i32_col(cols[5], "map*.csv", idx + 1)?,
+                        width: parse_i32_col(cols[6], "map*.csv", idx + 1)?,
+                        height: parse_i32_col(cols[7], "map*.csv", idx + 1)?,
+                    });
+                }
+                "SET_PLACE" => {
+                    if cols.len() < 19 {
+                        return Err(ScriptError::InvalidTable {
+                            table: "map*.csv",
+                            reason: format!("line {}: SET_PLACE requires >=19 columns", idx + 1),
+                        });
+                    }
+                    let scale = cols[13]
+                        .trim()
+                        .parse::<f32>()
+                        .map_err(|_| ScriptError::InvalidTable {
+                            table: "map*.csv",
+                            reason: format!("line {}: invalid float {:?}", idx + 1, cols[13]),
+                        })?;
+                    places.push(HaganaiMapPlace {
+                        enabled,
+                        map_name: cols[2].trim().to_string(),
+                        place_name: cols[3].trim().to_string(),
+                        x: parse_i32_col(cols[4], "map*.csv", idx + 1)?,
+                        y: parse_i32_col(cols[5], "map*.csv", idx + 1)?,
+                        script_stem: cols[6].trim().to_string(),
+                        chara_enabled: parse_i32_col(cols[7], "map*.csv", idx + 1)? != 0,
+                        chara_image: cols[8].trim().to_string(),
+                        chara_crop_x: parse_i32_col(cols[9], "map*.csv", idx + 1)?,
+                        chara_crop_y: parse_i32_col(cols[10], "map*.csv", idx + 1)?,
+                        anim1: parse_i32_col(cols[11], "map*.csv", idx + 1)?,
+                        anim2: parse_i32_col(cols[12], "map*.csv", idx + 1)?,
+                        scale,
+                        priority: parse_i32_col(cols[14], "map*.csv", idx + 1)?,
+                        nav: [
+                            parse_i32_col(cols[15], "map*.csv", idx + 1)?,
+                            parse_i32_col(cols[16], "map*.csv", idx + 1)?,
+                            parse_i32_col(cols[17], "map*.csv", idx + 1)?,
+                            parse_i32_col(cols[18], "map*.csv", idx + 1)?,
+                        ],
+                    });
+                }
+                "SET_CHARA" => {
+                    if enabled {
+                        let name = cols[2].trim();
+                        if !name.is_empty() {
+                            charas.push(name.to_string());
+                        }
+                    }
+                }
+                "SET_BG" => {
+                    if enabled {
+                        let name = cols[2].trim();
+                        if !name.is_empty() {
+                            bgs.push(name.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            maps,
+            places,
+            charas,
+            bgs,
+        })
+    }
+
+    /// Returns visible destinations after excluding any indices listed in `hide_flags` from `OP 1005`.
+    pub fn visible_places(&self, hide_flags: &[u32]) -> Vec<(usize, &HaganaiMapPlace)> {
+        self.places
+            .iter()
+            .enumerate()
+            .filter(|(idx, p)| p.enabled && !hide_flags.contains(&(*idx as u32)))
+            .collect()
+    }
+}
+
+fn parse_i32_col(col: &str, table: &'static str, line_no: usize) -> Result<i32> {
+    col.trim()
+        .parse::<i32>()
+        .map_err(|_| ScriptError::InvalidTable {
+            table,
+            reason: format!("line {line_no}: invalid integer {col:?}"),
+        })
+}
+
+/// Parsed Gen 2.0c `image_map.dat/csv.dat/settings.txt`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HaganaiMapSettings {
+    pub values: std::collections::BTreeMap<String, i32>,
+}
+
+impl HaganaiMapSettings {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let raw = maybe_gunzip(data)?;
+        let text = decode_shift_jis(&raw);
+        let mut values = std::collections::BTreeMap::new();
+        for (idx, line) in split_nonempty_lines(&text).into_iter().enumerate() {
+            let (k, v) = line
+                .split_once(',')
+                .ok_or_else(|| ScriptError::InvalidTable {
+                    table: "settings.txt",
+                    reason: format!("line {}: expected key,value got {line:?}", idx + 1),
+                })?;
+            let val = parse_i32_col(v, "settings.txt", idx + 1)?;
+            values.insert(k.trim().to_string(), val);
+        }
+        Ok(Self { values })
+    }
+
+    pub fn get(&self, key: &str) -> Option<i32> {
+        self.values.get(key).copied()
+    }
+}
+
+/// Single CG group entry in Gen 2.0c `omake.dat/omake_cg.dat/data.dat/AlbumList.txt`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HaganaiAlbumEntry {
+    pub index: usize,
+    pub title: String,
+    /// Normalized 0-based `image_event.dat` indices (stored as `0, -1, -2, ...` on disc).
+    pub event_image_ids: Vec<usize>,
+    /// Normalized 0-based `comment.awb` commentary track IDs (stored as `0, -1, -2, ...` on disc).
+    pub commentary_ids: Vec<usize>,
+}
+
+/// Parsed Gen 2.0c `AlbumList.txt` (Shift-JIS `#line`-prefixed CSV with negated IDs).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HaganaiAlbumList {
+    pub entries: Vec<HaganaiAlbumEntry>,
+}
+
+impl HaganaiAlbumList {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let raw = maybe_gunzip(data)?;
+        let text = decode_shift_jis(&raw);
+        let mut entries = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.starts_with("\"#line")
+                || trimmed.starts_with("//")
+            {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split(',').collect();
+            if cols.len() < 2 {
+                continue;
+            }
+            let title = cols[0].trim().trim_matches('"').trim().to_string();
+            if title.is_empty() {
+                continue;
+            }
+            let cg_end = 6.min(cols.len());
+            let mut event_image_ids = Vec::new();
+            for c in &cols[1..cg_end] {
+                if let Ok(v) = c.trim().parse::<i32>() {
+                    event_image_ids.push(v.unsigned_abs() as usize);
+                }
+            }
+            let mut commentary_ids = Vec::new();
+            if cg_end < cols.len() {
+                for c in &cols[cg_end..] {
+                    if let Ok(v) = c.trim().parse::<i32>() {
+                        commentary_ids.push(v.unsigned_abs() as usize);
+                    }
+                }
+            }
+            if event_image_ids.is_empty() {
+                continue;
+            }
+            let index = entries.len();
+            entries.push(HaganaiAlbumEntry {
+                index,
+                title,
+                event_image_ids,
+                commentary_ids,
+            });
+        }
+        Ok(Self { entries })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,5 +1079,59 @@ mod tests {
             .collect();
         let u16t = Utf16Table::parse(&utf16_sample).unwrap();
         assert_eq!(u16t.lines, vec!["はじめから", "つづきから"]);
+    }
+
+    #[test]
+    fn parses_haganai_vl_flg_map_csv_settings_and_album_list() {
+        let (vl_bytes, _, _) = SHIFT_JIS.encode(
+            "// comment\r\n#define VL_KEYWORD_BEACHVOLLEY ?L9 //ビーチバレー\r\n#define VG_KEYWORD_BEACHVOLLEY ?G40 //ビーチバレー\r\n#define VL_TOMO_CHECK ?L997 //あるある評価\r\n",
+        );
+        let vl = VlFlagTable::parse(&vl_bytes).unwrap();
+        assert_eq!(vl.entries.len(), 3);
+        let e = vl.find_by_name("VL_KEYWORD_BEACHVOLLEY").unwrap();
+        assert!(!e.is_global);
+        assert_eq!(e.var_id, 9);
+        assert_eq!(e.comment.as_deref(), Some("ビーチバレー"));
+        assert_eq!(vl.name_for(true, 40), Some("VG_KEYWORD_BEACHVOLLEY"));
+        assert_eq!(vl.name_for(false, 997), Some("VL_TOMO_CHECK"));
+
+        let (map_bytes, _, _) = SHIFT_JIS.encode(
+            ",マップ定義,名前,配置画像,X,Y,W,H\r\n\
+             ON,SET_MAP,無人島,mujin_hiru,0,0,480,272\r\n\
+             ON,SET_PLACE,無人島,波打ち際,355,210,_0021yoz0,1,yozo_03,52,80,2,2,0.8,0,1,2,2,1\r\n\
+             ON,SET_PLACE,無人島,海,400,135,_0021sen0,1,sena_02,55,80,2,1,0.8,0,2,0,0,2\r\n\
+             ON,SET_CHARA,yozo_03\r\n\
+             ON,SET_BG,bg\r\n",
+        );
+        let map = HaganaiMapCsv::parse(&map_bytes).unwrap();
+        assert_eq!(map.maps.len(), 1);
+        assert_eq!(map.maps[0].image_name, "mujin_hiru");
+        assert_eq!(map.places.len(), 2);
+        assert_eq!(map.places[0].script_stem, "_0021yoz0");
+        assert!((map.places[0].scale - 0.8).abs() < 1e-5);
+        assert_eq!(map.places[0].nav, [1, 2, 2, 1]);
+        let vis = map.visible_places(&[0]);
+        assert_eq!(vis.len(), 1);
+        assert_eq!(vis[0].1.place_name, "海");
+        assert_eq!(map.charas, vec!["yozo_03"]);
+        assert_eq!(map.bgs, vec!["bg"]);
+
+        let settings = HaganaiMapSettings::parse(b"SET_MAP, 3\r\nSET_PLACE, 3\r\n").unwrap();
+        assert_eq!(settings.get("SET_MAP"), Some(3));
+        assert_eq!(settings.get("SET_PLACE"), Some(3));
+
+        let (album_bytes, _, _) = SHIFT_JIS.encode(
+            "\"#line 1 \"\"temp2.txt\"\"\"\r\n\
+             \"#line 3 \"\"temp2.txt\"\"\",,,,,,,,,,,,\r\n\
+             隣人部活動中,0,-1,,,,0,,,,,,\r\n\
+             合宿だ！,-2,,,,,-1,,,,,,\r\n",
+        );
+        let album = HaganaiAlbumList::parse(&album_bytes).unwrap();
+        assert_eq!(album.entries.len(), 2);
+        assert_eq!(album.entries[0].title, "隣人部活動中");
+        assert_eq!(album.entries[0].event_image_ids, vec![0, 1]);
+        assert_eq!(album.entries[0].commentary_ids, vec![0]);
+        assert_eq!(album.entries[1].event_image_ids, vec![2]);
+        assert_eq!(album.entries[1].commentary_ids, vec![1]);
     }
 }

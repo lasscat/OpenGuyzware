@@ -776,6 +776,7 @@ impl ObjV1Script {
                         scope: VarScope::Global,
                         var_id: u32::from(flag),
                         op: AssignOp::from_raw(u32::from(op_raw)),
+                        rhs_scope: None,
                         value: val,
                     }
                 }

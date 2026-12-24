@@ -397,6 +397,7 @@ impl MocModel {
                     )));
                 }
                 let mut indices_u16 = Vec::with_capacity(rd.indices.len());
+                let mut max_index: Option<usize> = None;
                 for &idx in &rd.indices {
                     if idx < 0 || (idx as usize) >= num_points || idx > i32::from(u16::MAX) {
                         return Err(Live2dError::InvalidMoc(format!(
@@ -404,6 +405,8 @@ impl MocModel {
                             rd.id
                         )));
                     }
+                    let u = idx as usize;
+                    max_index = Some(max_index.map_or(u, |m| m.max(u)));
                     indices_u16.push(idx as u16);
                 }
                 if rd.uvs.len() != num_points * 2 {
@@ -414,14 +417,27 @@ impl MocModel {
                         num_points * 2
                     )));
                 }
+                let expected_floats = num_points * 2;
                 for (k, pts) in rd.pivot_points.iter().enumerate() {
-                    if pts.len() != num_points * 2 {
+                    // Live2D 1.x occasionally emits orphan vertices (e.g., Haganai CG067.moc
+                    // `D_MOUTH_UN`: num_points=67, uvs=134, pivot_points=132, max_index=65).
+                    // Accept even-length arrays <= num_points * 2 as long as every triangle index
+                    // is strictly in bounds for that pivot's vertex count.
+                    if pts.len() > expected_floats || pts.len() % 2 != 0 {
                         return Err(Live2dError::InvalidMoc(format!(
-                            "drawable {:?} pivot {k}: vertex float count {} != {}",
+                            "drawable {:?} pivot {k}: vertex float count {} incompatible with num_points={num_points}",
                             rd.id,
-                            pts.len(),
-                            num_points * 2
+                            pts.len()
                         )));
+                    }
+                    let pivot_verts = pts.len() / 2;
+                    if let Some(mx) = max_index {
+                        if mx >= pivot_verts {
+                            return Err(Live2dError::InvalidMoc(format!(
+                                "drawable {:?} pivot {k}: triangle index {mx} out of bounds for pivot vertex count {pivot_verts}",
+                                rd.id
+                            )));
+                        }
                     }
                 }
                 let tex_idx = u32::try_from(rd.texture_no).map_err(|_| {
@@ -1357,5 +1373,72 @@ mod tests {
             MocModel::parse(b"moc\x030000"),
             Err(Live2dError::UnsupportedMocVersion(3))
         ));
+    }
+
+    #[test]
+    fn accepts_orphan_vertex_drawable_and_rejects_invalid_pivot_counts() {
+        // Build a synthetic v9 .moc with a drawable where num_points=4, uvs=8,
+        // triangle indices only reference [0, 1, 2], and pivot_points has 6 floats (3 verts).
+        let build_with_orphan = |pivot_floats: &[f32], indices: &[i32]| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(MOC_MAGIC);
+            out.push(9);
+            write_num(&mut out, 136); // ModelImpl
+            write_num(&mut out, 137); // ParamDefSet
+            write_num(&mut out, 15);
+            write_num(&mut out, 0);
+            write_num(&mut out, 15); // parts
+            write_num(&mut out, 1);
+            write_num(&mut out, 133); // PartsData
+            out.push(0x40);
+            write_tagged_str(&mut out, 134, "PARTS_ORPHAN");
+            write_num(&mut out, 15); // base_list
+            write_num(&mut out, 0);
+            write_num(&mut out, 15); // draw_list
+            write_num(&mut out, 1);
+            write_num(&mut out, 70); // DDTexture
+            write_tagged_str(&mut out, 50, "D_MOUTH_UN");
+            write_tagged_str(&mut out, 51, "DST_BASE");
+            write_pivot_mgr(&mut out, &[]);
+            out.extend_from_slice(&500i32.to_be_bytes());
+            write_num(&mut out, 1);
+            out.extend_from_slice(&500i32.to_be_bytes());
+            write_num(&mut out, 1);
+            out.extend_from_slice(&1.0f32.to_be_bytes());
+            out.extend_from_slice(&0i32.to_be_bytes()); // tex 0
+            out.extend_from_slice(&4i32.to_be_bytes()); // num_points = 4
+            out.extend_from_slice(&((indices.len() / 3) as i32).to_be_bytes());
+            write_i32_arr_obj(&mut out, indices);
+            write_num(&mut out, 15);
+            write_num(&mut out, 1);
+            write_f32_arr_obj(&mut out, pivot_floats);
+            write_f32_arr_obj(&mut out, &[0.0, 0.0, 1.0, 0.0, 0.5, 1.0, 0.0, 1.0]); // 8 UV floats
+            out.extend_from_slice(&0i32.to_be_bytes());
+            out.extend_from_slice(&256i32.to_be_bytes());
+            out.extend_from_slice(&256i32.to_be_bytes());
+            out.extend_from_slice(&MOC_EOF_SENTINEL.to_be_bytes());
+            out
+        };
+
+        // Valid orphan vertex: 6 floats (3 verts), max_index = 2 < 3
+        let valid = build_with_orphan(&[0.0, 0.0, 10.0, 0.0, 5.0, 10.0], &[0, 1, 2]);
+        let model = MocModel::parse(&valid).unwrap();
+        assert_eq!(model.drawables[0].num_points, 4);
+        assert_eq!(model.drawables[0].pivot_points[0].len(), 6);
+
+        // Odd length rejected
+        let odd = build_with_orphan(&[0.0, 0.0, 10.0, 0.0, 5.0], &[0, 1, 2]);
+        assert!(MocModel::parse(&odd).is_err());
+
+        // Overflowing length (> num_points * 2) rejected
+        let overflow = build_with_orphan(
+            &[0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0],
+            &[0, 1, 2],
+        );
+        assert!(MocModel::parse(&overflow).is_err());
+
+        // Triangle index out of bounds for shorter pivot array rejected
+        let oob_idx = build_with_orphan(&[0.0, 0.0, 10.0, 0.0, 5.0, 10.0], &[0, 1, 3]);
+        assert!(MocModel::parse(&oob_idx).is_err());
     }
 }

@@ -92,10 +92,28 @@ pub const KNOWN_GAMES: &[KnownGame] = &[
         disc_count: 1,
     },
     KnownGame {
+        disc_id: "ULJS-00458",
+        title: "Boku wa Tomodachi ga Sukunai Portable (Limited Edition)",
+        year: 2012,
+        expected_generation: EngineGeneration::Gen2_0c,
+        expected_audio: AudioMiddleware::CriAwbHca,
+        expected_portrait: PortraitBackend::Live2dV1,
+        disc_count: 1,
+    },
+    KnownGame {
+        disc_id: "ULJS-00459",
+        title: "Boku wa Tomodachi ga Sukunai Portable",
+        year: 2012,
+        expected_generation: EngineGeneration::Gen2_0c,
+        expected_audio: AudioMiddleware::CriAwbHca,
+        expected_portrait: PortraitBackend::Live2dV1,
+        disc_count: 1,
+    },
+    KnownGame {
         disc_id: "NPJH-50526",
         title: "Boku wa Tomodachi ga Sukunai Portable",
         year: 2012,
-        expected_generation: EngineGeneration::Gen2_1,
+        expected_generation: EngineGeneration::Gen2_0c,
         expected_audio: AudioMiddleware::CriAwbHca,
         expected_portrait: PortraitBackend::Live2dV1,
         disc_count: 1,
@@ -165,6 +183,7 @@ pub fn canonical_series_save_id(disc_id: &str) -> String {
         "ULJS00185" | "ULJS00186" => "ULJS-00186".to_string(),
         "ULJS00123" | "ULJS00124" => "ULJS-00124".to_string(),
         "ULJS00370" | "ULJS00371" | "NPJH50401" => "ULJS-00371".to_string(),
+        "ULJS00458" | "ULJS00459" | "NPJH50526" => "ULJS-00459".to_string(),
         _ => ogw_vfs::format_disc_id(disc_id),
     }
 }
@@ -206,5 +225,20 @@ mod tests {
         );
         assert_eq!(canonical_series_save_id("NPJH-50401"), "ULJS-00371");
         assert_eq!(canonical_series_save_id("ULJS00123"), "ULJS-00124");
+
+        let haganai = lookup_known_game("ULJS-00459").unwrap();
+        assert_eq!(haganai.expected_generation, EngineGeneration::Gen2_0c);
+        assert_eq!(haganai.expected_audio, AudioMiddleware::CriAwbHca);
+        assert_eq!(haganai.expected_portrait, PortraitBackend::Live2dV1);
+        assert_eq!(
+            lookup_known_game("ULJS00458").unwrap().expected_generation,
+            EngineGeneration::Gen2_0c
+        );
+        assert_eq!(
+            lookup_known_game("NPJH-50526").unwrap().expected_generation,
+            EngineGeneration::Gen2_0c
+        );
+        assert_eq!(canonical_series_save_id("ULJS-00458"), "ULJS-00459");
+        assert_eq!(canonical_series_save_id("NPJH-50526"), "ULJS-00459");
     }
 }

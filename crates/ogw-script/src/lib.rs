@@ -24,10 +24,13 @@ pub use obj_v1::{
 pub use opcode::{OpcodeCategory, OpcodeSpec, OpcodeTable, OperandFormat, ALL_OPCODES};
 pub use text::{
     decode_shift_jis, decode_utf16le, decode_utf8, CharaNameEntry, CharaNameTable, EnvPspConfig,
-    FlistDir, ItemListEntry, ItemListTable, LoadScriptImageEntry, LoadScriptImageTable,
+    FlistDir, HaganaiAlbumEntry, HaganaiAlbumList, HaganaiMapCsv, HaganaiMapDef, HaganaiMapPlace,
+    HaganaiMapSettings, ItemListEntry, ItemListTable, LoadScriptImageEntry, LoadScriptImageTable,
     MultiDiscSaveMetadata, PlaceNameEntry, PlaceNameTable, SaveMetadata, ScriptList,
-    ScriptListEntry, SeList, Utf16Table, Utf8Table,
+    ScriptListEntry, SeList, Utf16Table, Utf8Table, VlFlagEntry, VlFlagTable,
 };
-pub use vm::{CallFrame, LayerImageCmd, PendingBranch, ScriptVm, VmHost, VmState, VmYield};
+pub use vm::{
+    AaaChoiceEntry, CallFrame, LayerImageCmd, PendingBranch, ScriptVm, VmHost, VmState, VmYield,
+};
 pub use voicepack::{VoicePack, VoicePackEntry};
 pub use zz::{Zz1Table, Zz2Table, Zz3Table, ZzSummary};

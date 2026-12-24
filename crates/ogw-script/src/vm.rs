@@ -17,6 +17,17 @@ pub struct CallFrame {
     pub return_pc: usize,
 }
 
+/// Accumulated Gen 2.0c `OP 1013` Neighbor's Club AAA conversation option.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AaaChoiceEntry {
+    /// Index into the matching `OP 1010::targets` array.
+    pub option_idx: u32,
+    pub flag0: u32,
+    pub flag1: u32,
+    pub target_char: u32,
+    pub text: String,
+}
+
 /// Pending interactive branch awaiting player/host input.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PendingBranch {
@@ -44,6 +55,25 @@ pub enum PendingBranch {
         insn_index: usize,
         groups: Vec<Sos2TopicGroup>,
         fallthrough_pc: usize,
+    },
+    /// Gen 2.0c `OP 1005` interactive destination map selection.
+    MapSelect {
+        script_id: usize,
+        insn_index: usize,
+        map_id: String,
+        hide_flags: Vec<u32>,
+        fallthrough_pc: usize,
+    },
+    /// Gen 2.0c `OP 1010` Neighbor's Club AAA real-time choice prompt.
+    AaaChoice {
+        script_id: usize,
+        insn_index: usize,
+        options: Vec<AaaChoiceEntry>,
+        default_target: usize,
+        targets: Vec<usize>,
+        mode: u32,
+        flag: u32,
+        voice_id: u32,
     },
 }
 
@@ -76,6 +106,15 @@ pub struct VmState {
     pub active_layers: BTreeMap<LayerSlot, i32>,
     pub window_open: bool,
     pub pending_branch: Option<PendingBranch>,
+    /// Gen 2.0c `OP 1013` options accumulated for the current AAA conversation until `OP 1010`.
+    #[serde(default)]
+    pub pending_aaa_options: Vec<AaaChoiceEntry>,
+    /// Gen 2.0c `OP 1004` unlocked keyword IDs.
+    #[serde(default)]
+    pub unlocked_keywords: BTreeSet<u32>,
+    /// Gen 2.0c `OP 1800` most recently entered flowmap node ID (`0..441`).
+    #[serde(default)]
+    pub flowmap_node: Option<u32>,
     pub halted: bool,
     pub steps_executed: u64,
 }
@@ -138,6 +177,40 @@ pub enum VmYield {
         insn_index: usize,
         groups: Vec<Sos2TopicGroup>,
     },
+    /// Gen 2.0c `OP 1005` interactive destination map select (call `ScriptVm::resolve_map_select`).
+    MapSelect {
+        script_id: usize,
+        insn_index: usize,
+        map_id: String,
+        hide_flags: Vec<u32>,
+    },
+    /// Gen 2.0c `OP 1012` Neighbor's Club AAA timed floating speech bubble.
+    AaaDialogue {
+        script_id: usize,
+        insn_index: usize,
+        voice_id: u32,
+        speaker_id: i32,
+        line: DialogueLine,
+        bubble_count: u32,
+        pos_x: u32,
+        pos_y: u32,
+        scale: f32,
+        duration_ms: u32,
+        fade_ms: u32,
+        bubble_slot: u32,
+        bubble_style: u32,
+    },
+    /// Gen 2.0c `OP 1010` Neighbor's Club AAA choice prompt (call `ScriptVm::choose` or `resolve_aaa_timeout`).
+    AaaChoice {
+        script_id: usize,
+        insn_index: usize,
+        options: Vec<AaaChoiceEntry>,
+        default_target: usize,
+        targets: Vec<usize>,
+        mode: u32,
+        flag: u32,
+        voice_id: u32,
+    },
     /// Timed pause requested by script (`WAIT` / `SCREEN_WAIT`).
     Wait { duration_ms: u32 },
     /// Full-screen Sony PSP `.pmf` movie playback requested.
@@ -190,6 +263,40 @@ pub trait VmHost {
     fn on_play_se(&mut self, _se_id: u32, _volume_pct: u32) {}
     fn on_stop_se(&mut self, _fade_ms: u32) {}
     fn on_play_movie(&mut self, _filename: &str, _skippable: bool) {}
+    fn on_bg_preload(&mut self, _bg_id_a: i32, _bg_id_b: i32) {}
+    fn on_dual_bg_effect(
+        &mut self,
+        _mode_a: i32,
+        _mode_b: i32,
+        _mode_c: i32,
+        _id_a: i32,
+        _id_b: i32,
+    ) {
+    }
+    fn on_layer_fx_229(&mut self, _mode: i32, _duration_ms: u32) {}
+    fn on_keyword_unlock(&mut self, _keyword_id: u32) {}
+    fn on_aaa_command(&mut self, _opcode: u16, _mnemonic: &str, _operands: &ObjOperands) {}
+    #[allow(clippy::too_many_arguments)]
+    fn on_aaa_dialogue(
+        &mut self,
+        _script_id: usize,
+        _insn_index: usize,
+        _voice_id: u32,
+        _speaker_id: i32,
+        _line: &DialogueLine,
+        _pos_x: u32,
+        _pos_y: u32,
+        _scale: f32,
+        _duration_ms: u32,
+        _fade_ms: u32,
+    ) {
+    }
+    fn on_flowmap_node(&mut self, _node_id: u32) {}
+    fn on_haganai_mode(&mut self, _enable: bool, _mode_id: u32) {}
+    /// Returns an optional rank score written into `L[997]` (`VL_TOMO_CHECK`) on `OP 1901`.
+    fn on_tomo_rank_check(&mut self) -> Option<i32> {
+        None
+    }
     fn on_game_command(&mut self, _opcode: u16, _mnemonic: &str, _operands: &ObjOperands) {}
 }
 
@@ -240,6 +347,7 @@ impl ScriptVm {
         self.state.script_id = script_id;
         self.state.pc = 0;
         self.state.pending_branch = None;
+        self.state.pending_aaa_options.clear();
         self.state.halted = false;
         self.current_script = Some(script);
         Ok(())
@@ -374,6 +482,82 @@ impl ScriptVm {
                 self.state.pc = target;
                 Ok(())
             }
+            PendingBranch::MapSelect { .. } => {
+                self.state.pending_branch = Some(pending);
+                Err(ScriptError::VmError(
+                    "pending branch is MapSelect; call resolve_map_select()".into(),
+                ))
+            }
+            PendingBranch::AaaChoice {
+                options,
+                default_target,
+                targets,
+                ..
+            } => {
+                let target = options
+                    .get(option_index)
+                    .and_then(|opt| targets.get(opt.option_idx as usize).copied())
+                    .unwrap_or(default_target);
+                self.state.pc = target;
+                Ok(())
+            }
+        }
+    }
+
+    /// Resolves a pending Gen 2.0c `AaaChoice` via timeout/default branch (`default_target`).
+    pub fn resolve_aaa_timeout(&mut self) -> Result<()> {
+        let pending = self
+            .state
+            .pending_branch
+            .take()
+            .ok_or_else(|| ScriptError::VmError("no pending AAA choice to resolve".into()))?;
+        match pending {
+            PendingBranch::AaaChoice { default_target, .. } => {
+                self.state.pc = default_target;
+                Ok(())
+            }
+            other => {
+                self.state.pending_branch = Some(other);
+                Err(ScriptError::VmError(
+                    "pending branch is not AaaChoice".into(),
+                ))
+            }
+        }
+    }
+
+    /// Resolves a pending Gen 2.0c `MapSelect` (`OP 1005`) by jumping to the chosen
+    /// destination's `script_stem` from `map*.csv` (via `host.resolve_script_name`).
+    pub fn resolve_map_select(
+        &mut self,
+        host: &mut impl VmHost,
+        target_script_name: Option<&str>,
+    ) -> Result<()> {
+        let pending = self
+            .state
+            .pending_branch
+            .take()
+            .ok_or_else(|| ScriptError::VmError("no pending MapSelect to resolve".into()))?;
+        match pending {
+            PendingBranch::MapSelect { fallthrough_pc, .. } => {
+                if let Some(name) = target_script_name {
+                    if let Some(target_sid) = host.resolve_script_name(name) {
+                        let next_script = host.load_script(target_sid)?;
+                        self.state.script_id = target_sid;
+                        self.state.pc = 0;
+                        self.state.pending_aaa_options.clear();
+                        self.current_script = Some(next_script);
+                        return Ok(());
+                    }
+                }
+                self.state.pc = fallthrough_pc;
+                Ok(())
+            }
+            other => {
+                self.state.pending_branch = Some(other);
+                Err(ScriptError::VmError(
+                    "pending branch is not MapSelect".into(),
+                ))
+            }
         }
     }
 
@@ -455,6 +639,37 @@ impl ScriptVm {
                     insn_index,
                     groups,
                 },
+                PendingBranch::MapSelect {
+                    script_id,
+                    insn_index,
+                    map_id,
+                    hide_flags,
+                    ..
+                } => VmYield::MapSelect {
+                    script_id,
+                    insn_index,
+                    map_id,
+                    hide_flags,
+                },
+                PendingBranch::AaaChoice {
+                    script_id,
+                    insn_index,
+                    options,
+                    default_target,
+                    targets,
+                    mode,
+                    flag,
+                    voice_id,
+                } => VmYield::AaaChoice {
+                    script_id,
+                    insn_index,
+                    options,
+                    default_target,
+                    targets,
+                    mode,
+                    flag,
+                    voice_id,
+                },
             });
         }
 
@@ -485,13 +700,18 @@ impl ScriptVm {
                 scope,
                 var_id,
                 op,
+                rhs_scope,
                 value,
             } => {
                 let cur = self.get_var(scope, var_id);
+                let rhs = match rhs_scope {
+                    Some(rs) => self.get_var(rs, value as u32),
+                    None => value,
+                };
                 let next = match op {
-                    AssignOp::Set => value,
-                    AssignOp::Add => cur.saturating_add(value),
-                    AssignOp::Sub => cur.saturating_sub(value),
+                    AssignOp::Set => rhs,
+                    AssignOp::Add => cur.saturating_add(rhs),
+                    AssignOp::Sub => cur.saturating_sub(rhs),
                     AssignOp::Unknown(_) => cur,
                 };
                 self.set_var(scope, var_id, next);
@@ -730,6 +950,164 @@ impl ScriptVm {
                     insn_index: insn.source_index,
                     groups,
                 })
+            }
+            IrOp::DualBgEffect {
+                mode_a,
+                mode_b,
+                mode_c,
+                id_a,
+                id_b,
+            } => {
+                host.on_dual_bg_effect(mode_a, mode_b, mode_c, id_a, id_b);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::BgPreload { bg_id_a, bg_id_b } => {
+                host.on_bg_preload(bg_id_a, bg_id_b);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::LayerFx229 { mode, duration_ms } => {
+                host.on_layer_fx_229(mode, duration_ms);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::KeywordUnlock { keyword_id } => {
+                self.state.unlocked_keywords.insert(keyword_id);
+                host.on_keyword_unlock(keyword_id);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::MapSelect { map_id, hide_flags } => {
+                self.state.pending_branch = Some(PendingBranch::MapSelect {
+                    script_id: cur_script_id,
+                    insn_index: insn.source_index,
+                    map_id: map_id.clone(),
+                    hide_flags: hide_flags.clone(),
+                    fallthrough_pc: cur_pc + 1,
+                });
+                Ok(VmYield::MapSelect {
+                    script_id: cur_script_id,
+                    insn_index: insn.source_index,
+                    map_id,
+                    hide_flags,
+                })
+            }
+            IrOp::AaaDialogue {
+                voice_id,
+                speaker_id,
+                line,
+                bubble_count,
+                pos_x,
+                pos_y,
+                scale,
+                duration_ms,
+                fade_ms,
+                bubble_slot,
+                bubble_style,
+            } => {
+                host.on_aaa_dialogue(
+                    cur_script_id,
+                    insn.source_index,
+                    voice_id,
+                    speaker_id,
+                    &line,
+                    pos_x,
+                    pos_y,
+                    scale,
+                    duration_ms,
+                    fade_ms,
+                );
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::AaaDialogue {
+                    script_id: cur_script_id,
+                    insn_index: insn.source_index,
+                    voice_id,
+                    speaker_id,
+                    line,
+                    bubble_count,
+                    pos_x,
+                    pos_y,
+                    scale,
+                    duration_ms,
+                    fade_ms,
+                    bubble_slot,
+                    bubble_style,
+                })
+            }
+            IrOp::AaaChoiceOption {
+                option_idx,
+                flag0,
+                flag1,
+                target_char,
+                text,
+            } => {
+                self.state.pending_aaa_options.push(AaaChoiceEntry {
+                    option_idx,
+                    flag0,
+                    flag1,
+                    target_char,
+                    text,
+                });
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::AaaResult {
+                mode,
+                default_target,
+                flag,
+                voice_id,
+                targets,
+            } => {
+                let options = std::mem::take(&mut self.state.pending_aaa_options);
+                self.state.pending_branch = Some(PendingBranch::AaaChoice {
+                    script_id: cur_script_id,
+                    insn_index: insn.source_index,
+                    options: options.clone(),
+                    default_target,
+                    targets: targets.clone(),
+                    mode,
+                    flag,
+                    voice_id,
+                });
+                Ok(VmYield::AaaChoice {
+                    script_id: cur_script_id,
+                    insn_index: insn.source_index,
+                    options,
+                    default_target,
+                    targets,
+                    mode,
+                    flag,
+                    voice_id,
+                })
+            }
+            IrOp::AaaCommand {
+                opcode,
+                mnemonic,
+                operands,
+            } => {
+                host.on_aaa_command(opcode, &mnemonic, &operands);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::FlowmapNode { node_id } => {
+                self.state.flowmap_node = Some(node_id);
+                host.on_flowmap_node(node_id);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::HaganaiMode { enable, mode_id } => {
+                host.on_haganai_mode(enable, mode_id);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::TomoRankCheck => {
+                // Empirically verified in _tomo_aruaru@159: checks L[997] (VL_TOMO_CHECK).
+                if let Some(score) = host.on_tomo_rank_check() {
+                    self.set_var(VarScope::Local, 997, score);
+                }
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
             }
             IrOp::ScreenFade {
                 color_idx,
@@ -1016,5 +1394,208 @@ mod tests {
 
         let y4 = vm2.run_until_yield(&mut host, 100).unwrap();
         assert_eq!(y4, VmYield::Halted);
+    }
+
+    #[test]
+    fn executes_haganai_var_copy_map_select_aaa_and_tomo_rank() {
+        struct HaganaiTestHost {
+            scripts: HashMap<usize, IrScript>,
+            names: HashMap<String, usize>,
+            keywords: Vec<u32>,
+            flownodes: Vec<u32>,
+            modes: Vec<(bool, u32)>,
+            aaa_cmds: Vec<u16>,
+            tomo_rank: i32,
+        }
+
+        impl VmHost for HaganaiTestHost {
+            fn load_script(&mut self, script_id: usize) -> Result<IrScript> {
+                self.scripts
+                    .get(&script_id)
+                    .cloned()
+                    .ok_or_else(|| ScriptError::VmError(format!("missing {script_id}")))
+            }
+            fn resolve_script_name(&mut self, name: &str) -> Option<usize> {
+                self.names.get(name).copied()
+            }
+            fn on_keyword_unlock(&mut self, keyword_id: u32) {
+                self.keywords.push(keyword_id);
+            }
+            fn on_flowmap_node(&mut self, node_id: u32) {
+                self.flownodes.push(node_id);
+            }
+            fn on_haganai_mode(&mut self, enable: bool, mode_id: u32) {
+                self.modes.push((enable, mode_id));
+            }
+            fn on_aaa_command(&mut self, opcode: u16, _mnemonic: &str, _operands: &ObjOperands) {
+                self.aaa_cmds.push(opcode);
+            }
+            fn on_tomo_rank_check(&mut self) -> Option<i32> {
+                Some(self.tomo_rank)
+            }
+        }
+
+        // Script 0: VAR_SET L[704] = 5, L[703] = L[704], KEYWORD(9), FLOWMAP(42),
+        //           MODE(1, 2), TOMO_RANK_CHECK, IF L[997] >= 85 -> JMP @8, MAP_SELECT("0", [0])
+        let op0_a: Vec<u8> = [0i32, 704, 0, -1, 5, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let op0_b: Vec<u8> = [0i32, 703, 0, 0, 704, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let op1004: Vec<u8> = [9i32, 0].into_iter().flat_map(i32::to_le_bytes).collect();
+        let op1800: Vec<u8> = [42i32, 0].into_iter().flat_map(i32::to_le_bytes).collect();
+        let op1900: Vec<u8> = [1i32, 2].into_iter().flat_map(i32::to_le_bytes).collect();
+        let op1901: Vec<u8> = [0i32, 0].into_iter().flat_map(i32::to_le_bytes).collect();
+        let op1_rank: Vec<u8> = [1i32, 0, 997, 4, 2, 85]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let mut op1005 = utf16_prefixed("0");
+        op1005.extend_from_slice(&1u32.to_le_bytes());
+        op1005.extend_from_slice(&0u32.to_le_bytes());
+        let op705 = [0u8; 4];
+
+        let raw0 = build_synthetic_obj(
+            "2012/01/12",
+            &[
+                (0, &op0_a),
+                (0, &op0_b),
+                (1004, &op1004),
+                (1800, &op1800),
+                (1900, &op1900),
+                (1901, &op1901),
+                (1, &op1_rank),
+                (1005, &op1005),
+                (705, &op705),
+            ],
+        );
+        let ir0 = IrScript::lower(
+            &ObjScript::parse(&raw0, EngineGeneration::Gen2_0c).unwrap(),
+            Some(0),
+            Some("START".into()),
+        );
+
+        // Script 1: AAA conversation
+        let p_1007: Vec<u8> = [0i32, 4].into_iter().flat_map(i32::to_le_bytes).collect();
+        let mut p_1013_a = Vec::new();
+        for w in [0u32, 0, 0, 4] {
+            p_1013_a.extend_from_slice(&w.to_le_bytes());
+        }
+        p_1013_a.extend_from_slice(&utf16_prefixed("OptA"));
+        let mut p_1013_b = Vec::new();
+        for w in [2u32, 1, 0, 1] {
+            p_1013_b.extend_from_slice(&w.to_le_bytes());
+        }
+        p_1013_b.extend_from_slice(&utf16_prefixed("OptB"));
+
+        let mut p_1012 = Vec::new();
+        p_1012.extend_from_slice(&13996u32.to_le_bytes());
+        p_1012.extend_from_slice(&3i32.to_le_bytes());
+        p_1012.extend_from_slice(&utf16_prefixed("Bubble!"));
+        for w in [
+            1u32,
+            100,
+            120,
+            0.6f32.to_bits(),
+            2000,
+            200,
+            0,
+            1,
+        ] {
+            p_1012.extend_from_slice(&w.to_le_bytes());
+        }
+        // OP 1010: targets = [5, 6, 7], default = 8
+        let p_1010: Vec<u8> = [0u32, 8, 0, 16959, 3, 5, 6, 7]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let raw1 = build_synthetic_obj(
+            "2012/01/12",
+            &[
+                (1007, &p_1007),
+                (1013, &p_1013_a),
+                (1013, &p_1013_b),
+                (1012, &p_1012),
+                (1010, &p_1010),
+                (705, &[0; 4]), // @5
+                (705, &[0; 4]), // @6
+                (1004, &[7, 0, 0, 0, 0, 0, 0, 0]), // @7 (opt 2 target!)
+                (705, &[0; 4]), // @8 (default)
+            ],
+        );
+        let ir1 = IrScript::lower(
+            &ObjScript::parse(&raw1, EngineGeneration::Gen2_0c).unwrap(),
+            Some(1),
+            Some("_0021yoz0".into()),
+        );
+
+        let mut host = HaganaiTestHost {
+            scripts: HashMap::from([(0, ir0), (1, ir1)]),
+            names: HashMap::from([("_0021yoz0".into(), 1)]),
+            keywords: Vec::new(),
+            flownodes: Vec::new(),
+            modes: Vec::new(),
+            aaa_cmds: Vec::new(),
+            tomo_rank: 90,
+        };
+
+        let mut vm = ScriptVm::new(None, None);
+        vm.start_script(&mut host, 0).unwrap();
+
+        let y_map = vm.run_until_yield(&mut host, 50).unwrap();
+        assert_eq!(vm.get_var(VarScope::Local, 703), 5);
+        assert_eq!(vm.get_var(VarScope::Local, 997), 90);
+        assert_eq!(host.keywords, vec![9]);
+        assert_eq!(host.flownodes, vec![42]);
+        assert_eq!(host.modes, vec![(true, 2)]);
+        assert!(matches!(
+            y_map,
+            VmYield::MapSelect {
+                ref map_id,
+                ref hide_flags,
+                ..
+            } if map_id == "0" && hide_flags == &[0]
+        ));
+
+        // JSON snapshot round-trip while paused at MapSelect
+        let snap_json = vm.snapshot().to_json().unwrap();
+        let mut vm2 = ScriptVm::new(None, None);
+        vm2.restore(&mut host, VmState::from_json(&snap_json).unwrap())
+            .unwrap();
+        assert!(vm2.state().unlocked_keywords.contains(&9));
+        assert_eq!(vm2.state().flowmap_node, Some(42));
+
+        // Pick map destination -> jumps to _0021yoz0 (script 1)
+        vm2.resolve_map_select(&mut host, Some("_0021yoz0"))
+            .unwrap();
+        let y_dlg = vm2.run_until_yield(&mut host, 50).unwrap();
+        assert!(matches!(
+            y_dlg,
+            VmYield::AaaDialogue {
+                voice_id: 13996,
+                speaker_id: 3,
+                ..
+            }
+        ));
+        assert_eq!(host.aaa_cmds, vec![1007]);
+
+        let y_aaa = vm2.run_until_yield(&mut host, 50).unwrap();
+        assert!(matches!(
+            y_aaa,
+            VmYield::AaaChoice { ref options, default_target: 8, .. } if options.len() == 2
+        ));
+
+        // JSON snapshot round-trip while paused at AaaChoice
+        let snap2 = VmState::from_json(&vm2.snapshot().to_json().unwrap()).unwrap();
+        vm2.restore(&mut host, snap2).unwrap();
+
+        // Pick second collected option (option_idx=2 -> targets[2] = @7 which unlocks keyword 7)
+        vm2.choose(1).unwrap();
+        let y_end = vm2.run_until_yield(&mut host, 50).unwrap();
+        assert_eq!(y_end, VmYield::Halted);
+        assert_eq!(host.keywords, vec![9, 7]);
     }
 }

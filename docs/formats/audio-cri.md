@@ -50,6 +50,18 @@ Guyzware transitioned between two major generations of **CRI Middleware** audio 
 
 ---
 
+## Gen 2.0c — Mixed `CPK ` + `AFS2` `.awb` Banks (*Haganai Portable*, `ULJS-00459`, Feb 2012)
+
+- **Streaming Banks (`USRDIR/*.awb`, 17,352 tracks, all HCA `0x0103`, `ciph = 0`)**:
+  - **`CPK `** (Gen 2.0 ITOC, `align = 32`): `bgm.awb` (21, 44.1 kHz stereo, all 21 looped), `music.awb` (21, 44.1 kHz stereo, 0 looped).
+  - **`AFS2`** (Gen 2.1, `ver = 1, off_sz = 4, id_sz = 2, align = 32, subkey = 0`): `comment.awb` (79, 22.05 kHz mono), `se.awb` (221, 44.1 kHz: 175 mono / 46 stereo), `voice.awb` (17,010, 22.05 kHz: 16,831 mono / 179 stereo).
+  - *Rule*: Always detect `CPK ` vs `AFS2` per `.awb` file by magic header, never by engine generation alone!
+- **Embedded `.hca`**:
+  - `RES.DAT`: 625 `.hca` (`0x0103`, `ciph = 0`): `image_block.dat` (92), `system_voices.dat` (185), `script.dat/*` (348).
+  - `first.dat/systemse.dat`: 26 `.hca` (**mixed versions `0x0101` (9), `0x0102` (10), `0x0103` (7)**, all `ciph = 0`).
+
+---
+
 ## Gen 2.1 — Standard CRI ADX2 (`AFS2` `.awb` + HCA v1.02/v1.03, *Oreimo Tsuzuku* D1/D2, 2012)
 
 - **Streaming Banks (`USRDIR/*.awb`)**:

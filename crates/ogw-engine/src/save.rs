@@ -124,6 +124,103 @@ pub struct Sos2State {
     pub received_hint_mails: Vec<usize>,
 }
 
+/// Single unlocked Gen 2.0c (*Haganai Portable*) keyword recorded by `OP 1004`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HaganaiKeywordRecord {
+    pub keyword_id: u32,
+    pub symbol: String,
+    pub display_name: String,
+}
+
+/// Active Gen 2.0c Neighbor's Club `AAA` slot-to-character binding (`OP 1007` / `OP 1015`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HaganaiAaaSlotBinding {
+    pub slot: u32,
+    pub character_id: u32,
+    #[serde(default)]
+    pub visible: bool,
+    #[serde(default)]
+    pub alpha: f32,
+    #[serde(default)]
+    pub pos_x: i32,
+    #[serde(default)]
+    pub pos_y: i32,
+    #[serde(default)]
+    pub scale_x: f32,
+    #[serde(default)]
+    pub scale_y: f32,
+    #[serde(default)]
+    pub idle_motion_id: Option<u32>,
+    #[serde(default)]
+    pub expr_id: Option<u32>,
+}
+
+/// Active timed floating `AAA_DIALOGUE` speech bubble (`OP 1012`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HaganaiAaaBubbleState {
+    pub voice_id: u32,
+    pub speaker_id: i32,
+    pub speaker_name: Option<String>,
+    pub text: String,
+    pub pos_x: u32,
+    pub pos_y: u32,
+    pub scale: f32,
+    pub remaining_ms: f32,
+    pub duration_ms: u32,
+    pub fade_ms: u32,
+    pub bubble_slot: u32,
+    pub bubble_style: u32,
+}
+
+/// Gen 2.0c (*Haganai Portable*) subsystem state serialized with Save/Load snapshots.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct HaganaiSubsystemState {
+    /// Keywords unlocked via `OP 1004` (enriched with `VlFlagTable` display names).
+    #[serde(default)]
+    pub unlocked_keywords: Vec<HaganaiKeywordRecord>,
+    /// Most recent Haganai mode flag toggled by `OP 1900 (enable, mode_id)`.
+    #[serde(default)]
+    pub active_mode_id: Option<u32>,
+    #[serde(default)]
+    pub active_mode_enabled: bool,
+    /// Neighbor's Club `AAA` mode active flag (`OP 1007..1027`).
+    #[serde(default)]
+    pub aaa_active: bool,
+    /// Slot bindings for active Neighbor's Club `AAA` real-time conversation.
+    #[serde(default)]
+    pub aaa_slots: BTreeMap<u32, HaganaiAaaSlotBinding>,
+    /// Currently visible timed floating speech bubbles (`OP 1012`).
+    #[serde(default)]
+    pub aaa_bubbles: Vec<HaganaiAaaBubbleState>,
+    /// Most recently visited flowmap node index (`OP 1800`, `0..=441`).
+    #[serde(default)]
+    pub current_flowmap_node: Option<u32>,
+    /// All visited flowmap node indices in the current playthrough (`OP 1800`).
+    #[serde(default)]
+    pub visited_flowmap_nodes: BTreeSet<u32>,
+    /// Last computed Tomo-chan Zannen-do rank score (`OP 1901` -> `L[997]`).
+    #[serde(default)]
+    pub last_tomo_rank: Option<i32>,
+    /// Last background preload pair issued by `OP 227`.
+    #[serde(default)]
+    pub preloaded_bgs: [i32; 2],
+    /// Last dual-BG transition metadata issued by `OP 226`.
+    #[serde(default)]
+    pub last_dual_bg_ids: [i32; 2],
+    /// Last `OP 229` layer FX state `(mode, duration_ms)`.
+    #[serde(default)]
+    pub last_layer_fx_229: Option<(i32, u32)>,
+}
+
+impl HaganaiSubsystemState {
+    /// Computes the Tomo-chan Zannen-do rank score (`0..=100`) from unlocked keywords and flowmap progress.
+    pub fn compute_tomo_rank(&self) -> i32 {
+        let kw_score = (self.unlocked_keywords.len() as i32 * 4).min(60);
+        let node_score = (self.visited_flowmap_nodes.len() as i32 / 2).min(40);
+        (kw_score + node_score).clamp(0, 100)
+    }
+}
+
 /// Shared cross-disc **System Save** persisted separately from story save slots in `system.json`.
 ///
 /// Stores global flags (`G[id]`), per-disc `zz2.tmp` visited choices, per-disc `zz3.tmp` read
@@ -292,6 +389,9 @@ pub struct SaveSnapshot {
     /// Gen 2.0b (*Suzumiya Haruhi no Tsuisou*) S.O.S. II timeline/actor/bookmark state.
     #[serde(default)]
     pub sos2_state: Option<Sos2State>,
+    /// Gen 2.0c (*Haganai Portable*) keywords, AAA conversation, flowmap, and rank state.
+    #[serde(default)]
+    pub haganai_state: Option<HaganaiSubsystemState>,
 }
 
 impl SaveSnapshot {
@@ -755,6 +855,7 @@ mod tests {
             document_popup: None,
             sos_state: None,
             sos2_state: None,
+            haganai_state: None,
         };
 
         mgr.save_slot(1, &snap).unwrap();
@@ -856,6 +957,7 @@ mod tests {
             document_popup: None,
             sos_state: None,
             sos2_state: None,
+            haganai_state: None,
         };
 
         // Pass an oversized 320x180 RGBA buffer to verify automatic 160x90 downscaling

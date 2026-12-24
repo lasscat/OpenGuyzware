@@ -305,6 +305,14 @@ pub struct Live2dModelInstance {
     hint: OisHintKind,
     blush: bool,
     yandere: bool,
+    // Gen 2.0c `OP 1500` extended slot state (`sub=19`, `sub=22`, `sub=24`)
+    special_state: bool,
+    layer_flag: u32,
+    tint_rgb: [f32; 3],
+    tint_from: [f32; 3],
+    tint_target: [f32; 3],
+    tint_elapsed: f32,
+    tint_duration: f32,
     /// When `true` (e.g. interactive slider scrubbing), suppresses motion/procedural overwrite
     /// of manually scrubbed parameters until `update` is re-enabled or motions play.
     manual_override_mask: Vec<bool>,
@@ -361,6 +369,13 @@ impl Live2dModelInstance {
             hint: OisHintKind::NoHint,
             blush: false,
             yandere: false,
+            special_state: false,
+            layer_flag: 0,
+            tint_rgb: [1.0, 1.0, 1.0],
+            tint_from: [1.0, 1.0, 1.0],
+            tint_target: [1.0, 1.0, 1.0],
+            tint_elapsed: 0.0,
+            tint_duration: 0.0,
             manual_override_mask,
             eval_deformers,
         }
@@ -457,6 +472,78 @@ impl Live2dModelInstance {
         self.yandere = enabled;
     }
 
+    /// Resets transient per-slot overlays, motion playback, tint, and parameters (`OP 1500 subcmd 15`).
+    pub fn reset_state(&mut self) {
+        self.expression = ExpressionPreset::Nasi;
+        self.expression_weight = 0.0;
+        self.pose_id = 0;
+        self.pose_weight = 0.0;
+        self.direction_id = 0;
+        self.direction_weight = 0.0;
+        self.hint = OisHintKind::NoHint;
+        self.blush = false;
+        self.yandere = false;
+        self.mouth_open = 0.0;
+        self.special_state = false;
+        self.layer_flag = 0;
+        self.tint_rgb = [1.0, 1.0, 1.0];
+        self.tint_from = [1.0, 1.0, 1.0];
+        self.tint_target = [1.0, 1.0, 1.0];
+        self.tint_elapsed = 0.0;
+        self.tint_duration = 0.0;
+        self.motion_player = MotionPlayer::new();
+        self.reset_params_to_default();
+    }
+
+    /// Sets the Gen 2.0c special slot state flag (`OP 1500 subcmd 19`).
+    pub fn set_special_state(&mut self, enabled: bool) {
+        self.special_state = enabled;
+    }
+
+    pub fn special_state(&self) -> bool {
+        self.special_state
+    }
+
+    /// Sets the Gen 2.0c slot layer/fade flag (`OP 1500 subcmd 22`, observed values `0..=2`).
+    pub fn set_layer_flag(&mut self, flag: u32) {
+        self.layer_flag = flag;
+    }
+
+    pub fn layer_flag(&self) -> u32 {
+        self.layer_flag
+    }
+
+    /// Sets normalized RGB multiplicative tint (`0.0..=1.0`) with an optional linear transition duration in seconds.
+    pub fn set_tint_rgb(&mut self, r: f32, g: f32, b: f32, duration_secs: f32) {
+        let target = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
+        if duration_secs <= 0.0 {
+            self.tint_rgb = target;
+            self.tint_from = target;
+            self.tint_target = target;
+            self.tint_elapsed = 0.0;
+            self.tint_duration = 0.0;
+        } else {
+            self.tint_from = self.tint_rgb;
+            self.tint_target = target;
+            self.tint_elapsed = 0.0;
+            self.tint_duration = duration_secs;
+        }
+    }
+
+    /// Sets 8-bit RGB multiplicative tint (`0..=255`) with an optional transition duration in milliseconds (`OP 1500 subcmd 24`).
+    pub fn set_tint_u8(&mut self, r: u8, g: u8, b: u8, duration_ms: u32) {
+        self.set_tint_rgb(
+            r as f32 / 255.0,
+            g as f32 / 255.0,
+            b as f32 / 255.0,
+            duration_ms as f32 / 1000.0,
+        );
+    }
+
+    pub fn tint_rgb(&self) -> [f32; 3] {
+        self.tint_rgb
+    }
+
     /// Sets the looping background idle `.mtn` clip (`OP 1500 subcmd 16`).
     pub fn set_idle_motion(&mut self, clip: Arc<MotionClip>) {
         self.clear_manual_overrides();
@@ -494,6 +581,22 @@ impl Live2dModelInstance {
         let dt = dt_seconds.max(0.0);
         self.elapsed_secs += dt;
         self.blink_cycle_secs += dt;
+
+        // 0. Advance RGB tint transition (`OP 1500 subcmd 24`).
+        if self.tint_duration > 0.0 {
+            self.tint_elapsed += dt;
+            if self.tint_elapsed >= self.tint_duration {
+                self.tint_rgb = self.tint_target;
+                self.tint_elapsed = 0.0;
+                self.tint_duration = 0.0;
+            } else {
+                let t = (self.tint_elapsed / self.tint_duration).clamp(0.0, 1.0);
+                for c in 0..3 {
+                    self.tint_rgb[c] =
+                        self.tint_from[c] + (self.tint_target[c] - self.tint_from[c]) * t;
+                }
+            }
+        }
 
         // 1. Reset non-pinned parameters to defaults before evaluating motions + overlays.
         for (i, def) in self.model.params.iter().enumerate() {
@@ -861,7 +964,18 @@ impl Live2dModelInstance {
                 continue;
             }
 
-            let mut positions = vec![[0.0f32; 2]; dr.num_points];
+            let actual_verts = dr
+                .pivot_points
+                .iter()
+                .map(|p| p.len() / 2)
+                .min()
+                .unwrap_or(dr.num_points)
+                .min(dr.num_points)
+                .min(dr.uvs.len() / 2);
+            if actual_verts == 0 {
+                continue;
+            }
+            let mut positions = vec![[0.0f32; 2]; actual_verts];
             for &(piv_idx, w) in &weights {
                 if w <= 0.0 {
                     continue;
@@ -884,7 +998,7 @@ impl Live2dModelInstance {
                 }
             }
 
-            let uvs: Vec<[f32; 2]> = dr.uvs.as_chunks::<2>().0.to_vec();
+            let uvs: Vec<[f32; 2]> = dr.uvs.as_chunks::<2>().0[..actual_verts].to_vec();
 
             meshes.push(DrawMesh {
                 drawable_index: draw_idx,
@@ -1108,5 +1222,108 @@ mod tests {
         }
         assert!(saw_breath_variation);
         assert!(saw_blink_close);
+    }
+
+    #[test]
+    fn evaluates_orphan_vertex_drawable_and_extended_slot_state() {
+        let mut out = Vec::new();
+        out.extend_from_slice(crate::moc::MOC_MAGIC);
+        out.push(9);
+        // Minimal ModelImpl with 1 param and 1 drawable (num_points=4, uvs=8, pivot_points=6, max_idx=2)
+        let write_num = |buf: &mut Vec<u8>, val: usize| {
+            if val < 0x80 {
+                buf.push(val as u8);
+            } else {
+                buf.push(((val >> 7) as u8 & 0x7F) | 0x80);
+                buf.push((val as u8) & 0x7F);
+            }
+        };
+        let write_str = |buf: &mut Vec<u8>, cno: usize, s: &str| {
+            write_num(buf, cno);
+            write_num(buf, s.len());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        write_num(&mut out, 136);
+        write_num(&mut out, 137);
+        write_num(&mut out, 15);
+        write_num(&mut out, 1);
+        write_num(&mut out, 131);
+        out.extend_from_slice(&0.0f32.to_be_bytes());
+        out.extend_from_slice(&1.0f32.to_be_bytes());
+        out.extend_from_slice(&0.5f32.to_be_bytes());
+        write_str(&mut out, 60, "PARAM_MOUTH_OPEN_Y");
+        write_num(&mut out, 15);
+        write_num(&mut out, 1);
+        write_num(&mut out, 133);
+        out.push(0x40);
+        write_str(&mut out, 134, "PARTS_01");
+        write_num(&mut out, 15);
+        write_num(&mut out, 0);
+        write_num(&mut out, 15);
+        write_num(&mut out, 1);
+        write_num(&mut out, 70);
+        write_str(&mut out, 50, "D_MOUTH_UN");
+        write_str(&mut out, 51, "DST_BASE");
+        write_num(&mut out, 66);
+        write_num(&mut out, 15);
+        write_num(&mut out, 0);
+        out.extend_from_slice(&500i32.to_be_bytes());
+        write_num(&mut out, 1);
+        out.extend_from_slice(&500i32.to_be_bytes());
+        write_num(&mut out, 1);
+        out.extend_from_slice(&1.0f32.to_be_bytes());
+        out.extend_from_slice(&0i32.to_be_bytes());
+        out.extend_from_slice(&4i32.to_be_bytes());
+        out.extend_from_slice(&1i32.to_be_bytes());
+        write_num(&mut out, 25);
+        write_num(&mut out, 3);
+        for idx in [0i32, 1, 2] {
+            out.extend_from_slice(&idx.to_be_bytes());
+        }
+        write_num(&mut out, 15);
+        write_num(&mut out, 1);
+        write_num(&mut out, 27);
+        write_num(&mut out, 6);
+        for v in [0.0f32, 0.0, 10.0, 0.0, 5.0, 10.0] {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        write_num(&mut out, 27);
+        write_num(&mut out, 8);
+        for v in [0.0f32, 0.0, 1.0, 0.0, 0.5, 1.0, 0.0, 1.0] {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        out.extend_from_slice(&0i32.to_be_bytes());
+        out.extend_from_slice(&128i32.to_be_bytes());
+        out.extend_from_slice(&128i32.to_be_bytes());
+        out.extend_from_slice(&crate::moc::MOC_EOF_SENTINEL.to_be_bytes());
+
+        let model = Arc::new(MocModel::parse(&out).unwrap());
+        let mut inst = Live2dModelInstance::new(model);
+        let meshes = inst.evaluate_meshes();
+        assert_eq!(meshes.len(), 1);
+        assert_eq!(meshes[0].positions.len(), 3);
+        assert_eq!(meshes[0].uvs.len(), 3);
+        assert_eq!(meshes[0].indices, vec![0, 1, 2]);
+
+        // Extended Gen 2.0c slot state (sub=15, 19, 22, 24)
+        inst.set_special_state(true);
+        inst.set_layer_flag(2);
+        inst.set_tint_u8(128, 64, 255, 500);
+        inst.update(0.25);
+        assert!(inst.special_state());
+        assert_eq!(inst.layer_flag(), 2);
+        let mid_tint = inst.tint_rgb();
+        assert!(mid_tint[0] > 0.5 && mid_tint[0] < 1.0);
+        assert!(mid_tint[1] > 0.25 && mid_tint[1] < 1.0);
+        inst.update(0.25);
+        let end_tint = inst.tint_rgb();
+        assert!((end_tint[0] - 128.0 / 255.0).abs() < 1e-3);
+        assert!((end_tint[1] - 64.0 / 255.0).abs() < 1e-3);
+        assert!((end_tint[2] - 1.0).abs() < 1e-3);
+
+        inst.reset_state();
+        assert!(!inst.special_state());
+        assert_eq!(inst.layer_flag(), 0);
+        assert_eq!(inst.tint_rgb(), [1.0, 1.0, 1.0]);
     }
 }

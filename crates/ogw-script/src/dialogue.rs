@@ -176,7 +176,23 @@ fn parse_segments(input: &str) -> Vec<TextSegment> {
             }
         }
 
-        // 4. Emphasis / UI tags: `≪...≫`
+        // 4. Haganai inline ruby markup: `≪RUBY≫base≪RT COLOR=#FFFFFF≫reading≪/RUBY≫`
+        // (supports plain `≪RT≫` or any `≪RT ...≫` attributes, case-insensitive).
+        if ch == '≪' {
+            let rest = &input[byte_idx..];
+            if let Some(ruby_end_rel) = parse_haganai_ruby(rest) {
+                let (base, reading, consumed_bytes) = ruby_end_rel;
+                flush_buf(&mut buf, &mut segments);
+                segments.push(TextSegment::Ruby { base, reading });
+                let after_close = byte_idx + consumed_bytes;
+                while i < chars.len() && chars[i].0 < after_close {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+
+        // 5. Emphasis / UI tags: `≪...≫`
         if ch == '≪' {
             if let Some(close_rel) = input[byte_idx + ch.len_utf8()..].find('≫') {
                 let inner_start = byte_idx + ch.len_utf8();
@@ -217,6 +233,30 @@ fn parse_segments(input: &str) -> Vec<TextSegment> {
 
     flush_buf(&mut buf, &mut segments);
     segments
+}
+
+fn parse_haganai_ruby(s: &str) -> Option<(String, String, usize)> {
+    const OPEN: &str = "≪RUBY≫";
+    const CLOSE: &str = "≪/RUBY≫";
+    if !s.starts_with(OPEN) {
+        return None;
+    }
+    let after_open = &s[OPEN.len()..];
+    let close_rel = after_open.find(CLOSE)?;
+    let inner = &after_open[..close_rel];
+    // Locate `≪RT≫` or `≪RT ...≫` inside inner
+    let rt_start = inner.find("≪RT")?;
+    let rt_tail = &inner[rt_start..];
+    let rt_end_rel = rt_tail.find('≫')?;
+    // Ensure the tag is exactly `≪RT≫` or `≪RT <attrs>≫` (not `≪RTFOO≫`).
+    let rt_header = &rt_tail["≪RT".len()..rt_end_rel];
+    if !rt_header.is_empty() && !rt_header.starts_with(' ') && !rt_header.starts_with('\t') {
+        return None;
+    }
+    let base = &inner[..rt_start];
+    let reading = &rt_tail[rt_end_rel + '≫'.len_utf8()..];
+    let consumed = OPEN.len() + close_rel + CLOSE.len();
+    Some((base.to_string(), reading.to_string(), consumed))
 }
 
 fn parse_angle_tag(inner: &str) -> Option<TextSegment> {
@@ -293,6 +333,39 @@ mod tests {
                     code: "#FF0000".into(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn parses_haganai_inline_ruby_markup() {
+        let line = DialogueLine::parse(
+            "そんな楽園を俺たち『≪RUBY≫隣人部≪RT COLOR=#FFFFFF≫りんじんぶ≪/RUBY≫』と≪RUBY≫無知蒙昧≪RT COLOR=#FF8800≫むちもうまい≪/RUBY≫と≪RUBY≫漢字≪RT≫かんじ≪/RUBY≫",
+        );
+        assert!(line.has_ruby());
+        assert_eq!(line.speaker_name.as_deref(), Some("そんな楽園を俺たち"));
+        assert_eq!(
+            line.segments,
+            vec![
+                TextSegment::Text("『".into()),
+                TextSegment::Ruby {
+                    base: "隣人部".into(),
+                    reading: "りんじんぶ".into(),
+                },
+                TextSegment::Text("』と".into()),
+                TextSegment::Ruby {
+                    base: "無知蒙昧".into(),
+                    reading: "むちもうまい".into(),
+                },
+                TextSegment::Text("と".into()),
+                TextSegment::Ruby {
+                    base: "漢字".into(),
+                    reading: "かんじ".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            line.plain_text(),
+            "そんな楽園を俺たち『隣人部(りんじんぶ)』と無知蒙昧(むちもうまい)と漢字(かんじ)"
         );
     }
 }

@@ -10,9 +10,9 @@ use ogw_audio::{
 };
 use ogw_engine::{
     extract_translation_template, generate_fingerprint, infer_live2d_textures_for_model,
-    lookup_known_game, mp_bundle_name_for_model_id, resolve_translation_dir,
-    verify_script_translation, FlowchartGraph, GameLibrary, RuntimeBlock, SaveManager,
-    SceneAssetResolver, SceneRuntime, UiSfxKind, VfsScriptHost,
+    lookup_known_game, mp_bundle_name_for_model_id, parse_haganai_flowmap_dat,
+    resolve_translation_dir, verify_script_translation, FlowchartGraph, GameLibrary, RuntimeBlock,
+    SaveManager, SceneAssetResolver, SceneRuntime, UiSfxKind, VfsScriptHost,
 };
 use ogw_gfx::{decode_gim, decode_png_rgba, decode_tga_grayscale, PkgSpriteSheet};
 use ogw_live2d::{HitMask, Live2dModelInstance, MocModel, MotionClip};
@@ -22,7 +22,8 @@ use ogw_motionportrait::{
     UnionBindingTable,
 };
 use ogw_script::{
-    BtdTopicTable, IrScript, ObjOperands, YakusokuMapTable, Zz1Table, Zz2Table, Zz3Table,
+    BtdTopicTable, HaganaiAlbumList, IrScript, ObjOperands, YakusokuMapTable, Zz1Table, Zz2Table,
+    Zz3Table,
 };
 use ogw_vfs::{
     detect_disc_features, is_gzip, load_seekmap_from_first_dat, GpdaArchive, MountedVfs,
@@ -955,6 +956,71 @@ fn cmd_verify(path: PathBuf, deep: bool) -> Result<(), Box<dyn std::error::Error
         verify_motionportrait_on_vfs(&mut vfs)?;
     }
 
+    // 12. Deep: Verify Gen 2.0c (*Haganai Portable*) specific tables & atlases
+    if features.generation == ogw_vfs::EngineGeneration::Gen2_0c {
+        verify_haganai_tables_on_vfs(&mut vfs, &map)?;
+    }
+
+    Ok(())
+}
+
+fn verify_haganai_tables_on_vfs(
+    vfs: &mut MountedVfs,
+    map: &ogw_vfs::Seekmap,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // a. USRDIR/font.dat (6 swizzled 512x512 INDEX4 glyph atlas pages)
+    let font_dat = vfs.umd_mut().read_file("PSP_GAME/USRDIR/font.dat")?;
+    let font_arc = GpdaArchive::parse(&font_dat)?;
+    let mut font_pages_ok = 0usize;
+    for idx in 0..font_arc.entries().len() {
+        let name = font_arc.entries()[idx].name.clone();
+        let raw = font_arc.read_raw(&name)?;
+        let dec = ogw_vfs::maybe_gunzip(&raw)?;
+        let gim = decode_gim(&dec)?;
+        if gim.width == 0 || gim.height == 0 {
+            return Err(format!("0x0 font atlas page {name}").into());
+        }
+        font_pages_ok += 1;
+    }
+
+    // b. first.dat/font_location.dat (8-byte glyph records)
+    let font_loc_raw = vfs.read_virtual("first.dat/font_location.dat")?;
+    if font_loc_raw.len() < 8 || font_loc_raw.len() % 8 != 0 {
+        return Err(format!(
+            "unexpected font_location.dat byte length {}",
+            font_loc_raw.len()
+        )
+        .into());
+    }
+    let font_loc_count = font_loc_raw.len() / 8;
+
+    // c. main_resource.dat/.../flowmap.dat/map.dat
+    let flowmap_entry = map
+        .leaf_entries()
+        .find(|e| {
+            e.path.to_ascii_lowercase().contains("flowmap.dat/")
+                && e.name.eq_ignore_ascii_case("map.dat")
+        })
+        .cloned()
+        .ok_or("missing flowmap.dat/map.dat")?;
+    let flowmap_raw = vfs.read_seekmap_entry(&flowmap_entry)?;
+    let flowmap = parse_haganai_flowmap_dat(&flowmap_raw)?;
+
+    // d. omake.dat/omake_cg.dat/data.dat/AlbumList.txt
+    let album_entry = map
+        .leaf_entries()
+        .find(|e| e.name.eq_ignore_ascii_case("AlbumList.txt"))
+        .cloned()
+        .ok_or("missing AlbumList.txt")?;
+    let album_raw = vfs.read_seekmap_entry(&album_entry)?;
+    let album = HaganaiAlbumList::parse(&album_raw)?;
+
+    println!(
+        "  [OK] Gen 2.0c tables (font_pages={font_pages_ok}, font_loc_glyphs={font_loc_count}, flowmap_nodes={}, flowmap_edges={}, album_entries={})",
+        flowmap.nodes.len(),
+        flowmap.edges.len(),
+        album.entries.len(),
+    );
     Ok(())
 }
 
@@ -2354,6 +2420,22 @@ fn verify_scripts_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error:
             tables.stamps.len(),
         );
     }
+    if tables.vl_flags.is_some() || tables.map_settings.is_some() || !tables.map_csvs.is_empty() {
+        println!(
+            "  [OK] Gen 2.0c tables (vl_flags={}, map_settings={}, map_csvs={})",
+            tables
+                .vl_flags
+                .as_ref()
+                .map(|v| v.entries.len())
+                .unwrap_or(0),
+            tables
+                .map_settings
+                .as_ref()
+                .map(|s| s.values.len())
+                .unwrap_or(0),
+            tables.map_csvs.len(),
+        );
+    }
 
     // 2. Parse, disassemble, lower to IR, and cross-reference 100% of .obj.gz + voicepacks
     let zz1 = host.zz1().clone();
@@ -2747,6 +2829,16 @@ fn cmd_scene_smoke(
                         *idx != entry_id && !r.stem.to_ascii_uppercase().starts_with("A00_")
                     })
                     .map(|(idx, _)| idx)
+            } else if rt.host().generation() == ogw_vfs::EngineGeneration::Gen2_0c {
+                // Skip `_0000Index` developer jump menu on Gen 2.0c (*Haganai Portable*).
+                rt.host()
+                    .resolved_scripts()
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, r)| {
+                        *idx != entry_id && !r.stem.eq_ignore_ascii_case("_0000Index")
+                    })
+                    .map(|(idx, _)| idx)
             } else if rt.host().resolved_scripts().len() > 1 {
                 Some(if entry_id == 1 { 0 } else { 1 })
             } else {
@@ -2938,6 +3030,21 @@ fn step_scene_headlessly(
             }
             RuntimeBlock::DocumentPopup => {
                 rt.advance()?;
+            }
+            RuntimeBlock::MapSelect => {
+                rt.select_map_place(0)?;
+            }
+            RuntimeBlock::AaaChoice => {
+                let has_opts = rt
+                    .state()
+                    .aaa_choice
+                    .as_ref()
+                    .is_some_and(|a| !a.options.is_empty());
+                if has_opts {
+                    rt.resolve_aaa_choice(0)?;
+                } else {
+                    rt.resolve_aaa_timeout()?;
+                }
             }
             RuntimeBlock::Tsukkomi => {
                 rt.resolve_tsukkomi(true)?;

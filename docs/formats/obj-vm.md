@@ -2,7 +2,7 @@
 
 Scenario logic, dialogue, choices, portrait/Live2D/MotionPortrait cues, camera effects, BGM/SE/voice triggers, and PMF movie calls live inside compiled `.obj` bytecode files packed under `script/` inside `USRDIR/resource.dat` (Gen 1.1) or `INSDIR/RES.DAT` (Gen 2.0/2.1).
 
-Verified across **100% of all 2,414 scripts (539,928 instructions, 0 unknown, 0 parse errors)** across *Suzumiya Haruhi no Yakusoku* (Gen 1.0, 640 `OBJ\0` scripts), *Toradora! Portable!* (Gen 1.1, 363 `.obj` scripts), *Oreimo Portable* (Gen 2.0, 300 `.obj` scripts), *Suzumiya Haruhi no Tsuisou* (Gen 2.0b, 542 `.obj` scripts), and *Oreimo Tsuzuku* Disc 1 & 2 (Gen 2.1, 569 `.obj` scripts), plus **100% of companion voicepacks**.
+Verified across **100% of all 3,088 scripts (639,636 instructions)** across *Suzumiya Haruhi no Yakusoku* (Gen 1.0, 640 `OBJ\0` scripts), *Toradora! Portable!* (Gen 1.1, 363 `.obj` scripts), *Oreimo Portable* (Gen 2.0, 300 `.obj` scripts), *Suzumiya Haruhi no Tsuisou* (Gen 2.0b, 542 `.obj` scripts), *Haganai Portable* (Gen 2.0c, 674 `.obj` scripts), and *Oreimo Tsuzuku* Disc 1 & 2 (Gen 2.1, 569 `.obj` scripts), plus **100% of companion voicepacks**.
 
 ---
 
@@ -14,6 +14,7 @@ Verified across **100% of all 2,414 scripts (539,928 instructions, 0 unknown, 0 
 | **Gen 1.1** (*Toradora*) | `STARTPOINT.obj.gz` | `STARTPOINT.dat.gz` | 363 | 109,765 | 80 | 21,373 |
 | **Gen 2.0** (*Oreimo 1*) | `AASTARTPOINT.obj.gz` | `AASTARTPOINT.dat.gz` | 300 | 59,833 | 59 | 14,107 |
 | **Gen 2.0b** (*Haruhi Tsuisou*) | `A01_07AA0.obj.gz` | `A01_07AA0.dat.gz` | 542 | 71,167 | 65 | Embedded |
+| **Gen 2.0c** (*Haganai Portable*) | `_0011ess0.obj.gz` | `_0011ess0.dat.gz` | 674 | 99,708 | 58 | 15,653 |
 | **Gen 2.1** (*Oreimo 2 D1*) | `000scriptAASTARTPOINT.obj.gz` | `001voicepack.gz` | 300 | 61,987 | 60 | 18,113 |
 | **Gen 2.1** (*Oreimo 2 D2*) | `000script_AASTARTPOINT.obj.gz` | `001voicepack.gz` | 269 | 55,247 | 57 | 13,537 |
 
@@ -131,3 +132,38 @@ Verified across **542/542 scripts** (71,167 instructions, 65 unique opcodes, 0 u
   - `1700`: S.O.S. II multi-group topic menu (`group_cnt`, per group: `utf16 category, u32 id, u32 opt_cnt`, per opt: `utf16 label, u32 target_insn, u32 topic_id`).
   - `1800`: Chapter title banner `(0, utf16 asset_name, i32[6], f32)`.
   - `1900`: UI mode (`sub=0,1,4`).
+
+---
+
+## Gen 2.0c `.obj` Dialect Delta (*Haganai Portable*, `ULJS-00459`)
+
+Verified across **674/674 scripts** (99,708 instructions, 58 unique opcodes, all timestamps `2012/01/12`, `zz1=674`, `zz2=95` all `OP 103`, `zz3=21,096` exact `OP 100`):
+- **`OP 0` (`VAR_SET`)**: Uses a 6-word payload `(scope: u32, var_id: u32, assign_op: u32, rhs_scope: i32, rhs_value: i32, 0)` where `rhs_scope == -1` is an immediate constant and `rhs_scope == 0` copies local `L[rhs_value]`.
+- **`OP 100` / `OP 104`**: Uses **Gen 2.0 layout** `(u8 mode, i16 voice_id, i16 speaker_id, u32 char_len, [u16])`; `mode = 0` on all 21,096 `OP 100` calls, `voice_id` `1..16,958`. `OP 103` also supports `cond_count > 1` (e.g. `_a3a0ed12@161`).
+- **Entry Script**: `_0011ess0` (index `1`, `"プロローグ"`). Script `0` (`_0000Index`) is a developer jump menu with 676 `OP 703` calls.
+- **New Inline Ruby Markup** (135 occurrences): `≪RUBY≫base≪RT COLOR=#FFFFFF≫reading≪/RUBY≫`.
+- **17 New Opcodes** (not present in Gen 1.1/2.0/2.0b/2.1, bringing `ALL_OPCODES` to 124):
+  - `226` (`DUAL_BG_EFFECT`, 1,313×, `rsz=32`): `(0, 3, 2, id_a: i32, id_b: i32, 0)`.
+  - `227` (`BG_PRELOAD`, 2,726×, `rsz=16`): `(bg_id_a: i32, bg_id_b: i32)` (`-1` clear, `0..113`).
+  - `229` (`LAYER_FX_229`, 1,337×, `rsz=32`): `(mode: i32 [0/120/240/245], duration_ms: i32 [0/400/1000], 0, 0, 0, 0)`.
+  - `1007` (`AAA_SLOT_BIND`, 210×, `rsz=16`): `(slot: u32, char_id: u32)` (Neighbor's Club real-time group talk).
+  - `1008` (`AAA_SLOT_CLEAR`, 43×, `rsz=16`): `(slot: u32, 0)`.
+  - `1010` (`AAA_RESULT_SCORE`, 51×, `rsz=48/64`): `(mode: u32, default_target: u32, flag: u32, voice_id: u32, count: u32 [3..7], targets[count]: u32)` — branch jump-target table indexed directly by `OP 1013::option_idx` (timeout falls back to `default_target`).
+  - `1011` (`AAA_SLOT_VIS`, 324×, `rsz=32`): `(slot: u32, alpha: u32 [0/255], param: u32 [12], flag: u32 [0/1])`.
+  - `1012` (`AAA_DIALOGUE`, 445×, `rsz=64..112`): `(voice_id: u32, speaker_id: i32, text: utf16, count: u32 [0..2], pos_x: u32, pos_y: u32, scale: f32, dur_ms: u32, fade_ms: u32, arg0: u32, arg1: u32)` — timed floating bubble synced to `OP 1026/1027`.
+  - `1013` (`AAA_CHOICE`, 245×, `rsz=32/48/64`): `(option_idx: u32, flag0: u32, flag1: u32, target_char: u32, text: utf16)`.
+  - `1014` (`AAA_EXPR_PRESET`, 210×, `rsz=32/48`): `(slot: u32, base_expr: u32, count: u32 [3/4], expr_ids[count]: u32)`.
+  - `1015` (`AAA_L2D_BIND`, 210×, `rsz=32`): `(char_slot: u32, l2d_slot: u32, 0, 0, 0, 0)`.
+  - `1016` (`AAA_SLOT_OFFSET`, 216×, `rsz=32`): `(slot: u32, offset_x: i32, offset_y: i32, 0, 0, 0)`.
+  - `1017` (`AAA_SLOT_ORDER`, 210×, `rsz=16`): `(slot: u32, order: u32 [41..157])`.
+  - `1019` (`AAA_SLOT_SCALE`, 210×, `rsz=32`): `(slot: u32, sx: f32 [0.22], sy: f32 [0.22], 0, 0, 0)`.
+  - `1026` (`AAA_MOTION_CUE`, 43×, `rsz=32`): `(slot: u32, motion_id: u32, duration_ms: u32, 0, 0, 0)`.
+  - `1027` (`AAA_EXPR_CUE`, 276×, `rsz=32`): `(slot: u32, expr_id: u32, duration_ms: u32, 0, 0, 0)`.
+  - `1901` (`TOMO_RANK_CHECK`, 1×, `rsz=16`): `(0, 0)` (only in `_tomo_aruaru@159` immediately before `IF L[997] >= ...`, writing local `L[997]` / `VL_TOMO_CHECK`).
+- **Haganai Dialects on Shared Opcodes**:
+  - `602` (`BGM2_PLAY`, 60×): IDs `49..=199` route to `se.awb` (221 tracks) rather than `music.awb`.
+  - `1004` (`KEYWORD_UNLOCK`, 50×, `rsz=16`): `(keyword_id: u32 [1..23], 0)` (cross-checked with `vl_flg.txt.gz`).
+  - `1005` (`MAP_SELECT`, 150×, `rsz=32/48`): `(map_id_str: utf16, slot_count: u32, hide_flags[slot_count]: u32...)` -> `image_map.dat/csv.dat/map*.csv`.
+  - `1800` (`FLOWMAP_NODE`, 799×, `rsz=16`): `(node_id: u32 [0..441], 0)` matching `flowmap.dat/map.dat` (442 nodes, 552 edges).
+  - `1900` (`HAGANAI_MODE_1900`, 85×, `rsz=16`): `(enable: u32 [0/1], mode_id: u32 [1..3])`.
+  - `1500` (`LIVE2D_CMD`, 47,451×): adds subcmds `15, 19, 22, 24` (see `live2d-moc-mtn.md`).
