@@ -1,9 +1,9 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use ogw_vfs::MountedVfs;
@@ -72,13 +72,81 @@ pub fn detect_ffmpeg_binary() -> Option<PathBuf> {
         .clone()
 }
 
+struct CancelInner {
+    cancelled: bool,
+    children: Vec<Arc<Mutex<Option<Child>>>>,
+}
+
+/// Shared cancellation token that also tracks live `ffmpeg` child processes so `stop()` can
+/// terminate them immediately (unblocking any pipe reads/writes) without holding locks across waits.
+struct PmfCancelState {
+    cancelled: AtomicBool,
+    inner: Mutex<CancelInner>,
+}
+
+impl PmfCancelState {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            inner: Mutex::new(CancelInner {
+                cancelled: false,
+                children: Vec::new(),
+            }),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// Registers a spawned child process for immediate cancellation.
+    /// Returns `None` (having already killed and reaped `child`) if cancellation already fired.
+    fn register_child(&self, mut child: Child) -> Option<Arc<Mutex<Option<Child>>>> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.cancelled {
+            drop(guard);
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        let slot = Arc::new(Mutex::new(Some(child)));
+        guard.children.push(Arc::clone(&slot));
+        Some(slot)
+    }
+
+    /// Signals cancellation and terminates all active child processes immediately.
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let slots = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.cancelled = true;
+            std::mem::take(&mut guard.children)
+        };
+        for slot in slots {
+            if let Some(ref mut child) = *slot.lock().unwrap_or_else(|e| e.into_inner()) {
+                let _ = child.kill();
+            }
+        }
+    }
+}
+
+fn finish_child(slot: &Mutex<Option<Child>>, kill: bool) {
+    let child = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(mut c) = child {
+        if kill {
+            let _ = c.kill();
+        }
+        let _ = c.wait();
+    }
+}
+
 struct ActivePmfStream {
     filename: String,
-    frame_rx: Receiver<DecodedVideoFrame>,
-    audio_rx: Receiver<DecodedMovieAudio>,
+    frame_rx: Option<Receiver<DecodedVideoFrame>>,
+    audio_rx: Option<Receiver<DecodedMovieAudio>>,
     audio_started: bool,
     paused: bool,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<PmfCancelState>,
     worker: Option<JoinHandle<()>>,
     frame_interval_secs: f64,
     duration_secs: f64,
@@ -90,7 +158,14 @@ struct ActivePmfStream {
 
 impl ActivePmfStream {
     fn stop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        // Signal cancellation and kill any active ffmpeg subprocesses immediately so blocked
+        // stdout reads / stdin writes unblock right away.
+        self.cancel.cancel();
+        // Drop both bounded channel receivers BEFORE joining the worker thread! Otherwise a
+        // worker blocked on `frame_tx.send(...)` (when the 8-frame sync_channel is full) or
+        // `audio_tx.send(...)` would deadlock forever against `handle.join()`.
+        self.frame_rx = None;
+        self.audio_rx = None;
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -171,6 +246,9 @@ impl PmfVideoPlayer {
         {
             return true;
         }
+        if let Some(mut stale) = self.active.take() {
+            stale.stop();
+        }
         if self
             .attempted_filename
             .as_deref()
@@ -207,7 +285,7 @@ impl PmfVideoPlayer {
 
         let (frame_tx, frame_rx) = mpsc::sync_channel::<DecodedVideoFrame>(8);
         let (audio_tx, audio_rx) = mpsc::sync_channel::<DecodedMovieAudio>(1);
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(PmfCancelState::new());
         let cancel_worker = Arc::clone(&cancel);
 
         let worker = thread::spawn(move || {
@@ -226,8 +304,8 @@ impl PmfVideoPlayer {
 
         self.active = Some(ActivePmfStream {
             filename: movie_filename.to_string(),
-            frame_rx,
-            audio_rx,
+            frame_rx: Some(frame_rx),
+            audio_rx: Some(audio_rx),
             audio_started: false,
             paused: false,
             cancel,
@@ -251,17 +329,19 @@ impl PmfVideoPlayer {
 
         // Start decoded ATRAC3plus PCM audio (volume automatically follows `master * bgm`)
         if !stream.audio_started {
-            if let Ok(decoded_audio) = stream.audio_rx.try_recv() {
-                stream.av_pts_offset_secs = decoded_audio.av_pts_offset_secs;
-                let _ = audio.play_movie_pcm(
-                    decoded_audio.samples,
-                    decoded_audio.channels,
-                    decoded_audio.sample_rate,
-                );
-                if stream.paused {
-                    audio.set_movie_paused(true);
+            if let Some(ref audio_rx) = stream.audio_rx {
+                if let Ok(decoded_audio) = audio_rx.try_recv() {
+                    stream.av_pts_offset_secs = decoded_audio.av_pts_offset_secs;
+                    let _ = audio.play_movie_pcm(
+                        decoded_audio.samples,
+                        decoded_audio.channels,
+                        decoded_audio.sample_rate,
+                    );
+                    if stream.paused {
+                        audio.set_movie_paused(true);
+                    }
+                    stream.audio_started = true;
                 }
-                stream.audio_started = true;
             }
         }
 
@@ -307,19 +387,23 @@ impl PmfVideoPlayer {
 
         let mut latest_frame: Option<DecodedVideoFrame> = None;
         let mut disconnected = false;
-        for _ in 0..frames_behind {
-            match stream.frame_rx.try_recv() {
-                Ok(frame) => {
-                    stream.presented_frames += 1;
-                    stream.has_presented_first_frame = true;
-                    latest_frame = Some(frame);
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
+        if let Some(ref frame_rx) = stream.frame_rx {
+            for _ in 0..frames_behind {
+                match frame_rx.try_recv() {
+                    Ok(frame) => {
+                        stream.presented_frames += 1;
+                        stream.has_presented_first_frame = true;
+                        latest_frame = Some(frame);
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
             }
+        } else {
+            disconnected = true;
         }
 
         if let Some(frame) = latest_frame {
@@ -328,10 +412,16 @@ impl PmfVideoPlayer {
 
         if disconnected {
             let presented = stream.has_presented_first_frame;
-            self.stop(audio);
             if presented {
+                self.stop(audio);
                 PmfPollState::Finished
             } else {
+                // Keep `attempted_filename` set when decoding failed before frame 0 so
+                // `ensure_started` does not respawn ffmpeg in a loop on subsequent frames.
+                if let Some(mut stream) = self.active.take() {
+                    stream.stop();
+                }
+                audio.stop_movie_audio();
                 PmfPollState::FallbackCard
             }
         } else if stream.has_presented_first_frame {
@@ -390,7 +480,7 @@ fn run_pmf_decode_pipeline<R: Read + std::io::Seek + Send + 'static>(
     audio_rate: u32,
     frame_tx: mpsc::SyncSender<DecodedVideoFrame>,
     audio_tx: mpsc::SyncSender<DecodedMovieAudio>,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<PmfCancelState>,
 ) {
     // 1. Demux elementary H.264 video + Sony ATRAC3plus audio packets via pure-Rust `PsmfDemuxer`,
     // recording leading 90 kHz PTS timestamps for A/V sync offset compensation.
@@ -399,7 +489,7 @@ fn run_pmf_decode_pipeline<R: Read + std::io::Seek + Send + 'static>(
     let mut first_video_pts: Option<u64> = None;
     let mut first_audio_pts: Option<u64> = None;
 
-    while !cancel.load(Ordering::Relaxed) {
+    while !cancel.is_cancelled() {
         match demuxer.next_packet() {
             Ok(Some(pkt)) => match pkt.stream {
                 StreamKind::VideoH264 => {
@@ -419,7 +509,7 @@ fn run_pmf_decode_pipeline<R: Read + std::io::Seek + Send + 'static>(
             Err(_) => return,
         }
     }
-    if cancel.load(Ordering::Relaxed) || h264_es.is_empty() {
+    if cancel.is_cancelled() || h264_es.is_empty() {
         return;
     }
 
@@ -490,12 +580,20 @@ fn run_pmf_decode_pipeline<R: Read + std::io::Seek + Send + 'static>(
 
     let mut stdin = child.stdin.take();
     let mut stdout = child.stdout.take();
+    let Some(child_slot) = cancel.register_child(child) else {
+        drop(stdin);
+        drop(stdout);
+        if let Some(h) = audio_handle {
+            let _ = h.join();
+        }
+        return;
+    };
     let cancel_w = Arc::clone(&cancel);
 
     let writer = thread::spawn(move || {
         if let Some(ref mut sin) = stdin {
             for chunk in h264_es.chunks(64 * 1024) {
-                if cancel_w.load(Ordering::Relaxed) || sin.write_all(chunk).is_err() {
+                if cancel_w.is_cancelled() || sin.write_all(chunk).is_err() {
                     break;
                 }
             }
@@ -503,10 +601,11 @@ fn run_pmf_decode_pipeline<R: Read + std::io::Seek + Send + 'static>(
     });
 
     let frame_bytes = (width as usize) * (height as usize) * 4;
+    let mut receiver_closed = false;
     if let Some(ref mut sout) = stdout {
-        while !cancel.load(Ordering::Relaxed) {
+        while !cancel.is_cancelled() {
             let mut buf = vec![0u8; frame_bytes];
-            if read_exact_or_eof(sout, &mut buf).unwrap_or(false) {
+            if read_exact_or_eof(sout, &mut buf, &cancel).unwrap_or(false) {
                 if frame_tx
                     .send(DecodedVideoFrame {
                         width,
@@ -515,6 +614,7 @@ fn run_pmf_decode_pipeline<R: Read + std::io::Seek + Send + 'static>(
                     })
                     .is_err()
                 {
+                    receiver_closed = true;
                     break;
                 }
             } else {
@@ -523,9 +623,10 @@ fn run_pmf_decode_pipeline<R: Read + std::io::Seek + Send + 'static>(
         }
     }
 
-    cancel.store(true, Ordering::Relaxed);
-    let _ = child.kill();
-    let _ = child.wait();
+    if receiver_closed || cancel.is_cancelled() {
+        cancel.cancel();
+    }
+    finish_child(&child_slot, true);
     let _ = writer.join();
     if let Some(h) = audio_handle {
         let _ = h.join();
@@ -537,8 +638,11 @@ fn decode_oma_audio_via_ffmpeg(
     oma_bytes: &[u8],
     channels: u16,
     sample_rate: u32,
-    cancel: &AtomicBool,
+    cancel: &Arc<PmfCancelState>,
 ) -> Option<Vec<i16>> {
+    if cancel.is_cancelled() {
+        return None;
+    }
     let mut child = Command::new(ffmpeg)
         .args([
             "-hide_banner",
@@ -564,28 +668,38 @@ fn decode_oma_audio_via_ffmpeg(
 
     let mut stdin = child.stdin.take()?;
     let mut stdout = child.stdout.take()?;
+    let child_slot = cancel.register_child(child)?;
     let payload = oma_bytes.to_vec();
+    let cancel_w = Arc::clone(cancel);
     let writer = thread::spawn(move || {
-        let _ = stdin.write_all(&payload);
+        for chunk in payload.chunks(64 * 1024) {
+            if cancel_w.is_cancelled() || stdin.write_all(chunk).is_err() {
+                break;
+            }
+        }
     });
 
     let mut raw_pcm = Vec::new();
     let mut tmp = [0u8; 32 * 1024];
+    let mut read_failed = false;
     loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
+        if cancel.is_cancelled() {
             break;
         }
         match stdout.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => raw_pcm.extend_from_slice(&tmp[..n]),
-            Err(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                read_failed = true;
+                break;
+            }
         }
     }
-    let _ = child.wait();
+    finish_child(&child_slot, cancel.is_cancelled() || read_failed);
     let _ = writer.join();
 
-    if raw_pcm.len() < 2 {
+    if cancel.is_cancelled() || raw_pcm.len() < 2 {
         return None;
     }
     let samples: Vec<i16> = raw_pcm
@@ -597,13 +711,18 @@ fn decode_oma_audio_via_ffmpeg(
     Some(samples)
 }
 
-fn read_exact_or_eof(r: &mut impl Read, mut buf: &mut [u8]) -> std::io::Result<bool> {
-    let mut total = 0usize;
+fn read_exact_or_eof(
+    r: &mut impl Read,
+    mut buf: &mut [u8],
+    cancel: &PmfCancelState,
+) -> std::io::Result<bool> {
     while !buf.is_empty() {
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
         match r.read(buf) {
-            Ok(0) => return Ok(total == buf.len() && total > 0),
+            Ok(0) => return Ok(false),
             Ok(n) => {
-                total += n;
                 let tmp = buf;
                 buf = &mut tmp[n..];
             }
@@ -617,6 +736,8 @@ fn read_exact_or_eof(r: &mut impl Read, mut buf: &mut [u8]) -> std::io::Result<b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+    use std::time::Duration;
 
     #[test]
     fn idle_pmf_player_reports_fallback_card_and_computes_av_sync_frame() {
@@ -637,5 +758,81 @@ mod tests {
             compute_target_video_frame(0.01, 0.10, PSP_FRAME_INTERVAL_SECS),
             0
         );
+    }
+
+    #[test]
+    fn stopping_stream_with_full_frame_channel_does_not_deadlock() {
+        let (frame_tx, frame_rx) = mpsc::sync_channel::<DecodedVideoFrame>(2);
+        let (_audio_tx, audio_rx) = mpsc::sync_channel::<DecodedMovieAudio>(1);
+        let (filled_tx, filled_rx) = mpsc::channel::<()>();
+        let cancel = Arc::new(PmfCancelState::new());
+        let cancel_worker = Arc::clone(&cancel);
+
+        let worker = thread::spawn(move || {
+            for i in 0..3 {
+                if i == 2 {
+                    let _ = filled_tx.send(());
+                }
+                if frame_tx
+                    .send(DecodedVideoFrame {
+                        width: 16,
+                        height: 16,
+                        rgba: vec![0; 16 * 16 * 4],
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                if cancel_worker.is_cancelled() {
+                    break;
+                }
+            }
+        });
+
+        // Wait until the bounded channel is full and the worker is entering the blocking 3rd send.
+        filled_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker should fill bounded frame channel");
+        thread::sleep(Duration::from_millis(20));
+
+        let mut stream = ActivePmfStream {
+            filename: "TEST_OP.pmf".to_string(),
+            frame_rx: Some(frame_rx),
+            audio_rx: Some(audio_rx),
+            audio_started: false,
+            paused: false,
+            cancel,
+            worker: Some(worker),
+            frame_interval_secs: PSP_FRAME_INTERVAL_SECS,
+            duration_secs: 10.0,
+            av_pts_offset_secs: 0.0,
+            clock_secs: 0.0,
+            presented_frames: 0,
+            has_presented_first_frame: false,
+        };
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let stopper = thread::spawn(move || {
+            stream.stop();
+            let _ = done_tx.send(());
+        });
+
+        done_rx.recv_timeout(Duration::from_secs(2)).expect(
+            "ActivePmfStream::stop() deadlocked while frame_tx was blocked on full sync_channel",
+        );
+        stopper.join().expect("stopper thread should not panic");
+    }
+
+    #[test]
+    fn read_exact_or_eof_returns_false_on_partial_frame_eof() {
+        let cancel = PmfCancelState::new();
+        // Exactly half a buffer previously fooled `total == buf.len()` into returning Ok(true).
+        let mut cursor = Cursor::new(vec![1u8, 2, 3, 4]);
+        let mut buf = vec![0u8; 8];
+        assert!(!read_exact_or_eof(&mut cursor, &mut buf, &cancel).unwrap());
+
+        let mut full = Cursor::new(vec![9u8; 8]);
+        assert!(read_exact_or_eof(&mut full, &mut buf, &cancel).unwrap());
+        assert_eq!(buf, vec![9u8; 8]);
     }
 }

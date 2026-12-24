@@ -219,7 +219,32 @@ impl VnSession {
         self.core.switch_next_disc(audio);
     }
 
+    fn active_movie_key(&self) -> Option<(String, usize, usize)> {
+        if self.core.overlay_mode == PlayerOverlayMode::InGame
+            && *self.core.runtime.block() == RuntimeBlock::Movie
+        {
+            let filename = self.core.runtime.state().movie.as_ref()?.filename.clone();
+            let vm = self.core.runtime.vm().state();
+            Some((filename, vm.script_id, vm.pc))
+        } else {
+            None
+        }
+    }
+
+    fn stop_movie_if_changed(
+        &mut self,
+        prev_movie: Option<(String, usize, usize)>,
+        audio: &mut AudioPlayer,
+    ) {
+        if let Some(prev) = prev_movie {
+            if self.active_movie_key().as_ref() != Some(&prev) {
+                self.stop_movie(audio);
+            }
+        }
+    }
+
     pub fn handle_action(&mut self, action: PlayerAction, audio: &mut AudioPlayer) {
+        let prev_movie = self.active_movie_key();
         match action {
             PlayerAction::ToggleSaveModal => {
                 if self.core.overlay_mode == PlayerOverlayMode::SaveSlot
@@ -231,10 +256,6 @@ impl VnSession {
                     self.core.open_save_slot_overlay(PlayerOverlayMode::InGame);
                 }
             }
-            PlayerAction::Advance if *self.core.runtime.block() == RuntimeBlock::Movie => {
-                self.stop_movie(audio);
-                self.core.handle_action(PlayerAction::Advance, audio);
-            }
             PlayerAction::SwitchDisc => {
                 self.switch_next_disc(audio);
             }
@@ -242,6 +263,7 @@ impl VnSession {
                 self.core.handle_action(other, audio);
             }
         }
+        self.stop_movie_if_changed(prev_movie, audio);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -275,12 +297,9 @@ impl VnSession {
     }
 
     pub fn handle_left_click(&mut self, px: f32, py: f32, audio: &mut AudioPlayer) {
-        if self.core.overlay_mode == PlayerOverlayMode::InGame
-            && *self.core.runtime.block() == RuntimeBlock::Movie
-        {
-            self.stop_movie(audio);
-        }
+        let prev_movie = self.active_movie_key();
         let _ = self.core.handle_pointer_tap(px, py, audio);
+        self.stop_movie_if_changed(prev_movie, audio);
     }
 
     pub fn scroll_backlog(&mut self, delta_lines: isize) {
