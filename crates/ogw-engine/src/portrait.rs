@@ -50,6 +50,28 @@ pub struct PortraitRenderPart {
     pub dest_rect: [f32; 4],
 }
 
+/// Flattened single-texture draw descriptor for a multi-layer `StaticSpritePortrait`.
+///
+/// Layered character sprites (Toradora face/mouth expression sheets, BustUp bundles, etc.)
+/// are composited at full opacity into one native-resolution RGBA image before portrait
+/// opacity is applied, preventing overlapping patch borders from double-blending during fades.
+#[derive(Debug, Clone)]
+pub struct ComposedPortraitSprite {
+    /// Stable cache key suffix identifying the exact active layer stack (e.g. `"c_0_19_22"`).
+    pub key_suffix: String,
+    pub image: Arc<DecodedGim>,
+    /// Normalized top-down source UV rect `[u0, v0, u1, v1]`.
+    pub src_uv: [f32; 4],
+    /// Destination rect `[x, y, w, h]` in virtual `480×272` space.
+    pub dest_rect: [f32; 4],
+}
+
+#[derive(Debug, Clone)]
+struct ComposedSpriteCache {
+    layer_indices: Vec<usize>,
+    image: Arc<DecodedGim>,
+}
+
 /// Static-sprite `PortraitActor` implementation backed by `image_charactor/*.gim` GPDA bundles
 /// (Toradora layered expression sheets, Gen 1.0 loose bust sprites, and fallback 2D sprites).
 #[derive(Debug, Clone)]
@@ -94,6 +116,9 @@ pub struct StaticSpritePortrait {
     blink_next_secs: f32,
     blink_active: bool,
     blink_elapsed: f32,
+
+    // Cached full-opacity composite of active multi-layer parts (invalidated on layer change).
+    composed_cache: Option<ComposedSpriteCache>,
 }
 
 /// Compact serializable portrait snapshot for save-game persistence.
@@ -139,6 +164,7 @@ impl StaticSpritePortrait {
             blink_next_secs: 2.6,
             blink_active: false,
             blink_elapsed: 0.0,
+            composed_cache: None,
         }
     }
 
@@ -147,6 +173,7 @@ impl StaticSpritePortrait {
         self.asset_path = Some(path);
         self.layers = Some(layers);
         self.layout = None;
+        self.composed_cache = None;
     }
 
     /// Attaches decoded `image_charactor` GIM layer data plus optional layered-sheet metadata.
@@ -159,6 +186,7 @@ impl StaticSpritePortrait {
         self.asset_path = Some(path);
         self.layers = Some(layers);
         self.layout = layout;
+        self.composed_cache = None;
     }
 
     /// Starts a show/fade transition (`OP 500`).
@@ -282,6 +310,41 @@ impl StaticSpritePortrait {
         }
     }
 
+    /// Resolves the active `(face_layer, mouth_layer)` indices for a `SpriteSheetLayout`.
+    fn active_layout_overlay_layers(
+        &self,
+        layout: &SpriteSheetLayout,
+        layer_count: usize,
+    ) -> (Option<usize>, Option<usize>) {
+        let expr_frames = layout
+            .expression_layers
+            .get(&self.expression_id)
+            .or_else(|| layout.expression_layers.get(&layout.default_expression))
+            .or_else(|| layout.expression_layers.values().next());
+        let Some(frames) = expr_frames else {
+            return (None, None);
+        };
+        let face_row = self.current_face_row();
+        let mouth_row = if self.mouth_open >= 0.60 {
+            2
+        } else if self.mouth_open >= 0.20 {
+            1
+        } else {
+            0
+        };
+        let face_layer = frames
+            .face
+            .get(face_row)
+            .copied()
+            .filter(|&idx| idx < layer_count);
+        let mouth_layer = frames
+            .mouth
+            .get(mouth_row)
+            .copied()
+            .filter(|&idx| idx < layer_count);
+        (face_layer, mouth_layer)
+    }
+
     /// Builds the ordered list of sub-rect sprite draws for this portrait.
     ///
     /// Gen 1.1 layered `image_charactor` bundles (Toradora) compose the cropped base body,
@@ -339,41 +402,165 @@ impl StaticSpritePortrait {
             });
         }
 
-        let expr_frames = layout
-            .expression_layers
-            .get(&self.expression_id)
-            .or_else(|| layout.expression_layers.get(&layout.default_expression))
-            .or_else(|| layout.expression_layers.values().next());
-        if let Some(frames) = expr_frames {
-            let face_row = self.current_face_row();
-            let mouth_row = if self.mouth_open >= 0.60 {
-                2
-            } else if self.mouth_open >= 0.20 {
-                1
-            } else {
-                0
-            };
-            if let Some(&face_layer) = frames.face.get(face_row) {
-                if face_layer < layers.len() {
-                    parts.push(PortraitRenderPart {
-                        layer_index: face_layer,
-                        src_uv: [0.0, 0.0, 1.0, 1.0],
-                        dest_rect: map_rect(layout.face_rect),
-                    });
-                }
-            }
-            if let Some(&mouth_layer) = frames.mouth.get(mouth_row) {
-                if mouth_layer < layers.len() {
-                    parts.push(PortraitRenderPart {
-                        layer_index: mouth_layer,
-                        src_uv: [0.0, 0.0, 1.0, 1.0],
-                        dest_rect: map_rect(layout.mouth_rect),
-                    });
-                }
-            }
+        let (face_layer, mouth_layer) = self.active_layout_overlay_layers(layout, layers.len());
+        if let Some(face_layer) = face_layer {
+            parts.push(PortraitRenderPart {
+                layer_index: face_layer,
+                src_uv: [0.0, 0.0, 1.0, 1.0],
+                dest_rect: map_rect(layout.face_rect),
+            });
+        }
+        if let Some(mouth_layer) = mouth_layer {
+            parts.push(PortraitRenderPart {
+                layer_index: mouth_layer,
+                src_uv: [0.0, 0.0, 1.0, 1.0],
+                dest_rect: map_rect(layout.mouth_rect),
+            });
         }
 
         parts
+    }
+
+    /// Computes native-pixel layer placements when this portrait has 2+ overlapping layers
+    /// that should be flattened at full opacity before applying `self.alpha`.
+    fn active_composite_plan(&self) -> Option<(Vec<(usize, i32, i32)>, u32, u32, [f32; 4])> {
+        let layers = self.layers.as_ref()?;
+        if layers.len() < 2 {
+            return None;
+        }
+        if let Some(ref layout) = self.layout {
+            let [cw, ch] = layout.canvas_size;
+            if !(cw > 1.0 && ch > 1.0 && self.scale > 0.0) {
+                return None;
+            }
+            let canvas_w = cw.round().max(1.0) as u32;
+            let canvas_h = ch.round().max(1.0) as u32;
+            let mut placements = Vec::with_capacity(3);
+            placements.push((
+                0,
+                layout.base_rect[0].round() as i32,
+                layout.base_rect[1].round() as i32,
+            ));
+            let (face_layer, mouth_layer) =
+                self.active_layout_overlay_layers(layout, layers.len());
+            if let Some(face_layer) = face_layer {
+                placements.push((
+                    face_layer,
+                    layout.face_rect[0].round() as i32,
+                    layout.face_rect[1].round() as i32,
+                ));
+            }
+            if let Some(mouth_layer) = mouth_layer {
+                placements.push((
+                    mouth_layer,
+                    layout.mouth_rect[0].round() as i32,
+                    layout.mouth_rect[1].round() as i32,
+                ));
+            }
+            if placements.len() < 2 {
+                return None;
+            }
+            let w = cw * self.scale;
+            let h = ch * self.scale;
+            let dest_rect = [self.x - w * 0.5, self.y, w, h];
+            return Some((placements, canvas_w, canvas_h, dest_rect));
+        }
+
+        let active = self.active_layer_indices();
+        if active.len() < 2 {
+            return None;
+        }
+        let base = layers.get(active[0])?;
+        if base.width == 0 || base.height == 0 {
+            return None;
+        }
+        if !active
+            .iter()
+            .all(|&idx| layers.get(idx).is_some_and(|l| l.width == base.width && l.height == base.height))
+        {
+            return None;
+        }
+        let placements = active.into_iter().map(|idx| (idx, 0, 0)).collect();
+        let dest_rect = self.dest_rect_virtual(base.width, base.height);
+        Some((placements, base.width, base.height, dest_rect))
+    }
+
+    /// Returns a cached (or freshly composited) single-texture sprite flattening all active
+    /// layers at full opacity, or `None` when this portrait has only a single active layer.
+    pub fn composed_sprite_mut(&mut self) -> Option<ComposedPortraitSprite> {
+        let (placements, canvas_w, canvas_h, dest_rect) = self.active_composite_plan()?;
+        let layer_indices: Vec<usize> = placements.iter().map(|&(idx, _, _)| idx).collect();
+        let image = if let Some(ref cached) = self.composed_cache {
+            if cached.layer_indices == layer_indices {
+                Arc::clone(&cached.image)
+            } else {
+                let layers = self.layers.as_ref()?;
+                let composed = Arc::new(compose_portrait_layers(
+                    layers,
+                    &placements,
+                    canvas_w,
+                    canvas_h,
+                ));
+                self.composed_cache = Some(ComposedSpriteCache {
+                    layer_indices: layer_indices.clone(),
+                    image: Arc::clone(&composed),
+                });
+                composed
+            }
+        } else {
+            let layers = self.layers.as_ref()?;
+            let composed = Arc::new(compose_portrait_layers(
+                layers,
+                &placements,
+                canvas_w,
+                canvas_h,
+            ));
+            self.composed_cache = Some(ComposedSpriteCache {
+                layer_indices: layer_indices.clone(),
+                image: Arc::clone(&composed),
+            });
+            composed
+        };
+        Some(ComposedPortraitSprite {
+            key_suffix: format_composite_key_suffix(&layer_indices),
+            image,
+            src_uv: [0.0, 0.0, 1.0, 1.0],
+            dest_rect,
+        })
+    }
+
+    /// Immutable counterpart to [`Self::composed_sprite_mut`]: reuses the cached composite
+    /// when fresh, or flattens on demand (used by software thumbnail capture).
+    pub fn composed_sprite(&self) -> Option<ComposedPortraitSprite> {
+        let (placements, canvas_w, canvas_h, dest_rect) = self.active_composite_plan()?;
+        let layer_indices: Vec<usize> = placements.iter().map(|&(idx, _, _)| idx).collect();
+        let image = if let Some(ref cached) = self.composed_cache {
+            if cached.layer_indices == layer_indices {
+                Arc::clone(&cached.image)
+            } else {
+                let layers = self.layers.as_ref()?;
+                Arc::new(compose_portrait_layers(
+                    layers,
+                    &placements,
+                    canvas_w,
+                    canvas_h,
+                ))
+            }
+        } else {
+            let layers = self.layers.as_ref()?;
+            Arc::new(compose_portrait_layers(
+                layers,
+                &placements,
+                canvas_w,
+                canvas_h,
+            ))
+        };
+        Some(ComposedPortraitSprite {
+            key_suffix: format_composite_key_suffix(&layer_indices),
+            image,
+            src_uv: [0.0, 0.0, 1.0, 1.0],
+            dest_rect,
+        })
     }
 
     pub fn to_saved(&self) -> SavedPortraitState {
@@ -399,6 +586,111 @@ impl StaticSpritePortrait {
         p.expression_id = saved.expression_id;
         p.pose_id = saved.pose_id;
         p
+    }
+}
+
+fn format_composite_key_suffix(indices: &[usize]) -> String {
+    let mut out = String::from("c");
+    for &idx in indices {
+        use std::fmt::Write;
+        let _ = write!(out, "_{idx}");
+    }
+    out
+}
+
+fn compose_portrait_layers(
+    layers: &[DecodedGim],
+    placements: &[(usize, i32, i32)],
+    canvas_w: u32,
+    canvas_h: u32,
+) -> DecodedGim {
+    let cw = canvas_w.max(1);
+    let ch = canvas_h.max(1);
+    let base_meta = placements
+        .first()
+        .and_then(|&(idx, _, _)| layers.get(idx))
+        .unwrap_or(&layers[0]);
+
+    let (mut rgba, start_idx) = match placements.first() {
+        Some(&(idx, 0, 0))
+            if layers
+                .get(idx)
+                .is_some_and(|l| l.width == cw && l.height == ch && l.rgba.len() == (cw as usize) * (ch as usize) * 4) =>
+        {
+            (layers[idx].rgba.clone(), 1)
+        }
+        _ => (vec![0u8; (cw as usize) * (ch as usize) * 4], 0),
+    };
+
+    for &(idx, off_x, off_y) in &placements[start_idx..] {
+        if let Some(src) = layers.get(idx) {
+            alpha_blend_over(&mut rgba, cw, ch, src, off_x, off_y);
+        }
+    }
+
+    DecodedGim {
+        width: cw,
+        height: ch,
+        rgba,
+        pixel_format: base_meta.pixel_format,
+        swizzled: false,
+        file_info: base_meta.file_info.clone(),
+    }
+}
+
+fn alpha_blend_over(
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    src: &DecodedGim,
+    off_x: i32,
+    off_y: i32,
+) {
+    let dw = dst_w as i32;
+    let dh = dst_h as i32;
+    let sw = src.width as i32;
+    let sh = src.height as i32;
+    let src_rgba = &src.rgba;
+
+    for sy in 0..sh {
+        let dy = sy + off_y;
+        if dy < 0 || dy >= dh {
+            continue;
+        }
+        for sx in 0..sw {
+            let dx = sx + off_x;
+            if dx < 0 || dx >= dw {
+                continue;
+            }
+            let si = ((sy as usize) * (src.width as usize) + (sx as usize)) * 4;
+            if si + 3 >= src_rgba.len() {
+                continue;
+            }
+            let sa = src_rgba[si + 3];
+            if sa == 0 {
+                continue;
+            }
+            let di = ((dy as usize) * (dst_w as usize) + (dx as usize)) * 4;
+            if sa == 255 {
+                dst[di..di + 4].copy_from_slice(&src_rgba[si..si + 4]);
+                continue;
+            }
+            let sa_f = f32::from(sa) / 255.0;
+            let da_f = f32::from(dst[di + 3]) / 255.0;
+            let inv_sa = 1.0 - sa_f;
+            let out_a = sa_f + da_f * inv_sa;
+            if out_a <= f32::EPSILON {
+                dst[di..di + 4].copy_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            for c in 0..3 {
+                let sc = f32::from(src_rgba[si + c]) / 255.0;
+                let dc = f32::from(dst[di + c]) / 255.0;
+                let out_c = (sc * sa_f + dc * da_f * inv_sa) / out_a;
+                dst[di + c] = (out_c * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+            dst[di + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
     }
 }
 
@@ -1278,6 +1570,81 @@ mod tests {
         assert!((parts[2].dest_rect[1] - 140.75).abs() < 1e-4);
         assert!((parts[2].dest_rect[2] - 21.0).abs() < 1e-4);
         assert!((parts[2].dest_rect[3] - 18.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn flattens_overlapping_layered_portrait_parts_for_uniform_fade() {
+        let solid = |w: u32, h: u32, px: [u8; 4]| DecodedGim {
+            width: w,
+            height: h,
+            rgba: px.iter().copied().cycle().take((w * h * 4) as usize).collect(),
+            pixel_format: ogw_gfx::GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        // 8x8 base (blue), overlapping 4x4 face (green) at (2,2), overlapping 2x2 mouth_closed (red)
+        // and mouth_open (yellow) at (3,4) — overlapping both base and face.
+        let mut base = solid(8, 8, [0, 0, 200, 255]);
+        // Cut a transparent hole at (3,3) inside base like Toradora's head layers
+        base.rgba[(3 * 8 + 3) * 4 + 3] = 0;
+
+        let face = solid(4, 4, [0, 200, 0, 255]);
+        let mouth_closed = solid(2, 2, [200, 0, 0, 255]);
+        let mouth_open = solid(2, 2, [240, 240, 0, 255]);
+
+        let layers = Arc::new(vec![base, face, mouth_closed, mouth_open]);
+        let mut expression_layers = BTreeMap::new();
+        expression_layers.insert(
+            0,
+            ExpressionFrameLayers {
+                face: [1, 1, 1],
+                mouth: [2, 2, 3],
+            },
+        );
+        let layout = Arc::new(SpriteSheetLayout {
+            canvas_size: [8.0, 8.0],
+            base_rect: [0.0, 0.0, 8.0, 8.0],
+            face_rect: [2.0, 2.0, 4.0, 4.0],
+            mouth_rect: [3.0, 4.0, 2.0, 2.0],
+            expression_layers,
+            default_expression: 0,
+        });
+
+        let mut p = StaticSpritePortrait::new(99);
+        p.set_asset_with_layout("TA_A1".into(), layers, Some(layout));
+        p.set_position(240.0, 0.0);
+        p.set_scale_pct(100);
+        p.show(0, 255, 500);
+        p.update(0.25); // mid-fade alpha ~ 0.5
+
+        let c1 = p.composed_sprite_mut().expect("layered portrait composes");
+        assert_eq!(c1.key_suffix, "c_0_1_2");
+        assert_eq!(c1.image.width, 8);
+        assert_eq!(c1.image.height, 8);
+        let px = |img: &DecodedGim, x: usize, y: usize| -> [u8; 4] {
+            let i = (y * img.width as usize + x) * 4;
+            [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2], img.rgba[i + 3]]
+        };
+        // Body outside face/mouth -> base blue
+        assert_eq!(px(&c1.image, 0, 0), [0, 0, 200, 255]);
+        // Face overlapping base border -> single opaque green (no double alpha)
+        assert_eq!(px(&c1.image, 2, 2), [0, 200, 0, 255]);
+        // Face over transparent base hole -> opaque green
+        assert_eq!(px(&c1.image, 3, 3), [0, 200, 0, 255]);
+        // Mouth overlapping both face and base -> single opaque red
+        assert_eq!(px(&c1.image, 3, 4), [200, 0, 0, 255]);
+        assert_eq!(px(&c1.image, 3, 5), [200, 0, 0, 255]);
+
+        // Unchanged active layers hit the cache without reallocating
+        let c2 = p.composed_sprite_mut().unwrap();
+        assert!(Arc::ptr_eq(&c1.image, &c2.image));
+
+        // Opening mouth updates key suffix and re-composites with open mouth frame
+        p.set_mouth_open(0.9);
+        let c3 = p.composed_sprite_mut().unwrap();
+        assert_eq!(c3.key_suffix, "c_0_1_3");
+        assert!(!Arc::ptr_eq(&c1.image, &c3.image));
+        assert_eq!(px(&c3.image, 3, 4), [240, 240, 0, 255]);
     }
 
     #[test]

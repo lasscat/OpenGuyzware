@@ -517,6 +517,8 @@ pub struct VnPlayerCore {
     /// PMF video bridge is actively presenting decoded cutscene frames.
     pub active_video_frame_key: Option<String>,
     compositor_cache_dirty: bool,
+    /// Last uploaded `(asset_path, key_suffix)` for each pre-composited multi-layer portrait slot.
+    portrait_gpu_keys: HashMap<u16, (String, String)>,
     /// Cached decoded `160×90` PNG thumbnails keyed by UI slot row (`0` = quicksave, `1..=11` = slots).
     slot_thumb_cache: HashMap<usize, (u64, DecodedRgbaImage)>,
     /// Most recently captured `160×90` in-game RGBA frame (updated from GPU when available).
@@ -601,6 +603,7 @@ impl VnPlayerCore {
             inventory_open: false,
             active_video_frame_key: None,
             compositor_cache_dirty: false,
+            portrait_gpu_keys: HashMap::new(),
             slot_thumb_cache: HashMap::new(),
             last_ingame_thumb: None,
             return_to_library_requested: false,
@@ -2684,6 +2687,7 @@ impl VnPlayerCore {
     ) {
         if self.compositor_cache_dirty {
             compositor.clear_texture_cache();
+            self.portrait_gpu_keys.clear();
             self.compositor_cache_dirty = false;
         }
 
@@ -3979,8 +3983,14 @@ impl VnPlayerCore {
                     tex_keys.push(key);
                 }
                 let actor_tint = actor.effective_tint();
-                let start = commands.len();
-                for mesh in actor.evaluate_meshes_virtual() {
+                let meshes = actor.evaluate_meshes_virtual();
+                let valid_count = meshes
+                    .iter()
+                    .filter(|m| tex_keys.get(m.texture_index as usize).is_some())
+                    .count();
+                let use_alpha_group = actor_tint[3] < 0.999 && valid_count > 1;
+                let mut actor_cmds: Vec<DrawCommand> = Vec::with_capacity(valid_count);
+                for mesh in meshes {
                     let Some(tex_key) = tex_keys.get(mesh.texture_index as usize) else {
                         continue;
                     };
@@ -3989,19 +3999,28 @@ impl VnPlayerCore {
                         Live2dBlendMode::Additive => BlendMode::Additive,
                         Live2dBlendMode::Multiply => BlendMode::Multiply,
                     };
-                    commands.push(DrawCommand::Mesh(MeshCommand::textured_world(
+                    let mesh_alpha = if use_alpha_group {
+                        mesh.opacity.clamp(0.0, 1.0)
+                    } else {
+                        (actor_tint[3] * mesh.opacity).clamp(0.0, 1.0)
+                    };
+                    actor_cmds.push(DrawCommand::Mesh(MeshCommand::textured_world(
                         tex_key.clone(),
                         mesh.positions,
                         mesh.uvs,
                         mesh.indices,
-                        [
-                            actor_tint[0],
-                            actor_tint[1],
-                            actor_tint[2],
-                            (actor_tint[3] * mesh.opacity).clamp(0.0, 1.0),
-                        ],
+                        [actor_tint[0], actor_tint[1], actor_tint[2], mesh_alpha],
                         blend,
                     )));
+                }
+                let mesh_count = actor_cmds.len();
+                if use_alpha_group {
+                    commands.push(DrawCommand::AlphaGroup {
+                        commands: actor_cmds,
+                        alpha: actor_tint[3],
+                    });
+                } else {
+                    commands.extend(actor_cmds);
                 }
                 if self.debug_overlay_visible {
                     actor_rows.push(format!(
@@ -4009,7 +4028,7 @@ impl VnPlayerCore {
                         actor.slot,
                         actor.x,
                         actor.y,
-                        commands.len() - start,
+                        mesh_count,
                         actor.textures.len(),
                         actor.instance.mouth_open(),
                     ));
@@ -4035,17 +4054,25 @@ impl VnPlayerCore {
                         ));
                     }
                     meshes.sort_by_key(|m| m.draw_order);
+                    let group_alpha = actor.instance.alpha.clamp(0.0, 1.0);
+                    let use_alpha_group = group_alpha < 0.999 && meshes.len() > 1;
+                    let mut mp_cmds: Vec<DrawCommand> = Vec::with_capacity(meshes.len());
                     for mesh in meshes {
                         let is_solid = mesh.texture_key == FGEO2_SOLID_TEXTURE_KEY;
                         let color = if is_solid {
-                            [
-                                0.86,
-                                0.74,
-                                0.48,
-                                (mesh.opacity * actor.instance.alpha).clamp(0.0, 1.0),
-                            ]
+                            let alpha = if use_alpha_group {
+                                mesh.opacity.clamp(0.0, 1.0)
+                            } else {
+                                (mesh.opacity * group_alpha).clamp(0.0, 1.0)
+                            };
+                            [0.86, 0.74, 0.48, alpha]
                         } else {
-                            [1.0, 1.0, 1.0, mesh.opacity.clamp(0.0, 1.0)]
+                            let alpha = if use_alpha_group {
+                                (mesh.opacity / group_alpha).clamp(0.0, 1.0)
+                            } else {
+                                mesh.opacity.clamp(0.0, 1.0)
+                            };
+                            [1.0, 1.0, 1.0, alpha]
                         };
                         let mut mc = MeshCommand::projected_3d(
                             mesh.texture_key,
@@ -4062,16 +4089,27 @@ impl VnPlayerCore {
                         if is_solid {
                             mc.texture = TextureRef::SolidWhite;
                         }
-                        commands.push(DrawCommand::Mesh(mc));
+                        mp_cmds.push(DrawCommand::Mesh(mc));
+                    }
+                    if use_alpha_group {
+                        commands.push(DrawCommand::AlphaGroup {
+                            commands: mp_cmds,
+                            alpha: group_alpha,
+                        });
+                    } else {
+                        commands.extend(mp_cmds);
                     }
                 }
             }
 
-            let state = self.runtime.state();
-
             // 2c. Static 2D character portraits (`5xx` fallback sprite bundles)
-            let tint = state.portrait_tint;
-            for portrait in state.portraits.values() {
+            let tint = self.runtime.state().portrait_tint;
+            let is_bustup_backend = matches!(
+                self.runtime.host().vfs().features().portrait_backend,
+                ogw_vfs::PortraitBackend::LayeredSprite2d
+                    | ogw_vfs::PortraitBackend::Live2dAndLayeredSprite2d
+            );
+            for portrait in self.runtime.host_mut().state.portraits.values_mut() {
                 if !portrait.visible || portrait.alpha <= 0.001 {
                     continue;
                 }
@@ -4082,12 +4120,7 @@ impl VnPlayerCore {
                         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("sup"))
                     {
                         "Sup"
-                    } else if matches!(
-                        self.runtime.host().vfs().features().portrait_backend,
-                        ogw_vfs::PortraitBackend::LayeredSprite2d
-                            | ogw_vfs::PortraitBackend::Live2dAndLayeredSprite2d
-                    ) || path.to_ascii_lowercase().contains("bustup")
-                    {
+                    } else if is_bustup_backend || path.to_ascii_lowercase().contains("bustup") {
                         "BustUp"
                     } else {
                         "Sprite"
@@ -4101,7 +4134,33 @@ impl VnPlayerCore {
                         portrait.mouth_open,
                     ));
                 }
-                if let Some(ref path) = portrait.asset_path {
+                if let Some(composed) = portrait.composed_sprite_mut() {
+                    let path = portrait.asset_path.as_deref().unwrap_or_default();
+                    let gpu_key = format!("portrait_comp_slot_{}", portrait.slot);
+                    let needs_upload = self
+                        .portrait_gpu_keys
+                        .get(&portrait.slot)
+                        .is_none_or(|(p, s)| p != path || s != &composed.key_suffix);
+                    if needs_upload {
+                        compositor.upsert_texture(
+                            device,
+                            queue,
+                            &gpu_key,
+                            composed.image.width,
+                            composed.image.height,
+                            &composed.image.rgba,
+                        );
+                        self.portrait_gpu_keys
+                            .insert(portrait.slot, (path.to_string(), composed.key_suffix));
+                    }
+                    let mut quad = QuadCommand::textured_world(
+                        gpu_key,
+                        composed.dest_rect,
+                        [tint[0], tint[1], tint[2], portrait.alpha],
+                    );
+                    quad.uv = composed.src_uv;
+                    commands.push(DrawCommand::Quad(quad));
+                } else if let Some(ref path) = portrait.asset_path {
                     if let Some(ref layers) = portrait.layers {
                         for part in portrait.render_parts() {
                             if let Some(img) = layers.get(part.layer_index) {
@@ -4121,6 +4180,8 @@ impl VnPlayerCore {
                     }
                 }
             }
+
+            let state = self.runtime.state();
 
             // 3. Foreground Cut-Ins, Effect Overlays, and Auxiliary layers
             let fg_slots = [

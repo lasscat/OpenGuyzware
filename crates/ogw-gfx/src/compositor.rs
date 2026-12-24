@@ -498,11 +498,19 @@ impl MeshCommand {
     }
 }
 
-/// Ordered scene draw command interleaving 2D quads and indexed textured triangle meshes.
+/// Ordered scene draw command interleaving 2D quads, indexed textured triangle meshes,
+/// and offscreen opacity groups (so multi-part actors fade uniformly without internal
+/// overlapping parts double-blending against each other).
 #[derive(Debug, Clone)]
 pub enum DrawCommand {
     Quad(QuadCommand),
     Mesh(MeshCommand),
+    /// Renders `commands` at full opacity into a transparent offscreen buffer, then
+    /// composites the flattened result onto the active target with unified opacity `alpha`.
+    AlphaGroup {
+        commands: Vec<DrawCommand>,
+        alpha: f32,
+    },
 }
 
 impl From<QuadCommand> for DrawCommand {
@@ -554,6 +562,16 @@ struct DrawBatch {
     pipeline: PipelineKind,
     index_start: u32,
     index_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RenderStep {
+    Batches(Vec<DrawBatch>),
+    AlphaGroup {
+        child_batches: Vec<DrawBatch>,
+        blit_index_start: u32,
+        blit_index_count: u32,
+    },
 }
 
 struct OffscreenSceneTarget {
@@ -743,6 +761,7 @@ fn fs_multiply(in: VertexOutput) -> @location(0) vec4<f32> {
 pub struct SceneCompositor {
     surface_format: wgpu::TextureFormat,
     pipeline_alpha: wgpu::RenderPipeline,
+    pipeline_premultiplied: wgpu::RenderPipeline,
     pipeline_additive: wgpu::RenderPipeline,
     pipeline_multiply: wgpu::RenderPipeline,
     pipeline_depth_3d: wgpu::RenderPipeline,
@@ -753,6 +772,8 @@ pub struct SceneCompositor {
     post_bind_group: Option<wgpu::BindGroup>,
     scene_rt: Option<OffscreenSceneTarget>,
     prev_scene_rt: Option<OffscreenSceneTarget>,
+    group_rt: Option<OffscreenSceneTarget>,
+    group_bind_group: Option<wgpu::BindGroup>,
     has_rendered_scene_rt: bool,
     depth_target: Option<DepthAttachment>,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -814,6 +835,17 @@ impl SceneCompositor {
             "ogw-gfx-pipeline-alpha",
             "fs_main",
             wgpu::BlendState::ALPHA_BLENDING,
+            false,
+            None,
+        );
+        let pipeline_premultiplied = create_blend_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            surface_format,
+            "ogw-gfx-pipeline-premultiplied",
+            "fs_main",
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             false,
             None,
         );
@@ -1023,6 +1055,7 @@ impl SceneCompositor {
         Self {
             surface_format,
             pipeline_alpha,
+            pipeline_premultiplied,
             pipeline_additive,
             pipeline_multiply,
             pipeline_depth_3d,
@@ -1033,6 +1066,8 @@ impl SceneCompositor {
             post_bind_group: None,
             scene_rt: None,
             prev_scene_rt: None,
+            group_rt: None,
+            group_bind_group: None,
             has_rendered_scene_rt: false,
             depth_target: None,
             bind_group_layout,
@@ -1122,6 +1157,54 @@ impl SceneCompositor {
             });
             self.post_bind_group = Some(bg);
             self.has_rendered_scene_rt = false;
+        }
+    }
+
+    fn ensure_group_target(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needs_recreate = self
+            .group_rt
+            .as_ref()
+            .is_none_or(|t| t.width != w || t.height != h);
+        if needs_recreate {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("ogw-gfx-alpha-group-rt"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.surface_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ogw-gfx-alpha-group-bg"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler_linear),
+                    },
+                ],
+            });
+            self.group_rt = Some(OffscreenSceneTarget {
+                texture,
+                view,
+                width: w,
+                height: h,
+            });
+            self.group_bind_group = Some(bg);
         }
     }
 
@@ -1323,105 +1406,30 @@ impl SceneCompositor {
         commands: &[DrawCommand],
         clear_color: wgpu::Color,
     ) {
-        let (vertices, indices, batches) = build_indexed_batches(viewport, camera, commands);
-
-        if vertices.len() > self.vertex_capacity {
-            let new_cap = vertices.len().next_power_of_two();
-            self.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ogw-gfx-vbo"),
-                size: (new_cap * std::mem::size_of::<CompositorVertex>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.vertex_capacity = new_cap;
-        }
-        if indices.len() > self.index_capacity {
-            let new_cap = indices.len().next_power_of_two();
-            self.index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ogw-gfx-ibo"),
-                size: (new_cap * std::mem::size_of::<u32>()) as u64,
-                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.index_capacity = new_cap;
-        }
-        if !vertices.is_empty() {
-            queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
-        }
-        if !indices.is_empty() {
-            queue.write_buffer(&self.index_buffer, 0, bytemuck::cast_slice(&indices));
-        }
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let steps = build_render_steps(viewport, camera, commands, &mut vertices, &mut indices);
+        self.upload_geometry(device, queue, &vertices, &indices);
 
         let surf_w = viewport.surface_width.round().max(1.0) as u32;
         let surf_h = viewport.surface_height.round().max(1.0) as u32;
         self.ensure_depth_target(device, surf_w, surf_h);
-
-        let scissor_x = viewport.offset_x.floor().max(0.0) as u32;
-        let scissor_y = viewport.offset_y.floor().max(0.0) as u32;
-        let scissor_w = (viewport.width.ceil() as u32)
-            .min(surf_w.saturating_sub(scissor_x))
-            .max(1);
-        let scissor_h = (viewport.height.ceil() as u32)
-            .min(surf_h.saturating_sub(scissor_y))
-            .max(1);
-
-        let depth_view = &self.depth_target.as_ref().unwrap().view;
-        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("ogw-gfx-scene-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(clear_color),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Discard,
-                }),
-                stencil_ops: None,
-            }),
-            occlusion_query_set: None,
-            timestamp_writes: None,
-        });
-
-        rpass.set_scissor_rect(scissor_x, scissor_y, scissor_w, scissor_h);
-        rpass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-        rpass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-
-        let mut active_pipeline: Option<PipelineKind> = None;
-        for batch in &batches {
-            if active_pipeline != Some(batch.pipeline) {
-                let pipeline = match batch.pipeline {
-                    PipelineKind::Alpha2d => &self.pipeline_alpha,
-                    PipelineKind::Additive2d => &self.pipeline_additive,
-                    PipelineKind::Multiply2d => &self.pipeline_multiply,
-                    PipelineKind::AlphaDepth3d => &self.pipeline_depth_3d,
-                    PipelineKind::AlphaDepth3dCulled => &self.pipeline_depth_3d_culled,
-                };
-                rpass.set_pipeline(pipeline);
-                active_pipeline = Some(batch.pipeline);
-            }
-
-            let bind_group = match &batch.texture {
-                TextureRef::SolidWhite => &self.white_tex.bind_group,
-                TextureRef::GlyphAtlas => &self.glyph_tex.bind_group,
-                TextureRef::Cached(key) => self
-                    .cached_textures
-                    .get(key)
-                    .map(|e| &e.bind_group)
-                    .unwrap_or(&self.white_tex.bind_group),
-            };
-            rpass.set_bind_group(0, bind_group, &[]);
-            rpass.draw_indexed(
-                batch.index_start..(batch.index_start + batch.index_count),
-                0,
-                0..1,
-            );
+        if steps
+            .iter()
+            .any(|s| matches!(s, RenderStep::AlphaGroup { .. }))
+        {
+            self.ensure_group_target(device, surf_w, surf_h);
         }
+
+        let scissor = compute_scissor_rect(viewport, surf_w, surf_h);
+        self.execute_render_steps(
+            encoder,
+            target_view,
+            scissor,
+            &steps,
+            clear_color,
+            "ogw-gfx-scene-pass",
+        );
     }
 
     /// Two-pass GPU scene compositor applying hardware transitions (crossfade, horizontal/vertical
@@ -1472,18 +1480,82 @@ impl SceneCompositor {
         }
 
         // Upload both scene + UI geometry into one shared VBO/IBO so buffer writes never alias
-        let (mut vertices, mut indices, scene_batches) =
-            build_indexed_batches(viewport, camera, scene_commands);
-        let ui_v_base = vertices.len() as u32;
-        let ui_i_base = indices.len() as u32;
-        let (ui_verts, ui_idxs, mut ui_batches) =
-            build_indexed_batches(viewport, CameraTransform::default(), ui_commands);
-        vertices.extend(ui_verts);
-        indices.extend(ui_idxs.into_iter().map(|i| i + ui_v_base));
-        for b in &mut ui_batches {
-            b.index_start += ui_i_base;
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let scene_steps = build_render_steps(
+            viewport,
+            camera,
+            scene_commands,
+            &mut vertices,
+            &mut indices,
+        );
+        let ui_steps = build_render_steps(
+            viewport,
+            CameraTransform::default(),
+            ui_commands,
+            &mut vertices,
+            &mut indices,
+        );
+        self.upload_geometry(device, queue, &vertices, &indices);
+
+        let uniforms = post_effect.to_uniforms();
+        queue.write_buffer(&self.post_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        self.ensure_depth_target(device, surf_w, surf_h);
+        if scene_steps
+            .iter()
+            .chain(ui_steps.iter())
+            .any(|s| matches!(s, RenderStep::AlphaGroup { .. }))
+        {
+            self.ensure_group_target(device, surf_w, surf_h);
+        }
+        let scissor = compute_scissor_rect(viewport, surf_w, surf_h);
+
+        // Pass 1: Render world/portrait scene into offscreen `scene_rt`
+        self.execute_render_steps_to_scene_rt(encoder, scissor, &scene_steps, clear_color);
+        self.has_rendered_scene_rt = true;
+
+        // Pass 2: Fullscreen GPU post-effect & transition composite onto `target_view`
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ogw-gfx-post-effect-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear_color),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+            rpass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
+            rpass.set_pipeline(&self.pipeline_post);
+            rpass.set_bind_group(0, self.post_bind_group.as_ref().unwrap(), &[]);
+            rpass.draw(0..3, 0..1);
         }
 
+        // Pass 3: Crisp HiDPI UI overlays directly onto `target_view` (LoadOp::Load)
+        if !ui_steps.is_empty() {
+            self.execute_render_steps_onto_loaded(
+                encoder,
+                target_view,
+                scissor,
+                &ui_steps,
+                "ogw-gfx-ui-overlay-pass",
+            );
+        }
+    }
+
+    fn upload_geometry(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vertices: &[CompositorVertex],
+        indices: &[u32],
+    ) {
         if vertices.len() > self.vertex_capacity {
             let new_cap = vertices.len().next_power_of_two();
             self.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1505,33 +1577,46 @@ impl SceneCompositor {
             self.index_capacity = new_cap;
         }
         if !vertices.is_empty() {
-            queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+            queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(vertices));
         }
         if !indices.is_empty() {
-            queue.write_buffer(&self.index_buffer, 0, bytemuck::cast_slice(&indices));
+            queue.write_buffer(&self.index_buffer, 0, bytemuck::cast_slice(indices));
         }
+    }
 
-        let uniforms = post_effect.to_uniforms();
-        queue.write_buffer(&self.post_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+    fn execute_render_steps_to_scene_rt(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        scissor: [u32; 4],
+        steps: &[RenderStep],
+        clear_color: wgpu::Color,
+    ) {
+        let scene_view = &self.scene_rt.as_ref().unwrap().view;
+        self.execute_render_steps(
+            encoder,
+            scene_view,
+            scissor,
+            steps,
+            clear_color,
+            "ogw-gfx-scene-offscreen-pass",
+        );
+    }
 
-        self.ensure_depth_target(device, surf_w, surf_h);
-        let scissor_x = viewport.offset_x.floor().max(0.0) as u32;
-        let scissor_y = viewport.offset_y.floor().max(0.0) as u32;
-        let scissor_w = (viewport.width.ceil() as u32)
-            .min(surf_w.saturating_sub(scissor_x))
-            .max(1);
-        let scissor_h = (viewport.height.ceil() as u32)
-            .min(surf_h.saturating_sub(scissor_y))
-            .max(1);
-
-        // Pass 1: Render world/portrait scene into offscreen `scene_rt`
-        {
-            let scene_view = &self.scene_rt.as_ref().unwrap().view;
+    fn execute_render_steps(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        scissor: [u32; 4],
+        steps: &[RenderStep],
+        clear_color: wgpu::Color,
+        pass_label: &str,
+    ) {
+        if steps.is_empty() {
             let depth_view = &self.depth_target.as_ref().unwrap().view;
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ogw-gfx-scene-offscreen-pass"),
+            let _rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(pass_label),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: scene_view,
+                    view: target_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(clear_color),
@@ -1549,59 +1634,150 @@ impl SceneCompositor {
                 occlusion_query_set: None,
                 timestamp_writes: None,
             });
-            rpass.set_scissor_rect(scissor_x, scissor_y, scissor_w, scissor_h);
-            self.draw_batches_in_pass(&mut rpass, &scene_batches);
+            return;
         }
-        self.has_rendered_scene_rt = true;
+        let mut color_load = wgpu::LoadOp::Clear(clear_color);
+        self.run_steps_with_load(
+            encoder,
+            target_view,
+            scissor,
+            steps,
+            &mut color_load,
+            pass_label,
+        );
+    }
 
-        // Pass 2: Fullscreen GPU post-effect & transition composite onto `target_view`
-        {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ogw-gfx-post-effect-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
-            rpass.set_scissor_rect(scissor_x, scissor_y, scissor_w, scissor_h);
-            rpass.set_pipeline(&self.pipeline_post);
-            rpass.set_bind_group(0, self.post_bind_group.as_ref().unwrap(), &[]);
-            rpass.draw(0..3, 0..1);
-        }
+    fn execute_render_steps_onto_loaded(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        scissor: [u32; 4],
+        steps: &[RenderStep],
+        pass_label: &str,
+    ) {
+        let mut color_load = wgpu::LoadOp::Load;
+        self.run_steps_with_load(
+            encoder,
+            target_view,
+            scissor,
+            steps,
+            &mut color_load,
+            pass_label,
+        );
+    }
 
-        // Pass 3: Crisp HiDPI UI overlays directly onto `target_view` (LoadOp::Load)
-        if !ui_batches.is_empty() {
-            let depth_view = &self.depth_target.as_ref().unwrap().view;
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ogw-gfx-ui-overlay-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
-            rpass.set_scissor_rect(scissor_x, scissor_y, scissor_w, scissor_h);
-            self.draw_batches_in_pass(&mut rpass, &ui_batches);
+    fn run_steps_with_load(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        scissor: [u32; 4],
+        steps: &[RenderStep],
+        color_load: &mut wgpu::LoadOp<wgpu::Color>,
+        pass_label: &str,
+    ) {
+        let depth_view = &self.depth_target.as_ref().unwrap().view;
+        for step in steps {
+            match step {
+                RenderStep::Batches(batches) => {
+                    let load = *color_load;
+                    *color_load = wgpu::LoadOp::Load;
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some(pass_label),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: target_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                store: wgpu::StoreOp::Discard,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        occlusion_query_set: None,
+                        timestamp_writes: None,
+                    });
+                    rpass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
+                    self.draw_batches_in_pass(&mut rpass, batches);
+                }
+                RenderStep::AlphaGroup {
+                    child_batches,
+                    blit_index_start,
+                    blit_index_count,
+                } => {
+                    // 1. Render child draws into transparent `group_rt` at full opacity.
+                    {
+                        let group_view = &self.group_rt.as_ref().unwrap().view;
+                        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("ogw-gfx-alpha-group-pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: group_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                                view: depth_view,
+                                depth_ops: Some(wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(1.0),
+                                    store: wgpu::StoreOp::Discard,
+                                }),
+                                stencil_ops: None,
+                            }),
+                            occlusion_query_set: None,
+                            timestamp_writes: None,
+                        });
+                        rpass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
+                        self.draw_batches_in_pass(&mut rpass, child_batches);
+                    }
+                    // 2. Composite premultiplied `group_rt` onto `target_view` with unified group alpha.
+                    {
+                        let load = *color_load;
+                        *color_load = wgpu::LoadOp::Load;
+                        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("ogw-gfx-alpha-group-blit"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: target_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                                view: depth_view,
+                                depth_ops: Some(wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(1.0),
+                                    store: wgpu::StoreOp::Discard,
+                                }),
+                                stencil_ops: None,
+                            }),
+                            occlusion_query_set: None,
+                            timestamp_writes: None,
+                        });
+                        rpass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
+                        rpass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                        rpass.set_index_buffer(
+                            self.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        rpass.set_pipeline(&self.pipeline_premultiplied);
+                        rpass.set_bind_group(0, self.group_bind_group.as_ref().unwrap(), &[]);
+                        rpass.draw_indexed(
+                            *blit_index_start..(*blit_index_start + *blit_index_count),
+                            0,
+                            0..1,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1760,54 +1936,86 @@ impl SceneCompositor {
     }
 }
 
-fn build_indexed_batches(
+fn compute_scissor_rect(viewport: ViewportRect, surf_w: u32, surf_h: u32) -> [u32; 4] {
+    let scissor_x = viewport.offset_x.floor().max(0.0) as u32;
+    let scissor_y = viewport.offset_y.floor().max(0.0) as u32;
+    let scissor_w = (viewport.width.ceil() as u32)
+        .min(surf_w.saturating_sub(scissor_x))
+        .max(1);
+    let scissor_h = (viewport.height.ceil() as u32)
+        .min(surf_h.saturating_sub(scissor_y))
+        .max(1);
+    [scissor_x, scissor_y, scissor_w, scissor_h]
+}
+
+fn build_render_steps(
     viewport: ViewportRect,
     camera: CameraTransform,
     commands: &[DrawCommand],
-) -> (Vec<CompositorVertex>, Vec<u32>, Vec<DrawBatch>) {
-    let mut vertices: Vec<CompositorVertex> = Vec::with_capacity(commands.len() * 8);
-    let mut indices: Vec<u32> = Vec::with_capacity(commands.len() * 12);
-    let mut batches: Vec<DrawBatch> = Vec::new();
+    vertices: &mut Vec<CompositorVertex>,
+    indices: &mut Vec<u32>,
+) -> Vec<RenderStep> {
+    let mut steps: Vec<RenderStep> = Vec::new();
+    let mut current_batches: Vec<DrawBatch> = Vec::new();
 
     for cmd in commands {
         match cmd {
-            DrawCommand::Quad(q) => {
-                if q.color[3] <= 0.0005 || q.rect[2] <= 0.0 || q.rect[3] <= 0.0 {
+            DrawCommand::AlphaGroup {
+                commands: inner,
+                alpha,
+            } => {
+                let a = alpha.clamp(0.0, 1.0);
+                if a <= 0.0005 || inner.is_empty() {
                     continue;
                 }
-                let r = if q.apply_camera {
-                    camera.apply_rect(q.rect)
-                } else {
-                    q.rect
-                };
-                let p0 = viewport.virtual_to_ndc(r[0], r[1]);
-                let p1 = viewport.virtual_to_ndc(r[0] + r[2], r[1]);
-                let p2 = viewport.virtual_to_ndc(r[0] + r[2], r[1] + r[3]);
-                let p3 = viewport.virtual_to_ndc(r[0], r[1] + r[3]);
-
-                let [u0, v0, u1, v1] = q.uv;
-                let c = q.color;
+                if a >= 0.999 {
+                    append_indexed_commands(
+                        viewport,
+                        camera,
+                        inner,
+                        vertices,
+                        indices,
+                        &mut current_batches,
+                    );
+                    continue;
+                }
+                let mut child_batches = Vec::new();
+                append_indexed_commands(
+                    viewport,
+                    camera,
+                    inner,
+                    vertices,
+                    indices,
+                    &mut child_batches,
+                );
+                if child_batches.is_empty() {
+                    continue;
+                }
+                if !current_batches.is_empty() {
+                    steps.push(RenderStep::Batches(std::mem::take(&mut current_batches)));
+                }
                 let base_v = vertices.len() as u32;
-                let idx_start = indices.len() as u32;
+                let blit_index_start = indices.len() as u32;
+                let c = [a, a, a, a];
                 vertices.extend_from_slice(&[
                     CompositorVertex {
-                        pos: [p0[0], p0[1], 0.0],
-                        uv: [u0, v0],
+                        pos: [-1.0, 1.0, 0.0],
+                        uv: [0.0, 0.0],
                         color: c,
                     },
                     CompositorVertex {
-                        pos: [p1[0], p1[1], 0.0],
-                        uv: [u1, v0],
+                        pos: [1.0, 1.0, 0.0],
+                        uv: [1.0, 0.0],
                         color: c,
                     },
                     CompositorVertex {
-                        pos: [p2[0], p2[1], 0.0],
-                        uv: [u1, v1],
+                        pos: [1.0, -1.0, 0.0],
+                        uv: [1.0, 1.0],
                         color: c,
                     },
                     CompositorVertex {
-                        pos: [p3[0], p3[1], 0.0],
-                        uv: [u0, v1],
+                        pos: [-1.0, -1.0, 0.0],
+                        uv: [0.0, 1.0],
                         color: c,
                     },
                 ]);
@@ -1819,84 +2027,189 @@ fn build_indexed_batches(
                     base_v + 2,
                     base_v + 3,
                 ]);
-                push_batch(
-                    &mut batches,
-                    &q.texture,
-                    PipelineKind::Alpha2d,
-                    idx_start,
-                    6,
-                );
+                steps.push(RenderStep::AlphaGroup {
+                    child_batches,
+                    blit_index_start,
+                    blit_index_count: 6,
+                });
             }
-            DrawCommand::Mesh(m) => {
-                if m.color[3] <= 0.0005
-                    || m.positions.is_empty()
-                    || m.positions.len() != m.uvs.len()
-                    || m.indices.len() < 3
-                {
-                    continue;
-                }
-                let base_v = vertices.len() as u32;
-                let idx_start = indices.len() as u32;
-                let n_verts = m.positions.len();
-                let c = m.color;
-                let depths_ref = m.depths.as_deref();
-
-                for i in 0..n_verts {
-                    let mut vpt = m.transform.apply_point(m.positions[i]);
-                    if m.apply_camera {
-                        vpt = camera.apply_point(vpt);
-                    }
-                    let ndc = viewport.virtual_to_ndc(vpt[0], vpt[1]);
-                    let z = depths_ref
-                        .and_then(|ds| ds.get(i).copied())
-                        .unwrap_or(0.0)
-                        .clamp(0.0, 1.0);
-                    vertices.push(CompositorVertex {
-                        pos: [ndc[0], ndc[1], z],
-                        uv: m.uvs[i],
-                        color: c,
-                    });
-                }
-
-                let mut pushed_indices = 0u32;
-                for tri in m.indices.as_chunks::<3>().0 {
-                    let i0 = usize::from(tri[0]);
-                    let i1 = usize::from(tri[1]);
-                    let i2 = usize::from(tri[2]);
-                    if i0 < n_verts && i1 < n_verts && i2 < n_verts {
-                        indices.push(base_v + i0 as u32);
-                        indices.push(base_v + i1 as u32);
-                        indices.push(base_v + i2 as u32);
-                        pushed_indices += 3;
-                    }
-                }
-                if pushed_indices > 0 {
-                    let pipeline = if m.depth_test || m.depth_write {
-                        if m.cull_backface {
-                            PipelineKind::AlphaDepth3dCulled
-                        } else {
-                            PipelineKind::AlphaDepth3d
-                        }
-                    } else {
-                        match m.blend_mode {
-                            BlendMode::Alpha => PipelineKind::Alpha2d,
-                            BlendMode::Additive => PipelineKind::Additive2d,
-                            BlendMode::Multiply => PipelineKind::Multiply2d,
-                        }
-                    };
-                    push_batch(
-                        &mut batches,
-                        &m.texture,
-                        pipeline,
-                        idx_start,
-                        pushed_indices,
-                    );
-                }
+            other => {
+                append_single_command(
+                    viewport,
+                    camera,
+                    other,
+                    vertices,
+                    indices,
+                    &mut current_batches,
+                );
             }
         }
     }
 
+    if !current_batches.is_empty() {
+        steps.push(RenderStep::Batches(current_batches));
+    }
+    steps
+}
+
+#[cfg(test)]
+fn build_indexed_batches(
+    viewport: ViewportRect,
+    camera: CameraTransform,
+    commands: &[DrawCommand],
+) -> (Vec<CompositorVertex>, Vec<u32>, Vec<DrawBatch>) {
+    let mut vertices: Vec<CompositorVertex> = Vec::with_capacity(commands.len() * 8);
+    let mut indices: Vec<u32> = Vec::with_capacity(commands.len() * 12);
+    let mut batches: Vec<DrawBatch> = Vec::new();
+    append_indexed_commands(
+        viewport,
+        camera,
+        commands,
+        &mut vertices,
+        &mut indices,
+        &mut batches,
+    );
     (vertices, indices, batches)
+}
+
+fn append_indexed_commands(
+    viewport: ViewportRect,
+    camera: CameraTransform,
+    commands: &[DrawCommand],
+    vertices: &mut Vec<CompositorVertex>,
+    indices: &mut Vec<u32>,
+    batches: &mut Vec<DrawBatch>,
+) {
+    for cmd in commands {
+        append_single_command(viewport, camera, cmd, vertices, indices, batches);
+    }
+}
+
+fn append_single_command(
+    viewport: ViewportRect,
+    camera: CameraTransform,
+    cmd: &DrawCommand,
+    vertices: &mut Vec<CompositorVertex>,
+    indices: &mut Vec<u32>,
+    batches: &mut Vec<DrawBatch>,
+) {
+    match cmd {
+        DrawCommand::Quad(q) => {
+            if q.color[3] <= 0.0005 || q.rect[2] <= 0.0 || q.rect[3] <= 0.0 {
+                return;
+            }
+            let r = if q.apply_camera {
+                camera.apply_rect(q.rect)
+            } else {
+                q.rect
+            };
+            let p0 = viewport.virtual_to_ndc(r[0], r[1]);
+            let p1 = viewport.virtual_to_ndc(r[0] + r[2], r[1]);
+            let p2 = viewport.virtual_to_ndc(r[0] + r[2], r[1] + r[3]);
+            let p3 = viewport.virtual_to_ndc(r[0], r[1] + r[3]);
+
+            let [u0, v0, u1, v1] = q.uv;
+            let c = q.color;
+            let base_v = vertices.len() as u32;
+            let idx_start = indices.len() as u32;
+            vertices.extend_from_slice(&[
+                CompositorVertex {
+                    pos: [p0[0], p0[1], 0.0],
+                    uv: [u0, v0],
+                    color: c,
+                },
+                CompositorVertex {
+                    pos: [p1[0], p1[1], 0.0],
+                    uv: [u1, v0],
+                    color: c,
+                },
+                CompositorVertex {
+                    pos: [p2[0], p2[1], 0.0],
+                    uv: [u1, v1],
+                    color: c,
+                },
+                CompositorVertex {
+                    pos: [p3[0], p3[1], 0.0],
+                    uv: [u0, v1],
+                    color: c,
+                },
+            ]);
+            indices.extend_from_slice(&[
+                base_v,
+                base_v + 1,
+                base_v + 2,
+                base_v,
+                base_v + 2,
+                base_v + 3,
+            ]);
+            push_batch(batches, &q.texture, PipelineKind::Alpha2d, idx_start, 6);
+        }
+        DrawCommand::Mesh(m) => {
+            if m.color[3] <= 0.0005
+                || m.positions.is_empty()
+                || m.positions.len() != m.uvs.len()
+                || m.indices.len() < 3
+            {
+                return;
+            }
+            let base_v = vertices.len() as u32;
+            let idx_start = indices.len() as u32;
+            let n_verts = m.positions.len();
+            let c = m.color;
+            let depths_ref = m.depths.as_deref();
+
+            for i in 0..n_verts {
+                let mut vpt = m.transform.apply_point(m.positions[i]);
+                if m.apply_camera {
+                    vpt = camera.apply_point(vpt);
+                }
+                let ndc = viewport.virtual_to_ndc(vpt[0], vpt[1]);
+                let z = depths_ref
+                    .and_then(|ds| ds.get(i).copied())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
+                vertices.push(CompositorVertex {
+                    pos: [ndc[0], ndc[1], z],
+                    uv: m.uvs[i],
+                    color: c,
+                });
+            }
+
+            let mut pushed_indices = 0u32;
+            for tri in m.indices.as_chunks::<3>().0 {
+                let i0 = usize::from(tri[0]);
+                let i1 = usize::from(tri[1]);
+                let i2 = usize::from(tri[2]);
+                if i0 < n_verts && i1 < n_verts && i2 < n_verts {
+                    indices.push(base_v + i0 as u32);
+                    indices.push(base_v + i1 as u32);
+                    indices.push(base_v + i2 as u32);
+                    pushed_indices += 3;
+                }
+            }
+            if pushed_indices > 0 {
+                let pipeline = if m.depth_test || m.depth_write {
+                    if m.cull_backface {
+                        PipelineKind::AlphaDepth3dCulled
+                    } else {
+                        PipelineKind::AlphaDepth3d
+                    }
+                } else {
+                    match m.blend_mode {
+                        BlendMode::Alpha => PipelineKind::Alpha2d,
+                        BlendMode::Additive => PipelineKind::Additive2d,
+                        BlendMode::Multiply => PipelineKind::Multiply2d,
+                    }
+                };
+                push_batch(batches, &m.texture, pipeline, idx_start, pushed_indices);
+            }
+        }
+        DrawCommand::AlphaGroup { commands, alpha } => {
+            if *alpha > 0.0005 {
+                append_indexed_commands(viewport, camera, commands, vertices, indices, batches);
+            }
+        }
+    }
 }
 
 fn push_batch(
@@ -2213,5 +2526,74 @@ mod tests {
         assert!((u.tint_and_shake[3] - 0.015).abs() < 1e-5);
         assert!((u.extra[0] - (-0.01)).abs() < 1e-5);
         assert_eq!(std::mem::size_of::<PostEffectUniforms>(), 96);
+    }
+
+    #[test]
+    fn splits_fading_alpha_group_into_isolated_render_step_and_inlines_opaque_groups() {
+        let vp = ViewportRect::fit_aspect(960, 544);
+        let cam = CameraTransform::default();
+        let bg = DrawCommand::Quad(QuadCommand::textured_world(
+            "bg",
+            [0.0, 0.0, 480.0, 272.0],
+            [1.0, 1.0, 1.0, 1.0],
+        ));
+        let head_a = DrawCommand::Quad(QuadCommand::textured_world(
+            "face",
+            [100.0, 50.0, 80.0, 80.0],
+            [1.0, 1.0, 1.0, 1.0],
+        ));
+        let head_b = DrawCommand::Quad(QuadCommand::textured_world(
+            "hair",
+            [100.0, 50.0, 80.0, 80.0],
+            [1.0, 1.0, 1.0, 1.0],
+        ));
+        let fg = DrawCommand::Quad(QuadCommand::solid_hud(
+            [0.0, 200.0, 480.0, 72.0],
+            [0.0, 0.0, 0.0, 0.8],
+        ));
+
+        // Fading group (alpha = 0.5) isolates child batches into an offscreen AlphaGroup step
+        let fading_cmds = vec![
+            bg.clone(),
+            DrawCommand::AlphaGroup {
+                commands: vec![head_a.clone(), head_b.clone()],
+                alpha: 0.5,
+            },
+            fg.clone(),
+        ];
+        let mut verts = Vec::new();
+        let mut idxs = Vec::new();
+        let steps = build_render_steps(vp, cam, &fading_cmds, &mut verts, &mut idxs);
+        assert_eq!(steps.len(), 3);
+        assert!(matches!(steps[0], RenderStep::Batches(_)));
+        match &steps[1] {
+            RenderStep::AlphaGroup {
+                child_batches,
+                blit_index_start,
+                blit_index_count,
+            } => {
+                assert_eq!(child_batches.len(), 2);
+                assert_eq!(*blit_index_count, 6);
+                let blit_v = verts[idxs[*blit_index_start as usize] as usize];
+                assert_eq!(blit_v.color, [0.5, 0.5, 0.5, 0.5]);
+            }
+            other => panic!("expected AlphaGroup step, got {other:?}"),
+        }
+        assert!(matches!(steps[2], RenderStep::Batches(_)));
+
+        // Opaque group (alpha = 1.0) flattens inline into a single Batches step with zero extra passes
+        let opaque_cmds = vec![
+            bg,
+            DrawCommand::AlphaGroup {
+                commands: vec![head_a, head_b],
+                alpha: 1.0,
+            },
+            fg,
+        ];
+        let mut o_verts = Vec::new();
+        let mut o_idxs = Vec::new();
+        let o_steps = build_render_steps(vp, cam, &opaque_cmds, &mut o_verts, &mut o_idxs);
+        assert_eq!(o_steps.len(), 1);
+        assert!(matches!(o_steps[0], RenderStep::Batches(ref bs) if bs.len() == 4));
     }
 }

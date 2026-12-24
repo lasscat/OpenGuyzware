@@ -6520,7 +6520,17 @@ impl SceneRuntime {
             if !portrait.visible || portrait.alpha <= 0.005 {
                 continue;
             }
-            if let Some(ref layers) = portrait.layers {
+            if let Some(composed) = portrait.composed_sprite() {
+                blit_layer(
+                    &mut fb,
+                    composed.image.width,
+                    composed.image.height,
+                    &composed.image.rgba,
+                    composed.src_uv,
+                    composed.dest_rect,
+                    [tint[0], tint[1], tint[2], portrait.alpha],
+                );
+            } else if let Some(ref layers) = portrait.layers {
                 for part in portrait.render_parts() {
                     if let Some(img) = layers.get(part.layer_index) {
                         blit_layer(

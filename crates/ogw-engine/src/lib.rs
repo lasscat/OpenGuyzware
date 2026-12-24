@@ -42,9 +42,9 @@ pub use player::{
     PlayerOverlayMode, TitleMenuItem, ToradoraExtraTab, VnPlayerCore,
 };
 pub use portrait::{
-    ExpressionFrameLayers, Live2dPortraitActor, MotionPortraitActor, MpTopicSlot,
-    PortraitRenderPart, SavedLive2dPortraitState, SavedMotionPortraitState, SavedPortraitState,
-    SpriteSheetLayout, StaticSpritePortrait,
+    ComposedPortraitSprite, ExpressionFrameLayers, Live2dPortraitActor, MotionPortraitActor,
+    MpTopicSlot, PortraitRenderPart, SavedLive2dPortraitState, SavedMotionPortraitState,
+    SavedPortraitState, SpriteSheetLayout, StaticSpritePortrait,
 };
 pub use profile::{
     canonical_series_save_id, lookup_known_game, KnownGame, PortraitActor, KNOWN_GAMES,
