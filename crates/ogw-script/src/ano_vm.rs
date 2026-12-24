@@ -11,6 +11,8 @@
 //!   `AnoMapTable` (`dat_map.dat`), `AnoUvTable` (`dat_uv.dat`).
 //! - `AnoScript::to_ir`: lowers *Anohana* scenes directly into unified `IrScript`.
 
+use std::collections::HashMap;
+
 use ogw_vfs::EngineGeneration;
 use serde::{Deserialize, Serialize};
 
@@ -105,9 +107,10 @@ pub enum AnoOp {
     },
     /// `(0x00, 0xF4)` conditional branch (18 B).
     BranchIf { raw: [u8; 16] },
-    /// `(0x00, 0xF5)` choice menu (`n × (pad, target, mes_idx)` + optional `00 FF` trailer).
+    /// `(0x00, 0xF5)` choice menu (`n × (6-byte label key, mes_idx)`).
     Choice {
         options: Vec<(u32, u16)>,
+        option_labels: Vec<[u8; 6]>,
         has_cancel_trailer: bool,
     },
     /// `(0x00, 0xF6)` jump to next script `(pad, chap_scene_hi, sub_lo)` (8 B).
@@ -388,29 +391,26 @@ impl AnoScript {
                 (0x00, 0xF5) => {
                     ensure_len(data, pos, 4)?;
                     let count = read_u16(data, pos + 2) as usize;
-                    let mut len = 4 + count * 8;
+                    let len = 4 + count * 8;
                     ensure_len(data, pos, len)?;
                     let mut options = Vec::with_capacity(count);
+                    let mut option_labels = Vec::with_capacity(count);
                     for k in 0..count {
                         let base = pos + 4 + k * 8;
                         let target = read_u32(data, base + 2);
                         let mes_idx = read_u16(data, base + 6);
+                        let mut label = [0u8; 6];
+                        label.copy_from_slice(&data[base..base + 6]);
                         options.push((target, mes_idx));
+                        option_labels.push(label);
                     }
-                    let has_cancel_trailer = if pos + len + 2 <= data.len()
-                        && data[pos + len] == 0x00
-                        && data[pos + len + 1] == 0xFF
-                    {
-                        len += 8;
-                        ensure_len(data, pos, len)?;
-                        true
-                    } else {
-                        false
-                    };
+                    // Trailing `00 FF` bytes immediately after `F5` are the next instruction
+                    // (label anchor for the first branch), not part of `F5`.
                     (
                         AnoOp::Choice {
                             options,
-                            has_cancel_trailer,
+                            option_labels,
+                            has_cancel_trailer: false,
                         },
                         len,
                     )
@@ -450,9 +450,43 @@ impl AnoScript {
         script_name: &str,
         script_id_lookup: &dyn Fn(&str) -> Option<usize>,
     ) -> IrScript {
+        // Index every `(0x00, 0xFF)` label anchor inside this script by its raw 6-byte key
+        // `[unk_lo, unk_hi, chap_scene_lo, chap_scene_hi, sub_lo, sub_hi]`.
+        let mut label_to_ir_idx: HashMap<[u8; 6], usize> = HashMap::new();
+        for (ir_idx, insn) in self.instructions.iter().enumerate() {
+            if let AnoOp::SceneHeader {
+                unk,
+                chap_scene,
+                sub,
+            } = insn.op
+            {
+                label_to_ir_idx.insert(ano_label_key(unk, chap_scene, sub), ir_idx);
+            }
+        }
+
         let mut out = Vec::with_capacity(self.instructions.len());
+        let mut trampolines: Vec<(usize, u16, IrOp)> = Vec::new();
+        let base_len = self.instructions.len();
+        let mut push_trampoline = |source_index: usize, opcode: u16, op: IrOp| -> usize {
+            let target_idx = base_len + trampolines.len();
+            trampolines.push((source_index, opcode, op));
+            target_idx
+        };
+
+        let resolve_target_script = |key: [u8; 6]| -> (String, Option<usize>) {
+            let candidate = ano_script_stem_from_label(key);
+            let target_id = script_id_lookup(&candidate);
+            (candidate, target_id)
+        };
+
         for insn in &self.instructions {
+            let opcode = ((insn.sub as u16) << 8) | insn.opcode as u16;
             let op = match &insn.op {
+                AnoOp::SceneHeader { .. } => IrOp::GameCommand {
+                    opcode: 0x00FF,
+                    mnemonic: "ANO_LABEL".into(),
+                    operands: ObjOperands::FixedI32(Vec::new()),
+                },
                 AnoOp::SceneTitle(title) => IrOp::SetChapterTitle {
                     title: title.clone(),
                 },
@@ -514,16 +548,90 @@ impl AnoScript {
                     mnemonic: "ANO_SHAKE".into(),
                     words: vec![*dur as u32, *amp_x as u32, *amp_y as u32],
                 },
-                AnoOp::Choice { options, .. } => IrOp::Choice {
+                AnoOp::ChapterMarker => IrOp::GameCommand {
+                    opcode: 0x00D8,
+                    mnemonic: "ANO_CHAPTER_MARKER".into(),
+                    operands: ObjOperands::FixedI32(Vec::new()),
+                },
+                AnoOp::SceneEndToggle(flag) => IrOp::GameCommand {
+                    opcode: 0x00E0,
+                    mnemonic: "ANO_SCENE_END_TOGGLE".into(),
+                    operands: ObjOperands::FixedI32(vec![*flag as i32]),
+                },
+                AnoOp::MemoryTrigger(a, b) => IrOp::GameCommand {
+                    opcode: 0x00E4,
+                    mnemonic: "ANO_MEMORY_TRIGGER".into(),
+                    operands: ObjOperands::FixedI32(vec![*a as i32, *b as i32]),
+                },
+                AnoOp::ModeToggle(mode) => IrOp::GameCommand {
+                    opcode: 0x00F0,
+                    mnemonic: "ANO_MODE_TOGGLE".into(),
+                    operands: ObjOperands::FixedI32(vec![*mode as i32]),
+                },
+                AnoOp::TimeOfDay(tod) => IrOp::GameCommand {
+                    opcode: 0x00DF,
+                    mnemonic: "ANO_TIME_OF_DAY".into(),
+                    operands: ObjOperands::FixedI32(vec![*tod as i32]),
+                },
+                AnoOp::LayerToggle(mode) => IrOp::GameCommand {
+                    opcode: 0x00DB,
+                    mnemonic: "ANO_LAYER_TOGGLE".into(),
+                    operands: ObjOperands::FixedI32(vec![*mode as i32]),
+                },
+                AnoOp::WindowMode(style, open) => IrOp::GameCommand {
+                    opcode: 0x00F9,
+                    mnemonic: "ANO_WINDOW_MODE".into(),
+                    operands: ObjOperands::FixedI32(vec![*style as i32, *open as i32]),
+                },
+                AnoOp::SpriteCtrl { slot, sub, params } => {
+                    let mut words = Vec::with_capacity(2 + params.len());
+                    words.push(*slot as i32);
+                    words.push(*sub as i32);
+                    for &p in params {
+                        words.push(p as i32);
+                    }
+                    IrOp::GameCommand {
+                        opcode: 0x00E7,
+                        mnemonic: "ANO_SPRITE_CTRL".into(),
+                        operands: ObjOperands::FixedI32(words),
+                    }
+                }
+                AnoOp::Choice {
+                    options,
+                    option_labels,
+                    ..
+                } => IrOp::Choice {
                     options: options
                         .iter()
-                        .map(|&(target, mes_idx)| ChoiceOption {
-                            target_insn: target,
-                            text: mes
-                                .get(mes_idx as usize)
-                                .map(|s| s.to_string())
-                                .unwrap_or_default(),
-                            condition: None,
+                        .enumerate()
+                        .map(|(i, &(raw_target, mes_idx))| {
+                            let target_insn = if let Some(&key) = option_labels.get(i) {
+                                if let Some(&idx) = label_to_ir_idx.get(&key) {
+                                    idx as u32
+                                } else {
+                                    let (candidate, target_id) = resolve_target_script(key);
+                                    let jump_op = if let Some(tid) = target_id {
+                                        IrOp::JumpScript {
+                                            target_script_id: tid,
+                                        }
+                                    } else {
+                                        IrOp::JumpScriptByName {
+                                            script_name: candidate,
+                                        }
+                                    };
+                                    push_trampoline(insn.index, opcode, jump_op) as u32
+                                }
+                            } else {
+                                raw_target
+                            };
+                            ChoiceOption {
+                                target_insn,
+                                text: mes
+                                    .get(mes_idx as usize)
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_default(),
+                                condition: None,
+                            }
                         })
                         .collect(),
                     cancel_option: None,
@@ -539,32 +647,52 @@ impl AnoScript {
                     value: *value as i32,
                 },
                 AnoOp::BranchIf { raw } => {
+                    let mode = read_u16(raw, 0);
                     let flag_id = read_u16(raw, 2) as u32;
                     let val = read_u16(raw, 8) as i32;
-                    let target = read_u16(raw, 12) as usize;
-                    IrOp::BranchIf {
-                        clause: CondClause {
-                            scope: VarScope::Global,
-                            var_id: flag_id,
-                            cmp: CompareOp::Eq,
-                            rhs_type: 2,
-                            rhs_value: val,
-                        },
-                        target_insn: target,
-                        jump_when_true: true,
+                    let mut key = [0u8; 6];
+                    key.copy_from_slice(&raw[10..16]);
+                    let target_insn = if let Some(&idx) = label_to_ir_idx.get(&key) {
+                        idx
+                    } else {
+                        let (candidate, target_id) = resolve_target_script(key);
+                        let jump_op = if let Some(tid) = target_id {
+                            IrOp::JumpScript {
+                                target_script_id: tid,
+                            }
+                        } else {
+                            IrOp::JumpScriptByName {
+                                script_name: candidate,
+                            }
+                        };
+                        push_trampoline(insn.index, opcode, jump_op)
+                    };
+                    if mode == 3 {
+                        IrOp::Jump { target_insn }
+                    } else {
+                        IrOp::BranchIf {
+                            clause: CondClause {
+                                scope: VarScope::Global,
+                                var_id: flag_id,
+                                cmp: CompareOp::Eq,
+                                rhs_type: 2,
+                                rhs_value: val,
+                            },
+                            target_insn,
+                            jump_when_true: true,
+                        }
                     }
                 }
                 AnoOp::JumpScript {
-                    chap_scene, sub, ..
+                    pad,
+                    chap_scene,
+                    sub,
                 } => {
-                    let chap = (*chap_scene >> 8) & 0xFF;
-                    let scene = *chap_scene & 0xFF;
-                    let sub_hi = (*sub >> 8) & 0xFF;
-                    let sub_lo = *sub & 0xFF;
-                    let candidate = format!("ANO00_{chap:02}_{scene:02}_{sub_hi:02}{sub_lo:02}");
-                    if let Some(target_id) = script_id_lookup(&candidate) {
+                    let key = ano_label_key(*pad, *chap_scene, *sub);
+                    let (candidate, target_id) = resolve_target_script(key);
+                    if let Some(tid) = target_id {
                         IrOp::JumpScript {
-                            target_script_id: target_id,
+                            target_script_id: tid,
                         }
                     } else {
                         IrOp::JumpScriptByName {
@@ -573,20 +701,52 @@ impl AnoScript {
                     }
                 }
                 AnoOp::UnlockKeyword(raw) => IrOp::AnoKeywordUnlock { raw: raw.to_vec() },
-                AnoOp::MapBranch { targets, .. } => IrOp::AnoMapBranch {
-                    count: targets.len() as u16,
-                    targets: targets.iter().map(|t| t[1] as u32).collect(),
-                },
+                AnoOp::MapBranch { targets, .. } => {
+                    let options: Vec<ChoiceOption> = targets
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| {
+                            let key = ano_label_key(t[0], t[1], t[2]);
+                            let target_insn = if let Some(&idx) = label_to_ir_idx.get(&key) {
+                                idx as u32
+                            } else {
+                                let (candidate, target_id) = resolve_target_script(key);
+                                let jump_op = if let Some(tid) = target_id {
+                                    IrOp::JumpScript {
+                                        target_script_id: tid,
+                                    }
+                                } else {
+                                    IrOp::JumpScriptByName {
+                                        script_name: candidate,
+                                    }
+                                };
+                                push_trampoline(insn.index, opcode, jump_op) as u32
+                            };
+                            ChoiceOption {
+                                target_insn,
+                                text: format!("target:{i}"),
+                                condition: None,
+                            }
+                        })
+                        .collect();
+                    IrOp::Choice {
+                        options,
+                        cancel_option: None,
+                        is_debug_menu: false,
+                    }
+                }
                 AnoOp::ReturnMemory | AnoOp::ScriptEnd(_) | AnoOp::EndingMark => IrOp::Return,
-                _ => IrOp::GameCommand {
-                    opcode: ((insn.sub as u16) << 8) | insn.opcode as u16,
-                    mnemonic: format!("ANO_{:02X}_{:02X}", insn.sub, insn.opcode),
-                    operands: ObjOperands::FixedI32(Vec::new()),
-                },
             };
             out.push(IrInstruction {
                 source_index: insn.index,
-                opcode: ((insn.sub as u16) << 8) | insn.opcode as u16,
+                opcode,
+                op,
+            });
+        }
+        for (source_index, opcode, op) in trampolines {
+            out.push(IrInstruction {
+                source_index,
+                opcode,
                 op,
             });
         }
@@ -598,6 +758,17 @@ impl AnoScript {
             instructions: out,
         }
     }
+}
+
+fn ano_label_key(unk: u16, chap_scene: u16, sub: u16) -> [u8; 6] {
+    let [b0, b1] = unk.to_le_bytes();
+    let [b2, b3] = chap_scene.to_le_bytes();
+    let [b4, b5] = sub.to_le_bytes();
+    [b0, b1, b2, b3, b4, b5]
+}
+
+fn ano_script_stem_from_label(key: [u8; 6]) -> String {
+    format!("ANO{:02X}_{:02X}_{:02X}_{:02X}", key[0], key[1], key[2], key[3])
 }
 
 fn ensure_len(data: &[u8], pos: usize, need: usize) -> Result<()> {
@@ -846,14 +1017,27 @@ impl AnoMapTable {
     }
 }
 
-/// Single sprite eye/mouth UV record in *Anohana* `dat_uv.dat` (28 bytes).
+/// Single sprite eye/mouth UV record in *Anohana* `dat_uv.dat` (28 bytes = `14 × u16le`).
+///
+/// Layout flags:
+/// - `0`: 4×3 eye grid (`col=expr, row=blink`) at `(eye_rect[0], eye_rect[1])` + 4×3 mouth grid
+///   with horizontal stride `eye_rect[2]` at `(mouth_rect[0], mouth_rect[1])`.
+/// - `1`: 4×3 eye grid (`col=expr, row=blink`) + 1×12 vertical mouth strip at `(mouth_rect[0], mouth_rect[1])`.
+/// - `2`: 3×4 eye grid (`col=blink, row=expr`) + 1×12 vertical mouth strip at `(mouth_rect[0], mouth_rect[1])`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AnoUvEntry {
+    /// Packed `(chr_hex_id << 8) | pose_hex_id` texture identifier (e.g. `0x0100` -> `CHR01_*_00_*`).
     pub tex_id: u16,
-    pub eye_rect: [u16; 4],
-    pub eye_flag: u16,
+    /// `[u0, v0, width, height]` of a single mouth tile.
     pub mouth_rect: [u16; 4],
-    pub mouth_flag: u16,
+    /// `[dst_x, dst_y]` mouth placement inside the cropped character body canvas.
+    pub mouth_dst: [u16; 2],
+    /// `[u0, v0, width, height]` of a single eye/face tile.
+    pub eye_rect: [u16; 4],
+    /// `[dst_x, dst_y]` eye/face placement inside the cropped character body canvas.
+    pub eye_dst: [u16; 2],
+    /// Atlas layout variant (`0`, `1`, or `2`).
+    pub layout_flag: u16,
 }
 
 /// Parsed *Anohana* `dat_uv.dat` (45 × 28 B sprite UV table).
@@ -880,20 +1064,21 @@ impl AnoUvTable {
         for chunk in data.chunks_exact(Self::RECORD_SIZE) {
             entries.push(AnoUvEntry {
                 tex_id: read_u16(chunk, 0),
-                eye_rect: [
+                mouth_rect: [
+                    read_u16(chunk, 2),
                     read_u16(chunk, 4),
                     read_u16(chunk, 6),
                     read_u16(chunk, 8),
-                    read_u16(chunk, 10),
                 ],
-                eye_flag: read_u16(chunk, 12),
-                mouth_rect: [
+                mouth_dst: [read_u16(chunk, 10), read_u16(chunk, 12)],
+                eye_rect: [
+                    read_u16(chunk, 14),
                     read_u16(chunk, 16),
                     read_u16(chunk, 18),
                     read_u16(chunk, 20),
-                    read_u16(chunk, 22),
                 ],
-                mouth_flag: read_u16(chunk, 24),
+                eye_dst: [read_u16(chunk, 22), read_u16(chunk, 24)],
+                layout_flag: read_u16(chunk, 26),
             });
         }
         Ok(Self { entries })
@@ -983,8 +1168,121 @@ mod tests {
         assert_eq!(mt.pins.len(), 1);
         assert_eq!(mt.pins[0].x, 100);
 
-        let uv_buf = vec![0u8; 28];
+        let mut uv_buf = Vec::new();
+        for w in [
+            0x0100u16, 0, 396, 24, 20, 101, 84, 0, 288, 52, 36, 86, 59, 0,
+        ] {
+            uv_buf.extend_from_slice(&w.to_le_bytes());
+        }
         let uv = AnoUvTable::parse(&uv_buf).unwrap();
         assert_eq!(uv.entries.len(), 1);
+        assert_eq!(uv.entries[0].tex_id, 0x0100);
+        assert_eq!(uv.entries[0].mouth_rect, [0, 396, 24, 20]);
+        assert_eq!(uv.entries[0].mouth_dst, [101, 84]);
+        assert_eq!(uv.entries[0].eye_rect, [0, 288, 52, 36]);
+        assert_eq!(uv.entries[0].eye_dst, [86, 59]);
+        assert_eq!(uv.entries[0].layout_flag, 0);
+    }
+
+    #[test]
+    fn resolves_ano_labels_choices_branches_jumps_and_ctrl_ops() {
+        let mut cmd = Vec::new();
+        // [0] (00, FF) label 00 00 01 11 00 00
+        cmd.extend_from_slice(&[0x00, 0xFF, 0x00, 0x00, 0x01, 0x11, 0x00, 0x00]);
+        // [1] (00, DF) TimeOfDay(2)
+        cmd.extend_from_slice(&[0x00, 0xDF, 0x02, 0x00]);
+        // [2] (00, DB) LayerToggle(1)
+        cmd.extend_from_slice(&[0x00, 0xDB, 0x01, 0x00]);
+        // [3] (00, E7) SpriteCtrl slot=0 sub=3 params=[2]
+        cmd.extend_from_slice(&[0x00, 0xE7, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00]);
+        // [4] (00, F9) WindowMode(2, 1)
+        cmd.extend_from_slice(&[0x00, 0xF9, 0x02, 0x01]);
+        // [5] (00, F5) Choice with 2 options; option 0 targets [6] (NOT swallowed!)
+        cmd.extend_from_slice(&[0x00, 0xF5, 0x02, 0x00]);
+        cmd.extend_from_slice(&[0x00, 0x00, 0x01, 0x11, 0x10, 0x00, 0x00, 0x00]);
+        cmd.extend_from_slice(&[0x00, 0x00, 0x01, 0x11, 0x10, 0x10, 0x01, 0x00]);
+        // [6] (00, FF) label 00 00 01 11 10 00
+        cmd.extend_from_slice(&[0x00, 0xFF, 0x00, 0x00, 0x01, 0x11, 0x10, 0x00]);
+        // [7] (00, F4) mode=1 flag=2 val=1 -> label [8]
+        cmd.extend_from_slice(&[
+            0x00, 0xF4, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x11, 0x10, 0x10,
+        ]);
+        // [8] (00, FF) label 00 00 01 11 10 10
+        cmd.extend_from_slice(&[0x00, 0xFF, 0x00, 0x00, 0x01, 0x11, 0x10, 0x10]);
+        // [9] (00, F1) MapBranch -> cross-script ANO00_00_01_22
+        cmd.extend_from_slice(&[
+            0x00, 0xF1, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x22, 0x00, 0x00,
+        ]);
+        // [10] (00, F6) JumpScript -> ANO00_00_12_51
+        cmd.extend_from_slice(&[0x00, 0xF6, 0x00, 0x00, 0x12, 0x51, 0x00, 0x00]);
+        // [11] (00, D8) ChapterMarker
+        cmd.extend_from_slice(&[0x00, 0xD8]);
+        // [12] (00, E0) SceneEndToggle(1)
+        cmd.extend_from_slice(&[0x00, 0xE0, 0x01, 0x00]);
+        // [13] (00, E4) MemoryTrigger(3, 4)
+        cmd.extend_from_slice(&[0x00, 0xE4, 0x03, 0x00, 0x04, 0x00]);
+        // [14] (00, F0) ModeToggle(2)
+        cmd.extend_from_slice(&[0x00, 0xF0, 0x02, 0x00]);
+
+        let script = AnoScript::parse(&cmd).unwrap();
+        assert_eq!(script.instructions.len(), 15);
+
+        let mut mes_buf = vec![0u8; 288];
+        mes_buf[0..3].copy_from_slice(b"opt");
+        mes_buf[144..147].copy_from_slice(b"two");
+        let mes = AnoMesTable::parse(&mes_buf).unwrap();
+
+        let ir = script.to_ir(&mes, 1, "ANO00_00_01_11", &|name| match name {
+            "ANO00_00_01_22" => Some(4),
+            "ANO00_00_12_51" => Some(99),
+            _ => None,
+        });
+        assert!(matches!(
+            ir.instructions[0].op,
+            IrOp::GameCommand { opcode: 0x00FF, .. }
+        ));
+        assert!(matches!(ir.instructions[1].op, IrOp::GameCommand { opcode: 0x00DF, .. }));
+        assert!(matches!(ir.instructions[2].op, IrOp::GameCommand { opcode: 0x00DB, .. }));
+        assert!(matches!(ir.instructions[3].op, IrOp::GameCommand { opcode: 0x00E7, .. }));
+        assert!(matches!(ir.instructions[4].op, IrOp::GameCommand { opcode: 0x00F9, .. }));
+        match &ir.instructions[5].op {
+            IrOp::Choice { options, .. } => {
+                assert_eq!(options[0].target_insn, 6);
+                assert_eq!(options[1].target_insn, 8);
+            }
+            other => panic!("expected Choice, got {other:?}"),
+        }
+        assert!(matches!(ir.instructions[7].op, IrOp::BranchIf { target_insn: 8, .. }));
+        match &ir.instructions[9].op {
+            IrOp::Choice { options, .. } => {
+                let tramp = options[0].target_insn as usize;
+                assert!(matches!(
+                    ir.instructions[tramp].op,
+                    IrOp::JumpScript { target_script_id: 4 }
+                ));
+            }
+            other => panic!("expected MapBranch lowered to Choice, got {other:?}"),
+        }
+        assert!(matches!(
+            ir.instructions[10].op,
+            IrOp::JumpScript { target_script_id: 99 }
+        ));
+        assert!(matches!(
+            ir.instructions[11].op,
+            IrOp::GameCommand { opcode: 0x00D8, .. }
+        ));
+        assert!(matches!(
+            ir.instructions[12].op,
+            IrOp::GameCommand { opcode: 0x00E0, .. }
+        ));
+        assert!(matches!(
+            ir.instructions[13].op,
+            IrOp::GameCommand { opcode: 0x00E4, .. }
+        ));
+        assert!(matches!(
+            ir.instructions[14].op,
+            IrOp::GameCommand { opcode: 0x00F0, .. }
+        ));
     }
 }

@@ -60,6 +60,40 @@ pub struct DecodedPspTex {
 }
 
 impl DecodedPspTex {
+    /// Returns a cropped sub-rectangle `(x, y, width, height)` in tightly packed `RGBA8888`.
+    pub fn crop(&self, x: u32, y: u32, width: u32, height: u32) -> Result<Self> {
+        let end_x = x
+            .checked_add(width)
+            .ok_or_else(|| GfxError::InvalidGim(".PSP crop X overflow".into()))?;
+        let end_y = y
+            .checked_add(height)
+            .ok_or_else(|| GfxError::InvalidGim(".PSP crop Y overflow".into()))?;
+        if width == 0 || height == 0 || end_x > self.width || end_y > self.height {
+            return Err(GfxError::InvalidGim(format!(
+                ".PSP crop ({x},{y},{width}x{height}) out of bounds for {}x{}",
+                self.width, self.height
+            )));
+        }
+        let src_stride = (self.width as usize) * 4;
+        let dst_stride = (width as usize) * 4;
+        let mut rgba = vec![0u8; dst_stride * (height as usize)];
+        for row in 0..(height as usize) {
+            let src_start = ((y as usize) + row) * src_stride + (x as usize) * 4;
+            let dst_start = row * dst_stride;
+            rgba[dst_start..dst_start + dst_stride]
+                .copy_from_slice(&self.rgba[src_start..src_start + dst_stride]);
+        }
+        Ok(Self {
+            width,
+            height,
+            format: self.format,
+            id_or_hash: self.id_or_hash,
+            pad0: self.pad0,
+            pad1: self.pad1,
+            rgba,
+        })
+    }
+
     pub fn save_png(&self, path: impl AsRef<Path>) -> Result<()> {
         let file = File::create(path)?;
         let writer = BufWriter::new(file);
@@ -250,5 +284,20 @@ mod tests {
         );
         let tex2 = decode_psp_tex(&raw2).unwrap();
         assert_eq!(&tex2.rgba[0..4], &[12, 34, 56, 200]);
+    }
+
+    #[test]
+    fn crops_psp_tex_subrect_and_rejects_oob() {
+        let mut linear = vec![0u8; 8 * 8 * 2];
+        // pixel (2, 1): r=0x1, g=0x2, b=0x3, a=0xF -> 0xF321
+        let off = (8 + 2) * 2;
+        linear[off..off + 2].copy_from_slice(&0xF321u16.to_le_bytes());
+        let raw = build_synthetic_psp_tex(PspTexFormat::Rgba4444, 8, 8, 1, &[], &linear);
+        let tex = decode_psp_tex(&raw).unwrap();
+        let cropped = tex.crop(2, 1, 4, 3).unwrap();
+        assert_eq!((cropped.width, cropped.height), (4, 3));
+        assert_eq!(&cropped.rgba[0..4], &[17, 34, 51, 255]);
+        assert!(tex.crop(6, 0, 4, 2).is_err());
+        assert!(tex.crop(0, 0, 0, 2).is_err());
     }
 }

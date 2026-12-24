@@ -8,6 +8,8 @@
 //! - `albumData.bin` (`ToaruAlbumTable`, `ToaruAlbumEntry`): 99/99 gallery records (OP, ED, 97 CGs).
 //! - `SsbScript::to_ir`: lowers `.ssb` calls into unified `IrScript`.
 
+use std::collections::BTreeMap;
+
 use ogw_vfs::EngineGeneration;
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +37,9 @@ pub enum SsbInsn {
     PushInt(i32),
     PushStr { word_off: u32, value: String },
     PushLocal(u32),
+    PushGlobal(u32),
+    Pop,
+    StoreLocal(u32),
     Argc(u32),
     CallLocal { argc: u32, target_word: u32 },
     Syscall { id: u32, argc: u32 },
@@ -63,6 +68,8 @@ pub struct SsbScript {
     pub code_end_word: usize,
     pub instructions: Vec<(usize, SsbInsn)>,
     pub syscalls: Vec<SsbSyscallCall>,
+    pub words: Vec<u32>,
+    pub strings: BTreeMap<u32, String>,
 }
 
 impl SsbScript {
@@ -91,77 +98,12 @@ impl SsbScript {
         let mut code_end = words.len();
         let mut instructions = Vec::new();
         let mut syscalls = Vec::new();
+        let mut strings = BTreeMap::new();
         let mut stack: Vec<SsbArg> = Vec::new();
-        let mut pending_argc: Option<u32> = None;
 
         while pc < code_end {
             let start_pc = pc;
             let op = words[pc];
-
-            if let Some(argc) = pending_argc.take() {
-                let is_explicit_sys = pc + 1 < code_end && words[pc + 1] == 0x06;
-                let drain = stack.len().saturating_sub(argc as usize);
-                let args: Vec<SsbArg> = stack.drain(drain..).collect();
-                syscalls.push(SsbSyscallCall {
-                    word_offset: start_pc,
-                    id: op,
-                    args,
-                });
-                if is_explicit_sys {
-                    instructions.push((start_pc, SsbInsn::Syscall { id: op, argc }));
-                    pc += 2;
-                } else {
-                    instructions.push((start_pc, SsbInsn::Sysfunc { id: op, argc }));
-                    pc += 1;
-                }
-                continue;
-            }
-
-            if op == 0x0e && pc + 1 < code_end {
-                let argc = words[pc + 1];
-                instructions.push((start_pc, SsbInsn::Argc(argc)));
-                pending_argc = Some(argc);
-                pc += 2;
-                continue;
-            }
-
-            if op == 0x0d && pc + 1 < code_end {
-                let argc = words[pc + 1];
-                if pc + 3 < code_end && words[pc + 3] == 0x06 {
-                    instructions.push((start_pc, SsbInsn::Argc(argc)));
-                    pending_argc = Some(argc);
-                    pc += 2;
-                } else if pc + 2 < code_end
-                    && argc <= 16
-                    && words[pc + 2] >= 4
-                    && (words[pc + 2] as usize) < code_end
-                {
-                    instructions.push((
-                        start_pc,
-                        SsbInsn::CallLocal {
-                            argc,
-                            target_word: words[pc + 2],
-                        },
-                    ));
-                    pc += 3;
-                } else {
-                    instructions.push((start_pc, SsbInsn::Argc(argc)));
-                    pc += 2;
-                }
-                continue;
-            }
-
-            if op == 0x03 && pc + 1 < code_end {
-                let word_off = words[pc + 1];
-                if (word_off as usize) > pc && (word_off as usize) < code_end {
-                    code_end = word_off as usize;
-                }
-                let value = read_cstr_sjis_at(raw, word_off);
-                stack.push(SsbArg::Str(value.clone()));
-                instructions.push((start_pc, SsbInsn::PushStr { word_off, value }));
-                pc += 2;
-                continue;
-            }
 
             match op {
                 0x02 if pc + 1 < code_end => {
@@ -170,21 +112,68 @@ impl SsbScript {
                     instructions.push((start_pc, SsbInsn::PushInt(v)));
                     pc += 2;
                 }
+                0x03 if pc + 1 < code_end => {
+                    let word_off = words[pc + 1];
+                    if (word_off as usize) > pc && (word_off as usize) < code_end {
+                        code_end = word_off as usize;
+                    }
+                    let value = read_cstr_sjis_at(raw, word_off);
+                    strings.entry(word_off).or_insert_with(|| value.clone());
+                    stack.push(SsbArg::Str(value.clone()));
+                    instructions.push((start_pc, SsbInsn::PushStr { word_off, value }));
+                    pc += 2;
+                }
                 0x04 if pc + 1 < code_end => {
                     let idx = words[pc + 1];
                     stack.push(SsbArg::Local(idx));
                     instructions.push((start_pc, SsbInsn::PushLocal(idx)));
                     pc += 2;
                 }
+                0x05 if pc + 1 < code_end => {
+                    let idx = words[pc + 1];
+                    stack.push(SsbArg::Local(idx));
+                    instructions.push((start_pc, SsbInsn::PushGlobal(idx)));
+                    pc += 2;
+                }
+                0x06 => {
+                    let _ = stack.pop();
+                    instructions.push((start_pc, SsbInsn::Pop));
+                    pc += 1;
+                }
                 0x08 if pc + 1 < code_end => {
                     instructions.push((start_pc, SsbInsn::Jump(words[pc + 1])));
                     pc += 2;
                 }
                 0x09 if pc + 1 < code_end => {
+                    let _ = stack.pop();
                     instructions.push((start_pc, SsbInsn::JumpIfFalse(words[pc + 1])));
                     pc += 2;
                 }
+                0x0d if pc + 2 < code_end => {
+                    let argc = words[pc + 1];
+                    let target_word = words[pc + 2];
+                    let drain = stack.len().saturating_sub(argc as usize);
+                    stack.drain(drain..);
+                    stack.push(SsbArg::Int(0));
+                    instructions.push((start_pc, SsbInsn::CallLocal { argc, target_word }));
+                    pc += 3;
+                }
+                0x0e if pc + 2 < code_end => {
+                    let argc = words[pc + 1];
+                    let id = words[pc + 2];
+                    let drain = stack.len().saturating_sub(argc as usize);
+                    let args: Vec<SsbArg> = stack.drain(drain..).collect();
+                    syscalls.push(SsbSyscallCall {
+                        word_offset: start_pc,
+                        id,
+                        args,
+                    });
+                    stack.push(SsbArg::Int(0));
+                    instructions.push((start_pc, SsbInsn::Syscall { id, argc }));
+                    pc += 3;
+                }
                 0x0f => {
+                    stack.clear();
                     instructions.push((start_pc, SsbInsn::Return));
                     pc += 1;
                 }
@@ -196,22 +185,13 @@ impl SsbScript {
                     instructions.push((start_pc, SsbInsn::EndStatement));
                     pc += 1;
                 }
-                0x12 => {
-                    instructions.push((start_pc, SsbInsn::Op12));
-                    pc += 1;
+                0x12 if pc + 1 < code_end => {
+                    instructions.push((start_pc, SsbInsn::StoreLocal(words[pc + 1])));
+                    pc += 2;
                 }
                 0x30..=0x45 => {
                     instructions.push((start_pc, SsbInsn::Alu(op)));
                     pc += 1;
-                }
-                _ if pc + 1 < code_end && words[pc + 1] == 0x06 => {
-                    syscalls.push(SsbSyscallCall {
-                        word_offset: start_pc,
-                        id: op,
-                        args: Vec::new(),
-                    });
-                    instructions.push((start_pc, SsbInsn::Syscall { id: op, argc: 0 }));
-                    pc += 2;
                 }
                 _ => {
                     return Err(ScriptError::InvalidObj(format!(
@@ -226,32 +206,261 @@ impl SsbScript {
             code_end_word: code_end,
             instructions,
             syscalls,
+            words,
+            strings,
         })
     }
 
-    /// Lowers reconstructed `.ssb` syscalls into unified `IrScript` so `ScriptVm`
-    /// can execute *Toaru Ensemble* dialogue, speaker, voice, BG, BGM, SE, and flag cues.
+    /// Executes the `.ssb` stack VM from `entry_word` (resolving `0x0d` local helper calls
+    /// and `0x12` local variable assignments) and lowers the resulting `0x0e` syscalls into
+    /// unified `IrScript`.
     pub fn to_ir(&self, script_id: usize, script_name: &str) -> IrScript {
+        #[derive(Clone)]
+        enum Val {
+            Int(i32),
+            Str(String),
+        }
+
+        impl Val {
+            fn as_i32(&self) -> i32 {
+                match self {
+                    Self::Int(v) => *v,
+                    Self::Str(_) => 0,
+                }
+            }
+            fn as_str(&self) -> Option<&str> {
+                match self {
+                    Self::Str(s) => Some(s.as_str()),
+                    Self::Int(_) => None,
+                }
+            }
+            fn is_truthy(&self) -> bool {
+                match self {
+                    Self::Int(v) => *v != 0,
+                    Self::Str(s) => !s.is_empty(),
+                }
+            }
+            fn eq_val(&self, other: &Self) -> bool {
+                match (self, other) {
+                    (Self::Int(a), Self::Int(b)) => a == b,
+                    (Self::Str(a), Self::Str(b)) => a == b,
+                    _ => false,
+                }
+            }
+        }
+
+        let mut trace_calls: Vec<(u32, Vec<Val>)> = Vec::new();
+        let entry = self.entry_word as usize;
+        if entry >= 4 && entry < self.code_end_word && !self.words.is_empty() {
+            let mut pc = entry;
+            let mut stk: Vec<Val> = Vec::new();
+            let mut locals: BTreeMap<u32, Val> = BTreeMap::new();
+            let mut frames: Vec<(usize, BTreeMap<u32, Val>)> = Vec::new();
+            let mut visits: BTreeMap<usize, u32> = BTreeMap::new();
+            let max_steps = 200_000usize;
+
+            for _ in 0..max_steps {
+                if pc < 4 || pc >= self.code_end_word {
+                    break;
+                }
+                let count = visits.entry(pc).or_insert(0);
+                *count += 1;
+                if *count > 512 {
+                    break;
+                }
+                let op = self.words[pc];
+                match op {
+                    0x02 if pc + 1 < self.code_end_word => {
+                        stk.push(Val::Int(self.words[pc + 1] as i32));
+                        pc += 2;
+                    }
+                    0x03 if pc + 1 < self.code_end_word => {
+                        let woff = self.words[pc + 1];
+                        let s = self.strings.get(&woff).cloned().unwrap_or_default();
+                        stk.push(Val::Str(s));
+                        pc += 2;
+                    }
+                    0x04 if pc + 1 < self.code_end_word => {
+                        let idx = self.words[pc + 1];
+                        stk.push(locals.get(&idx).cloned().unwrap_or(Val::Int(0)));
+                        pc += 2;
+                    }
+                    0x05 if pc + 1 < self.code_end_word => {
+                        stk.push(Val::Int(0));
+                        pc += 2;
+                    }
+                    0x06 => {
+                        let _ = stk.pop();
+                        pc += 1;
+                    }
+                    0x08 if pc + 1 < self.code_end_word => {
+                        pc = self.words[pc + 1] as usize;
+                    }
+                    0x09 if pc + 1 < self.code_end_word => {
+                        let cond = stk.pop().unwrap_or(Val::Int(0));
+                        if cond.is_truthy() {
+                            pc += 2;
+                        } else {
+                            pc = self.words[pc + 1] as usize;
+                        }
+                    }
+                    0x0d if pc + 2 < self.code_end_word => {
+                        let argc = self.words[pc + 1] as usize;
+                        let target = self.words[pc + 2] as usize;
+                        let drain = stk.len().saturating_sub(argc);
+                        let args: Vec<Val> = stk.drain(drain..).collect();
+                        if frames.len() >= 32 || target < 4 || target >= self.code_end_word {
+                            stk.push(Val::Int(0));
+                            pc += 3;
+                        } else {
+                            frames.push((pc + 3, std::mem::take(&mut locals)));
+                            for (i, a) in args.into_iter().enumerate() {
+                                locals.insert(i as u32, a);
+                            }
+                            pc = target;
+                        }
+                    }
+                    0x0e if pc + 2 < self.code_end_word => {
+                        let argc = self.words[pc + 1] as usize;
+                        let id = self.words[pc + 2];
+                        let drain = stk.len().saturating_sub(argc);
+                        let args: Vec<Val> = stk.drain(drain..).collect();
+                        trace_calls.push((id, args));
+                        stk.push(Val::Int(0));
+                        pc += 3;
+                    }
+                    0x0f => {
+                        let ret = stk.pop().unwrap_or(Val::Int(0));
+                        if let Some((ret_pc, caller_locals)) = frames.pop() {
+                            locals = caller_locals;
+                            stk.push(ret);
+                            pc = ret_pc;
+                        } else {
+                            break;
+                        }
+                    }
+                    0x10 | 0x11 => {
+                        pc += 1;
+                    }
+                    0x12 if pc + 1 < self.code_end_word => {
+                        let idx = self.words[pc + 1];
+                        let v = stk.last().cloned().unwrap_or(Val::Int(0));
+                        locals.insert(idx, v);
+                        pc += 2;
+                    }
+                    0x30 => {
+                        let b = stk.pop().unwrap_or(Val::Int(0));
+                        let a = stk.pop().unwrap_or(Val::Int(0));
+                        stk.push(Val::Int(a.as_i32().wrapping_add(b.as_i32())));
+                        pc += 1;
+                    }
+                    0x31 => {
+                        let b = stk.pop().unwrap_or(Val::Int(0));
+                        let a = stk.pop().unwrap_or(Val::Int(0));
+                        stk.push(Val::Int(a.as_i32().wrapping_sub(b.as_i32())));
+                        pc += 1;
+                    }
+                    0x32 => {
+                        let b = stk.pop().unwrap_or(Val::Int(0));
+                        let a = stk.pop().unwrap_or(Val::Int(0));
+                        stk.push(Val::Int(a.as_i32().wrapping_mul(b.as_i32())));
+                        pc += 1;
+                    }
+                    0x33 => {
+                        let b = stk.pop().unwrap_or(Val::Int(0)).as_i32();
+                        let a = stk.pop().unwrap_or(Val::Int(0)).as_i32();
+                        stk.push(Val::Int(if b != 0 { a.wrapping_div(b) } else { 0 }));
+                        pc += 1;
+                    }
+                    0x3c => {
+                        let a = stk.pop().unwrap_or(Val::Int(0)).as_i32();
+                        stk.push(Val::Int(a.wrapping_neg()));
+                        pc += 1;
+                    }
+                    0x3d | 0x3f => {
+                        let a = stk.pop().unwrap_or(Val::Int(0));
+                        stk.push(Val::Int(i32::from(!a.is_truthy())));
+                        pc += 1;
+                    }
+                    0x40 => {
+                        let b = stk.pop().unwrap_or(Val::Int(0));
+                        let a = stk.pop().unwrap_or(Val::Int(0));
+                        stk.push(Val::Int(i32::from(a.eq_val(&b))));
+                        pc += 1;
+                    }
+                    0x41 => {
+                        let b = stk.pop().unwrap_or(Val::Int(0));
+                        let a = stk.pop().unwrap_or(Val::Int(0));
+                        stk.push(Val::Int(i32::from(!a.eq_val(&b))));
+                        pc += 1;
+                    }
+                    0x42 => {
+                        let b = stk.pop().unwrap_or(Val::Int(0)).as_i32();
+                        let a = stk.pop().unwrap_or(Val::Int(0)).as_i32();
+                        stk.push(Val::Int(i32::from(a < b)));
+                        pc += 1;
+                    }
+                    0x43 => {
+                        let b = stk.pop().unwrap_or(Val::Int(0)).as_i32();
+                        let a = stk.pop().unwrap_or(Val::Int(0)).as_i32();
+                        stk.push(Val::Int(i32::from(a <= b)));
+                        pc += 1;
+                    }
+                    0x44 => {
+                        let b = stk.pop().unwrap_or(Val::Int(0)).as_i32();
+                        let a = stk.pop().unwrap_or(Val::Int(0)).as_i32();
+                        stk.push(Val::Int(i32::from(a > b)));
+                        pc += 1;
+                    }
+                    0x45 => {
+                        let b = stk.pop().unwrap_or(Val::Int(0)).as_i32();
+                        let a = stk.pop().unwrap_or(Val::Int(0)).as_i32();
+                        stk.push(Val::Int(i32::from(a >= b)));
+                        pc += 1;
+                    }
+                    0x34..=0x3e => {
+                        pc += 1;
+                    }
+                    _ => break,
+                }
+            }
+        } else {
+            for call in &self.syscalls {
+                let args = call
+                    .args
+                    .iter()
+                    .map(|a| match a {
+                        SsbArg::Int(v) => Val::Int(*v),
+                        SsbArg::Str(s) => Val::Str(s.clone()),
+                        SsbArg::Local(_) => Val::Int(0),
+                    })
+                    .collect();
+                trace_calls.push((call.id, args));
+            }
+        }
+
         let mut out = Vec::new();
         let mut current_speaker: i16 = -1;
-        for (idx, call) in self.syscalls.iter().enumerate() {
-            match call.id {
+        for (idx, (id, args)) in trace_calls.into_iter().enumerate() {
+            match id {
                 // SYS 66: speaker ID
                 66 => {
-                    if let Some(SsbArg::Int(spk)) = call.args.first() {
-                        current_speaker = *spk as i16;
+                    if let Some(spk) = args.first() {
+                        current_speaker = spk.as_i32() as i16;
                     }
                 }
                 // SYS 63: dialogue `(voice_hca, text, line_id)`
                 63 => {
-                    let voice = match call.args.first() {
-                        Some(SsbArg::Str(s)) => s.clone(),
-                        _ => String::new(),
-                    };
-                    let raw_text = match call.args.get(1) {
-                        Some(SsbArg::Str(s)) => s.clone(),
-                        _ => String::new(),
-                    };
+                    let voice = args
+                        .first()
+                        .and_then(Val::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let raw_text = args
+                        .get(1)
+                        .and_then(Val::as_str)
+                        .unwrap_or("")
+                        .to_string();
                     if !voice.is_empty() {
                         out.push(IrInstruction {
                             source_index: idx,
@@ -274,27 +483,23 @@ impl SsbScript {
                 }
                 // SYS 13: play BGM `(filename, fade_ms)`
                 13 => {
-                    if let Some(SsbArg::Str(name)) = call.args.first() {
-                        let fade_ms = match call.args.get(1) {
-                            Some(SsbArg::Int(v)) => (*v).max(0) as u32,
-                            _ => 0,
-                        };
-                        out.push(IrInstruction {
-                            source_index: idx,
-                            opcode: 13,
-                            op: IrOp::PlayBgmByName {
-                                name: name.clone(),
-                                fade_ms,
-                            },
-                        });
+                    if let Some(name) = args.first().and_then(Val::as_str) {
+                        if !name.is_empty() {
+                            let fade_ms = args.get(1).map(|v| v.as_i32().max(0) as u32).unwrap_or(0);
+                            out.push(IrInstruction {
+                                source_index: idx,
+                                opcode: 13,
+                                op: IrOp::PlayBgmByName {
+                                    name: name.to_string(),
+                                    fade_ms,
+                                },
+                            });
+                        }
                     }
                 }
                 // SYS 14: stop BGM `(fade_ms)`
                 14 => {
-                    let fade_ms = match call.args.first() {
-                        Some(SsbArg::Int(v)) => (*v).max(0) as u32,
-                        _ => 0,
-                    };
+                    let fade_ms = args.first().map(|v| v.as_i32().max(0) as u32).unwrap_or(0);
                     out.push(IrInstruction {
                         source_index: idx,
                         opcode: 14,
@@ -304,33 +509,80 @@ impl SsbScript {
                         },
                     });
                 }
-                // SYS 17: BG load / transition
-                17 => {
-                    let name = match call.args.first() {
-                        Some(SsbArg::Str(s)) => s.clone(),
-                        Some(SsbArg::Int(n)) => format!("{n}"),
-                        _ => String::new(),
-                    };
-                    out.push(IrInstruction {
-                        source_index: idx,
-                        opcode: 17,
-                        op: IrOp::LoadBgByName { name, sub: 0 },
-                    });
+                // SYS 92: load background `.gim` `(filename)`
+                92 => {
+                    if let Some(name) = args.first().and_then(Val::as_str) {
+                        let trimmed = name.trim();
+                        if !trimmed.is_empty() {
+                            out.push(IrInstruction {
+                                source_index: idx,
+                                opcode: 92,
+                                op: IrOp::LoadBgByName {
+                                    name: trimmed.to_string(),
+                                    sub: 0,
+                                },
+                            });
+                        }
+                    }
                 }
-                // SYS 19: SE play
+                // SYS 71: load `.SUP` stand-up sprite `(slot, char_id, filename)`
+                71 => {
+                    if let Some(name) = args.get(2).and_then(Val::as_str) {
+                        let trimmed = name.trim();
+                        if !trimmed.is_empty() {
+                            let slot_raw = args.first().map(Val::as_i32).unwrap_or(0);
+                            let char_id = args.get(1).map(Val::as_i32).unwrap_or(0);
+                            let slot = if char_id > 0 {
+                                char_id as u16
+                            } else {
+                                slot_raw.max(0) as u16
+                            };
+                            out.push(IrInstruction {
+                                source_index: idx,
+                                opcode: 71,
+                                op: IrOp::LoadSpriteByName {
+                                    slot,
+                                    name: trimmed.to_string(),
+                                },
+                            });
+                        }
+                    }
+                }
+                // SYS 121: load Live2D `.lbd` model `(slot, variant, filename)`
+                121 => {
+                    if let Some(name) = args.get(2).and_then(Val::as_str) {
+                        let trimmed = name.trim();
+                        if !trimmed.is_empty() {
+                            let slot = args.first().map(|v| v.as_i32().max(0) as u16).unwrap_or(0);
+                            out.push(IrInstruction {
+                                source_index: idx,
+                                opcode: 121,
+                                op: IrOp::LoadSpriteByName {
+                                    slot,
+                                    name: trimmed.to_string(),
+                                },
+                            });
+                        }
+                    }
+                }
+                // SYS 19: SE play `(filename, ...)`
                 19 => {
-                    if let Some(SsbArg::Str(name)) = call.args.first() {
-                        out.push(IrInstruction {
-                            source_index: idx,
-                            opcode: 19,
-                            op: IrOp::PlaySeByName { name: name.clone() },
-                        });
+                    if let Some(name) = args.first().and_then(Val::as_str) {
+                        if !name.is_empty() {
+                            out.push(IrInstruction {
+                                source_index: idx,
+                                opcode: 19,
+                                op: IrOp::PlaySeByName {
+                                    name: name.to_string(),
+                                },
+                            });
+                        }
                     }
                 }
                 // SYS 201: SET_FLAG `(flag_id, value)`
                 201 => {
-                    if let (Some(SsbArg::Int(flag_id)), Some(SsbArg::Int(value))) =
-                        (call.args.first(), call.args.get(1))
+                    if let (Some(Val::Int(flag_id)), Some(Val::Int(value))) =
+                        (args.first(), args.get(1))
                     {
                         out.push(IrInstruction {
                             source_index: idx,
@@ -347,22 +599,7 @@ impl SsbScript {
                 }
                 other => {
                     if other == 64 {
-                        // Commit / wait for player advance (paired with SYS 63)
                         continue;
-                    }
-                    // Preserve string sprite/asset loads if referenced
-                    if let Some(SsbArg::Str(s)) = call.args.first() {
-                        if s.ends_with(".sup") || s.ends_with(".lbd") {
-                            out.push(IrInstruction {
-                                source_index: idx,
-                                opcode: other as u16,
-                                op: IrOp::LoadSpriteByName {
-                                    slot: 0,
-                                    name: s.clone(),
-                                },
-                            });
-                            continue;
-                        }
                     }
                     let _ = ObjOperands::FixedI32;
                 }
@@ -609,6 +846,59 @@ mod tests {
             }
             other => panic!("expected ShowDialogue, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn executes_entry_word_and_local_helpers_without_bogus_sys17() {
+        // Helper @4: calls SYS 92(L0) and returns 0
+        // Helper @17: calls SYS 49(0) (must NOT be mistaken for SYS 17!)
+        // Entry @25: calls helper @4("BG001A.gim"), helper @17(0), then SYS 71(0, 7, "TEST.SUP"), RET
+        let mut words: Vec<u32> = vec![
+            0x0d, 0x00, 25, 0x00, // [0..4] header (entry=25)
+            0x04, 0, 0x0e, 1, 92, 0x06, // [4..10] SYS 92(L0); POP
+            0x02, 0, 0x0f, // [10..13] RET 0
+            0x0f, 0x0f, 0x0f, 0x0f, // [13..17] padding (never executed)
+            0x04, 0, 0x0e, 1, 49, 0x06, // [17..23] SYS 49(L0); POP
+            0x02, 0, // [23..25] wait - adjust below
+        ];
+        words[2] = 26;
+        words.push(0x0f); // [25] RET 0
+        // Entry @26
+        words.extend_from_slice(&[
+            0x03, 0, // [26..28] PUSH_S "BG001A.gim" (patch @27)
+            0x0d, 1, 4, 0x06, // [28..32] CALL fn=4(1); POP
+            0x02, 0, // [32..34] PUSH_I 0
+            0x0d, 1, 17, 0x06, // [34..38] CALL fn=17(1); POP
+            0x02, 0, // [38..40] slot=0
+            0x02, 7, // [40..42] char_id=7
+            0x03, 0, // [42..44] PUSH_S "TEST.SUP" (patch @43)
+            0x0e, 3, 71, 0x06, // [44..48] SYS 71; POP
+            0x0f, // [48] RET
+        ]);
+        let bg_word = words.len() as u32;
+        let mut pool = b"BG001A.gim\0\0".to_vec();
+        let sup_word = bg_word + (pool.len() as u32) / 4;
+        pool.extend_from_slice(b"TEST.SUP\0\0\0\0");
+        words[27] = bg_word;
+        words[43] = sup_word;
+
+        let mut raw = Vec::new();
+        for w in &words {
+            raw.extend_from_slice(&w.to_le_bytes());
+        }
+        raw.extend_from_slice(&pool);
+
+        let script = SsbScript::parse(&raw).unwrap();
+        let ir = script.to_ir(0, "D1_TEST.ssb");
+        assert!(matches!(
+            &ir.instructions[0].op,
+            IrOp::LoadBgByName { name, .. } if name == "BG001A.gim"
+        ));
+        assert!(matches!(
+            &ir.instructions[1].op,
+            IrOp::LoadSpriteByName { slot: 7, name } if name == "TEST.SUP"
+        ));
+        assert_eq!(ir.instructions.len(), 2);
     }
 
     #[test]

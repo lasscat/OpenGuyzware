@@ -7,8 +7,8 @@ use ogw_audio::{
     VolEnvelope,
 };
 use ogw_gfx::{
-    decode_gim, decode_psp_tex, BustUpBundle, DecodedGim, GimPixelFormat, SbdStrip, SupSprite,
-    GIM_MAGIC,
+    decode_gim, decode_psp_tex, BustUpBundle, DecodedGim, DecodedPspTex, GimPixelFormat, SbdStrip,
+    SupSprite, GIM_MAGIC,
 };
 use ogw_live2d::{HitMask, LbdBundle, MocModel, MotionClip};
 use ogw_motionportrait::{
@@ -16,7 +16,7 @@ use ogw_motionportrait::{
     GmoFile, ItomFaceData, MotionPortraitInstance, MpBundleAssets, MpChangeList, MpEmotionTable,
     MpExpressionPreset, RigManifest, RigPart, UnionActorActionTable, ZmapDepthGrid,
 };
-use ogw_script::{BtdTopicTable, LayerSlot, SeList, YakusokuMapTable};
+use ogw_script::{AnoUvEntry, AnoUvTable, BtdTopicTable, LayerSlot, SeList, YakusokuMapTable};
 use ogw_vfs::{
     maybe_gunzip, CpkArchive, EngineGeneration, GpdaArchive, MountedVfs, SeekmapEntry, TarArchive,
 };
@@ -2175,14 +2175,8 @@ impl SceneAssetResolver {
         let raw = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
         let gim = if entry.file_name.to_ascii_lowercase().ends_with(".psp") {
             let psp = decode_psp_tex(&raw)?;
-            DecodedGim {
-                width: psp.width,
-                height: psp.height,
-                rgba: psp.rgba,
-                pixel_format: GimPixelFormat::Rgba8888,
-                swizzled: true,
-                file_info: Some(entry.file_name.clone()),
-            }
+            let psp = maybe_crop_ano_fullscreen(&entry.file_name, psp)?;
+            psp_tex_to_gim(psp, Some(entry.file_name.clone()))
         } else {
             decode_gim(&raw)?
         };
@@ -2192,6 +2186,49 @@ impl SceneAssetResolver {
         };
         self.loose_gim_cache.insert(cache_key, asset.clone());
         Ok(Some(asset))
+    }
+
+    /// Resolves an *Anohana* character `.PSP` sprite sheet from `GRAPH.CPK` and slices its
+    /// body + 4×3/3×4 eye/blink + mouth frames using `dat_uv.dat` when a record matches.
+    pub fn resolve_ano_psp_portrait(
+        &mut self,
+        vfs: &mut MountedVfs,
+        name: &str,
+        uv_table: Option<&AnoUvTable>,
+    ) -> Result<Option<ResolvedPortraitAsset>> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        if !vfs.umd().exists("PSP_GAME/USRDIR/GRAPH.CPK") {
+            return Ok(None);
+        }
+        let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/GRAPH.CPK")?;
+        let cpk = CpkArchive::parse(&cpk_bytes)?;
+        let Some(entry) = cpk.find(clean) else {
+            return Ok(None);
+        };
+        let raw = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
+        let asset_path = format!("GRAPH.CPK/{}", entry.file_name);
+        if entry.file_name.to_ascii_lowercase().ends_with(".psp") {
+            let psp = decode_psp_tex(&raw)?;
+            if let Some(uv) = uv_table.and_then(|t| find_ano_uv_entry(t, &entry.file_name)) {
+                return Ok(Some(build_ano_portrait_asset(&psp, uv, asset_path)?));
+            }
+            let psp = maybe_crop_ano_fullscreen(&entry.file_name, psp)?;
+            let gim = psp_tex_to_gim(psp, Some(entry.file_name.clone()));
+            return Ok(Some(ResolvedPortraitAsset {
+                path: asset_path,
+                layers: Arc::new(vec![gim]),
+                layout: None,
+            }));
+        }
+        let gim = decode_gim(&raw)?;
+        Ok(Some(ResolvedPortraitAsset {
+            path: asset_path,
+            layers: Arc::new(vec![gim]),
+            layout: None,
+        }))
     }
 
     /// Loads a Sony `OMG.00.1PSP` `.gmo` 3D model/motion file from *Anohana* `GRAPH.CPK`.
@@ -2238,7 +2275,30 @@ impl SceneAssetResolver {
         )
     }
 
-    /// Decodes an *Anohana* SE track by ID (`0..=222`) from `SE.CPK`.
+    /// Inspects the audio header for an *Anohana* SE track by CPK entry ID (`0..=222`) in `SE.CPK`.
+    pub fn inspect_ano_se_header(
+        &self,
+        vfs: &mut MountedVfs,
+        se_id: u32,
+    ) -> Result<Option<ResolvedAudioHeader>> {
+        if !vfs.umd().exists("PSP_GAME/USRDIR/SE.CPK") {
+            return Ok(None);
+        }
+        let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/SE.CPK")?;
+        let cpk = CpkArchive::parse(&cpk_bytes)?;
+        let Some(entry) = cpk.find_by_id(se_id) else {
+            return Ok(None);
+        };
+        let raw = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
+        let info = inspect_audio(&raw)?;
+        Ok(Some(ResolvedAudioHeader {
+            bank_path: "PSP_GAME/USRDIR/SE.CPK".to_string(),
+            track_label: entry.file_name.clone(),
+            info,
+        }))
+    }
+
+    /// Decodes an *Anohana* SE track by CPK entry ID (`0..=222`) from `SE.CPK`.
     pub fn decode_ano_se(
         &mut self,
         vfs: &mut MountedVfs,
@@ -2249,10 +2309,7 @@ impl SceneAssetResolver {
         }
         let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/SE.CPK")?;
         let cpk = CpkArchive::parse(&cpk_bytes)?;
-        let Some(entry) = cpk
-            .find_by_id(se_id)
-            .or_else(|| cpk.entries().get(se_id as usize))
-        else {
+        let Some(entry) = cpk.find_by_id(se_id) else {
             return Ok(None);
         };
         let raw = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
@@ -2774,13 +2831,16 @@ impl SceneAssetResolver {
         decode_bank_entry(vfs, bank, track_id as usize, None)
     }
 
-    /// Inspects the CRI audio header for a sound effect (`OP 604`) via `selist.txt` + `se.afs`/`se.awb`/`first.dat/systemse`.
+    /// Inspects the CRI audio header for a sound effect (`OP 604`) via `selist.txt` + `se.afs`/`se.awb`/`first.dat/systemse` (or `SE.CPK` for `CpkAno`).
     pub fn inspect_se_header(
         &self,
         vfs: &mut MountedVfs,
         se_id: u32,
         se_list: Option<&SeList>,
     ) -> Result<Option<ResolvedAudioHeader>> {
+        if self.generation == EngineGeneration::CpkAno {
+            return self.inspect_ano_se_header(vfs, se_id);
+        }
         let label = se_list
             .and_then(|list| list.entries.get(se_id as usize))
             .cloned();
@@ -2801,13 +2861,16 @@ impl SceneAssetResolver {
         Ok(None)
     }
 
-    /// Decodes a sound effect (`OP 604`) to PCM16.
+    /// Decodes a sound effect (`OP 604`) to PCM16 (or `SE.CPK` for `CpkAno`).
     pub fn decode_se(
-        &self,
+        &mut self,
         vfs: &mut MountedVfs,
         se_id: u32,
         se_list: Option<&SeList>,
     ) -> Result<Option<ResolvedAudioTrack>> {
+        if self.generation == EngineGeneration::CpkAno {
+            return self.decode_ano_se(vfs, se_id);
+        }
         let label = se_list
             .and_then(|list| list.entries.get(se_id as usize))
             .cloned();
@@ -2918,6 +2981,142 @@ impl SceneAssetResolver {
         let raw = vfs.read_virtual(&vpath)?;
         Ok(Some((entry_name, raw)))
     }
+}
+
+fn psp_tex_to_gim(tex: DecodedPspTex, file_info: Option<String>) -> DecodedGim {
+    DecodedGim {
+        width: tex.width,
+        height: tex.height,
+        rgba: tex.rgba,
+        pixel_format: GimPixelFormat::Rgba8888,
+        swizzled: true,
+        file_info,
+    }
+}
+
+fn is_ano_fullscreen_psp(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    [
+        "BG",
+        "EVE",
+        "SUB",
+        "END",
+        "LOG",
+        "MEM",
+        "OMA",
+        "TITLE_0",
+        "TODAY_BG",
+        "HOME",
+        "MAP_BG",
+        "EMOTION",
+    ]
+    .iter()
+    .any(|prefix| up.starts_with(prefix))
+}
+
+fn maybe_crop_ano_fullscreen(name: &str, tex: DecodedPspTex) -> Result<DecodedPspTex> {
+    // Anohana full-screen `.PSP` textures are power-of-two 512×512 with 480×272
+    // artwork in the top-left corner and chroma/solid padding outside it.
+    if tex.width == 512 && tex.height == 512 && is_ano_fullscreen_psp(name) {
+        Ok(tex.crop(0, 0, 480, 272)?)
+    } else {
+        Ok(tex)
+    }
+}
+
+fn find_ano_uv_entry<'a>(table: &'a AnoUvTable, filename: &str) -> Option<&'a AnoUvEntry> {
+    let up = filename.to_ascii_uppercase();
+    let stem = up.strip_suffix(".PSP").unwrap_or(&up);
+    let mut parts = stem.split('_');
+    let ch_str = parts.next()?.strip_prefix("CHR")?;
+    let v_str = parts.next()?;
+    let pose_str = parts.next()?;
+    let ch = u8::from_str_radix(ch_str, 16).ok()? as u16;
+    let v = u8::from_str_radix(v_str, 16).ok()? as u16;
+    let pose = u8::from_str_radix(pose_str, 16).ok()? as u16;
+    let candidates = [(ch << 8) | pose, (ch << 8) | v, ch << 8];
+    candidates
+        .iter()
+        .find_map(|&id| table.entries.iter().find(|e| e.tex_id == id))
+}
+
+/// Slices an *Anohana* `256×512` character `.PSP` sprite sheet into a layered
+/// [`ResolvedPortraitAsset`] using its `dat_uv.dat` entry.
+pub fn build_ano_portrait_asset(
+    tex: &DecodedPspTex,
+    uv: &AnoUvEntry,
+    asset_path: String,
+) -> Result<ResolvedPortraitAsset> {
+    let body_w = if uv.layout_flag == 0 {
+        tex.width.min(256)
+    } else {
+        tex.width.min(224)
+    };
+    let body_h = tex.height.min(288);
+    let body = psp_tex_to_gim(tex.crop(0, 0, body_w, body_h)?, Some(asset_path.clone()));
+
+    let [eu, ev, ew, eh] = uv.eye_rect;
+    let [mu, mv, mw, mh] = uv.mouth_rect;
+    let mut layers = Vec::with_capacity(1 + 4 * 6);
+    layers.push(body);
+
+    let mut expression_layers = BTreeMap::new();
+    for expr in 0u32..4 {
+        let mut face = [0usize; 3];
+        let mut mouth = [0usize; 3];
+        for blink in 0u32..3 {
+            let (sx, sy) = if uv.layout_flag == 2 {
+                // 3×4 grid: column = blink (0..3), row = expression (0..4)
+                (eu as u32 + blink * ew as u32, ev as u32 + expr * eh as u32)
+            } else {
+                // 4×3 grid: column = expression (0..4), row = blink (0..3)
+                (eu as u32 + expr * ew as u32, ev as u32 + blink * eh as u32)
+            };
+            if ew > 0 && eh > 0 && sx + ew as u32 <= tex.width && sy + eh as u32 <= tex.height {
+                face[blink as usize] = layers.len();
+                layers.push(psp_tex_to_gim(
+                    tex.crop(sx, sy, ew as u32, eh as u32)?,
+                    None,
+                ));
+            }
+        }
+        for open in 0u32..3 {
+            let (sx, sy) = if uv.layout_flag == 0 {
+                // 4×3 mouth grid with horizontal column stride equal to `eye_w`
+                (mu as u32 + expr * ew as u32, mv as u32 + open * mh as u32)
+            } else {
+                // 1×12 vertical mouth strip at `(mu, mv)`
+                (mu as u32, mv as u32 + (expr * 3 + open) * mh as u32)
+            };
+            if mw > 0 && mh > 0 && sx + mw as u32 <= tex.width && sy + mh as u32 <= tex.height {
+                mouth[open as usize] = layers.len();
+                layers.push(psp_tex_to_gim(
+                    tex.crop(sx, sy, mw as u32, mh as u32)?,
+                    None,
+                ));
+            }
+        }
+        expression_layers.insert(expr, ExpressionFrameLayers { face, mouth });
+    }
+
+    let layout = SpriteSheetLayout {
+        canvas_size: [body_w as f32, body_h as f32],
+        base_rect: [0.0, 0.0, body_w as f32, body_h as f32],
+        face_rect: [uv.eye_dst[0] as f32, uv.eye_dst[1] as f32, ew as f32, eh as f32],
+        mouth_rect: [
+            uv.mouth_dst[0] as f32,
+            uv.mouth_dst[1] as f32,
+            mw as f32,
+            mh as u32 as f32,
+        ],
+        expression_layers,
+        default_expression: 0,
+    };
+    Ok(ResolvedPortraitAsset {
+        path: asset_path,
+        layers: Arc::new(layers),
+        layout: Some(Arc::new(layout)),
+    })
 }
 
 fn decode_acb_awb_cue(
@@ -3514,5 +3713,109 @@ mod tests {
             file_info: None,
         };
         assert!(crop_padded_512_top_layer(&full).is_none());
+    }
+}
+
+#[cfg(test)]
+mod ano_tests {
+    use super::*;
+    use ogw_gfx::PspTexFormat;
+
+    fn make_solid_psp(w: u32, h: u32) -> DecodedPspTex {
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                rgba[off] = (x & 0xFF) as u8;
+                rgba[off + 1] = (y & 0xFF) as u8;
+                rgba[off + 2] = 0xAA;
+                rgba[off + 3] = 0xFF;
+            }
+        }
+        DecodedPspTex {
+            width: w,
+            height: h,
+            format: PspTexFormat::Index8Rgba8888,
+            id_or_hash: 0,
+            pad0: 0,
+            pad1: 0,
+            rgba,
+        }
+    }
+
+    #[test]
+    fn crops_fullscreen_ano_bg_only() {
+        let bg = make_solid_psp(512, 512);
+        let cropped = maybe_crop_ano_fullscreen("BG051_01_00.PSP", bg.clone()).unwrap();
+        assert_eq!((cropped.width, cropped.height), (480, 272));
+        let ui = maybe_crop_ano_fullscreen("ADV_00.PSP", bg).unwrap();
+        assert_eq!((ui.width, ui.height), (512, 512));
+    }
+
+    #[test]
+    fn slices_ano_portrait_for_all_three_uv_layouts() {
+        let tex = make_solid_psp(256, 512);
+        let uv_table = AnoUvTable {
+            entries: vec![
+                AnoUvEntry {
+                    tex_id: 0x0100,
+                    mouth_rect: [0, 396, 24, 20],
+                    mouth_dst: [101, 84],
+                    eye_rect: [0, 288, 52, 36],
+                    eye_dst: [86, 59],
+                    layout_flag: 0,
+                },
+                AnoUvEntry {
+                    tex_id: 0x2100,
+                    mouth_rect: [224, 0, 28, 24],
+                    mouth_dst: [96, 108],
+                    eye_rect: [0, 288, 64, 44],
+                    eye_dst: [77, 73],
+                    layout_flag: 1,
+                },
+                AnoUvEntry {
+                    tex_id: 0x2500,
+                    mouth_rect: [224, 0, 24, 20],
+                    mouth_dst: [98, 113],
+                    eye_rect: [0, 288, 76, 56],
+                    eye_dst: [72, 71],
+                    layout_flag: 2,
+                },
+            ],
+        };
+
+        assert_eq!(
+            find_ano_uv_entry(&uv_table, "CHR01_00_00_01.PSP")
+                .unwrap()
+                .tex_id,
+            0x0100
+        );
+        // Layout 0: body 256x288, expression 1 eye starts at x=52, y=288; mouth starts at x=52, y=396
+        let p0 = build_ano_portrait_asset(&tex, &uv_table.entries[0], "CHR01.PSP".into()).unwrap();
+        let l0 = p0.layout.as_ref().unwrap();
+        assert_eq!(l0.canvas_size, [256.0, 288.0]);
+        let e1 = &l0.expression_layers[&1];
+        assert_eq!(
+            &p0.layers[e1.face[0]].rgba[0..4],
+            &[52, 288u32 as u8, 0xAA, 0xFF]
+        );
+        assert_eq!(
+            &p0.layers[e1.mouth[0]].rgba[0..4],
+            &[52, 396u32 as u8, 0xAA, 0xFF]
+        );
+
+        // Layout 1: body 224x288, expression 1 mouth 2 is at x=224, y=(1*3+2)*24=120
+        let p1 = build_ano_portrait_asset(&tex, &uv_table.entries[1], "CHR21.PSP".into()).unwrap();
+        let l1 = p1.layout.as_ref().unwrap();
+        assert_eq!(l1.canvas_size, [224.0, 288.0]);
+        let e1_m2 = l1.expression_layers[&1].mouth[2];
+        assert_eq!(&p1.layers[e1_m2].rgba[0..4], &[224, 120, 0xAA, 0xFF]);
+
+        // Layout 2: body 224x288, expression 1 blink 2 is at x=2*76=152, y=288+56=344
+        let p2 = build_ano_portrait_asset(&tex, &uv_table.entries[2], "CHR25.PSP".into()).unwrap();
+        let l2 = p2.layout.as_ref().unwrap();
+        assert_eq!(l2.canvas_size, [224.0, 288.0]);
+        let e1_b2 = l2.expression_layers[&1].face[2];
+        assert_eq!(&p2.layers[e1_b2].rgba[0..4], &[152, 344u32 as u8, 0xAA, 0xFF]);
     }
 }

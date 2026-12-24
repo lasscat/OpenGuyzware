@@ -3995,9 +3995,22 @@ impl VmHost for SceneHost {
     fn on_load_sprite_by_name(&mut self, slot: u16, name: &str) {
         let trimmed = name.trim();
         if trimmed.is_empty() {
+            if slot == u16::MAX {
+                match self.generation {
+                    EngineGeneration::CpkAno => {
+                        self.state.portraits.clear();
+                        self.state.anohana.active_sprite_slots.clear();
+                    }
+                    EngineGeneration::CpkSsb => {
+                        self.state.portraits.clear();
+                        self.state.toaru.active_actors.clear();
+                    }
+                    _ => {}
+                }
+            }
             return;
         }
-        let result = match self.generation {
+        match self.generation {
             EngineGeneration::CpkAno => {
                 self.state
                     .anohana
@@ -4008,30 +4021,85 @@ impl VmHost for SceneHost {
                     self.resolved(Category::Portrait, format_args!("Gmo {trimmed}"), model);
                     return;
                 }
-                self.assets.resolve_ano_psp_tex(&mut self.vfs, trimmed)
+                let result = self.assets.resolve_ano_psp_portrait(
+                    &mut self.vfs,
+                    trimmed,
+                    self.tables.ano_uv_table.as_ref(),
+                );
+                if let Some(asset) = self.resolved(
+                    Category::Portrait,
+                    format_args!("Sprite {trimmed} slot {slot}"),
+                    result,
+                ) {
+                    self.state.stats.portrait_resolved += 1;
+                    let p = self
+                        .state
+                        .portraits
+                        .entry(slot)
+                        .or_insert_with(|| StaticSpritePortrait::new(slot));
+                    p.set_asset_with_layout(asset.path, asset.layers, asset.layout);
+                    // `(0x00, 0xFE)` preloads the sprite slot; `(0x00, 0xE7 sub=5)` displays it.
+                }
             }
             EngineGeneration::CpkSsb => {
                 self.state
                     .toaru
                     .active_actors
                     .insert(slot, trimmed.to_string());
-                self.assets.resolve_toaru_gim(&mut self.vfs, trimmed)
+                if trimmed.to_ascii_lowercase().ends_with(".lbd") {
+                    let result = self.assets.resolve_toaru_lbd(&mut self.vfs, trimmed);
+                    if let Some(lbd) = self.resolved(
+                        Category::Portrait,
+                        format_args!("Live2D .lbd {trimmed} slot {slot}"),
+                        result,
+                    ) {
+                        if let Ok(moc) = lbd.parse_moc() {
+                            let mut textures = Vec::new();
+                            let mut tex_ids = Vec::new();
+                            let mut tex_paths = Vec::new();
+                            for (i, gim_bytes) in lbd.gim_atlases().iter().enumerate() {
+                                if let Ok(gim) = ogw_gfx::decode_gim(gim_bytes) {
+                                    tex_ids.push(i);
+                                    tex_paths.push(format!("{trimmed}#tex{i}"));
+                                    textures.push(Arc::new(gim));
+                                }
+                            }
+                            if !textures.is_empty() {
+                                let mut actor = Live2dPortraitActor::new(
+                                    u32::from(slot),
+                                    0,
+                                    format!("DATA.cpk/{trimmed}"),
+                                    Arc::new(moc),
+                                    tex_ids,
+                                    tex_paths,
+                                    textures,
+                                );
+                                actor.visible = true;
+                                self.state.live2d_portraits.insert(u32::from(slot), actor);
+                                self.state.stats.live2d_models_loaded += 1;
+                                self.state.stats.portrait_resolved += 1;
+                            }
+                        }
+                    }
+                    return;
+                }
+                let result = self.assets.resolve_toaru_gim(&mut self.vfs, trimmed);
+                if let Some(asset) = self.resolved(
+                    Category::Portrait,
+                    format_args!("Sprite {trimmed} slot {slot}"),
+                    result,
+                ) {
+                    self.state.stats.portrait_resolved += 1;
+                    let p = self
+                        .state
+                        .portraits
+                        .entry(slot)
+                        .or_insert_with(|| StaticSpritePortrait::new(slot));
+                    p.set_asset(asset.path, asset.layers);
+                    p.show(255, 255, 0);
+                }
             }
-            _ => return,
-        };
-        if let Some(asset) = self.resolved(
-            Category::Portrait,
-            format_args!("Sprite {trimmed} slot {slot}"),
-            result,
-        ) {
-            self.state.stats.portrait_resolved += 1;
-            let p = self
-                .state
-                .portraits
-                .entry(slot)
-                .or_insert_with(|| StaticSpritePortrait::new(slot));
-            p.set_asset(asset.path, asset.layers);
-            p.show(255, 255, 0);
+            _ => {}
         }
     }
 
@@ -4067,6 +4135,12 @@ impl VmHost for SceneHost {
         // --- Gen 2.0b (*Suzumiya Haruhi no Tsuisou*) S.O.S. II & Phase-Jump commands ---
         if self.generation == EngineGeneration::Gen2_0b
             && self.handle_gen20b_game_command(opcode, operands)
+        {
+            return true;
+        }
+        // --- CpkAno (*Anohana*) sprite, window, layer-toggle, and time-of-day commands ---
+        if self.generation == EngineGeneration::CpkAno
+            && self.handle_cpk_ano_game_command(opcode, operands)
         {
             return true;
         }
@@ -4893,6 +4967,96 @@ impl SceneHost {
                     selected_option: 0,
                 });
             }
+        }
+    }
+
+    /// Handles `CpkAno` (*Anohana*) sprite control (`0x00E7`), window mode (`0x00F9`),
+    /// layer toggle (`0x00DB`), and time-of-day (`0x00DF`) commands. Returns `true` if handled.
+    fn handle_cpk_ano_game_command(&mut self, opcode: u16, operands: &ObjOperands) -> bool {
+        let ObjOperands::FixedI32(vals) = operands else {
+            return false;
+        };
+        match opcode {
+            // (0x00, 0xFF) Label anchor / scene header (resolved in `AnoScript::to_ir`)
+            0x00FF => true,
+            // (0x00, 0xD8) Chapter / transition marker
+            0x00D8 => true,
+            // (0x00, 0xDF) Time-of-day header marker (`0..=3`)
+            0x00DF => true,
+            // (0x00, 0xDB) Layer/transition toggle (`0..=2`)
+            0x00DB => true,
+            // (0x00, 0xE0) Scene-end toggle
+            0x00E0 => true,
+            // (0x00, 0xE4) Memory / event trigger
+            0x00E4 => true,
+            // (0x00, 0xF0) Mode toggle
+            0x00F0 => true,
+            // (0x00, 0xF9) Dialogue window mode `(style, open)`
+            0x00F9 => {
+                let open = vals.get(1).copied().unwrap_or(1) != 0;
+                self.state.window_open = open;
+                self.state.window_target_alpha = if open { 1.0 } else { 0.0 };
+                true
+            }
+            // (0x00, 0xE7) Sprite control `[slot, sub, params...]`
+            0x00E7 => {
+                let slot = vals.first().copied().unwrap_or(0).max(0) as u16;
+                let sub = vals.get(1).copied().unwrap_or(0);
+                let Some(p) = self.state.portraits.get_mut(&slot) else {
+                    return true;
+                };
+                match sub {
+                    // Position `(dur_frames, x_left, y_top)` — signed 16-bit virtual PSP coords.
+                    0 => {
+                        let dur_ms = vals.get(2).copied().unwrap_or(0).max(0) as u32 * 16;
+                        let x_left = vals.get(3).copied().unwrap_or(0) as u16 as i16 as f32;
+                        let y_top = vals.get(4).copied().unwrap_or(0) as u16 as i16 as f32;
+                        let body_w = p
+                            .layout
+                            .as_ref()
+                            .map(|l| l.canvas_size[0])
+                            .or_else(|| p.layers.as_ref().and_then(|ls| ls.first()).map(|g| g.width as f32))
+                            .unwrap_or(256.0);
+                        p.move_to(x_left + body_w * 0.5, y_top, dur_ms);
+                    }
+                    // Scale/move tween `(dur, sx, sy, ex, ey)`
+                    1 => {
+                        let dur_ms = vals.get(2).copied().unwrap_or(0).max(0) as u32 * 16;
+                        let end_x = vals.get(5).copied().unwrap_or(0) as u16 as i16 as f32;
+                        let end_y = vals.get(6).copied().unwrap_or(0) as u16 as i16 as f32;
+                        let body_w = p
+                            .layout
+                            .as_ref()
+                            .map(|l| l.canvas_size[0])
+                            .unwrap_or(256.0);
+                        p.move_to(end_x + body_w * 0.5, end_y, dur_ms);
+                    }
+                    // Reset/stop tween
+                    2 => {}
+                    // Face expression index (`1..=4` -> 0-based `0..4`)
+                    3 => {
+                        let expr = vals.get(2).copied().unwrap_or(1).max(1) as u32;
+                        p.expression_id = (expr - 1) % 4;
+                    }
+                    // Hide / fade-out `(dur_frames)`
+                    4 => {
+                        let dur_ms = vals.get(2).copied().unwrap_or(0).max(0) as u32 * 16;
+                        p.fade_out(dur_ms);
+                    }
+                    // Show / fade-in `(dur_frames)`
+                    5 => {
+                        let dur_ms = vals.get(2).copied().unwrap_or(0).max(0) as u32 * 16;
+                        p.show(if dur_ms == 0 { 255 } else { 0 }, 255, dur_ms);
+                    }
+                    // Z-order / draw priority (`0..=9`)
+                    9 => {}
+                    // Flip/mode flag (`0..=1`)
+                    10 => {}
+                    _ => {}
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -6886,63 +7050,151 @@ impl SceneRuntime {
         let active_bgm = snap.vm_state.active_bgm;
         self.vm.restore(&mut self.host, snap.vm_state)?;
 
-        self.host.state.layers.clear();
-        for (layer, image_id) in snap.scene_layers {
-            if self.host.generation == EngineGeneration::Gen1_0 {
-                if let Some(path) = snap.scene_layer_paths.get(&layer) {
-                    if let Ok(Some(asset)) =
-                        self.host.assets.resolve_loose_gim(&mut self.host.vfs, path)
-                    {
-                        let cmd = LayerImageCmd {
-                            layer,
-                            image_id,
-                            alpha_from: 255,
-                            alpha_to: 255,
-                            duration_ms: 0,
-                            mode: 0,
-                            scale_pct: 100,
-                        };
-                        self.host
-                            .state
-                            .layers
-                            .insert(layer, VisualLayerState::from_cmd(&cmd, Some(asset)));
+        let prev_layers = std::mem::take(&mut self.host.state.layers);
+        if matches!(
+            self.host.generation,
+            EngineGeneration::CpkAno | EngineGeneration::CpkSsb
+        ) {
+            // `SaveSnapshot` stores numeric `image_id`s rather than CPK string filenames, so
+            // preserve currently loaded named layers whose slots were visible when snapshotted.
+            for layer in snap.scene_layers.keys() {
+                if let Some(prev) = prev_layers.get(layer) {
+                    if prev.asset_path.is_some() {
+                        self.host.state.layers.insert(*layer, prev.clone());
                     }
                 }
-                continue;
             }
-            let cmd = LayerImageCmd {
-                layer,
-                image_id,
-                alpha_from: 255,
-                alpha_to: 255,
-                duration_ms: 0,
-                mode: 0,
-                scale_pct: 100,
-            };
-            self.host.on_layer_image(&cmd);
+        } else {
+            for (layer, image_id) in snap.scene_layers {
+                if self.host.generation == EngineGeneration::Gen1_0 {
+                    if let Some(path) = snap.scene_layer_paths.get(&layer) {
+                        if let Ok(Some(asset)) =
+                            self.host.assets.resolve_loose_gim(&mut self.host.vfs, path)
+                        {
+                            let cmd = LayerImageCmd {
+                                layer,
+                                image_id,
+                                alpha_from: 255,
+                                alpha_to: 255,
+                                duration_ms: 0,
+                                mode: 0,
+                                scale_pct: 100,
+                            };
+                            self.host
+                                .state
+                                .layers
+                                .insert(layer, VisualLayerState::from_cmd(&cmd, Some(asset)));
+                        }
+                    }
+                    continue;
+                }
+                let cmd = LayerImageCmd {
+                    layer,
+                    image_id,
+                    alpha_from: 255,
+                    alpha_to: 255,
+                    duration_ms: 0,
+                    mode: 0,
+                    scale_pct: 100,
+                };
+                self.host.on_layer_image(&cmd);
+            }
         }
 
         self.host.state.portraits.clear();
         self.host.state.portrait_tint = snap.portrait_tint;
-        for saved_p in &snap.portraits {
-            let mut p = StaticSpritePortrait::from_saved(saved_p);
-            let result = self
-                .host
-                .assets
-                .resolve_portrait_bundle(&mut self.host.vfs, saved_p.slot);
-            if let Some(asset) = self.host.resolved(
-                Category::Portrait,
-                format_args!("Portrait/BustUp slot {}", saved_p.slot),
-                result,
-            ) {
-                p.set_asset_with_layout(asset.path, asset.layers, asset.layout);
+        match self.host.generation {
+            EngineGeneration::CpkAno => {
+                let slots = snap
+                    .anohana_state
+                    .as_ref()
+                    .map(|s| s.active_sprite_slots.clone())
+                    .unwrap_or_default();
+                for saved_p in &snap.portraits {
+                    let mut p = StaticSpritePortrait::from_saved(saved_p);
+                    if let Some(name) = slots.get(&saved_p.slot) {
+                        if !name.to_ascii_lowercase().ends_with(".gmo") {
+                            let result = self.host.assets.resolve_ano_psp_portrait(
+                                &mut self.host.vfs,
+                                name,
+                                self.host.tables.ano_uv_table.as_ref(),
+                            );
+                            if let Some(asset) = self.host.resolved(
+                                Category::Portrait,
+                                format_args!("Sprite {name} slot {}", saved_p.slot),
+                                result,
+                            ) {
+                                p.set_asset_with_layout(asset.path, asset.layers, asset.layout);
+                            }
+                        }
+                    }
+                    self.host.state.portraits.insert(saved_p.slot, p);
+                }
             }
-            self.host.state.portraits.insert(saved_p.slot, p);
+            EngineGeneration::CpkSsb => {
+                let actors = snap
+                    .toaru_state
+                    .as_ref()
+                    .map(|s| s.active_actors.clone())
+                    .unwrap_or_default();
+                for saved_p in &snap.portraits {
+                    let mut p = StaticSpritePortrait::from_saved(saved_p);
+                    if let Some(name) = actors.get(&saved_p.slot) {
+                        if !name.to_ascii_lowercase().ends_with(".lbd") {
+                            let result = self
+                                .host
+                                .assets
+                                .resolve_toaru_gim(&mut self.host.vfs, name);
+                            if let Some(asset) = self.host.resolved(
+                                Category::Portrait,
+                                format_args!("Sprite {name} slot {}", saved_p.slot),
+                                result,
+                            ) {
+                                p.set_asset(asset.path, asset.layers);
+                            }
+                        }
+                    }
+                    self.host.state.portraits.insert(saved_p.slot, p);
+                }
+            }
+            _ => {
+                for saved_p in &snap.portraits {
+                    let mut p = StaticSpritePortrait::from_saved(saved_p);
+                    let result = self
+                        .host
+                        .assets
+                        .resolve_portrait_bundle(&mut self.host.vfs, saved_p.slot);
+                    if let Some(asset) = self.host.resolved(
+                        Category::Portrait,
+                        format_args!("Portrait/BustUp slot {}", saved_p.slot),
+                        result,
+                    ) {
+                        p.set_asset_with_layout(asset.path, asset.layers, asset.layout);
+                    }
+                    self.host.state.portraits.insert(saved_p.slot, p);
+                }
+            }
         }
 
         self.host.state.live2d_portraits.clear();
-        for saved_l2d in &snap.live2d_portraits {
-            self.host.restore_live2d_actor(saved_l2d);
+        if self.host.generation == EngineGeneration::CpkSsb {
+            let actors = snap
+                .toaru_state
+                .as_ref()
+                .map(|s| s.active_actors.clone())
+                .unwrap_or_default();
+            for saved_l2d in &snap.live2d_portraits {
+                if let Some(name) = actors.get(&(saved_l2d.slot as u16)) {
+                    if name.to_ascii_lowercase().ends_with(".lbd") {
+                        self.host
+                            .on_load_sprite_by_name(saved_l2d.slot as u16, name);
+                    }
+                }
+            }
+        } else {
+            for saved_l2d in &snap.live2d_portraits {
+                self.host.restore_live2d_actor(saved_l2d);
+            }
         }
 
         self.host.state.motion_portrait = None;
