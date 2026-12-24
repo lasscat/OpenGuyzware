@@ -40,10 +40,10 @@ Unlike Gen 1.1+ titles (*Toradora!*, *Oreimo*, *Haruhi no Tsuisou*), **Gen 1.0 d
 
 ---
 
-- **Milestone 13 Verified Accuracy & Rendering Quirks**:
-  - **`ITOM` v1 Eye Compositing**: `*_shadow.gim` textures carry the opaque white sclera + eyelid shading and must draw **before** `*eye.gim` irises and `*_reflect*.gim` catchlights, masked behind `face.gim`'s transparent eye-socket cutouts (without duplicating front `hair.gim` as backhair).
+- **Milestone 13–14 Verified Accuracy & Rendering Quirks (640/640 All-Scripts Audit: 0E / 0H / 0M)**:
+  - **`ITOM` v1 Eye Compositing (Human & Shamisen)**: `*_shadow.gim` textures carry the opaque white sclera + eyelid shading and draw **before** `*eye.gim` irises and `*_reflect*.gim` catchlights, masked behind `face.gim`'s transparent eye-socket cutouts (without duplicating front `hair.gim` as backhair), with non-human eye-socket UV/layer bounds handled cleanly so Shamisen renders without socket artifacts.
   - **Padded `512×512` `data/bg/*.gim` Framing & Saves**: Top-aligned `bg*.gim`/`cg*.gim` textures with transparent bottom padding crop cleanly to their opaque content height; `SaveSnapshot::scene_layer_paths` preserves loose Gen 1.0 BG/CG paths across save/load round-trips.
-  - **Opcode Parity**: All 28 Gen 1.0 script opcodes surfaced across 25-script crawls (`0x17`, `0x1a`–`0x1b`, `0x30`, `0x32`, `0x34`–`0x35`, `0x38`, `0x3c`–`0x3d`, `0x40`, `0x59`, `0x5c`–`0x5d`, `0x63`–`0x65`, `0x68`, `0x6c`, `0x73`, `0x76`–`0x7b`, `0x7d`–`0x7e`) are implemented (0 high-confidence audit findings across 25 scripts / 1,063 yields).
+  - **100% Opcode Parity**: All Gen 1.0 script opcodes surfaced across 640/640 scripts — including tail opcodes `0x52` (`BG_SCROLL`), `0x53` (`OBJ_SCROLL`), `0x6f`/`0x71`/`0x72`/`0x74`/`0x7f` — are implemented (0 errors, 0 high-confidence, and 0 medium-confidence findings across all 640/640 scripts / 19,172 yields).
 
 ## Verification Checklist
 

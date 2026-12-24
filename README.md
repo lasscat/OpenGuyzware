@@ -41,12 +41,12 @@ See [docs/engine-versions.md](docs/engine-versions.md) for the full version matr
 
 ---
 
-## Quick Start (Milestone 13 — Full-Catalog PSP Accuracy & Zero High-Confidence Audit Findings)
+## Quick Start (Milestone 14 — 100% All-Scripts 11-Disc PSP Audit, Visual Polish & Strict CI Green)
 
-> **Milestone 13 Verified:** Full 25-script × 120-step automated audit across all 8 catalog PSP ISOs (`ULJS-00124`, `ULJM-05413`, `ULJS-00358`, `ULJS-00371`, `ULJS-00459`, `ULJM-06115`, `NPJH-50700`, `ULJM-06305`; 26,215 total yields) completes with **0 errors and 0 high-confidence findings**, fixing `.funi` 3D skinning & `Actor.csv` motion lookup, `ITOM` v1 eye compositing, *Anohana* `.PSP` framing / `dat_uv.dat` portraits / 100% `ANO` jump-label resolution, *Toaru* `.ssb` local-helper execution, *Henneko* cross-script Map Select & BGM channel-1 routing, and full Gen 1.0 / 1.1b / 2.0 / 2.0b / 2.2 opcode parity.
+> **Milestone 14 Verified:** Full **100% `--all-scripts`** automated audit across **all 11 verified PSP discs** (`ULJS-00124`, `ULJS-00186`, `ULJM-05413`, `ULJS-00358`, `ULJS-00371`, `ULJS-00459`, `NPJH-50568`, `NPJH-50569`, `ULJM-06115`, `NPJH-50700`, `ULJM-06305`; **4,340/4,340 scripts**, **537,725 total yields**) completes with **0 errors, 0 high-confidence findings, and 0 spurious GitHub issues** (down from `1E / 24H / 13M` at baseline), alongside **strict workspace CI green** (`rust-version = "1.88"`, 0 `rustfmt` diffs, 0 `clippy --workspace --all-targets -- -D warnings` warnings, 219/219 unit tests, and Android `aarch64-linux-android` cross-check). Highlights include `.funi` `UNITS`/`PARTS`/`MDL_REFS` default open-eye mesh visibility & `OP 1800` graphic title banner textures in *Haruhi no Tsuisou*, Shamisen `ITOM` v1 eye-socket compositing in *Haruhi no Yakusoku*, *Toradora!* `OP 1001` & BGM ch=1 SE routing, *Oreimo Tsuzuku* Disc 2 `OP 1900` & deduplicated companion voicepack lip-sync, *Anohana* intra-script `(0x00, 0xF6)` label jumps & slide-in/slide-out portrait tween hygiene, *Henneko* `ZZ_*` loop fixes, and Gen 1.0 tail opcode parity.
 
 ### Prerequisites
-- Rust toolchain (`rustup` / `cargo`, stable 1.85+)
+- Rust toolchain (`rustup` / `cargo`, stable 1.88+)
 - Optional (Desktop): `ffmpeg` on `PATH` for live `.pmf` H.264 + ATRAC3plus cutscene playback in `ogw-desktop` (Android plays `.pmf` cutscenes natively via `MediaCodec` + `AudioTrack` without `ffmpeg`, and both fall back cleanly to a skippable handoff card if unavailable)
 
 ### Build & Test (No ROMs Required)

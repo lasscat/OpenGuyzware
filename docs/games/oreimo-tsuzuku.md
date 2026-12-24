@@ -39,3 +39,6 @@
   - `OreimoDocumentUi` (`OP 1600` clue/chat memos and `OP 1700` mail/BBS articles) renders via `ogw-gfx::push_oreimo_document_ui` with title/author/date headers and wrapped Japanese body text.
 - **Live `.pmf` Cutscene Playback Bridge**:
   - `ogw-desktop` streams `PsmfDemuxer`'s H.264 + ATRAC3plus (`EA3` OMA) packets through runtime-detected `ffmpeg` into a live `wgpu` video quad + synced `rodio` audio, falling back cleanly to the skippable handoff card when `ffmpeg` is absent.
+- **Milestone 14 Verified 100% All-Scripts Audit (Both Discs — 0E / 0H / 0M)**:
+  - **Disc 1 (`NPJH-50568`, `300/300` scripts, `59,790` yields)** and **Disc 2 (`NPJH-50569`, `269/269` scripts, `42,114` yields)** both pass with **0 errors, 0 high-confidence, and 0 medium-confidence findings**.
+  - Wired Gen 2.1 `OP 1900` (`OREIMO2_EXT`) local variable write and fixed companion voicepack ordinal indexing (companion voicepacks deduplicate repeated `voice_id` entries by first appearance, eliminating all 3,204 Disc 2 `missing_lip_sync` warnings).

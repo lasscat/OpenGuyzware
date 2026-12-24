@@ -801,6 +801,12 @@ fn crawl_script_with_branches<T: AuditTarget>(
         let mut stuck_streak = 0usize;
         let mut visit_counts: BTreeMap<(usize, usize), usize> = BTreeMap::new();
         let mut choice_tried: BTreeMap<(usize, usize), BTreeSet<usize>> = BTreeMap::new();
+        // Hold `offscreen_portrait` warnings per sprite slot during a branch so staged
+        // offscreen slide-in starts (e.g. `x = 736` waiting 1 line before tweening onscreen)
+        // are cleared once the sprite moves onscreen, while genuinely stuck offscreen
+        // portraits are flushed when the branch ends.
+        let mut pending_offscreen: BTreeMap<u16, (DiagnosticEvent, Vec<usize>, Vec<String>)> =
+            BTreeMap::new();
 
         for step_idx in 0..max_steps {
             if let Some(action) = forced_first.take() {
@@ -852,12 +858,14 @@ fn crawl_script_with_branches<T: AuditTarget>(
                 break;
             }
             dispatch_audio_cues(target.runtime_mut(), audio);
-            let mut step_new_keys = drain_new_journal_events(
+            let mut step_new_keys = drain_new_journal_events_deferred(
                 target.runtime(),
                 journal_cursor,
                 &choice_path,
                 accumulator,
+                &mut pending_offscreen,
             );
+            clear_resolved_offscreen_sprites(target.runtime(), &mut pending_offscreen);
             total_yields += 1;
 
             if config.verify_save_roundtrip
@@ -1135,12 +1143,14 @@ fn crawl_script_with_branches<T: AuditTarget>(
                 RuntimeBlock::Halted => break,
             };
 
-            let mut post_keys = drain_new_journal_events(
+            let mut post_keys = drain_new_journal_events_deferred(
                 target.runtime(),
                 journal_cursor,
                 &choice_path,
                 accumulator,
+                &mut pending_offscreen,
             );
+            clear_resolved_offscreen_sprites(target.runtime(), &mut pending_offscreen);
             if let Err(err) = step_res {
                 if let Some(k) = record_scene_error(
                     target.runtime(),
@@ -1156,8 +1166,19 @@ fn crawl_script_with_branches<T: AuditTarget>(
             maybe_capture_screenshots(target, accumulator, &post_keys, screenshot_dir);
         }
         dispatch_audio_cues(target.runtime_mut(), audio);
-        let tail_keys =
-            drain_new_journal_events(target.runtime(), journal_cursor, &choice_path, accumulator);
+        let mut tail_keys = drain_new_journal_events_deferred(
+            target.runtime(),
+            journal_cursor,
+            &choice_path,
+            accumulator,
+            &mut pending_offscreen,
+        );
+        clear_resolved_offscreen_sprites(target.runtime(), &mut pending_offscreen);
+        for (_, (ev, cp, tr)) in pending_offscreen {
+            if let Some(k) = accumulator.record_event(&ev, &cp, &tr) {
+                tail_keys.push(k);
+            }
+        }
         maybe_capture_screenshots(target, accumulator, &tail_keys, screenshot_dir);
     }
 
@@ -1286,6 +1307,56 @@ fn drain_new_journal_events(
         }
     }
     new_keys
+}
+
+fn drain_new_journal_events_deferred(
+    rt: &SceneRuntime,
+    cursor: &mut usize,
+    choice_path: &[usize],
+    accumulator: &mut FindingAccumulator,
+    pending_offscreen: &mut BTreeMap<u16, (DiagnosticEvent, Vec<usize>, Vec<String>)>,
+) -> Vec<String> {
+    let journal = rt.diagnostics().warnings_and_errors();
+    let trace_lines = compact_trace_lines(rt.diagnostics().trace());
+    let mut new_keys = Vec::new();
+    while *cursor < journal.len() {
+        let ev = &journal[*cursor];
+        *cursor += 1;
+        if should_suppress_stub_event(rt, ev) {
+            continue;
+        }
+        if ev.code == "offscreen_portrait" {
+            if let Some(slot) = parse_offscreen_sprite_slot(&ev.message) {
+                pending_offscreen
+                    .entry(slot)
+                    .or_insert_with(|| (ev.clone(), choice_path.to_vec(), trace_lines.clone()));
+                continue;
+            }
+        }
+        if let Some(key) = accumulator.record_event(ev, choice_path, &trace_lines) {
+            new_keys.push(key);
+        }
+    }
+    new_keys
+}
+
+fn parse_offscreen_sprite_slot(message: &str) -> Option<u16> {
+    let rest = message.strip_prefix("Sprite #")?;
+    let digits = rest.split_whitespace().next()?;
+    digits.parse::<u16>().ok()
+}
+
+fn clear_resolved_offscreen_sprites(
+    rt: &SceneRuntime,
+    pending_offscreen: &mut BTreeMap<u16, (DiagnosticEvent, Vec<usize>, Vec<String>)>,
+) {
+    pending_offscreen.retain(|slot, _| {
+        let Some(p) = rt.state().portraits.get(slot) else {
+            return true;
+        };
+        let onscreen = (-240.0..=720.0).contains(&p.x) && (-240.0..=720.0).contains(&p.y);
+        !(onscreen || p.is_intentional_offscreen_tween())
+    });
 }
 
 /// Returns `true` for known developer entry/jump menu scripts whose choice menus
@@ -2918,5 +2989,17 @@ mod tests {
         assert_eq!(*rt.block(), RuntimeBlock::Halted);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deferred_offscreen_sprite_slot_parser_and_cleanup() {
+        assert_eq!(
+            parse_offscreen_sprite_slot("Sprite #2 offscreen_portrait at (736, 0) scale (1, 1)"),
+            Some(2)
+        );
+        assert_eq!(
+            parse_offscreen_sprite_slot("Live2D #1 offscreen_portrait at (900, 10) scale (1, 1)"),
+            None
+        );
     }
 }

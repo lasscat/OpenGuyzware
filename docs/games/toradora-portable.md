@@ -29,4 +29,7 @@
   - `OP 712` (`SLOT_MASK`) also drives multi-speaker simultaneous lip-sync when multiple character portrait slots speak together.
 - **Inventory / Item Tracking (`OP 904` + `ItemList.csv.gz`)**:
   - `OP 904` (`ITEM_EVENT`, e.g. `D_ITM_004`) resolves item names and descriptions from `ItemList.csv.gz`, records acquired items in `SceneState` & `SaveSnapshot`, displays an acquisition banner, and provides a toggleable inventory drawer (`I` key / Gamepad `X` / HUD button).
+- **Milestone 14 Verified 100% All-Scripts Audit (`363/363` scripts, `31,153` yields: 0E / 0H / 0M)**:
+  - `OP 1001` (`SYS_CLOCK_END`) room-search/clock loop exit handler advances `L[125]` cleanly across all hotspot branches.
+  - `OP 602` (`BGM2_PLAY`, channel 1) routes ambient/looping tracks (e.g., track IDs 45–194) to `se.afs` cleanly.
 - **Planned Future Extras**: Room cleaning minigame sequences (`Act.dat`), alarm clock mode (`clock.dat`), card album (`card.dat`), and voice gallery (`albumvoice.dat`).

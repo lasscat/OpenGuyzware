@@ -41,9 +41,9 @@
 
 ---
 
-- **Milestone 13 Verified Accuracy & Format Quirks**:
-  - **`.funi` 3D Skinning & Motion Resolution**: `FMDL` v2 meshes inside `.funi` bundles store bind-pose world vertices without bone nodes in `model.nodes`, requiring fallback inverse-bind matrices computed from `FSKL` and absolute bone-local `FMOT` position tracks. `OP 1706` action/blink/talk names resolve through `union.dat/Actor.csv` (`ON,ACTOR`/`ACTION`/`MOTION`/`BLINK`/`TALK`) and `.funi` `movements`/`motion_refs` (with `を`-particle-stripped fallback). Skeleton-less `.funi` bundles (`MG_BG*`/`MG_CG*`) resolve as static background/event GIM layers.
-  - **Audio, Clock & Opcodes**: `OP 602` (`BGM2_PLAY`, ch=1) routes to `se.awb` (260 entries); `OP 1400 sub=0` packs clock state as `(day << 24) | (hhmm << 8) | phase_sub`; `OP 1900`, `OP 1000`, and `OP 1002` are wired cleanly (0 high-confidence audit findings across 25 scripts / 3,466 yields).
+- **Milestone 13–14 Verified Accuracy & Visual Polish (542/542 All-Scripts Audit: 0E / 0H / 0M)**:
+  - **`.funi` 3D Skinning, Default Visibility & Motion Resolution**: `FMDL` v2 meshes inside `.funi` bundles store bind-pose world vertices without bone nodes in `model.nodes`, requiring fallback inverse-bind matrices computed from `FSKL` and absolute bone-local `FMOT` position tracks. Parsing `.funi` `UNITS`/`PARTS`/`MDL_REFS` default visibility renders 3D characters with **eyes open by default** (excluding blink-smile/expression overlay parts unless active) while keeping face meshes visible. `OP 1706` action/blink/talk names resolve through `union.dat/Actor.csv` (`ON,ACTOR`/`ACTION`/`MOTION`/`BLINK`/`TALK`, including cross-costume fallback and `を`-particle normalization) and `.funi` `movements`/`motion_refs`. Skeleton-less `.funi` bundles (`MG_BG*`/`MG_CG*`) resolve as static background/event GIM layers with padded `512×512` right-bar cropping.
+  - **`OP 1800` Graphic Title Banners & Audio/Clock Parity**: `OP 1800` (`Sos2ChapterBanner`, e.g. `sg_titlename*`) resolves and renders the matching seekmap `.gim` graphic title banner texture directly in the compositor (falling back to text only when no matching texture exists). `OP 602` (`BGM2_PLAY`, ch=1) routes to `se.awb` (260 entries); `OP 1400 sub=0` packs clock state as `(day << 24) | (hhmm << 8) | phase_sub`; `OP 1900`, `OP 1000`, and `OP 1002` are wired cleanly (0 errors, 0 high-confidence, and 0 medium-confidence findings across all 542/542 scripts / 72,764 yields).
 
 ## Verification Checklist
 
