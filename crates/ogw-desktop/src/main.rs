@@ -1,4 +1,5 @@
 mod audio_player;
+mod diagnostics;
 mod gamepad;
 mod library_ui;
 mod model;
@@ -70,6 +71,9 @@ struct Args {
     /// Enable seekmap CRC-32/MPEG-2 verification on archive reads
     #[arg(long)]
     verify_crc: bool,
+
+    #[command(flatten)]
+    diagnostics: diagnostics::DiagnosticArgs,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -232,7 +236,8 @@ impl GpuState {
             .unwrap_or(caps.formats[0]);
 
         let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | (caps.usages & wgpu::TextureUsages::COPY_SRC),
             format,
             width: size.width.max(1),
             height: size.height.max(1),
@@ -428,6 +433,7 @@ struct DesktopApp {
     initial_script: Option<String>,
     save_dir: Option<PathBuf>,
     custom_font: Option<PathBuf>,
+    diagnostics: diagnostics::DiagnosticArgs,
 
     mode: AppMode,
     library: GameLibrary,
@@ -511,6 +517,7 @@ impl DesktopApp {
             initial_script: args.script,
             save_dir: args.save_dir,
             custom_font: args.font,
+            diagnostics: args.diagnostics,
             mode,
             library,
             library_path,
@@ -609,6 +616,7 @@ impl DesktopApp {
             self.initial_script.as_deref(),
             self.save_dir.as_ref(),
             self.custom_font.as_deref(),
+            &self.diagnostics,
         ) {
             Ok(session) => {
                 self.vn = Some(session);
@@ -1115,6 +1123,7 @@ impl DesktopApp {
             let Some(ref mut vn) = self.vn else {
                 return;
             };
+            vn.show_diagnostic_toast(ctx);
             if vn.core.overlay_mode == PlayerOverlayMode::InGame && vn.core.runtime.ui_hidden {
                 return;
             }
@@ -1334,8 +1343,19 @@ impl DesktopApp {
             Err(_) => return,
         };
 
-        let view = output_frame
-            .texture
+        // Consume F11 only after acquiring a valid frame, so resize/loss can retry.
+        let dump = self
+            .vn
+            .as_mut()
+            .is_some_and(|vn| vn.core.take_diagnostic_dump_request());
+        let offscreen = if dump {
+            diagnostics::capture_target(&gpu.device, &output_frame.texture)
+        } else {
+            None
+        };
+        let view = offscreen
+            .as_ref()
+            .unwrap_or(&output_frame.texture)
             .create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = gpu
             .device
@@ -1385,8 +1405,21 @@ impl DesktopApp {
             gpu.egui_renderer.render(&mut rpass, &tris, &screen_desc);
         }
 
+        let readback = dump.then(|| {
+            diagnostics::Readback::record(
+                &gpu.device,
+                &mut encoder,
+                &output_frame.texture,
+                offscreen.as_ref(),
+            )
+        });
         gpu.queue.submit(Some(encoder.finish()));
         output_frame.present();
+
+        if let (Some(vn), Some(readback)) = (&mut self.vn, readback) {
+            let dir = self.library_path.with_file_name("diagnostics");
+            vn.dump_diagnostics(&dir, readback.png(&gpu.device));
+        }
 
         for id in &full_output.textures_delta.free {
             gpu.egui_renderer.free_texture(id);
@@ -3284,6 +3317,8 @@ impl DesktopApp {
             KeyCode::F9 => {
                 vn.quick_load(&mut self.audio);
             }
+            KeyCode::F10 => vn.handle_action(PlayerAction::ToggleDebugOverlay, &mut self.audio),
+            KeyCode::F11 => vn.handle_action(PlayerAction::DumpDiagnosticSnapshot, &mut self.audio),
             KeyCode::Digit1
             | KeyCode::Digit2
             | KeyCode::Digit3
@@ -3439,8 +3474,12 @@ impl ApplicationHandler for DesktopApp {
                 if let PhysicalKey::Code(code) = key_ev.physical_key {
                     if self.mode == AppMode::Explorer && code == KeyCode::F1 && !egui_wants_kb {
                         self.switch_mode(AppMode::Playable);
-                    } else if self.mode == AppMode::Playable && !egui_wants_kb {
-                        self.handle_playable_key(code);
+                    } else if self.mode == AppMode::Playable {
+                        let diagnostic_key = matches!(code, KeyCode::F10 | KeyCode::F11);
+                        if (diagnostic_key && !key_ev.repeat) || (!diagnostic_key && !egui_wants_kb)
+                        {
+                            self.handle_playable_key(code);
+                        }
                     }
                 }
             }
@@ -3483,6 +3522,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 args.script.as_deref(),
                 args.save_dir.as_ref(),
                 args.font.as_deref(),
+                &args.diagnostics,
             )?;
             (None, Some(vn))
         } else {

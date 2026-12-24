@@ -1,5 +1,5 @@
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -9,11 +9,12 @@ use ogw_audio::{
     parse_yakusoku_voice_dat, AcbCueTable, AfsReader, AwbReader, VolEnvelope,
 };
 use ogw_engine::{
-    extract_translation_template, generate_fingerprint, infer_live2d_textures_for_model,
-    load_disc_text_tables, lookup_known_game, mp_bundle_name_for_model_id,
-    parse_haganai_flowmap_dat, resolve_translation_dir, verify_script_translation, FlowchartGraph,
-    GameLibrary, RuntimeBlock, SaveManager, SceneAssetResolver, SceneRuntime, UiSfxKind,
-    VfsScriptHost,
+    dispatch_audio_cues, extract_translation_template, generate_fingerprint,
+    infer_live2d_textures_for_model, load_disc_text_tables, lookup_known_game,
+    mp_bundle_name_for_model_id, parse_haganai_flowmap_dat, resolve_translation_dir,
+    verify_script_translation, DiagnosticCategory, DiagnosticConfig, DiagnosticEvent,
+    DiagnosticSeverity, FlowchartGraph, GameLibrary, NullAudioBackend, RuntimeBlock, SaveManager,
+    SceneAssetResolver, SceneRuntime, UiSfxKind, VfsScriptHost,
 };
 use ogw_gfx::{
     decode_gim, decode_png_rgba, decode_psp_tex, decode_tga_grayscale, BustUpBundle,
@@ -140,15 +141,14 @@ enum Commands {
         path: PathBuf,
     },
     /// Step SceneRuntime headlessly, verifying real BG/CG/portrait GIMs, Live2D models/motions, CRI audio headers, VoicePack lip-sync, and Save/Load round-trip
-    SceneSmoke {
-        /// Path to a .iso file or extracted UMD directory
-        path: PathBuf,
-        /// Optional script stem, filename, or numeric script_id to start from (defaults to entry script + Script #1)
+    SceneSmoke(SceneArgs),
+    /// Run the scene VM headlessly and summarize anomalies by severity and category
+    Diagnose {
+        #[command(flatten)]
+        scene: SceneArgs,
+        /// Write a full diagnostic report, including every warning and error
         #[arg(long)]
-        script: Option<String>,
-        /// Maximum interactive scene yields to step through per script
-        #[arg(long, default_value_t = 120)]
-        steps: usize,
+        json_out: Option<PathBuf>,
     },
     /// Mount a multi-disc title (e.g. Oreimo Tsuzuku Disc 1 + Disc 2) and verify cross-disc hot-switching & shared system.json persistence
     MultiDiscSmoke {
@@ -192,6 +192,53 @@ enum Commands {
     },
 }
 
+#[derive(clap::Args)]
+struct SceneArgs {
+    /// Path to a .iso file or extracted UMD directory
+    path: PathBuf,
+    /// Start at a script stem, filename or ID (default: entry and first story script)
+    #[arg(long)]
+    script: Option<String>,
+    /// Maximum interactive yields per script
+    #[arg(long, default_value_t = 120)]
+    steps: usize,
+    /// Append runtime diagnostics in JSON Lines format
+    #[arg(long)]
+    log_file: Option<PathBuf>,
+    /// Trace VM instructions, variable writes and branches
+    #[arg(long)]
+    trace_vm: bool,
+}
+
+impl SceneArgs {
+    fn open(&self, json_out: Option<&Path>) -> Result<SceneRuntime, Box<dyn std::error::Error>> {
+        let mut config = DiagnosticConfig::from_env();
+        if let Some(path) = &self.log_file {
+            config.log_file = Some(path.clone());
+        }
+        if self.trace_vm {
+            config.min_level = DiagnosticSeverity::Trace;
+            config.trace_vm = true;
+            config.stderr_mirror |= config.log_file.is_none();
+        }
+        config.jsonl_format |= config.log_file.is_some();
+        config.validate_paths(std::slice::from_ref(&self.path), json_out)?;
+        let mut vfs = MountedVfs::open(&self.path)?;
+        vfs.set_verify_crc(true);
+        let mut rt = SceneRuntime::open_with_diagnostics(vfs, self.script.as_deref(), config)?;
+        rt.set_verify_audio_headers(true);
+        check_log(&rt)?;
+        Ok(rt)
+    }
+}
+
+fn check_log(rt: &SceneRuntime) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(error) = rt.diagnostics().stream_error() {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
@@ -229,11 +276,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::VerifyScripts { path } => cmd_verify_scripts(path),
         Commands::VerifyLive2d { path } => cmd_verify_live2d(path),
         Commands::VerifyMotionportrait { path } => cmd_verify_motionportrait(path),
-        Commands::SceneSmoke {
-            path,
-            script,
-            steps,
-        } => cmd_scene_smoke(path, script, steps),
+        Commands::SceneSmoke(scene) => cmd_scene_smoke(scene),
+        Commands::Diagnose { scene, json_out } => cmd_diagnose(scene, json_out),
         Commands::MultiDiscSmoke {
             disc1,
             disc2,
@@ -3594,21 +3638,149 @@ fn verify_cpk_ssb_scripts_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std
     Ok(())
 }
 
-fn cmd_scene_smoke(
-    path: PathBuf,
-    script: Option<String>,
-    steps: usize,
+fn story_script(rt: &SceneRuntime) -> Option<usize> {
+    let gen = rt.host().generation();
+    let entry_id = rt.host().entry_script_id();
+    let story_id = rt.host().first_story_script_id();
+    if story_id != entry_id {
+        Some(story_id)
+    } else if gen == ogw_vfs::EngineGeneration::Gen2_0b {
+        rt.host()
+            .resolved_scripts()
+            .iter()
+            .enumerate()
+            .find(|(idx, r)| *idx != entry_id && !r.stem.to_ascii_uppercase().starts_with("A00_"))
+            .map(|(idx, _)| idx)
+    } else if gen == ogw_vfs::EngineGeneration::Gen2_0c {
+        // Skip `_0000Index` developer jump menu on Gen 2.0c (*Haganai Portable*).
+        rt.host()
+            .resolved_scripts()
+            .iter()
+            .enumerate()
+            .find(|(idx, r)| *idx != entry_id && !r.stem.eq_ignore_ascii_case("_0000Index"))
+            .map(|(idx, _)| idx)
+    } else if rt.host().resolved_scripts().len() > 1 {
+        Some(if entry_id == 1 { 0 } else { 1 })
+    } else {
+        None
+    }
+}
+
+fn cmd_diagnose(
+    scene: SceneArgs,
+    json_out: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut vfs = MountedVfs::open(&path)?;
-    vfs.set_verify_crc(true);
-    let gen = vfs.features().generation;
+    let mut rt = scene.open(json_out.as_deref())?;
+    rt.diagnostics_mut().retain_all_warnings(true);
+    let story = if scene.script.is_none() {
+        story_script(&rt)
+    } else {
+        None
+    };
+    let mut audio = NullAudioBackend::default();
+    let mut total = 0;
+    // Always run the requested script (or entry point), then a distinct story
+    // script if available. A faulty entry point should not suppress the latter.
+    for id in std::iter::once(None).chain(story.map(Some)) {
+        let steps = if id.is_none() && story.is_some() {
+            scene.steps.min(16)
+        } else {
+            scene.steps
+        };
+        let result = id
+            .map_or(Ok(()), |id| rt.start_script_id(id))
+            .map_err(Into::into)
+            .and_then(|_| step_scene(&mut rt, steps, |rt| dispatch_audio_cues(rt, &mut audio)));
+        match result {
+            Ok(count) => total += count,
+            Err(error) => {
+                // The VM reports its own execution errors. Record host-side failures too.
+                let message = error.to_string();
+                if !rt
+                    .diagnostics()
+                    .warnings_and_errors()
+                    .back()
+                    .is_some_and(|e| e.message == message)
+                {
+                    rt.diagnostics_mut().emit(
+                        DiagnosticSeverity::Error,
+                        DiagnosticCategory::Vm,
+                        "scene_error",
+                        message,
+                    );
+                }
+            }
+        }
+    }
+    let report = rt.diagnostic_report();
+    println!(
+        "{} ({}) — {total} yields, {}#{} PC {} ({})",
+        report.disc_id,
+        report.generation,
+        report.script_stem,
+        report.script_id,
+        report.pc,
+        report.block
+    );
+    println!(
+        "Decoded audio — {} BGM, {} SE, {} voice",
+        audio.bgm_started, audio.se_started, audio.voice_started
+    );
+    println!(
+        "Errors: {}   Warnings: {}",
+        report.counters.errors, report.counters.warnings
+    );
+    print!("{}", issue_summary(&report.warnings_and_errors));
+    if let Some(path) = json_out {
+        std::fs::write(&path, serde_json::to_vec_pretty(&report)?)?;
+        println!("Diagnostic report written to {}", path.display());
+    }
+    check_log(&rt)
+}
+
+fn issue_summary(events: &[DiagnosticEvent]) -> String {
+    use std::cmp::Reverse;
+    use std::fmt::Write;
+    let mut groups = BTreeMap::new();
+    for event in events {
+        groups
+            .entry((Reverse(event.severity), format!("{:?}", event.category)))
+            .or_insert_with(BTreeMap::new)
+            .entry(event.code.as_str())
+            .and_modify(|(count, _)| *count += 1usize)
+            .or_insert((1usize, event));
+    }
+    let mut out = String::new();
+    for ((Reverse(severity), category), issues) in groups {
+        let total: usize = issues.values().map(|(count, _)| count).sum();
+        writeln!(out, "[{severity:?} / {category}] {total}").unwrap();
+        let mut issues: Vec<_> = issues.into_iter().collect();
+        issues.sort_by_key(|(_, (count, _))| Reverse(*count));
+        for (code, (count, e)) in issues {
+            writeln!(
+                out,
+                "  {count} × {code} — {}#{} PC {} — {}",
+                e.script_stem, e.script_id, e.pc, e.message
+            )
+            .unwrap();
+        }
+    }
+    out
+}
+
+fn cmd_scene_smoke(scene: SceneArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let mut rt = scene.open(None)?;
+    let SceneArgs {
+        path,
+        script,
+        steps,
+        ..
+    } = scene;
+    let gen = rt.host().generation();
     println!(
         "Running SceneRuntime smoke test on {:?} ({gen:?}, steps={steps})...",
         path.file_name().unwrap_or_default()
     );
-
-    let mut rt = SceneRuntime::open(vfs, script.as_deref())?;
-    rt.set_verify_audio_headers(true);
 
     // Verify resident first.dat/image_sharing UI atlas loads cleanly when present.
     let ui_atlases = rt.host().assets().ui_atlas_names().to_vec();
@@ -3661,34 +3833,7 @@ fn cmd_scene_smoke(
             );
 
             // 2. Step through first story script (when distinct from entry, or next story script)
-            let story_id = rt.host().first_story_script_id();
-            let second_id = if story_id != entry_id {
-                Some(story_id)
-            } else if gen == ogw_vfs::EngineGeneration::Gen2_0b {
-                rt.host()
-                    .resolved_scripts()
-                    .iter()
-                    .enumerate()
-                    .find(|(idx, r)| {
-                        *idx != entry_id && !r.stem.to_ascii_uppercase().starts_with("A00_")
-                    })
-                    .map(|(idx, _)| idx)
-            } else if rt.host().generation() == ogw_vfs::EngineGeneration::Gen2_0c {
-                // Skip `_0000Index` developer jump menu on Gen 2.0c (*Haganai Portable*).
-                rt.host()
-                    .resolved_scripts()
-                    .iter()
-                    .enumerate()
-                    .find(|(idx, r)| {
-                        *idx != entry_id && !r.stem.eq_ignore_ascii_case("_0000Index")
-                    })
-                    .map(|(idx, _)| idx)
-            } else if rt.host().resolved_scripts().len() > 1 {
-                Some(if entry_id == 1 { 0 } else { 1 })
-            } else {
-                None
-            };
-            if let Some(s1_id) = second_id {
+            if let Some(s1_id) = story_script(&rt) {
                 let s1_name = rt.host().resolved_scripts()[s1_id].stem.clone();
                 rt.start_script_id(s1_id)?;
                 let half = (steps / 2).max(1);
@@ -3758,6 +3903,7 @@ fn cmd_scene_smoke(
 
     let _ = std::fs::remove_dir_all(&save_dir);
     run_result?;
+    check_log(&rt)?;
 
     let stats = &rt.state().stats;
     if !save_roundtrip_ok {
@@ -3842,10 +3988,20 @@ fn step_scene_headlessly(
     rt: &mut SceneRuntime,
     max_yields: usize,
 ) -> Result<usize, Box<dyn std::error::Error>> {
+    step_scene(rt, max_yields, |rt| {
+        rt.drain_audio_cues();
+    })
+}
+
+fn step_scene(
+    rt: &mut SceneRuntime,
+    max_yields: usize,
+    mut handle_audio: impl FnMut(&mut SceneRuntime),
+) -> Result<usize, Box<dyn std::error::Error>> {
     let mut count = 0usize;
     for _ in 0..max_yields {
         rt.update(0.05)?;
-        let _ = rt.drain_audio_cues();
+        handle_audio(rt);
         count += 1;
         match rt.block().clone() {
             RuntimeBlock::Dialogue => {
@@ -3903,6 +4059,7 @@ fn step_scene_headlessly(
             RuntimeBlock::Halted => break,
         }
     }
+    handle_audio(rt);
     Ok(count)
 }
 
@@ -4199,4 +4356,73 @@ fn cmd_verify_translations(
         resolved_dir.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn parses_shared_scene_flags_and_checks_output_paths_before_mounting() {
+        let cli = Cli::try_parse_from([
+            "ogw-cli",
+            "diagnose",
+            "game.iso",
+            "--trace-vm",
+            "--log-file",
+            "events.jsonl",
+            "--json-out",
+            "report.json",
+        ])
+        .unwrap();
+        let Commands::Diagnose { scene, json_out } = cli.command else {
+            panic!()
+        };
+        assert!(scene.trace_vm);
+        assert_eq!(scene.log_file.as_deref(), Some(Path::new("events.jsonl")));
+        assert_eq!(scene.steps, 120);
+        assert_eq!(json_out.as_deref(), Some(Path::new("report.json")));
+        for (command, options) in [
+            ("scene-smoke", &["--trace-vm", "--log-file", "game.iso"][..]),
+            ("diagnose", &["--json-out", "game.iso"]),
+            (
+                "diagnose",
+                &["--log-file", "events", "--json-out", "events"],
+            ),
+        ] {
+            let args = ["ogw-cli", command, "game.iso"]
+                .into_iter()
+                .chain(options.iter().copied());
+            let err = run(Cli::try_parse_from(args).unwrap()).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn groups_by_severity_category_and_code_with_examples() {
+        let mut diagnostics = ogw_engine::RuntimeDiagnostics::default();
+        for _ in 0..2 {
+            diagnostics.emit(
+                DiagnosticSeverity::Warn,
+                DiagnosticCategory::Audio,
+                "missing_asset",
+                "voice #9",
+            );
+        }
+        diagnostics.emit(
+            DiagnosticSeverity::Error,
+            DiagnosticCategory::Vm,
+            "invalid_target",
+            "bad jump",
+        );
+        let report = issue_summary(diagnostics.warnings_and_errors().as_slices().0);
+        assert!(report.starts_with("[Error / Vm] 1"));
+        assert!(report.contains("[Warn / Audio] 2"));
+        assert!(report.contains("2 × missing_asset"));
+        assert!(report.contains("voice #9"));
+        assert!(report.contains("bad jump"));
+    }
 }

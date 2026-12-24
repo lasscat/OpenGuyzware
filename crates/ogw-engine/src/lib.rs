@@ -1,4 +1,5 @@
 pub mod assets;
+pub mod diagnostics;
 pub mod fingerprint;
 pub mod flowchart;
 pub mod gallery;
@@ -18,6 +19,10 @@ pub use assets::{
     decode_gim_or_bundle, infer_live2d_textures_for_model, mp_bundle_name_for_model_id,
     DecodedTextureMap, MpBundleIndex, MpV1RigIndex, ResolvedAudioHeader, ResolvedAudioTrack,
     ResolvedGimAsset, SceneAssetResolver, UiSfxKind,
+};
+pub use diagnostics::{
+    DiagnosticCategory, DiagnosticConfig, DiagnosticCounters, DiagnosticEvent, DiagnosticReport,
+    DiagnosticSeverity, DiagnosticSink, RuntimeDiagnostics, VmBranch, VmTraceEntry, VmVarWrite,
 };
 pub use fingerprint::{
     generate_fingerprint, EngineError, FirstDatEntrySummary, FirstDatSummary, GameFingerprint,

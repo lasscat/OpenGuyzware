@@ -44,3 +44,7 @@ ogw-script = { path = "crates/ogw-script" }
 ogw-live2d = { path = "crates/ogw-live2d" }
 ogw-motionportrait = { path = "crates/ogw-motionportrait" }
 ogw-engine = { path = "crates/ogw-engine" }
+
+[patch.crates-io]
+# wgpu 24 on Apple platforms uses block 0.1.6 with an uninhabited extern static.
+block = { path = "vendor/block" }

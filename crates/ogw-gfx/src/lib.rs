@@ -46,10 +46,11 @@ pub use tga::{
     build_synthetic_grayscale_tga, decode_tga_grayscale, decode_tga_rgba, DecodedGrayscaleImage,
 };
 pub use vn_ui::{
-    push_backlog_overlay_ui, push_banner_ui, push_choice_menu_ui, push_dialogue_box_ui,
-    push_mobile_touch_hud_ui, push_movie_handoff_ui, push_mp_topic_menu_ui, push_ois_choice_ui,
-    push_ois_hit_indicator_ui, push_oreimo_document_ui, push_toradora_hud_ui, push_tsukkomi_hud,
-    BacklogLineView, ChoiceButtonView, DialogueBoxView, InventoryItemView, MobileTouchHudView,
-    MpTopicItemView, MpTopicMenuView, MpTopicOptionView, OisChoiceButtonView, OreimoDocumentView,
-    ToradoraHudView, TouchHudButton, TouchHudHitRect, TownMapPinView, TsukkomiHudView, UiHitRect,
+    push_backlog_overlay_ui, push_banner_ui, push_choice_menu_ui, push_debug_inspector_ui,
+    push_dialogue_box_ui, push_mobile_touch_hud_ui, push_movie_handoff_ui, push_mp_topic_menu_ui,
+    push_ois_choice_ui, push_ois_hit_indicator_ui, push_oreimo_document_ui, push_toradora_hud_ui,
+    push_tsukkomi_hud, BacklogLineView, ChoiceButtonView, DebugDiagnosticView, DebugInspectorView,
+    DialogueBoxView, InventoryItemView, MobileTouchHudView, MpTopicItemView, MpTopicMenuView,
+    MpTopicOptionView, OisChoiceButtonView, OreimoDocumentView, ToradoraHudView, TouchHudButton,
+    TouchHudHitRect, TownMapPinView, TsukkomiHudView, UiHitRect,
 };

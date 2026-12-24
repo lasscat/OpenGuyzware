@@ -6,6 +6,7 @@ use ogw_gfx::SceneCompositor;
 use ogw_vfs::MultiDiscMount;
 
 use crate::audio_player::AudioPlayer;
+use crate::diagnostics::DiagnosticArgs;
 use crate::pmf_player::{PmfPollState, PmfVideoPlayer, PMF_VIDEO_TEXTURE_KEY};
 
 /// Desktop playable Visual Novel session wrapping the shared [`VnPlayerCore`]
@@ -17,9 +18,11 @@ pub struct VnSession {
     pub last_tick: Instant,
     pub chapter_picker_open: bool,
     pub chapter_filter: String,
+    diagnostic_toast: Option<(Instant, String)>,
 }
 
 impl VnSession {
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         umd_path: &Path,
         disc2_path: Option<&PathBuf>,
@@ -28,13 +31,21 @@ impl VnSession {
         start_script: Option<&str>,
         save_dir: Option<&PathBuf>,
         custom_font: Option<&Path>,
+        diagnostics: &DiagnosticArgs,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut paths = vec![umd_path.to_path_buf()];
         if let Some(d2) = disc2_path {
             paths.push(d2.clone());
         }
+        let config = diagnostics.config();
+        config.validate_paths(&paths, None)?;
         let mount = MultiDiscMount::open_discs(&paths, override_dirs, verify_crc)?;
-        let mut core = VnPlayerCore::open(mount, start_script, save_dir, false)?;
+        let mut core =
+            VnPlayerCore::open_with_diagnostics(mount, start_script, save_dir, false, config)?;
+        core.debug_overlay_visible = diagnostics.debug_hud;
+        if let Some(err) = core.runtime.diagnostics().stream_error() {
+            return Err(err.into());
+        }
         if let Some(font_path) = custom_font {
             if let Err(err) = core.set_custom_font(Some(font_path), false) {
                 core.notify(format!("Custom font error: {err}"));
@@ -51,7 +62,53 @@ impl VnSession {
             last_tick: Instant::now(),
             chapter_picker_open: false,
             chapter_filter: String::new(),
+            diagnostic_toast: None,
         })
+    }
+
+    pub fn dump_diagnostics(
+        &mut self,
+        dir: &Path,
+        png: Result<Vec<u8>, Box<dyn std::error::Error>>,
+    ) {
+        // Preserve the JSON even if the GPU has been lost during readback.
+        let message = match self
+            .core
+            .runtime
+            .dump_report_to_dir(dir, png.as_deref().ok())
+        {
+            Ok(path) => match png {
+                Ok(_) => format!("Saved snapshot and PNG to {}", path.display()),
+                Err(err) => format!(
+                    "Screenshot failed ({err}). Saved report to {}",
+                    path.display()
+                ),
+            },
+            Err(err) => format!(
+                "Diagnostic snapshot failed to save in {} ({err})",
+                dir.display()
+            ),
+        };
+        eprintln!("{message}");
+        self.diagnostic_toast = Some((Instant::now(), message));
+    }
+
+    /// Use a wrapping desktop toast so long absolute paths fit even on small windows.
+    pub fn show_diagnostic_toast(&self, ctx: &egui::Context) {
+        if let Some((start, message)) = &self.diagnostic_toast {
+            if start.elapsed().as_secs_f32() < 6.0 {
+                egui::Area::new("diagnostic_toast".into())
+                    .anchor(egui::Align2::CENTER_TOP, [0., 40.])
+                    .order(egui::Order::Foreground)
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.set_max_width((ctx.screen_rect().width() - 40.).clamp(100., 640.));
+                            ui.add(egui::Label::new(message).wrap());
+                        });
+                    });
+            }
+        }
     }
 
     pub fn notify(&mut self, msg: impl Into<String>) {

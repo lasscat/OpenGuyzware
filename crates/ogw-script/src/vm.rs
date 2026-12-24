@@ -6,7 +6,8 @@ use crate::dialogue::DialogueLine;
 use crate::error::{Result, ScriptError};
 use crate::ir::{IrOp, IrScript, LayerSlot, PortraitOp};
 use crate::obj::{
-    AssignOp, ChoiceOption, CondClause, ObjOperands, OisChoiceOption, Sos2TopicGroup, VarScope,
+    AssignOp, ChoiceOption, CompareOp, CondClause, ObjOperands, OisChoiceOption, Sos2TopicGroup,
+    VarScope,
 };
 use crate::zz::{Zz2Table, Zz3Table};
 
@@ -226,6 +227,45 @@ pub trait VmHost {
     /// Loads and returns the lowered `IrScript` for `script_id`.
     fn load_script(&mut self, script_id: usize) -> Result<IrScript>;
 
+    /// Called once before dispatching an instruction. Polling a pending yield
+    /// or an already halted VM does not execute another instruction.
+    fn on_ir_step(&mut self, _script_id: usize, _pc: usize, _op: &IrOp) {}
+
+    /// A script wrote a local or global variable. Unset variables read as zero.
+    fn on_var_write(&mut self, _scope: VarScope, _var_id: u32, _old_val: i32, _new_val: i32) {}
+
+    /// Request formatted comparisons instead of static labels for binary guards.
+    /// Text expressions are always passed through directly.
+    fn wants_branch_expressions(&self) -> bool {
+        false
+    }
+
+    /// Reports the predicate value and the actual next PC, including fallthrough
+    /// and branches that jump when the predicate is false.
+    fn on_branch_eval(
+        &mut self,
+        _script_id: usize,
+        _pc: usize,
+        _expr_desc: &str,
+        _result: bool,
+        _target_pc: usize,
+    ) {
+    }
+
+    /// An unsupported operation reached the VM or fell through host dispatch.
+    fn on_unhandled_op(&mut self, _script_id: usize, _pc: usize, _opcode: u16, _detail: &str) {}
+
+    /// An instruction references a local target outside the loaded script.
+    fn on_invalid_target(
+        &mut self,
+        _script_id: usize,
+        _pc: usize,
+        _kind: &str,
+        _target: usize,
+        _script_len: usize,
+    ) {
+    }
+
     /// Resolves a named script jump (used by Gen 1.0 `0x18 JMP_SCRIPT`, e.g. `"s_0000ess1.dat"`).
     fn resolve_script_name(&mut self, _name: &str) -> Option<usize> {
         None
@@ -318,6 +358,91 @@ pub trait VmHost {
     /// *Anohana* `0x00DD` keyword unlock record.
     fn on_keyword_unlock_raw(&mut self, _raw: &[u8]) {}
     fn on_game_command(&mut self, _opcode: u16, _mnemonic: &str, _operands: &ObjOperands) {}
+
+    /// Return true for commands implemented by the host. The legacy callback
+    /// still receives commands but cannot indicate whether it handled them.
+    fn dispatch_game_command(
+        &mut self,
+        opcode: u16,
+        mnemonic: &str,
+        operands: &ObjOperands,
+    ) -> bool {
+        self.on_game_command(opcode, mnemonic, operands);
+        false
+    }
+}
+
+/// Validate all explicit local destinations once, when the instruction executes.
+/// Choice resolution may happen later without a host reference.
+fn check_targets(host: &mut impl VmHost, script_id: usize, pc: usize, op: &IrOp, len: usize) {
+    let mut check = |kind: &str, target: usize| {
+        // The end PC performs an implicit return. Some tables use -1 for absent entries.
+        if target > len && target != u32::MAX as usize && target != usize::MAX {
+            host.on_invalid_target(script_id, pc, kind, target, len);
+        }
+    };
+    match op {
+        IrOp::Jump { target_insn } => check("jump", *target_insn),
+        IrOp::CallLocal { target_insn } => check("call", *target_insn),
+        IrOp::BranchIf { target_insn, .. } => check("branch", *target_insn),
+        IrOp::Gen22IfGuard {
+            then_target,
+            else_target,
+            end_target,
+            ..
+        } => {
+            check("branch", *then_target);
+            check("branch", else_target.unwrap_or(*end_target));
+        }
+        IrOp::Choice {
+            options,
+            cancel_option,
+            ..
+        } => {
+            for opt in options.iter().chain(cancel_option) {
+                check("choice", opt.target_insn as usize);
+            }
+        }
+        IrOp::TimedChoice { options, .. } => {
+            for opt in options {
+                check("choice", opt.target_insn as usize);
+            }
+        }
+        IrOp::OisChoice { options } => {
+            for opt in options {
+                check("choice", opt.target_insn as usize);
+            }
+        }
+        IrOp::OisTsukkomi {
+            target_hit,
+            target_miss,
+            ..
+        } => {
+            check("choice", *target_hit);
+            check("choice", *target_miss);
+        }
+        IrOp::Sos2TopicMenu { groups } => {
+            for opt in groups.iter().flat_map(|g| &g.options) {
+                check("choice", opt.target_insn as usize);
+            }
+        }
+        IrOp::AaaResult {
+            default_target,
+            targets,
+            ..
+        } => {
+            check("choice", *default_target);
+            for &target in targets {
+                check("choice", target);
+            }
+        }
+        IrOp::AnoMapBranch { targets, .. } => {
+            for &target in targets {
+                check("choice", target as usize);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Deterministic headless Virtual Machine executing Guyzware Unified IR (`IrScript`).
@@ -382,14 +507,33 @@ impl ScriptVm {
     }
 
     pub fn set_var(&mut self, scope: VarScope, var_id: u32, value: i32) {
-        match scope {
-            VarScope::Local => {
-                self.state.local_vars.insert(var_id, value);
-            }
-            VarScope::Global => {
-                self.state.global_vars.insert(var_id, value);
-            }
-            VarScope::Other(_) => {}
+        self.store_var(scope, var_id, value);
+    }
+
+    fn store_var(&mut self, scope: VarScope, var_id: u32, value: i32) -> Option<i32> {
+        let vars = match scope {
+            VarScope::Local => &mut self.state.local_vars,
+            VarScope::Global => &mut self.state.global_vars,
+            VarScope::Other(_) => return None,
+        };
+        Some(vars.insert(var_id, value).unwrap_or(0))
+    }
+
+    fn write_var(&mut self, host: &mut impl VmHost, scope: VarScope, var_id: u32, value: i32) {
+        if let Some(old) = self.store_var(scope, var_id, value) {
+            host.on_var_write(scope, var_id, old, value);
+        }
+    }
+
+    fn game_command(
+        &self,
+        host: &mut impl VmHost,
+        opcode: u16,
+        mnemonic: &str,
+        operands: &ObjOperands,
+    ) {
+        if !host.dispatch_game_command(opcode, mnemonic, operands) {
+            host.on_unhandled_op(self.state.script_id, self.state.pc, opcode, mnemonic);
         }
     }
 
@@ -410,14 +554,42 @@ impl ScriptVm {
         true
     }
 
-    fn eval_clause(&self, clause: &CondClause) -> bool {
-        let lhs = self.get_var(clause.scope, clause.var_id);
-        let rhs = match clause.rhs_type {
-            0 => self.get_var(VarScope::Local, clause.rhs_value as u32),
-            1 => self.get_var(VarScope::Global, clause.rhs_value as u32),
-            _ => clause.rhs_value,
+    fn eval_guard(
+        &self,
+        host: &mut impl VmHost,
+        opcode: u16,
+        clauses: &[CondClause],
+        label: &str,
+        if_true: usize,
+        if_false: usize,
+    ) -> usize {
+        let mut unsupported = false;
+        let passed = clauses.iter().all(|clause| {
+            unsupported |= matches!(clause.scope, VarScope::Other(_))
+                || matches!(clause.cmp, CompareOp::Unknown(_));
+            let lhs = self.get_var(clause.scope, clause.var_id);
+            let rhs = match clause.rhs_type {
+                0 => self.get_var(VarScope::Local, clause.rhs_value as u32),
+                1 => self.get_var(VarScope::Global, clause.rhs_value as u32),
+                _ => clause.rhs_value,
+            };
+            clause.cmp.eval(lhs, rhs)
+        });
+        let target = if passed { if_true } else { if_false };
+        let script_id = self.state.script_id;
+        let pc = self.state.pc;
+        if unsupported {
+            host.on_unhandled_op(script_id, pc, opcode, "unsupported comparison");
+        }
+        let expr;
+        let desc = if host.wants_branch_expressions() {
+            expr = crate::obj::format_clauses(clauses);
+            &expr
+        } else {
+            label
         };
-        clause.cmp.eval(lhs, rhs)
+        host.on_branch_eval(script_id, pc, desc, passed, target);
+        target
     }
 
     /// Resolves a pending `Choice` or `OisChoice` by selecting `option_index`.
@@ -714,6 +886,14 @@ impl ScriptVm {
         let cur_script_id = self.state.script_id;
         let cur_pc = self.state.pc;
         self.state.steps_executed += 1;
+        host.on_ir_step(cur_script_id, cur_pc, &insn.op);
+        check_targets(
+            host,
+            cur_script_id,
+            cur_pc,
+            &insn.op,
+            script.instructions.len(),
+        );
 
         match insn.op {
             IrOp::SetVar {
@@ -734,13 +914,30 @@ impl ScriptVm {
                     AssignOp::Sub => cur.saturating_sub(rhs),
                     AssignOp::Unknown(_) => cur,
                 };
-                self.set_var(scope, var_id, next);
+                if matches!(op, AssignOp::Unknown(_))
+                    || matches!(scope, VarScope::Other(_))
+                    || matches!(rhs_scope, Some(VarScope::Other(_)))
+                {
+                    host.on_unhandled_op(
+                        cur_script_id,
+                        cur_pc,
+                        insn.opcode,
+                        "unsupported assignment",
+                    );
+                }
+                self.write_var(host, scope, var_id, next);
                 self.state.pc = cur_pc + 1;
                 Ok(VmYield::Continue)
             }
             IrOp::CondGuard { clauses } => {
-                let passed = clauses.iter().all(|c| self.eval_clause(c));
-                self.state.pc = if passed { cur_pc + 1 } else { cur_pc + 2 };
+                self.state.pc = self.eval_guard(
+                    host,
+                    insn.opcode,
+                    &clauses,
+                    "IF_GUARD",
+                    cur_pc + 1,
+                    cur_pc + 2,
+                );
                 Ok(VmYield::Continue)
             }
             IrOp::BranchIf {
@@ -748,12 +945,13 @@ impl ScriptVm {
                 target_insn,
                 jump_when_true,
             } => {
-                let passed = self.eval_clause(&clause);
-                self.state.pc = if passed == jump_when_true {
-                    target_insn
+                let (if_true, if_false) = if jump_when_true {
+                    (target_insn, cur_pc + 1)
                 } else {
-                    cur_pc + 1
+                    (cur_pc + 1, target_insn)
                 };
+                self.state.pc =
+                    self.eval_guard(host, insn.opcode, &[clause], "BRANCH_IF", if_true, if_false);
                 Ok(VmYield::Continue)
             }
             IrOp::Jump { target_insn } => {
@@ -1124,7 +1322,9 @@ impl ScriptVm {
             IrOp::TomoRankCheck => {
                 // Empirically verified in _tomo_aruaru@159: checks L[997] (VL_TOMO_CHECK).
                 if let Some(score) = host.on_tomo_rank_check() {
-                    self.set_var(VarScope::Local, 997, score);
+                    self.write_var(host, VarScope::Local, 997, score);
+                } else {
+                    host.on_unhandled_op(cur_script_id, cur_pc, insn.opcode, "TOMO_RANK_CHECK");
                 }
                 self.state.pc = cur_pc + 1;
                 Ok(VmYield::Continue)
@@ -1139,6 +1339,7 @@ impl ScriptVm {
                 Ok(VmYield::Continue)
             }
             IrOp::LayerGroup { .. } => {
+                host.on_unhandled_op(cur_script_id, cur_pc, insn.opcode, "LAYER_GROUP");
                 self.state.pc = cur_pc + 1;
                 Ok(VmYield::Continue)
             }
@@ -1154,6 +1355,7 @@ impl ScriptVm {
                 } else {
                     else_target.unwrap_or(end_target)
                 };
+                host.on_branch_eval(cur_script_id, cur_pc, &expr, cond, self.state.pc);
                 Ok(VmYield::Continue)
             }
             IrOp::MapSelectChoice { entries } => {
@@ -1218,7 +1420,8 @@ impl ScriptVm {
                 })
             }
             IrOp::Live2dInteractive { opcode, words } => {
-                host.on_game_command(
+                self.game_command(
+                    host,
                     opcode,
                     if opcode == 1007 {
                         "LIVE2D_INTERACTIVE"
@@ -1405,7 +1608,7 @@ impl ScriptVm {
                 mnemonic,
                 operands,
             } => {
-                host.on_game_command(opcode, &mnemonic, &operands);
+                self.game_command(host, opcode, &mnemonic, &operands);
                 self.state.pc = cur_pc + 1;
                 Ok(VmYield::Continue)
             }

@@ -11,4 +11,4 @@ pub use audio::{AndroidAudioBridge, AndroidAudioMixer};
 pub use gamepad::{map_android_raw_keycode, AndroidGamepadState};
 pub use gesture::{TouchGesture, TouchGestureRecognizer, TouchPhase};
 pub use movie::{prepare_android_movie, prepare_from_demuxer, PreparedAndroidMovie, OGWV_MAGIC};
-pub use session::{AndroidLaunchConfig, AndroidPlayerState, AndroidSessionConfig};
+pub use session::{AndroidLaunchConfig, AndroidPlayerState, AndroidSession, AndroidSessionConfig};

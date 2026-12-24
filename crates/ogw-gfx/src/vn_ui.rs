@@ -156,6 +156,187 @@ pub struct MobileTouchHudView<'a> {
     pub can_switch_disc: bool,
 }
 
+/// One warning or error in the inspector's recent diagnostics.
+#[derive(Clone, Copy)]
+pub struct DebugDiagnosticView<'a> {
+    pub is_error: bool,
+    pub message: &'a str,
+}
+
+/// Read-only snapshot of the active disc, VM and presentation state.
+/// Supply trace and diagnostics oldest first. Summary rows include their own
+/// labels (e.g. "BG", "Live2D", "Voice") and have room for about 50 ASCII chars.
+#[derive(Default)]
+pub struct DebugInspectorView<'a> {
+    pub disc_id: &'a str,
+    pub generation: &'a str,
+    pub script_stem: &'a str,
+    pub pc: usize,
+    pub fps: f32,
+    pub frame_ms: f32,
+    pub errors: usize,
+    pub warnings: usize,
+    pub trace: &'a [String],
+    pub layers: &'a [String],
+    pub actors: &'a [String],
+    pub audio: &'a [String],
+    pub diagnostics: &'a [DebugDiagnosticView<'a>],
+}
+
+/// Keep a single row within its column, even for long paths and CJK text.
+fn inspector_text<'a>(
+    atlas: &GlyphAtlas,
+    text: &'a str,
+    width: f32,
+    scale: f32,
+) -> std::borrow::Cow<'a, str> {
+    let advance = |ch| atlas.font().advance_px(ch, 8.0 * scale) / scale;
+    let mut remaining = width;
+    let mut end = 0;
+    let ellipsis = advance('…');
+    for (i, ch) in text.char_indices() {
+        remaining -= advance(ch);
+        if remaining < 0.0 || ch.is_control() {
+            return format!("{}…", &text[..end]).into();
+        }
+        if remaining >= ellipsis {
+            end = i + ch.len_utf8();
+        }
+    }
+    text.into()
+}
+
+/// Draw a non-interactive inspector below the touch bar and above the dialogue
+/// nameplate. Emit interactive menus afterwards to keep their controls visible.
+pub fn push_debug_inspector_ui(
+    out: &mut Vec<QuadCommand>,
+    atlas: &mut GlyphAtlas,
+    view: &DebugInspectorView<'_>,
+    viewport_scale: f32,
+) {
+    const TEXT: [f32; 4] = [0.91, 0.94, 1.0, 1.0];
+    const ACCENT: [f32; 4] = [0.49, 0.88, 1.0, 1.0];
+    const MUTED: [f32; 4] = [0.68, 0.75, 0.84, 1.0];
+    const ERROR: [f32; 4] = [1.0, 0.48, 0.46, 1.0];
+    const WARN: [f32; 4] = [1.0, 0.76, 0.31, 1.0];
+    let scale = viewport_scale.max(0.75);
+    let pc = format!(" @ {}", view.pc);
+    let pc_width = atlas.measure_plain_width(&pc, 8.0, scale);
+    let mut label = |out: &mut Vec<QuadCommand>, text: &str, x, y, width, color| {
+        let text = inspector_text(atlas, text, width, scale);
+        atlas.push_plain_text(out, &text, x, y, 8.0, scale, color, false)
+    };
+
+    out.push(QuadCommand::solid_hud(
+        [6.0, 24.0, 468.0, 140.0],
+        [0.025, 0.04, 0.075, 0.78],
+    ));
+    out.push(QuadCommand::solid_hud(
+        [6.0, 24.0, 468.0, 16.0],
+        [0.08, 0.15, 0.24, 0.86],
+    ));
+    out.push(QuadCommand::solid_hud(
+        [233.0, 44.0, 0.75, 116.0],
+        [0.45, 0.68, 0.87, 0.46],
+    ));
+    label(out, view.disc_id, 12.0, 28.0, 55.0, ACCENT);
+    label(out, view.generation, 70.0, 28.0, 41.0, MUTED);
+    let stem_width = label(out, view.script_stem, 114.0, 28.0, 151.0 - pc_width, TEXT);
+    label(out, &pc, 114.0 + stem_width, 28.0, pc_width + 1.0, ACCENT);
+    let timing = format!("{:.1} FPS   {:.1} ms", view.fps, view.frame_ms);
+    label(out, &timing, 270.0, 28.0, 96.0, TEXT);
+    for (x, name, count, tint) in [
+        (370.0, "ERR", view.errors, ERROR),
+        (421.0, "WARN", view.warnings, WARN),
+    ] {
+        let color = if count == 0 { MUTED } else { tint };
+        out.push(QuadCommand::solid_hud(
+            [x, 26.0, 48.0, 12.0],
+            [color[0], color[1], color[2], 0.15],
+        ));
+        label(out, &format!("{name} {count}"), x + 3.0, 28.0, 43.0, color);
+    }
+
+    label(
+        out,
+        "IR  /  VARIABLES  /  BRANCHES",
+        12.0,
+        43.0,
+        216.0,
+        ACCENT,
+    );
+    let trace = &view.trace[view.trace.len().saturating_sub(12)..];
+    for (i, line) in trace.iter().enumerate() {
+        let y = 53.0 + 9.0 * i as f32;
+        let latest = i + 1 == trace.len();
+        if latest {
+            out.push(QuadCommand::solid_hud(
+                [9.0, y - 0.5, 221.0, 9.0],
+                [0.18, 0.53, 0.75, 0.32],
+            ));
+        }
+        label(
+            out,
+            line,
+            12.0,
+            y,
+            216.0,
+            if latest { ACCENT } else { TEXT },
+        );
+    }
+    if trace.is_empty() {
+        label(out, "Waiting for events", 12.0, 53.0, 216.0, MUTED);
+    }
+
+    label(
+        out,
+        "LAYERS  /  ACTORS  /  AUDIO",
+        239.0,
+        43.0,
+        230.0,
+        ACCENT,
+    );
+    let groups = [
+        (view.layers, "No layers", TEXT),
+        (view.actors, "No actors", [0.8, 0.76, 1.0, 1.0]),
+        (view.audio, "Audio idle", [0.59, 0.93, 0.79, 1.0]),
+    ];
+    // Each group can use up to three rows plus any space left by shorter groups.
+    let mut spare = 9 - groups
+        .iter()
+        .map(|(rows, _, _)| rows.len().clamp(1, 3))
+        .sum::<usize>();
+    let mut y = 53.0;
+    for (rows, empty, color) in groups {
+        if rows.is_empty() {
+            label(out, empty, 239.0, y, 230.0, MUTED);
+            y += 9.0;
+        }
+        let extra = spare.min(rows.len().saturating_sub(3));
+        spare -= extra;
+        for row in rows.iter().take(3 + extra) {
+            label(out, row, 239.0, y, 230.0, color);
+            y += 9.0;
+        }
+    }
+
+    let recent = &view.diagnostics[view.diagnostics.len().saturating_sub(3)..];
+    for (i, entry) in recent.iter().enumerate() {
+        let y = 134.0 + 9.0 * i as f32;
+        let (name, color) = if entry.is_error {
+            ("ERR", ERROR)
+        } else {
+            ("WARN", WARN)
+        };
+        out.push(QuadCommand::solid_hud(
+            [237.0, y - 0.5, 234.0, 9.0],
+            [color[0], color[1], color[2], 0.13],
+        ));
+        label(out, name, 239.0, y, 24.0, color);
+        label(out, entry.message, 264.0, y, 204.0, color);
+    }
+}
+
 /// Emits crisp HiDPI dialogue box, speaker nameplate, ruby-formatted dialogue text, and status badges
 /// in virtual `480×272` PSP space.
 pub fn push_dialogue_box_ui(
@@ -1274,7 +1455,80 @@ pub fn push_mobile_touch_hud_ui(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compositor::TextureRef;
     use crate::text::JapaneseFont;
+
+    #[test]
+    fn inspector_keeps_recent_rows_in_hud_bounds_at_multiple_scales() {
+        let mut atlas = GlyphAtlas::new(JapaneseFont::fallback());
+        let trace = vec!["分岐".repeat(100); 20];
+        let view = DebugInspectorView {
+            disc_id: "TEST-00001",
+            generation: "Gen2_0",
+            script_stem: &"長い名前".repeat(30),
+            pc: 120,
+            fps: 60.0,
+            frame_ms: 16.7,
+            warnings: 1,
+            errors: 2,
+            trace: &trace,
+            layers: &["BG 01  CG 04".into(), "CutIn 03  Portrait 1".into()],
+            actors: &["Live2D #1 (10,20) 3 meshes 2 textures lip 0.5".into()],
+            audio: &["BGM A".into(), "SE B".into(), "Voice C".into()],
+            diagnostics: &[
+                DebugDiagnosticView {
+                    is_error: false,
+                    message: &trace[0],
+                },
+                DebugDiagnosticView {
+                    is_error: true,
+                    message: "missing asset",
+                },
+            ],
+        };
+        for scale in [0.75, 1.0, 2.0, 3.5] {
+            let mut quads = Vec::new();
+            push_debug_inspector_ui(&mut quads, &mut atlas, &view, scale);
+            assert!(quads
+                .iter()
+                .any(|q| matches!(q.texture, TextureRef::SolidWhite)));
+            for q in &quads {
+                let [x, y, w, h] = q.rect;
+                assert!(!q.apply_camera && w > 0.0 && h > 0.0);
+                assert!(x >= 6.0 && x + w <= 474.0 && y >= 24.0 && y + h <= 164.0);
+                assert!(q
+                    .uv
+                    .into_iter()
+                    .chain(q.color)
+                    .all(|v| (0.0..=1.0).contains(&v)));
+                assert!(q.uv[0] < q.uv[2] && q.uv[1] < q.uv[3]);
+            }
+            let glyphs = quads
+                .iter()
+                .filter(|q| matches!(q.texture, TextureRef::GlyphAtlas));
+            let trace_rows = glyphs
+                .clone()
+                .filter(|q| q.rect[0] == 12.0 && q.rect[1] > 50.0);
+            assert_eq!(trace_rows.count(), 12);
+            for message_color in [[1.0, 0.76, 0.31, 1.0], [1.0, 0.48, 0.46, 1.0]] {
+                assert!(glyphs
+                    .clone()
+                    .any(|q| q.rect[0] >= 264.0 && q.rect[1] > 130.0 && q.color == message_color));
+            }
+        }
+    }
+
+    #[test]
+    fn inspector_truncates_by_glyph_width_and_handles_empty_state() {
+        let mut atlas = GlyphAtlas::new(JapaneseFont::fallback());
+        assert_eq!(inspector_text(&atlas, "日本語テスト", 24.0, 2.0), "日本…");
+        assert_eq!(inspector_text(&atlas, "abc", 14.0, 2.0), "abc");
+        let mut quads = Vec::new();
+        push_debug_inspector_ui(&mut quads, &mut atlas, &DebugInspectorView::default(), 2.0);
+        assert!(quads
+            .iter()
+            .any(|q| matches!(q.texture, TextureRef::GlyphAtlas)));
+    }
 
     #[test]
     fn builds_dialogue_choice_tsukkomi_and_backlog_quads() {

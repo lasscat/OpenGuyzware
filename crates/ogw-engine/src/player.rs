@@ -209,6 +209,8 @@ impl AudioOutputBackend for NullAudioBackend {
 /// Platform-independent player action shared across keyboard, gamepad, and mobile touch gestures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayerAction {
+    ToggleDebugOverlay,
+    DumpDiagnosticSnapshot,
     Advance,
     CancelOrHideUi,
     NavigateUp,
@@ -302,66 +304,109 @@ pub enum ToradoraExtraTab {
 
 /// Dispatches all queued `AudioCue`s from `SceneRuntime` into any [`AudioOutputBackend`].
 pub fn dispatch_audio_cues(runtime: &mut SceneRuntime, audio: &mut impl AudioOutputBackend) {
+    use crate::{DiagnosticCategory::Audio, DiagnosticSeverity};
     for cue in runtime.drain_audio_cues() {
-        match cue {
+        let result = match &cue {
             AudioCue::PlayBgm {
-                channel,
-                track_id,
-                volume,
-            } => {
-                if let Ok(Some(track)) = runtime.host().decode_bgm(channel, track_id) {
-                    if let Some(slot) = runtime
-                        .host_mut()
-                        .state
-                        .active_bgm_label
-                        .get_mut(usize::from(channel))
-                    {
-                        *slot = Some(track.track_label);
-                    }
-                    audio.set_bgm_looping(channel, true);
-                    let _ = audio.play_bgm(channel, track.decoded, volume);
-                }
-            }
+                channel, track_id, ..
+            } => runtime.host().decode_bgm(*channel, *track_id),
+            AudioCue::PlaySe { se_id, .. } => runtime.host_mut().decode_se(*se_id),
+            AudioCue::PlayVoice { voice_id, .. } => runtime.host().decode_voice(*voice_id),
+            AudioCue::PlayNamedBgm { path, .. } => runtime.host_mut().decode_named_bgm(path),
+            AudioCue::PlayNamedSe { path, .. } => runtime.host_mut().decode_named_se(path),
+            AudioCue::PlayNamedVoice { path, .. } => runtime.host_mut().decode_named_voice(path),
             AudioCue::StopBgm { channel, .. } => {
-                audio.stop_bgm(channel);
-            }
-            AudioCue::PlaySe { se_id, volume } => {
-                if let Ok(Some(track)) = runtime.host_mut().decode_se(se_id) {
-                    runtime.host_mut().state.last_se_label = Some(track.track_label);
-                    let _ = audio.play_se(track.decoded, volume);
-                }
+                audio.stop_bgm(*channel);
+                continue;
             }
             AudioCue::StopSe { .. } => {
                 audio.stop_all_se();
-            }
-            AudioCue::PlayVoice { voice_id, .. } => {
-                if let Ok(Some(track)) = runtime.host().decode_voice(voice_id) {
-                    let _ = audio.play_voice(track.decoded);
-                }
+                continue;
             }
             AudioCue::StopVoice => {
+                runtime.host_mut().state.active_voice_label = None;
                 audio.stop_voice();
+                continue;
             }
-            AudioCue::PlayNamedBgm { path, volume } => {
-                if let Ok(Some(track)) = runtime.host_mut().decode_named_bgm(&path) {
-                    if let Some(slot) = runtime.host_mut().state.active_bgm_label.get_mut(0) {
-                        *slot = Some(track.track_label);
-                    }
-                    audio.set_bgm_looping(0, true);
-                    let _ = audio.play_bgm(0, track.decoded, volume);
+        };
+        // Construct labels only on failure. Debug-printing a full voice cue would
+        // include its entire lip-sync envelope.
+        let label = || match &cue {
+            AudioCue::PlayBgm {
+                channel, track_id, ..
+            } => format!("BGM ch={channel} track={track_id}"),
+            AudioCue::PlaySe { se_id, .. } => format!("SE #{se_id}"),
+            AudioCue::PlayVoice { voice_id, .. } => format!("Voice bank clip #{voice_id}"),
+            AudioCue::PlayNamedBgm { path, .. } => format!("BGM {path}"),
+            AudioCue::PlayNamedSe { path, .. } => format!("SE {path}"),
+            AudioCue::PlayNamedVoice { path, .. } => format!("Voice {path}"),
+            _ => unreachable!(),
+        };
+        let track = match result {
+            Ok(Some(track)) => track,
+            Ok(None) => {
+                let bank = if runtime.host().generation() == ogw_vfs::EngineGeneration::CpkAno
+                    && !matches!(cue, AudioCue::PlayNamedSe { .. })
+                {
+                    " in ACB/AWB"
+                } else {
+                    ""
+                };
+                runtime.diagnostics_mut().emit(
+                    DiagnosticSeverity::Warn,
+                    Audio,
+                    "missing_asset",
+                    format!("{} not found{bank}", label()),
+                );
+                continue;
+            }
+            Err(err) => {
+                runtime.diagnostics_mut().emit(
+                    DiagnosticSeverity::Error,
+                    Audio,
+                    "audio_decode",
+                    format!("{} decode failed: {err}", label()),
+                );
+                continue;
+            }
+        };
+        let playback = match &cue {
+            AudioCue::PlayNamedBgm { volume, .. } | AudioCue::PlayBgm { volume, .. } => {
+                let channel = if let AudioCue::PlayBgm { channel, .. } = cue {
+                    channel
+                } else {
+                    0
+                };
+                if let Some(slot) = runtime
+                    .host_mut()
+                    .state
+                    .active_bgm_label
+                    .get_mut(usize::from(channel))
+                {
+                    *slot = Some(track.track_label);
                 }
+                audio.set_bgm_looping(channel, true);
+                audio.play_bgm(channel, track.decoded, *volume)
             }
-            AudioCue::PlayNamedSe { path, volume } => {
-                if let Ok(Some(track)) = runtime.host_mut().decode_named_se(&path) {
-                    runtime.host_mut().state.last_se_label = Some(track.track_label);
-                    let _ = audio.play_se(track.decoded, volume);
-                }
+            AudioCue::PlaySe { volume, .. } | AudioCue::PlayNamedSe { volume, .. } => {
+                runtime.host_mut().state.last_se_label = Some(track.track_label);
+                audio.play_se(track.decoded, *volume)
             }
-            AudioCue::PlayNamedVoice { path, .. } => {
-                if let Ok(Some(track)) = runtime.host_mut().decode_named_voice(&path) {
-                    let _ = audio.play_voice(track.decoded);
-                }
+            AudioCue::PlayVoice { .. } | AudioCue::PlayNamedVoice { .. } => {
+                let result = audio.play_voice(track.decoded);
+                runtime.host_mut().state.active_voice_label =
+                    result.is_ok().then_some(track.track_label);
+                result
             }
+            _ => unreachable!(),
+        };
+        if let Err(err) = playback {
+            runtime.diagnostics_mut().emit(
+                DiagnosticSeverity::Error,
+                Audio,
+                "audio_output",
+                format!("{} playback failed: {err}", label()),
+            );
         }
     }
 }
@@ -439,6 +484,9 @@ impl Default for GalleryUiState {
 /// `wgpu` `SceneCompositor` command builder, virtual `480×272` touch/pointer hit-testing,
 /// and multi-channel audio cue dispatching with zero platform duplication.
 pub struct VnPlayerCore {
+    pub debug_overlay_visible: bool,
+    diagnostic_dump_requested: bool,
+    frame_ms: f32,
     pub runtime: SceneRuntime,
     pub save_manager: SaveManager,
     pub system_save: SystemSave,
@@ -486,8 +534,26 @@ impl VnPlayerCore {
         save_dir: Option<&PathBuf>,
         show_touch_hud: bool,
     ) -> Result<Self> {
+        Self::open_with_diagnostics(
+            mount,
+            start_script,
+            save_dir,
+            show_touch_hud,
+            crate::DiagnosticConfig::from_env(),
+        )
+    }
+
+    /// Applies the platform's log configuration before loading the entry script.
+    pub fn open_with_diagnostics(
+        mount: MultiDiscMount,
+        start_script: Option<&str>,
+        save_dir: Option<&PathBuf>,
+        show_touch_hud: bool,
+        config: crate::DiagnosticConfig,
+    ) -> Result<Self> {
         let series_id = mount.logical_series_id().to_string();
-        let mut runtime = SceneRuntime::open_multi_disc(mount, start_script)?;
+        let mut runtime =
+            SceneRuntime::open_multi_disc_with_diagnostics(mount, start_script, config)?;
         let save_manager = match save_dir {
             Some(dir) => SaveManager::new(dir),
             None => SaveManager::default_for_series(&series_id),
@@ -504,6 +570,9 @@ impl VnPlayerCore {
         let glyph_atlas = GlyphAtlas::new(font);
 
         let mut core = Self {
+            debug_overlay_visible: false,
+            diagnostic_dump_requested: false,
+            frame_ms: 0.0,
             runtime,
             save_manager,
             system_save,
@@ -538,6 +607,11 @@ impl VnPlayerCore {
         };
         core.reload_title_assets();
         Ok(core)
+    }
+
+    /// The platform consumes the request after rendering so it can attach a GPU capture.
+    pub fn take_diagnostic_dump_request(&mut self) -> bool {
+        std::mem::take(&mut self.diagnostic_dump_requested)
     }
 
     /// Returns `true` once if the user chose "Game Library" on the native Title Screen.
@@ -707,7 +781,14 @@ impl VnPlayerCore {
         self.settings = self.settings.clone().sanitized();
         self.runtime.apply_settings(&self.settings);
         self.audio_volumes_synced = false;
-        let _ = self.save_manager.save_settings(&self.settings);
+        if let Err(err) = self.save_manager.save_settings(&self.settings) {
+            self.runtime.diagnostics_mut().emit(
+                crate::DiagnosticSeverity::Error,
+                crate::DiagnosticCategory::Save,
+                "save_settings",
+                err.to_string(),
+            );
+        }
     }
 
     /// Syncs `UserSettings` channel volumes into `audio` immediately.
@@ -728,6 +809,7 @@ impl VnPlayerCore {
         dt_seconds: f32,
         audio: &mut impl AudioOutputBackend,
     ) -> std::result::Result<(), String> {
+        self.frame_ms = dt_seconds.max(0.0) * 1000.0;
         let dt = dt_seconds.clamp(0.0, 0.1);
         self.elapsed_secs += dt;
 
@@ -804,7 +886,24 @@ impl VnPlayerCore {
     /// Persists the shared cross-disc `system.json` (global flags, `zz2`, `zz3`, CGs, BGMs, flowchart nodes).
     pub fn persist_system_save(&mut self) {
         self.system_save = self.runtime.export_system_save(Some(&self.system_save));
-        let _ = self.save_manager.save_system_save(&self.system_save);
+        if let Err(err) = self.save_manager.save_system_save(&self.system_save) {
+            self.runtime.diagnostics_mut().emit(
+                crate::DiagnosticSeverity::Error,
+                crate::DiagnosticCategory::Save,
+                "system_save",
+                err.to_string(),
+            );
+        }
+    }
+
+    fn notify_save_failure(&mut self, message: String) {
+        self.runtime.diagnostics_mut().emit(
+            crate::DiagnosticSeverity::Error,
+            crate::DiagnosticCategory::Save,
+            "save_failure",
+            &message,
+        );
+        self.notify(message);
     }
 
     pub fn quick_save(&mut self) {
@@ -827,7 +926,7 @@ impl VnPlayerCore {
                 self.slot_thumb_cache.remove(&0);
                 self.notify("Quick Saved");
             }
-            Err(err) => self.notify(format!("Quick Save failed: {err}")),
+            Err(err) => self.notify_save_failure(format!("Quick Save failed: {err}")),
         }
     }
 
@@ -857,7 +956,7 @@ impl VnPlayerCore {
                 self.slot_thumb_cache.remove(&(slot + 1));
                 self.notify(format!("Saved to Slot {}", slot + 1));
             }
-            Err(err) => self.notify(format!("Save Slot {} failed: {err}", slot + 1)),
+            Err(err) => self.notify_save_failure(format!("Save Slot {} failed: {err}", slot + 1)),
         }
     }
 
@@ -912,7 +1011,7 @@ impl VnPlayerCore {
                 self.dispatch_audio(audio);
                 self.notify(ok_msg);
             }
-            Err(err) => self.notify(format!("Restore failed: {err}")),
+            Err(err) => self.notify_save_failure(format!("Restore failed: {err}")),
         }
     }
 
@@ -960,6 +1059,14 @@ impl VnPlayerCore {
     pub fn handle_action(&mut self, action: PlayerAction, audio: &mut impl AudioOutputBackend) {
         // Global overlay shortcut actions work from any screen
         match action {
+            PlayerAction::ToggleDebugOverlay => {
+                self.debug_overlay_visible = !self.debug_overlay_visible;
+                return;
+            }
+            PlayerAction::DumpDiagnosticSnapshot => {
+                self.diagnostic_dump_requested = true;
+                return;
+            }
             PlayerAction::OpenTitleMenu => {
                 self.play_ui_sfx(UiSfxKind::Confirm, audio);
                 if self.overlay_mode == PlayerOverlayMode::TitleMenu {
@@ -1118,7 +1225,9 @@ impl VnPlayerCore {
                 self.play_ui_sfx(UiSfxKind::Confirm, audio);
                 self.open_save_slot_overlay(PlayerOverlayMode::InGame);
             }
-            PlayerAction::OpenTitleMenu
+            PlayerAction::ToggleDebugOverlay
+            | PlayerAction::DumpDiagnosticSnapshot
+            | PlayerAction::OpenTitleMenu
             | PlayerAction::OpenFlowchart
             | PlayerAction::OpenGallery
             | PlayerAction::OpenSettings => {}
@@ -2625,6 +2734,10 @@ impl VnPlayerCore {
             }
         }
 
+        if self.debug_overlay_visible && self.overlay_mode != PlayerOverlayMode::InGame {
+            self.render_debug_inspector(&mut ui_quads, vp.scale, &[]);
+        }
+
         if let Some((ref msg, rem)) = self.toast_message {
             push_banner_ui(
                 &mut ui_quads,
@@ -2708,6 +2821,87 @@ impl VnPlayerCore {
                 clear_color,
             );
         }
+    }
+
+    fn render_debug_inspector(&mut self, ui: &mut Vec<QuadCommand>, scale: f32, actors: &[String]) {
+        let runtime = &self.runtime;
+        let vm = runtime.vm().state();
+        let d = runtime.diagnostics();
+        let s = runtime.state();
+        let trace: Vec<_> = d
+            .trace()
+            .iter()
+            .skip(d.trace().len().saturating_sub(12))
+            .map(|op| runtime.host().expand_trace(op).summary())
+            .collect();
+        let layers: Vec<_> = s
+            .layers
+            .values()
+            .filter(|l| l.visible)
+            .map(|l| {
+                format!(
+                    "{:?} #{} α{:.2} {}",
+                    l.layer,
+                    l.image_id,
+                    l.alpha,
+                    l.asset_path.as_deref().unwrap_or("unresolved")
+                )
+            })
+            .collect();
+        let mut audio = Vec::new();
+        for (i, label) in s.active_bgm_label.iter().enumerate() {
+            if let Some(label) = label {
+                audio.push(format!("BGM {i} {label}"));
+            }
+        }
+        if let Some(voice) = &s.active_voice_label {
+            audio.push(format!("Voice {voice}"));
+        } else if let Some(v) = &s.dialogue {
+            if v.voice_id >= 0 || v.voicepack_entry.is_some() {
+                audio.push(format!(
+                    "Voice #{} {:.0}ms lip={}",
+                    v.voice_id,
+                    v.voice_elapsed_ms,
+                    v.voicepack_entry.is_some()
+                ));
+            }
+        }
+        if let Some(se) = &s.last_se_label {
+            audio.push(format!("SE {se}"));
+        }
+        let warnings = d.warnings_and_errors();
+        let diagnostics: Vec<_> = warnings
+            .iter()
+            .skip(warnings.len().saturating_sub(3))
+            .map(|e| ogw_gfx::DebugDiagnosticView {
+                is_error: e.severity == crate::DiagnosticSeverity::Error,
+                message: &e.message,
+            })
+            .collect();
+        let view = ogw_gfx::DebugInspectorView {
+            disc_id: runtime.host().disc_id(),
+            generation: &format!("{:?}", runtime.host().generation()),
+            script_stem: runtime
+                .host()
+                .resolved_scripts()
+                .get(vm.script_id)
+                .map_or("?", |r| r.stem.as_str()),
+            pc: vm.pc,
+            frame_ms: self.frame_ms,
+            fps: if self.frame_ms > 0.0 {
+                1000.0 / self.frame_ms
+            } else {
+                0.0
+            },
+            warnings: d.counters.warnings,
+            errors: d.counters.errors,
+            trace: &trace,
+            layers: &layers,
+            actors,
+            audio: &audio,
+            diagnostics: &diagnostics,
+        };
+        ogw_gfx::push_debug_inspector_ui(ui, &mut self.glyph_atlas, &view, scale);
     }
 
     fn render_title_overlay(
@@ -3718,6 +3912,9 @@ impl VnPlayerCore {
         ui_quads: &mut Vec<QuadCommand>,
         vp_scale: f32,
     ) {
+        // Count the submitted meshes during the normal draw pass. Re-evaluating a rig
+        // for the inspector would add work and could change its animation state.
+        let mut actor_rows = Vec::new();
         // 0. Live PMF video frame (when external video decoder bridge is active)
         if let Some(ref video_key) = self.active_video_frame_key {
             commands.push(DrawCommand::Quad(QuadCommand::textured_hud(
@@ -3780,6 +3977,7 @@ impl VnPlayerCore {
                     tex_keys.push(key);
                 }
                 let actor_tint = actor.effective_tint();
+                let start = commands.len();
                 for mesh in actor.evaluate_meshes_virtual() {
                     let Some(tex_key) = tex_keys.get(mesh.texture_index as usize) else {
                         continue;
@@ -3803,6 +4001,17 @@ impl VnPlayerCore {
                         blend,
                     )));
                 }
+                if self.debug_overlay_visible {
+                    actor_rows.push(format!(
+                        "Live2D #{} ({:.0},{:.0}) {} mesh {} tex lip {:.2}",
+                        actor.slot,
+                        actor.x,
+                        actor.y,
+                        commands.len() - start,
+                        actor.textures.len(),
+                        actor.instance.mouth_open(),
+                    ));
+                }
             }
 
             // 2b. MotionPortrait / 3D Rig actor (`OP 800..823` in Toradora! Portable!) + `.fgeo2` stage prop
@@ -3813,6 +4022,16 @@ impl VnPlayerCore {
                             .ensure_texture(device, queue, key, img.width, img.height, &img.rgba);
                     }
                     let mut meshes = actor.evaluate_meshes_virtual();
+                    if self.debug_overlay_visible {
+                        let [x, y, _, _] = actor.instance.viewport;
+                        actor_rows.push(format!(
+                            "MP #{} ({x:.0},{y:.0}) {} mesh {} tex lip {:.2}",
+                            actor.model_id,
+                            meshes.len(),
+                            actor.all_textures().count(),
+                            actor.instance.mouth_open,
+                        ));
+                    }
                     meshes.sort_by_key(|m| m.draw_order);
                     for mesh in meshes {
                         let is_solid = mesh.texture_key == FGEO2_SOLID_TEXTURE_KEY;
@@ -3853,6 +4072,32 @@ impl VnPlayerCore {
             for portrait in state.portraits.values() {
                 if !portrait.visible || portrait.alpha <= 0.001 {
                     continue;
+                }
+                if self.debug_overlay_visible {
+                    let path = portrait.asset_path.as_deref().unwrap_or_default();
+                    let kind = if path
+                        .rsplit_once('.')
+                        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("sup"))
+                    {
+                        "Sup"
+                    } else if matches!(
+                        self.runtime.host().vfs().features().portrait_backend,
+                        ogw_vfs::PortraitBackend::LayeredSprite2d
+                            | ogw_vfs::PortraitBackend::Live2dAndLayeredSprite2d
+                    ) || path.to_ascii_lowercase().contains("bustup")
+                    {
+                        "BustUp"
+                    } else {
+                        "Sprite"
+                    };
+                    actor_rows.push(format!(
+                        "{kind} #{} ({:.0},{:.0}) 0 mesh {} tex lip {:.2}",
+                        portrait.slot,
+                        portrait.x,
+                        portrait.y,
+                        portrait.layers.as_ref().map_or(0, |layers| layers.len()),
+                        portrait.mouth_open,
+                    ));
                 }
                 if let (Some(ref path), Some(ref layers)) = (&portrait.asset_path, &portrait.layers)
                 {
@@ -3938,6 +4183,10 @@ impl VnPlayerCore {
                     [r, g, b, state.screen_overlay.alpha],
                 )));
             }
+        }
+
+        if self.debug_overlay_visible {
+            self.render_debug_inspector(ui_quads, vp_scale, &actor_rows);
         }
 
         // 6. HiDPI VN UI overlays (skipped when `ui_hidden == true`)
@@ -4471,6 +4720,81 @@ mod tests {
             ("script", &script_gpda),
         ]);
         std::fs::write(root.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+    }
+
+    #[test]
+    fn inspector_toggle_audio_failures_and_snapshot_round_trip() {
+        use ogw_script::{ObjOperands, VmHost};
+        let base = std::env::temp_dir().join(format!(
+            "ogw_diag_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let disc = base.join("disc");
+        build_m7_synthetic_disc(&disc);
+        let mount = MultiDiscMount::open_discs(&[disc], &[], false).unwrap();
+        let mut core = VnPlayerCore::open(mount, None, Some(&base.join("saves")), false).unwrap();
+        let mut audio = NullAudioBackend::default();
+        core.runtime.update(0.016).unwrap();
+        assert_eq!(core.runtime.diagnostics().counters.unhandled_ops, 0);
+        assert_eq!(
+            core.runtime.diagnostics().trace().back().unwrap().opcode,
+            Some(100)
+        );
+        let host = core.runtime.host_mut();
+        assert!(!host.dispatch_game_command(65535, "TEST", &ObjOperands::FixedI32(vec![])));
+        host.on_unhandled_op(1, 2, 65535, "TEST");
+        host.on_invalid_target(1, 2, "choice", 500, 4);
+        host.on_load_bg_by_name("missing_bg", 0);
+        host.on_play_se_by_name("missing_se");
+        host.on_play_voice_by_name("missing_voice");
+        host.on_play_bgm_by_name("missing_bgm", 0);
+        host.on_play_se(100, 100);
+        host.state.audio_cues.push(AudioCue::PlayVoice {
+            voice_id: 37,
+            script_id: 1,
+            insn_index: 2,
+            lip_sync: None,
+        });
+        core.dispatch_audio(&mut audio);
+        let d = core.runtime.diagnostics();
+        assert_eq!(d.counters.unhandled_ops, 1);
+        assert_eq!(d.counters.audio_errors, 5);
+        assert!(d.counters.missing_assets >= 1);
+        assert!(d
+            .warnings_and_errors()
+            .iter()
+            .any(|e| e.code == "invalid_target"));
+        assert!(!core.debug_overlay_visible);
+        core.handle_action(PlayerAction::ToggleDebugOverlay, &mut audio);
+        assert!(core.debug_overlay_visible);
+        let mut ui = Vec::new();
+        core.render_debug_inspector(&mut ui, 1.0, &[]);
+        assert!(!ui.is_empty());
+        core.handle_action(PlayerAction::DumpDiagnosticSnapshot, &mut audio);
+        assert!(core.take_diagnostic_dump_request());
+        assert!(!core.take_diagnostic_dump_request());
+        core.handle_action(PlayerAction::ToggleDebugOverlay, &mut audio);
+        assert!(!core.debug_overlay_visible);
+        let path = core
+            .runtime
+            .dump_report_to_dir(&base, Some(b"png"))
+            .unwrap();
+        assert_eq!(std::fs::read(path.with_extension("png")).unwrap(), b"png");
+        let report: crate::DiagnosticReport =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(report.script_stem, "AKYO_0000A");
+        assert_eq!(report.counters, core.runtime.diagnostics().counters);
+        assert_eq!(report.trace.len(), core.runtime.diagnostics().trace().len());
+        assert_eq!(
+            report.warnings_and_errors.len(),
+            core.runtime.diagnostics().warnings_and_errors().len()
+        );
+        assert!(report.vm["local_vars"].is_object());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

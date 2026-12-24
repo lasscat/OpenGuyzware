@@ -39,11 +39,22 @@ Lookup order:
   4. UMD root filesystem                                    (ISO9660 / extracted folder)
 ```
 
+## Runtime diagnostics
+
+`ogw-engine::diagnostics` attaches a `RuntimeDiagnostics` instance to `SceneHost`. The VM reports the instruction before dispatch, then variable writes, branch outcomes, invalid destinations and commands the host did not handle. The last 128 instructions retain numeric locations and outcomes. Full instruction strings are built on demand from cached IR or during tracing. The inspector builds its text and quads only when visible.
+
+Resolution failures enter the diagnostic stream at the lookup site. The audio dispatcher also reports decoder and playback failures. Scene checks count dialogue frames without a visible background or CG and flag empty text, invalid transforms and offscreen actors. Persistent anomalies can span multiple frames, so frame counts and warning counts can differ.
+
+Events carry a session sequence number, elapsed milliseconds, script ID, stem, PC, severity, category, code and message. `DiagnosticConfig` defaults to a 512-event ring. A separate warning and error history keeps verbose traces from displacing issues. Interactive history is bounded. The finite `diagnose` run retains all issues and uses a silent audio backend to exercise decoding. Log files append across sessions, while sequence numbers restart per session.
+
+`SceneRuntime::diagnostic_report` snapshots disc metadata, VM variables, subsystem state, layers, actors, audio, resolution stats, counters, recent instructions and issues. F11 requests a dump after the desktop compositor and UI finish rendering. The renderer reads the surface directly when possible and otherwise uses a readable render target. `dump_report_to_dir` writes `ogw_diag_<disc_id>_<timestamp>.json` and an optional matching PNG. On Android, `AndroidSession::dump_diagnostic_snapshot` writes JSON under the private save directory. Warnings and errors appear in logcat under `OpenGuyzware`.
+
 ## Library, Save Thumbnails, & Shared Multi-Disc Storage Layout
 
 ```text
 <user-data>/OpenGuyzware/
 ├── library.json                           # Persistent GameLibrary catalog (paired discs, per-game mods, custom fonts, last-played timestamps)
+├── diagnostics/                          # F11 JSON reports and matching PNG screenshots
 ├── covers/
 │   ├── <SERIES_ID>_icon0.png              # Extracted PSP_GAME/ICON0.PNG cover art
 │   └── <SERIES_ID>_pic1.png               # Extracted PSP_GAME/PIC1.PNG background banner

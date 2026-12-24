@@ -16,6 +16,10 @@ use serde::{Deserialize, Serialize};
 use crate::assets::{
     ResolvedAudioHeader, ResolvedAudioTrack, ResolvedGimAsset, SceneAssetResolver,
 };
+use crate::diagnostics::{
+    DiagnosticCategory as Category, DiagnosticConfig, DiagnosticSeverity as Severity,
+    RuntimeDiagnostics,
+};
 use crate::fingerprint::{EngineError, Result};
 use crate::portrait::{
     Live2dPortraitActor, MotionPortraitActor, MpTopicSlot, SavedLive2dPortraitState,
@@ -959,6 +963,7 @@ pub struct SceneState {
     pub backlog: VecDeque<BacklogEntry>,
     pub active_bgm_label: [Option<String>; 2],
     pub last_se_label: Option<String>,
+    pub active_voice_label: Option<String>,
     pub audio_cues: Vec<AudioCue>,
     pub stats: AssetResolutionStats,
 }
@@ -1019,6 +1024,7 @@ impl Default for SceneState {
             backlog: VecDeque::new(),
             active_bgm_label: [None, None],
             last_se_label: None,
+            active_voice_label: None,
             audio_cues: Vec::new(),
             stats: AssetResolutionStats::default(),
         }
@@ -1065,6 +1071,7 @@ impl SceneState {
 /// `VmHost` implementation backing `SceneRuntime` with live VFS asset resolution,
 /// portrait actor state, layer transitions, camera effects, and audio cues.
 pub struct SceneHost {
+    pub diagnostics: RuntimeDiagnostics,
     vfs: MountedVfs,
     generation: EngineGeneration,
     disc_id: String,
@@ -1091,8 +1098,41 @@ pub struct SceneHost {
 }
 
 impl SceneHost {
+    fn resolution_error(&mut self, category: Category, message: String) {
+        self.diagnostics
+            .resolution_error(&mut self.state.stats, category, message);
+    }
+
+    fn missing(&mut self, category: Category, message: String) {
+        self.diagnostics
+            .emit(Severity::Warn, category, "missing_asset", message);
+    }
+
+    fn resolved<T>(
+        &mut self,
+        category: Category,
+        label: std::fmt::Arguments<'_>,
+        result: Result<Option<T>>,
+    ) -> Option<T> {
+        match result {
+            Ok(Some(value)) => return Some(value),
+            Ok(None) => self.missing(category, format!("{label} not found")),
+            Err(err) => self.resolution_error(category, format!("{label}: {err}")),
+        }
+        None
+    }
+
+    fn check_anomalies(&mut self) {
+        self.diagnostics
+            .check_scene_anomalies(&self.state, &self.state.stats);
+    }
+
     /// Opens a `SceneHost` over an owned `MountedVfs`.
-    pub fn open(mut vfs: MountedVfs) -> Result<Self> {
+    pub fn open(vfs: MountedVfs) -> Result<Self> {
+        Self::open_with_diagnostics(vfs, DiagnosticConfig::from_env())
+    }
+
+    pub fn open_with_diagnostics(mut vfs: MountedVfs, config: DiagnosticConfig) -> Result<Self> {
         let generation = vfs.features().generation;
         let is_non_gpda = vfs.features().is_loose_filesystem
             || matches!(generation, EngineGeneration::CpkAno | EngineGeneration::CpkSsb);
@@ -1146,6 +1186,7 @@ impl SceneHost {
             pending_document_yield: false,
             state: SceneState::default(),
             verify_audio_headers: false,
+            diagnostics: RuntimeDiagnostics::new(config),
         })
     }
 
@@ -1186,6 +1227,23 @@ impl SceneHost {
 
     pub fn zz3(&self) -> &Zz3Table {
         &self.zz3
+    }
+
+    /// Resolve compact trace entries lazily, only for a visible inspector or explicit dump.
+    pub(crate) fn expand_trace(&self, entry: &crate::VmTraceEntry) -> crate::VmTraceEntry {
+        let mut expanded = entry.clone();
+        if expanded.ir.is_none() {
+            if let Some(insn) = self
+                .ir_cache
+                .get(&entry.script_id)
+                .and_then(|s| s.instructions.get(entry.pc))
+            {
+                if entry.opcode == Some(insn.opcode) {
+                    expanded.ir = Some(format!("{:?}", insn.op));
+                }
+            }
+        }
+        expanded
     }
 
     pub fn resolved_scripts(&self) -> &[ResolvedScriptEntry] {
@@ -1760,16 +1818,20 @@ impl SceneHost {
                     entry.set_asset(asset.path, asset.layers);
                 }
                 Ok(None) => {
+                    self.missing(
+                        Category::Portrait,
+                        format!("Portrait/BustUp slot {slot} not found"),
+                    );
                     self.state
                         .portraits
                         .entry(slot)
                         .or_insert_with(|| StaticSpritePortrait::new(slot));
                 }
                 Err(err) => {
-                    self.state
-                        .stats
-                        .resolution_errors
-                        .push(format!("portrait slot {slot}: {err}"));
+                    self.resolution_error(
+                        Category::Portrait,
+                        format!("Portrait/BustUp slot {slot}: {err}"),
+                    );
                     self.state
                         .portraits
                         .entry(slot)
@@ -1896,10 +1958,10 @@ impl SceneHost {
                 }
                 Ok(None) => None,
                 Err(err) => {
-                    self.state
-                        .stats
-                        .resolution_errors
-                        .push(format!("MotionPortrait model {model_id}: {err}"));
+                    self.resolution_error(
+                        Category::Portrait,
+                        format!("MotionPortrait model {model_id}: {err}"),
+                    );
                     None
                 }
             };
@@ -1907,10 +1969,22 @@ impl SceneHost {
         // Attach companion animated 3D `.fmdl`+`.fskl`+`.fmot` rig (or instantiate it directly
         // when no 2.5D MP_*.dat bundle exists for this model_id) and attach `.fgeo2` stage prop!
         let bundle_hint = actor_opt.as_ref().map(|a| a.bundle_name.clone());
-        if let Ok(Some((rig_name, rig_inst, rig_textures, active_mot))) = self
-            .assets
-            .resolve_3d_rig_for_mp_model(&mut self.vfs, model_id, bundle_hint.as_deref())
-        {
+        let rig = self.assets.resolve_3d_rig_for_mp_model(
+            &mut self.vfs,
+            model_id,
+            bundle_hint.as_deref(),
+        );
+        let rig = match rig {
+            Ok(rig) => rig,
+            Err(err) => {
+                self.resolution_error(
+                    Category::Portrait,
+                    format!("MotionPortrait rig {model_id}: {err}"),
+                );
+                None
+            }
+        };
+        if let Some((rig_name, rig_inst, rig_textures, active_mot)) = rig {
             if let Some(ref mut actor) = actor_opt {
                 if actor.active_motion_name.is_none() {
                     actor.active_motion_name = active_mot;
@@ -1932,6 +2006,12 @@ impl SceneHost {
             {
                 actor.set_stage_prop(prop_name, geo);
             }
+        }
+        if actor_opt.is_none() {
+            self.missing(
+                Category::Portrait,
+                format!("MotionPortrait model {model_id} not found"),
+            );
         }
         actor_opt
     }
@@ -2190,6 +2270,10 @@ impl SceneHost {
 
     fn load_funi_actor(&mut self, query: &str, preferred_motion: Option<&str>) {
         let Some(entry) = self.assets.find_funi_entry(query) else {
+            self.missing(
+                Category::Portrait,
+                format!("MotionPortrait .funi {query} not found"),
+            );
             return;
         };
         // Reuse the already-loaded `.funi` rig when the resolved archive matches so subcmds
@@ -2202,12 +2286,22 @@ impl SceneHost {
                         .as_deref()
                         .is_some_and(|cur| cur.eq_ignore_ascii_case(mot));
                     if !already_playing {
-                        if let Ok(Some((mname, clip))) =
-                            self.assets
-                                .load_funi_motion_only(&mut self.vfs, &entry, mot)
+                        match self
+                            .assets
+                            .load_funi_motion_only(&mut self.vfs, &entry, mot)
                         {
-                            mp.instance.play_fmot(clip, true);
-                            mp.active_motion_name = Some(mname);
+                            Ok(Some((mname, clip))) => {
+                                mp.instance.play_fmot(clip, true);
+                                mp.active_motion_name = Some(mname);
+                            }
+                            Ok(None) => self.missing(
+                                Category::Portrait,
+                                format!(".funi motion {mot} not found"),
+                            ),
+                            Err(err) => self.resolution_error(
+                                Category::Portrait,
+                                format!(".funi motion {mot}: {err}"),
+                            ),
                         }
                     }
                 }
@@ -2231,12 +2325,12 @@ impl SceneHost {
                 mp_actor.active_motion_name = active_mot;
                 self.state.motion_portrait = Some(mp_actor);
             }
-            Ok(None) => {}
+            Ok(None) => self.missing(
+                Category::Portrait,
+                format!("MotionPortrait .funi {query} not found"),
+            ),
             Err(err) => {
-                self.state
-                    .stats
-                    .resolution_errors
-                    .push(format!("Gen 2.0b .funi {query}: {err}"));
+                self.resolution_error(Category::Portrait, format!("Gen 2.0b .funi {query}: {err}"));
             }
         }
     }
@@ -2267,12 +2361,12 @@ impl SceneHost {
                 actor.instance.set_viewport(40.0, -48.0, 400.0, 360.0);
                 self.state.motion_portrait = Some(actor);
             }
-            Ok(None) => {}
+            Ok(None) => self.missing(
+                Category::Portrait,
+                format!("MotionPortrait v1 {query} not found"),
+            ),
             Err(err) => {
-                self.state
-                    .stats
-                    .resolution_errors
-                    .push(format!("Gen 1.0 MP v1 {query}: {err}"));
+                self.resolution_error(Category::Portrait, format!("Gen 1.0 MP v1 {query}: {err}"));
             }
         }
     }
@@ -2289,17 +2383,17 @@ impl SceneHost {
                 pair
             }
             Ok(None) => {
-                self.state
-                    .stats
-                    .resolution_errors
-                    .push(format!("Live2D model #{model_id} not found"));
+                self.resolution_error(
+                    Category::Portrait,
+                    format!("Live2D model #{model_id} not found"),
+                );
                 return None;
             }
             Err(err) => {
-                self.state
-                    .stats
-                    .resolution_errors
-                    .push(format!("Live2D model #{model_id}: {err}"));
+                self.resolution_error(
+                    Category::Portrait,
+                    format!("Live2D model #{model_id}: {err}"),
+                );
                 return None;
             }
         };
@@ -2314,16 +2408,16 @@ impl SceneHost {
                     tex_imgs.push(img);
                 }
                 Ok(None) => {
-                    self.state
-                        .stats
-                        .resolution_errors
-                        .push(format!("Live2D texture #{tid} not found"));
+                    self.resolution_error(
+                        Category::Portrait,
+                        format!("Live2D texture #{tid} not found"),
+                    );
                 }
                 Err(err) => {
-                    self.state
-                        .stats
-                        .resolution_errors
-                        .push(format!("Live2D texture #{tid}: {err}"));
+                    self.resolution_error(
+                        Category::Portrait,
+                        format!("Live2D texture #{tid}: {err}"),
+                    );
                 }
             }
         }
@@ -2347,14 +2441,22 @@ impl SceneHost {
         };
         actor.apply_saved_state(saved);
         if let Some(idle_id) = saved.idle_motion_id {
-            if let Ok(Some((_p, clip))) = self.assets.resolve_live2d_motion(&mut self.vfs, idle_id)
-            {
+            let result = self.assets.resolve_live2d_motion(&mut self.vfs, idle_id);
+            if let Some((_p, clip)) = self.resolved(
+                Category::Portrait,
+                format_args!("Live2D motion #{idle_id}"),
+                result,
+            ) {
                 actor.set_idle_motion_clip(idle_id, clip);
             }
         }
         if let Some(act_id) = saved.active_motion_id {
-            if let Ok(Some((path, clip))) = self.assets.resolve_live2d_motion(&mut self.vfs, act_id)
-            {
+            let result = self.assets.resolve_live2d_motion(&mut self.vfs, act_id);
+            if let Some((path, clip)) = self.resolved(
+                Category::Portrait,
+                format_args!("Live2D motion #{act_id}"),
+                result,
+            ) {
                 let name = path.rsplit('/').next().unwrap_or(&path).to_string();
                 actor.play_motion_clip(act_id, name, clip, false);
             }
@@ -2419,16 +2521,16 @@ impl SceneHost {
                         }
                     }
                     Ok(None) => {
-                        self.state
-                            .stats
-                            .resolution_errors
-                            .push(format!("Live2D motion #{motion_id} not found"));
+                        self.resolution_error(
+                            Category::Portrait,
+                            format!("Live2D motion #{motion_id} not found"),
+                        );
                     }
                     Err(err) => {
-                        self.state
-                            .stats
-                            .resolution_errors
-                            .push(format!("Live2D motion #{motion_id}: {err}"));
+                        self.resolution_error(
+                            Category::Portrait,
+                            format!("Live2D motion #{motion_id}: {err}"),
+                        );
                     }
                 }
             }
@@ -2542,16 +2644,16 @@ impl SceneHost {
                         }
                     }
                     Ok(None) => {
-                        self.state
-                            .stats
-                            .resolution_errors
-                            .push(format!("Live2D idle motion #{motion_id} not found"));
+                        self.resolution_error(
+                            Category::Portrait,
+                            format!("Live2D idle motion #{motion_id} not found"),
+                        );
                     }
                     Err(err) => {
-                        self.state
-                            .stats
-                            .resolution_errors
-                            .push(format!("Live2D idle motion #{motion_id}: {err}"));
+                        self.resolution_error(
+                            Category::Portrait,
+                            format!("Live2D idle motion #{motion_id}: {err}"),
+                        );
                     }
                 }
             }
@@ -2650,12 +2752,70 @@ impl SceneHost {
 }
 
 impl VmHost for SceneHost {
+    fn on_ir_step(&mut self, script_id: usize, pc: usize, op: &IrOp) {
+        let opcode = self
+            .ir_cache
+            .get(&script_id)
+            .and_then(|s| s.instructions.get(pc))
+            .map(|i| i.opcode);
+        self.diagnostics.step(script_id, pc, opcode, op);
+    }
+
+    fn on_var_write(&mut self, scope: ogw_script::VarScope, id: u32, old: i32, new: i32) {
+        self.diagnostics.var_write(scope, id, old, new);
+    }
+
+    fn wants_branch_expressions(&self) -> bool {
+        self.diagnostics.config().trace_vm
+    }
+
+    fn on_branch_eval(&mut self, _: usize, _: usize, expr: &str, result: bool, target: usize) {
+        self.diagnostics.branch(expr, result, target);
+    }
+
+    fn on_unhandled_op(&mut self, script_id: usize, pc: usize, opcode: u16, detail: &str) {
+        self.diagnostics.position(script_id, pc);
+        self.diagnostics.emit_with_context(
+            Severity::Warn,
+            Category::Vm,
+            "unhandled_op",
+            format!("Unhandled OP {opcode} ({detail})"),
+            Some(serde_json::json!({"opcode": opcode, "detail":detail})),
+        );
+    }
+
+    fn on_invalid_target(
+        &mut self,
+        script_id: usize,
+        pc: usize,
+        kind: &str,
+        target: usize,
+        len: usize,
+    ) {
+        self.diagnostics.position(script_id, pc);
+        self.diagnostics.emit_with_context(
+            Severity::Error,
+            Category::Vm,
+            "invalid_target",
+            format!("{kind} target {target} outside script (length {len})"),
+            Some(serde_json::json!({"kind":kind, "target":target, "script_len":len})),
+        );
+    }
+
     fn load_script(&mut self, script_id: usize) -> ogw_script::Result<IrScript> {
         self.state
             .visited_flowchart_nodes
             .insert(format!("SCRIPT_{script_id:03}"));
         if let Some(entry) = self.resolved_scripts.get(script_id) {
             self.current_script_stem = Some(entry.stem.clone());
+            self.diagnostics.script(script_id, &entry.stem);
+        } else {
+            self.diagnostics.emit(
+                Severity::Error,
+                Category::Vm,
+                "invalid_script",
+                format!("Script #{script_id} not found"),
+            );
         }
         if let Some(cached) = self.ir_cache.get(&script_id) {
             return Ok(cached.clone());
@@ -2730,10 +2890,10 @@ impl VmHost for SceneHost {
                     self.state.stats.translation_overrides_applied += count;
                 }
                 Err(err) => {
-                    self.state
-                        .stats
-                        .resolution_errors
-                        .push(format!("translation override {}: {err}", tr_path.display()));
+                    self.resolution_error(
+                        Category::Translation,
+                        format!("translation override {}: {err}", tr_path.display()),
+                    );
                 }
             }
         }
@@ -2758,10 +2918,10 @@ impl VmHost for SceneHost {
                     self.voicepack_cache.insert(script_id, vp);
                 }
                 Err(err) => {
-                    self.state
-                        .stats
-                        .resolution_errors
-                        .push(format!("voicepack for script #{script_id}: {err}"));
+                    self.resolution_error(
+                        Category::Audio,
+                        format!("voicepack for script #{script_id}: {err}"),
+                    );
                     self.voicepack_cache.insert(script_id, None);
                 }
             }
@@ -2772,7 +2932,16 @@ impl VmHost for SceneHost {
     }
 
     fn resolve_script_name(&mut self, name: &str) -> Option<usize> {
-        self.find_script(name).map(|r| r.script_id)
+        let id = self.find_script(name).map(|r| r.script_id);
+        if id.is_none() {
+            self.diagnostics.emit(
+                Severity::Error,
+                Category::Vm,
+                "invalid_script",
+                format!("Script {name} not found"),
+            );
+        }
+        id
     }
 
     fn on_clear_message(&mut self) {
@@ -2837,6 +3006,12 @@ impl VmHost for SceneHost {
             .resolve_layer_gim(&mut self.vfs, cmd.layer, cmd.image_id)
         {
             Ok(asset) => {
+                if asset.is_none() {
+                    self.missing(
+                        Category::Asset,
+                        format!("Layer {:?} image {} not found", cmd.layer, cmd.image_id),
+                    );
+                }
                 if let Some(ref resolved) = asset {
                     if self.generation == EngineGeneration::Gen2_0c {
                         match cmd.layer {
@@ -2901,10 +3076,10 @@ impl VmHost for SceneHost {
                 self.state.layers.insert(cmd.layer, layer_state);
             }
             Err(err) => {
-                self.state
-                    .stats
-                    .resolution_errors
-                    .push(format!("layer {:?} img={}: {err}", cmd.layer, cmd.image_id));
+                self.resolution_error(
+                    Category::Asset,
+                    format!("layer {:?} img={}: {err}", cmd.layer, cmd.image_id),
+                );
             }
         }
     }
@@ -3048,12 +3223,15 @@ impl VmHost for SceneHost {
                         *slot = Some(hdr.track_label);
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => self.missing(
+                    Category::Audio,
+                    format!("BGM channel {channel} track {track_id} not found"),
+                ),
                 Err(err) => {
-                    self.state
-                        .stats
-                        .resolution_errors
-                        .push(format!("BGM ch={channel} track={track_id}: {err}"));
+                    self.resolution_error(
+                        Category::Audio,
+                        format!("BGM ch={channel} track={track_id}: {err}"),
+                    );
                 }
             }
         } else if let Some(slot) = self.state.active_bgm_label.get_mut(usize::from(channel)) {
@@ -3086,12 +3264,9 @@ impl VmHost for SceneHost {
                     self.state.stats.se_headers_ok += 1;
                     self.state.last_se_label = Some(hdr.track_label);
                 }
-                Ok(None) => {}
+                Ok(None) => self.missing(Category::Audio, format!("SE {se_id} not found")),
                 Err(err) => {
-                    self.state
-                        .stats
-                        .resolution_errors
-                        .push(format!("SE id={se_id}: {err}"));
+                    self.resolution_error(Category::Audio, format!("SE id={se_id}: {err}"));
                 }
             }
         } else {
@@ -3286,9 +3461,12 @@ impl VmHost for SceneHost {
                     .entry(slot)
                     .or_insert_with(|| default_aaa_slot(slot, slot));
                 entry.idle_motion_id = Some(motion_id as u32);
-                if let Ok(Some((_p, clip))) =
-                    self.assets.resolve_live2d_motion(&mut self.vfs, motion_id)
-                {
+                let result = self.assets.resolve_live2d_motion(&mut self.vfs, motion_id);
+                if let Some((_p, clip)) = self.resolved(
+                    Category::Portrait,
+                    format_args!("Live2D motion #{motion_id}"),
+                    result,
+                ) {
                     if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
                         actor.set_idle_motion_clip(motion_id, clip);
                     }
@@ -3314,9 +3492,12 @@ impl VmHost for SceneHost {
             (1026, ObjOperands::FixedI32(vals)) => {
                 let slot = vals.first().copied().unwrap_or(0).max(0) as u32;
                 let motion_id = vals.get(1).copied().unwrap_or(0).max(0) as usize;
-                if let Ok(Some((path, clip))) =
-                    self.assets.resolve_live2d_motion(&mut self.vfs, motion_id)
-                {
+                let result = self.assets.resolve_live2d_motion(&mut self.vfs, motion_id);
+                if let Some((path, clip)) = self.resolved(
+                    Category::Portrait,
+                    format_args!("Live2D motion #{motion_id}"),
+                    result,
+                ) {
                     let name = path.rsplit('/').next().unwrap_or(&path).to_string();
                     if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
                         actor.play_motion_clip(motion_id, name, clip, false);
@@ -3505,19 +3686,12 @@ impl VmHost for SceneHost {
         if trimmed.is_empty() {
             return;
         }
-        let resolved = match self.generation {
-            EngineGeneration::CpkAno => self
-                .assets
-                .resolve_ano_psp_tex(&mut self.vfs, trimmed)
-                .ok()
-                .flatten(),
-            EngineGeneration::CpkSsb => self
-                .assets
-                .resolve_toaru_gim(&mut self.vfs, trimmed)
-                .ok()
-                .flatten(),
-            _ => self.resolve_loose_gim_asset(trimmed),
+        let result = match self.generation {
+            EngineGeneration::CpkAno => self.assets.resolve_ano_psp_tex(&mut self.vfs, trimmed),
+            EngineGeneration::CpkSsb => self.assets.resolve_toaru_gim(&mut self.vfs, trimmed),
+            _ => self.assets.resolve_loose_gim(&mut self.vfs, trimmed),
         };
+        let resolved = self.resolved(Category::Asset, format_args!("BG {trimmed}"), result);
         if let Some(asset) = resolved {
             self.state.stats.bg_resolved += 1;
             let cg_stem = trimmed
@@ -3552,32 +3726,41 @@ impl VmHost for SceneHost {
         if trimmed.is_empty() {
             return;
         }
-        match self.generation {
+        let result = match self.generation {
             EngineGeneration::CpkAno => {
                 self.state
                     .anohana
                     .active_sprite_slots
                     .insert(slot, trimmed.to_string());
-                if let Ok(Some(asset)) = self.assets.resolve_ano_psp_tex(&mut self.vfs, trimmed) {
-                    self.state.stats.portrait_resolved += 1;
-                    let p = self.ensure_portrait_loaded(slot);
-                    p.set_asset(asset.path, asset.layers);
-                    p.show(255, 255, 0);
+                if trimmed.to_ascii_lowercase().ends_with(".gmo") {
+                    let model = self.assets.load_ano_gmo(&mut self.vfs, trimmed);
+                    self.resolved(Category::Portrait, format_args!("Gmo {trimmed}"), model);
+                    return;
                 }
+                self.assets.resolve_ano_psp_tex(&mut self.vfs, trimmed)
             }
             EngineGeneration::CpkSsb => {
                 self.state
                     .toaru
                     .active_actors
                     .insert(slot, trimmed.to_string());
-                if let Ok(Some(asset)) = self.assets.resolve_toaru_gim(&mut self.vfs, trimmed) {
-                    self.state.stats.portrait_resolved += 1;
-                    let p = self.ensure_portrait_loaded(slot);
-                    p.set_asset(asset.path, asset.layers);
-                    p.show(255, 255, 0);
-                }
+                self.assets.resolve_toaru_gim(&mut self.vfs, trimmed)
             }
-            _ => {}
+            _ => return,
+        };
+        if let Some(asset) = self.resolved(
+            Category::Portrait,
+            format_args!("Sprite {trimmed} slot {slot}"),
+            result,
+        ) {
+            self.state.stats.portrait_resolved += 1;
+            let p = self
+                .state
+                .portraits
+                .entry(slot)
+                .or_insert_with(|| StaticSpritePortrait::new(slot));
+            p.set_asset(asset.path, asset.layers);
+            p.show(255, 255, 0);
         }
     }
 
@@ -3596,17 +3779,25 @@ impl VmHost for SceneHost {
         }
     }
 
-    fn on_game_command(&mut self, opcode: u16, _mnemonic: &str, operands: &ObjOperands) {
+    fn on_game_command(&mut self, opcode: u16, mnemonic: &str, operands: &ObjOperands) {
+        self.dispatch_game_command(opcode, mnemonic, operands);
+    }
+
+    fn dispatch_game_command(
+        &mut self,
+        opcode: u16,
+        _mnemonic: &str,
+        operands: &ObjOperands,
+    ) -> bool {
         // --- Gen 1.0 (*Suzumiya Haruhi no Yakusoku*) loose-asset & S.O.S. commands ---
         if self.generation == EngineGeneration::Gen1_0 {
-            self.handle_gen10_game_command(opcode, operands);
-            return;
+            return self.handle_gen10_game_command(opcode, operands);
         }
         // --- Gen 2.0b (*Suzumiya Haruhi no Tsuisou*) S.O.S. II & Phase-Jump commands ---
-        if self.generation == EngineGeneration::Gen2_0b {
-            if self.handle_gen20b_game_command(opcode, operands) {
-                return;
-            }
+        if self.generation == EngineGeneration::Gen2_0b
+            && self.handle_gen20b_game_command(opcode, operands)
+        {
+            return true;
         }
         match (opcode, operands) {
             // OP 712: SLOT_MASK — Toradora multi-speaker lip-sync mask `[1, slotA, slotB, ...]`
@@ -3795,7 +3986,7 @@ impl VmHost for SceneHost {
                             popup.lines.clear();
                         }
                     }
-                    _ => {}
+                    _ => return false,
                 }
             }
             // OP 1800: OREIMO_SYS_MODE — records reached Oreimo flowchart chapter node ID.
@@ -3808,19 +3999,20 @@ impl VmHost for SceneHost {
                     }
                 }
             }
-            _ => {}
+            _ => return false,
         }
+        true
     }
 }
 
 impl SceneHost {
-    fn handle_gen10_game_command(&mut self, opcode: u16, operands: &ObjOperands) {
+    fn handle_gen10_game_command(&mut self, opcode: u16, operands: &ObjOperands) -> bool {
         match (opcode, operands) {
             // 0x36 BG_SHOW: load loose `data/bg/<name>.gim`
             (0x36, ObjOperands::NamedStringArgs { tag, .. }) => {
                 let name = tag.trim();
                 if name.is_empty() {
-                    return;
+                    return true;
                 }
                 match self.assets.resolve_loose_gim(&mut self.vfs, name) {
                     Ok(Some(asset)) => {
@@ -3853,12 +4045,10 @@ impl SceneHost {
                             .layers
                             .insert(slot, VisualLayerState::from_cmd(&cmd, Some(asset)));
                     }
-                    Ok(None) => {}
-                    Err(err) => self
-                        .state
-                        .stats
-                        .resolution_errors
-                        .push(format!("Gen 1.0 BG {name}: {err}")),
+                    Ok(None) => self.missing(Category::Asset, format!("BG {name} not found")),
+                    Err(err) => {
+                        self.resolution_error(Category::Asset, format!("Gen 1.0 BG {name}: {err}"))
+                    }
                 }
             }
             // 0x37 BG_HIDE
@@ -3868,7 +4058,10 @@ impl SceneHost {
             }
             // 0x39 OBJ_SHOW / 0x3a OBJ_HIDE
             (0x39, ObjOperands::NamedStringArgs { tag, .. }) => {
-                if let Ok(Some(asset)) = self.assets.resolve_loose_gim(&mut self.vfs, tag) {
+                let result = self.assets.resolve_loose_gim(&mut self.vfs, tag);
+                if let Some(asset) =
+                    self.resolved(Category::Asset, format_args!("CutIn {tag}"), result)
+                {
                     self.state.stats.cutin_resolved += 1;
                     let cmd = LayerImageCmd {
                         layer: LayerSlot::CutIn,
@@ -3892,7 +4085,14 @@ impl SceneHost {
             (0x32, ObjOperands::NamedStringArgs { tag, args }) => {
                 let slot = args.first().copied().unwrap_or(0).clamp(0, 15) as u16;
                 let low = tag.trim().to_ascii_lowercase();
-                if let Ok(Some(asset)) = self.assets.resolve_loose_gim(&mut self.vfs, &low) {
+                let asset = match self.assets.resolve_loose_gim(&mut self.vfs, &low) {
+                    Ok(asset) => asset,
+                    Err(err) => {
+                        self.resolution_error(Category::Portrait, format!("BustUp {tag}: {err}"));
+                        None
+                    }
+                };
+                if let Some(asset) = asset {
                     self.state.stats.portrait_resolved += 1;
                     let p = self
                         .state
@@ -3909,6 +4109,8 @@ impl SceneHost {
                     || low.contains("shamisen")
                 {
                     self.load_mp_v1_actor(&low);
+                } else {
+                    self.missing(Category::Portrait, format!("BustUp {tag} not found"));
                 }
             }
             // 0x33 CHARA_HIDE
@@ -3934,12 +4136,13 @@ impl SceneHost {
                                 self.state.stats.bgm_headers_ok += 1;
                                 self.state.active_bgm_label[0] = Some(hdr.track_label);
                             }
-                            Ok(None) => {}
-                            Err(err) => self
-                                .state
-                                .stats
-                                .resolution_errors
-                                .push(format!("Gen 1.0 BGM {tag}: {err}")),
+                            Ok(None) => {
+                                self.missing(Category::Audio, format!("BGM {tag} not found"))
+                            }
+                            Err(err) => self.resolution_error(
+                                Category::Audio,
+                                format!("Gen 1.0 BGM {tag}: {err}"),
+                            ),
                         }
                     } else {
                         self.state.active_bgm_label[0] = Some(tag.clone());
@@ -3973,12 +4176,13 @@ impl SceneHost {
                                 self.state.stats.se_headers_ok += 1;
                                 self.state.last_se_label = Some(hdr.track_label);
                             }
-                            Ok(None) => {}
-                            Err(err) => self
-                                .state
-                                .stats
-                                .resolution_errors
-                                .push(format!("Gen 1.0 SE {tag}: {err}")),
+                            Ok(None) => {
+                                self.missing(Category::Audio, format!("SE {tag} not found"))
+                            }
+                            Err(err) => self.resolution_error(
+                                Category::Audio,
+                                format!("Gen 1.0 SE {tag}: {err}"),
+                            ),
                         }
                     } else {
                         self.state.last_se_label = Some(tag.clone());
@@ -3997,17 +4201,28 @@ impl SceneHost {
                             if self.verify_audio_headers {
                                 self.state.stats.voice_headers_ok += 1;
                             }
+                            if env_opt.is_none() {
+                                self.diagnostics.emit(
+                                    Severity::Warn,
+                                    Category::Audio,
+                                    "missing_lip_sync",
+                                    format!("Voice {tag} has no lip envelope"),
+                                );
+                            }
                             env_opt.map(|env| {
                                 self.state.stats.voicepack_entries_synced += 1;
                                 vol_envelope_to_voicepack_entry(tag, &env)
                             })
                         }
-                        Ok(None) => None,
+                        Ok(None) => {
+                            self.missing(Category::Audio, format!("Voice {tag} not found"));
+                            None
+                        }
                         Err(err) => {
-                            self.state
-                                .stats
-                                .resolution_errors
-                                .push(format!("Gen 1.0 voice {tag}: {err}"));
+                            self.resolution_error(
+                                Category::Audio,
+                                format!("Gen 1.0 voice {tag}: {err}"),
+                            );
                             None
                         }
                     };
@@ -4100,7 +4315,10 @@ impl SceneHost {
                 let map_name = tag.trim();
                 self.state.sos_state.active_map = Some(map_name.to_string());
                 self.state.location_name = Some(format!("North High ({map_name})"));
-                if let Ok(Some(map_tbl)) = self.assets.load_yakusoku_map(&mut self.vfs, map_name) {
+                let result = self.assets.load_yakusoku_map(&mut self.vfs, map_name);
+                if let Some(map_tbl) =
+                    self.resolved(Category::Subsystem, format_args!("Map {map_name}"), result)
+                {
                     self.state.map_pins = map_tbl
                         .events
                         .iter()
@@ -4121,8 +4339,9 @@ impl SceneHost {
                     .cleared_endings
                     .insert(format!("{}:END_{end_id:03}", format_disc_id(&self.disc_id)));
             }
-            _ => {}
+            _ => return false,
         }
+        true
     }
 
     fn launch_gen10_sos_talk(&mut self, btd_name: &str) {
@@ -4139,7 +4358,12 @@ impl SceneHost {
         if btd_clean.is_empty() {
             return;
         }
-        if let Ok(Some(table)) = self.assets.load_btd_table(&mut self.vfs, btd_clean) {
+        let result = self.assets.load_btd_table(&mut self.vfs, btd_clean);
+        if let Some(table) = self.resolved(
+            Category::Subsystem,
+            format_args!("S.O.S. BTD {btd_clean}"),
+            result,
+        ) {
             let mut slots = Vec::new();
             let mut targets = Vec::new();
             for (gi, grp) in table.groups.iter().enumerate() {
@@ -4424,9 +4648,18 @@ impl SceneRuntime {
     /// Opens a `SceneRuntime` over an owned `MountedVfs`, starting at the disc entry script
     /// (`STARTPOINT` / `AASTARTPOINT`) unless `start_script` overrides it.
     pub fn open(vfs: MountedVfs, start_script: Option<&str>) -> Result<Self> {
+        Self::open_with_diagnostics(vfs, start_script, DiagnosticConfig::from_env())
+    }
+
+    /// Configures logging before the first script and translation overrides are loaded.
+    pub fn open_with_diagnostics(
+        vfs: MountedVfs,
+        start_script: Option<&str>,
+        config: DiagnosticConfig,
+    ) -> Result<Self> {
         let override_dirs = vfs.override_dirs().to_vec();
         let verify_crc = vfs.verify_crc();
-        let host = SceneHost::open(vfs)?;
+        let host = SceneHost::open_with_diagnostics(vfs, config)?;
         let logical_series_id = host
             .tables()
             .envpsp
@@ -4448,12 +4681,20 @@ impl SceneRuntime {
     /// Opens a `SceneRuntime` over a [`MultiDiscMount`] (supporting seamless Disc 1 ↔ Disc 2
     /// hot-swapping under one logical library session, e.g. *Oreimo Tsuzuku*).
     pub fn open_multi_disc(mount: MultiDiscMount, start_script: Option<&str>) -> Result<Self> {
+        Self::open_multi_disc_with_diagnostics(mount, start_script, DiagnosticConfig::from_env())
+    }
+
+    pub fn open_multi_disc_with_diagnostics(
+        mount: MultiDiscMount,
+        start_script: Option<&str>,
+        config: DiagnosticConfig,
+    ) -> Result<Self> {
         let slots = mount.discs().to_vec();
         let active_index = mount.active_index();
         let series_id = mount.logical_series_id().to_string();
         let override_dirs = mount.override_dirs().to_vec();
         let verify_crc = mount.verify_crc();
-        let host = SceneHost::open(mount.into_active_vfs())?;
+        let host = SceneHost::open_with_diagnostics(mount.into_active_vfs(), config)?;
         Self::from_host(
             host,
             slots,
@@ -4690,7 +4931,8 @@ impl SceneRuntime {
         }
 
         let verify_audio = self.host.verify_audio_headers;
-        let mut new_host = SceneHost::open(vfs)?;
+        // The existing sink is transferred before the first VM instruction on the new disc.
+        let mut new_host = SceneHost::open_with_diagnostics(vfs, DiagnosticConfig::default())?;
         new_host.verify_audio_headers = verify_audio;
         let zz2 = new_host.zz2().clone();
         let zz3 = new_host.zz3().clone();
@@ -4708,7 +4950,18 @@ impl SceneRuntime {
                 })?,
             None => new_host.entry_script_id(),
         };
-        new_vm.start_script(&mut new_host, initial_id)?;
+        std::mem::swap(&mut new_host.diagnostics, &mut self.host.diagnostics);
+        new_host.diagnostics.new_disc();
+        if let Err(err) = new_vm.start_script(&mut new_host, initial_id) {
+            std::mem::swap(&mut new_host.diagnostics, &mut self.host.diagnostics);
+            let vm = self.vm.state();
+            self.host.diagnostics.script(
+                vm.script_id,
+                self.host.current_script_stem.as_deref().unwrap_or_default(),
+            );
+            self.host.diagnostics.position(vm.script_id, vm.pc);
+            return Err(err.into());
+        }
 
         self.host = new_host;
         self.vm = new_vm;
@@ -4782,6 +5035,9 @@ impl SceneRuntime {
 
     /// Notifies the runtime whether the audio backend is still actively playing the active voice clip.
     pub fn set_voice_playback_active(&mut self, active: bool) {
+        if !active {
+            self.host.state.active_voice_label = None;
+        }
         if let Some(ref mut dlg) = self.host.state.dialogue {
             if !active && dlg.voice_elapsed_ms > 50.0 {
                 dlg.voice_playing = false;
@@ -4798,8 +5054,7 @@ impl SceneRuntime {
     pub fn jump_to_script(&mut self, query: &str) -> Result<()> {
         let script_id = self
             .host
-            .find_script(query)
-            .map(|r| r.script_id)
+            .resolve_script_name(query)
             .ok_or_else(|| EngineError::Runtime(format!("script {query:?} not found")))?;
         self.start_script_id(script_id)
     }
@@ -4809,6 +5064,16 @@ impl SceneRuntime {
         self.start_script_id(script_id)?;
         if insn_index > 0 {
             self.vm.state_mut().pc = insn_index;
+            self.host.diagnostics.position(script_id, insn_index);
+            let len = self
+                .host
+                .ir_cache
+                .get(&script_id)
+                .map_or(0, |s| s.instructions.len());
+            if insn_index >= len {
+                self.host
+                    .on_invalid_target(script_id, insn_index, "script jump", insn_index, len);
+            }
         }
         Ok(())
     }
@@ -5072,6 +5337,8 @@ impl SceneRuntime {
         // 4. Step the ScriptVm when unblocked until the next interactive yield.
         if self.block == RuntimeBlock::Ready {
             self.step_until_blocked(256)?;
+        } else {
+            self.host.check_anomalies();
         }
 
         Ok(())
@@ -5079,6 +5346,17 @@ impl SceneRuntime {
 
     /// Steps the VM until it hits a blocking yield (Dialogue, Choice, Wait, Movie, Tsukkomi, Halted).
     fn step_until_blocked(&mut self, max_steps: usize) -> Result<()> {
+        let result = self.run_until_blocked(max_steps);
+        self.host.check_anomalies();
+        if let Err(err) = &result {
+            self.host
+                .diagnostics
+                .emit(Severity::Error, Category::Vm, "vm_error", err.to_string());
+        }
+        result
+    }
+
+    fn run_until_blocked(&mut self, max_steps: usize) -> Result<()> {
         for _ in 0..max_steps {
             match self.vm.step(&mut self.host)? {
                 VmYield::Continue => {
@@ -5122,19 +5400,31 @@ impl SceneRuntime {
                     let speaker_name = self.host.resolve_speaker_name(speaker_id, &line);
                     let vp_entry = if voice_id >= 0 {
                         let entry = self.host.lookup_voicepack_entry(script_id, insn_index);
-                        if entry.is_some() {
+                        if entry
+                            .as_ref()
+                            .is_some_and(|e| !e.steps.is_empty() && e.duration_ms > 0)
+                        {
                             self.host.state.stats.voicepack_entries_synced += 1;
+                        } else {
+                            self.host.diagnostics.emit(
+                                Severity::Warn,
+                                Category::Audio,
+                                "missing_lip_sync",
+                                format!("Voice {voice_id} has no lip envelope"),
+                            );
                         }
                         if self.host.verify_audio_headers {
                             match self.host.inspect_voice_header(voice_id as u32) {
                                 Ok(Some(_)) => self.host.state.stats.voice_headers_ok += 1,
-                                Ok(None) => {}
+                                Ok(None) => self.host.missing(
+                                    Category::Audio,
+                                    format!("Voice bank or clip {voice_id} not found"),
+                                ),
                                 Err(err) => {
-                                    self.host
-                                        .state
-                                        .stats
-                                        .resolution_errors
-                                        .push(format!("Voice id={voice_id}: {err}"));
+                                    self.host.resolution_error(
+                                        Category::Audio,
+                                        format!("Voice id={voice_id}: {err}"),
+                                    );
                                 }
                             }
                         }
@@ -5284,13 +5574,18 @@ impl SceneRuntime {
                             self.host.state.stats.tukkomi_resolved += 1;
                             (Some(asset.layers), Some(asset.path))
                         }
-                        Ok(None) => (None, None),
+                        Ok(None) => {
+                            self.host.missing(
+                                Category::Asset,
+                                format!("Tukkomi cutin={cutin_id} not found"),
+                            );
+                            (None, None)
+                        }
                         Err(err) => {
-                            self.host
-                                .state
-                                .stats
-                                .resolution_errors
-                                .push(format!("Tukkomi cutin={cutin_id}: {err}"));
+                            self.host.resolution_error(
+                                Category::Asset,
+                                format!("Tukkomi cutin={cutin_id}: {err}"),
+                            );
                             (None, None)
                         }
                     };
@@ -5711,11 +6006,20 @@ impl SceneRuntime {
             .collect();
 
         for (slot, char_id, [u, v]) in candidates {
-            let masks = self
+            let masks = match self
                 .host
                 .assets
                 .resolve_hit_masks_for_character(&mut self.host.vfs, char_id)
-                .ok()?;
+            {
+                Ok(masks) => masks,
+                Err(err) => {
+                    self.host.resolution_error(
+                        Category::Portrait,
+                        format!("Live2D hit mask {char_id}: {err}"),
+                    );
+                    return None;
+                }
+            };
             for (zone_index, mask_name, mask) in masks {
                 if mask.hit_test_normalized(u, v) {
                     let result = Live2dHitResult {
@@ -6031,11 +6335,15 @@ impl SceneRuntime {
         self.host.state.portrait_tint = snap.portrait_tint;
         for saved_p in &snap.portraits {
             let mut p = StaticSpritePortrait::from_saved(saved_p);
-            if let Ok(Some(asset)) = self
+            let result = self
                 .host
                 .assets
-                .resolve_portrait_bundle(&mut self.host.vfs, saved_p.slot)
-            {
+                .resolve_portrait_bundle(&mut self.host.vfs, saved_p.slot);
+            if let Some(asset) = self.host.resolved(
+                Category::Portrait,
+                format_args!("Portrait/BustUp slot {}", saved_p.slot),
+                result,
+            ) {
                 p.set_asset(asset.path, asset.layers);
             }
             self.host.state.portraits.insert(saved_p.slot, p);

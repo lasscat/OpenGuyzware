@@ -10,6 +10,20 @@ use crate::gamepad::AndroidGamepadState;
 use crate::gesture::{TouchGesture, TouchGestureRecognizer, TouchPhase};
 use crate::movie::{prepare_android_movie, PreparedAndroidMovie};
 
+#[cfg(target_os = "android")]
+fn log_diagnostic(event: &ogw_engine::DiagnosticEvent) {
+    use ogw_engine::DiagnosticSeverity;
+    let message = format!(
+        "[{:?}] {}#{}:{} {} {}",
+        event.category, event.script_stem, event.script_id, event.pc, event.code, event.message
+    );
+    match event.severity {
+        DiagnosticSeverity::Error => log::error!(target: "OpenGuyzware", "{message}"),
+        DiagnosticSeverity::Warn => log::warn!(target: "OpenGuyzware", "{message}"),
+        _ => {}
+    }
+}
+
 /// Launch configuration handed from Kotlin `MainActivity` (Storage Access Framework `.iso`/folder
 /// picker + app-local save directory + optional mod override dirs & custom font) into `ogw-android`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +97,9 @@ pub struct AndroidPlayerState {
     movie_playing_externally: bool,
 }
 
+/// Public session handle for embedders of the Android player.
+pub type AndroidSession = AndroidPlayerState;
+
 impl Default for AndroidPlayerState {
     fn default() -> Self {
         Self::new()
@@ -153,6 +170,15 @@ impl AndroidPlayerState {
         )
         .map_err(|e| e.to_string())?;
 
+        #[cfg(target_os = "android")]
+        {
+            let diagnostics = core.runtime.diagnostics_mut();
+            for event in diagnostics.warnings_and_errors() {
+                log_diagnostic(event);
+            }
+            diagnostics.set_warning_callback(log_diagnostic);
+        }
+
         if let Some(ref font_path) = persisted.custom_font_path {
             if font_path.is_file() {
                 let _ = core.set_custom_font(Some(font_path.as_path()), true);
@@ -168,6 +194,16 @@ impl AndroidPlayerState {
         self.player = Some(core);
         self.last_error = None;
         Ok(())
+    }
+
+    /// Writes a JSON snapshot under the launcher's private filesDir/saves/diagnostics.
+    pub fn dump_diagnostic_snapshot(&self) -> Result<PathBuf, String> {
+        let player = self.player.as_ref().ok_or("no active VN session")?;
+        let dir = self.save_dir.as_ref().ok_or("no private save directory")?;
+        player
+            .runtime
+            .dump_report_to_dir(dir.join("diagnostics"), None)
+            .map_err(|err| err.to_string())
     }
 
     /// Dynamically attaches a Disc 2 image/folder selected while already running.
@@ -638,7 +674,8 @@ mod tests {
         build_synthetic_disc(&d2, 2, "Androidテスト２");
 
         let mut audio = AndroidAudioBridge::new();
-        let mut state = AndroidPlayerState::new();
+        let mut state = AndroidSession::new();
+        assert!(state.dump_diagnostic_snapshot().is_err());
         state.on_resize(960, 544); // exact 2x PSP virtual scale
         state
             .open_config(AndroidLaunchConfig {
@@ -656,6 +693,13 @@ mod tests {
             *state.player.as_ref().unwrap().runtime.block(),
             RuntimeBlock::Dialogue
         );
+
+        let path = state.dump_diagnostic_snapshot().unwrap();
+        assert!(path.starts_with(save_dir.join("diagnostics")));
+        let report: ogw_engine::DiagnosticReport =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(report.block, "Dialogue");
+        assert!(!report.trace.is_empty());
 
         // Two-finger tap toggles Hide UI on and off
         state.on_touch(0, TouchPhase::Down, 100.0, 200.0, &mut audio);

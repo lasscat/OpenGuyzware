@@ -5,6 +5,11 @@ extracted/
 decrypted/
 dumps/
 saves/
+diagnostics/
+ogw_diag_*.json
+ogw_diag_*.png
+*.jsonl
+*.log
 *.iso
 *.cso
 *.chd

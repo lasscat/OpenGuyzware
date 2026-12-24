@@ -41,7 +41,7 @@ See [docs/engine-versions.md](docs/engine-versions.md) for the full version matr
 
 ---
 
-## Quick Start (Milestone 11 — Full 11-ROM PSP Support: *Ookami Kakushi*, *Anohana*, *Toaru Ensemble*, *Henneko* + All Gen 1.0–2.1 Titles)
+## Quick Start (Milestone 12 — Runtime diagnostics and debug inspector)
 
 ### Prerequisites
 - Rust toolchain (`rustup` / `cargo`, stable 1.85+)
@@ -95,6 +95,8 @@ cargo run --release -p ogw-desktop -- /path/to/game.iso
 | `F4` / `F7` | `Menu` | Open **Title / Main Menu** / **Settings (`settings.json`)** |
 | `F5` / `F9` / `F6` | `Select` / `L2` / `Start` | **Quick Save** (with `160×90` PNG thumbnail) / **Quick Load** / **Save & Load Slots** thumbnail grid |
 | `F8` | `R2` / `RT` | **Switch Disc** (Disc 1 ↔ Disc 2 hot-swap preserving shared `system.json`) |
+| `F10` | — | Toggle the live debug inspector with VM history, layers, actors, audio and recent issues |
+| `F11` | — | Save a JSON report and a matching PNG of the displayed frame. A banner shows the destination. |
 | `F2` / `F3` / `F1` | — | Jump to **Script #1** / **Chapter Select** / toggle **Asset Explorer** |
 
 #### Android Controls & Features (`crates/ogw-android` & `android/`)
@@ -104,6 +106,22 @@ cargo run --release -p ogw-desktop -- /path/to/game.iso
 - **Hardware Gamepad**: Full D-Pad + Left Analog Stick scrolling (with deadzone & repeat), `A` confirm, `B` / `Back` overlay navigation & Hide UI, `X` Inventory, `Y` Auto, `L1` Backlog, `R1` Skip, `L2` Quick-Load, `R2` Disc Switch, `Start` Save/Load Thumbnail Grid, `Select` Quick Save.
 - **Native `.pmf` Cutscenes**: Pure-Rust `ogw-video::PsmfDemuxer` -> Android hardware `MediaCodec` (`video/avc`) `SurfaceView` + optional `AudioTrack` with tap-to-skip and clean fallback card when unsupported.
 - **Pause / Background**: Automatically halts active cutscenes, pauses AAudio playback, and writes an automatic quicksave (+ `160×90` PNG thumbnail) & `system.json`.
+
+### Find runtime issues
+
+Run `ogw-cli diagnose` on an ISO or extracted UMD directory. The default run samples up to 16 entry yields and up to 120 story yields when a distinct story script is available. Use `--script` to focus on one script and `--steps` to set the yield limit. The summary groups issues by severity and category, with a script and PC for each example.
+
+```bash
+cargo run --release -p ogw-cli -- diagnose /path/to/game.iso
+cargo run --release -p ogw-cli -- diagnose /path/to/game.iso --script A_AA02A --steps 200 \
+  --trace-vm --log-file session.jsonl --json-out report.json
+cargo run --release -p ogw-desktop -- /path/to/game.iso --play --debug-hud \
+  --trace-vm --log-file session.jsonl
+```
+
+Both `diagnose` and `scene-smoke` accept `--log-file` for append-only JSON Lines and `--trace-vm` for instructions, writes and branches. On desktop, use a `.jsonl` suffix for structured events or `.log` for readable text. Set `--log-level` or `OGW_LOG` to `trace`, `debug`, `info`, `warn` or `error`. Both `debug` and `trace` enable VM detail. You can also set `OGW_LOG_FILE` and `OGW_TRACE_VM=1`.
+
+Desktop snapshots go to `<user-data>/OpenGuyzware/diagnostics/`. Inspect the report and trace before sharing them. They can contain paths, script text and game state. Keep screenshots and captured logs out of source control. A warning can reflect an intentional scene transition or an optional resource. Use the surrounding trace to check it.
 
 ### Fan-Translation, Library, Inspection & Verification CLI (`ogw-cli`)
 ```bash

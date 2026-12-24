@@ -1585,6 +1585,36 @@ fn format_scope(scope: VarScope) -> &'static str {
     }
 }
 
+pub(crate) fn format_clauses(clauses: &[CondClause]) -> String {
+    use std::fmt::Write;
+
+    let mut expr = String::new();
+    for c in clauses {
+        if !expr.is_empty() {
+            expr.push_str(" && ");
+        }
+        write!(
+            expr,
+            "{}[{}] {} ",
+            format_scope(c.scope),
+            c.var_id,
+            c.cmp.symbol()
+        )
+        .unwrap();
+        match c.rhs_type {
+            0 | 1 => write!(
+                expr,
+                "{}[{}]",
+                format_scope(VarScope::from_raw(c.rhs_type)),
+                c.rhs_value as u32
+            ),
+            _ => write!(expr, "{}", c.rhs_value),
+        }
+        .unwrap();
+    }
+    expr
+}
+
 fn format_operands(ops: &ObjOperands) -> String {
     match ops {
         ObjOperands::VarAssign {
@@ -1609,21 +1639,7 @@ fn format_operands(ops: &ObjOperands) -> String {
                 None => format!("{}[{var_id}] {sym} {value}", format_scope(*scope)),
             }
         }
-        ObjOperands::CondGuard { clauses } => {
-            let parts: Vec<String> = clauses
-                .iter()
-                .map(|c| {
-                    format!(
-                        "{}[{}] {} {}",
-                        format_scope(c.scope),
-                        c.var_id,
-                        c.cmp.symbol(),
-                        c.rhs_value
-                    )
-                })
-                .collect();
-            format!("if ({})", parts.join(" && "))
-        }
+        ObjOperands::CondGuard { clauses } => format!("if ({})", format_clauses(clauses)),
         ObjOperands::Dialogue {
             mode,
             voice_id,
