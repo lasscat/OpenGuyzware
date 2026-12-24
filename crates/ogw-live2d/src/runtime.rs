@@ -1413,12 +1413,8 @@ mod tests {
         assert_eq!(model.texture_count, 3);
 
         let mut inst = Live2dModelInstance::new(model);
-        let idle = Arc::new(
-            MotionClip::parse(b"$fps=30\r\nPARAM_ANGLE_X=0,10,0\r\n").unwrap(),
-        );
-        let act = Arc::new(
-            MotionClip::parse(b"$fps=30\r\nPARAM_ANGLE_X=5,15,25\r\n").unwrap(),
-        );
+        let idle = Arc::new(MotionClip::parse(b"$fps=30\r\nPARAM_ANGLE_X=0,10,0\r\n").unwrap());
+        let act = Arc::new(MotionClip::parse(b"$fps=30\r\nPARAM_ANGLE_X=5,15,25\r\n").unwrap());
         inst.set_idle_motion(idle);
         inst.set_expression(ExpressionPreset::from_id(3), 1.0); // Warai (sub=6)
         inst.play_motion(act, false); // sub=4

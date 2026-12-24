@@ -823,12 +823,11 @@ fn cmd_verify(path: PathBuf, deep: bool) -> Result<(), Box<dyn std::error::Error
         let raw = vfs.read_seekmap_entry(entry)?;
         let decompressed = ogw_vfs::maybe_gunzip(&raw)?;
         if BustUpBundle::is_bustup_bundle(&decompressed) {
-            let bundle = BustUpBundle::parse(&decompressed).map_err(|err| {
-                format!("failed to parse bust-up bundle {}: {err}", entry.path)
-            })?;
-            let base = bundle.decode_base().map_err(|err| {
-                format!("failed to decode bust-up base {}: {err}", entry.path)
-            })?;
+            let bundle = BustUpBundle::parse(&decompressed)
+                .map_err(|err| format!("failed to parse bust-up bundle {}: {err}", entry.path))?;
+            let base = bundle
+                .decode_base()
+                .map_err(|err| format!("failed to decode bust-up base {}: {err}", entry.path))?;
             if base.width == 0 || base.height == 0 {
                 return Err(format!("decoded 0x0 bust-up base: {}", entry.path).into());
             }
@@ -841,11 +840,9 @@ fn cmd_verify(path: PathBuf, deep: bool) -> Result<(), Box<dyn std::error::Error
                     )
                 })? {
                     if patch.width == 0 || patch.height == 0 {
-                        return Err(format!(
-                            "decoded 0x0 bust-up patch: {}[#{slot}]",
-                            entry.path
-                        )
-                        .into());
+                        return Err(
+                            format!("decoded 0x0 bust-up patch: {}[#{slot}]", entry.path).into(),
+                        );
                     }
                     res_gim_ok += 1;
                 }
@@ -1221,8 +1218,8 @@ fn verify_cpk_ano_disc(vfs: &mut MountedVfs, deep: bool) -> Result<(), Box<dyn s
         let low = entry.file_name.to_ascii_lowercase();
         let raw = graph_cpk.read_entry_decompressed(&graph_bytes, entry)?;
         if low.ends_with(".psp") {
-            let tex = decode_psp_tex(&raw)
-                .map_err(|e| format!("GRAPH.CPK/{}: {e}", entry.file_name))?;
+            let tex =
+                decode_psp_tex(&raw).map_err(|e| format!("GRAPH.CPK/{}: {e}", entry.file_name))?;
             if tex.width == 0 || tex.height == 0 {
                 return Err(format!("0x0 .PSP texture: {}", entry.file_name).into());
             }
@@ -1235,15 +1232,13 @@ fn verify_cpk_ano_disc(vfs: &mut MountedVfs, deep: bool) -> Result<(), Box<dyn s
             }
             gim_ok += 1;
         } else if low.ends_with(".gmo") {
-            let gmo = GmoFile::parse(&raw)
-                .map_err(|e| format!("GRAPH.CPK/{}: {e}", entry.file_name))?;
+            let gmo =
+                GmoFile::parse(&raw).map_err(|e| format!("GRAPH.CPK/{}: {e}", entry.file_name))?;
             for (gname, gbytes) in gmo.embedded_gim_images() {
                 let img = decode_gim(gbytes)
                     .map_err(|e| format!("GRAPH.CPK/{}/{gname}: {e}", entry.file_name))?;
                 if img.width == 0 || img.height == 0 {
-                    return Err(
-                        format!("0x0 embedded GIM in {}: {gname}", entry.file_name).into()
-                    );
+                    return Err(format!("0x0 embedded GIM in {}: {gname}", entry.file_name).into());
                 }
                 gmo_embedded_gims += 1;
             }
@@ -1413,8 +1408,8 @@ fn verify_cpk_ssb_disc(vfs: &mut MountedVfs, deep: bool) -> Result<(), Box<dyn s
                 .map_err(|e| format!("DATA.cpk/{}: {e}", entry.file_name))?;
             for (ti, te) in tkm.entries().iter().enumerate() {
                 let tbytes = tkm.entry_bytes(ti)?;
-                let img = decode_gim(tbytes)
-                    .map_err(|e| format!("MAP_PARTS.dat/{}: {e}", te.name))?;
+                let img =
+                    decode_gim(tbytes).map_err(|e| format!("MAP_PARTS.dat/{}: {e}", te.name))?;
                 if img.width == 0 || img.height == 0 {
                     return Err(format!("0x0 TKM GIM {}", te.name).into());
                 }
@@ -1429,8 +1424,8 @@ fn verify_cpk_ssb_disc(vfs: &mut MountedVfs, deep: bool) -> Result<(), Box<dyn s
                 .map_err(|e| format!("DATA.cpk/{}: {e}", entry.file_name))?;
             album_entries = album.entries.len();
         } else if low.ends_with(".sup") {
-            let sup = SupSprite::parse(&raw)
-                .map_err(|e| format!("DATA.cpk/{}: {e}", entry.file_name))?;
+            let sup =
+                SupSprite::parse(&raw).map_err(|e| format!("DATA.cpk/{}: {e}", entry.file_name))?;
             let img = sup
                 .decode_rgba()
                 .map_err(|e| format!("DATA.cpk/{} rgba: {e}", entry.file_name))?;
@@ -1445,8 +1440,8 @@ fn verify_cpk_ssb_disc(vfs: &mut MountedVfs, deep: bool) -> Result<(), Box<dyn s
             }
             gim_ok += 1;
         } else if low.ends_with(".sbd") {
-            let sbd = SbdStrip::parse(&raw)
-                .map_err(|e| format!("DATA.cpk/{}: {e}", entry.file_name))?;
+            let sbd =
+                SbdStrip::parse(&raw).map_err(|e| format!("DATA.cpk/{}: {e}", entry.file_name))?;
             let img = sbd
                 .decode_rgba()
                 .map_err(|e| format!("DATA.cpk/{} rgba: {e}", entry.file_name))?;
@@ -1455,8 +1450,8 @@ fn verify_cpk_ssb_disc(vfs: &mut MountedVfs, deep: bool) -> Result<(), Box<dyn s
             }
             sbd_ok += 1;
         } else if low.ends_with(".lbd") {
-            let lbd = LbdBundle::parse(&raw)
-                .map_err(|e| format!("DATA.cpk/{}: {e}", entry.file_name))?;
+            let lbd =
+                LbdBundle::parse(&raw).map_err(|e| format!("DATA.cpk/{}: {e}", entry.file_name))?;
             let moc = lbd
                 .parse_moc()
                 .map_err(|e| format!("DATA.cpk/{} moc: {e}", entry.file_name))?;
@@ -1575,7 +1570,7 @@ fn verify_haganai_tables_on_vfs(
     for idx in 0..font_arc.entries().len() {
         let name = font_arc.entries()[idx].name.clone();
         let raw = font_arc.read_raw(&name)?;
-        let dec = ogw_vfs::maybe_gunzip(&raw)?;
+        let dec = ogw_vfs::maybe_gunzip(raw)?;
         let gim = decode_gim(&dec)?;
         if gim.width == 0 || gim.height == 0 {
             return Err(format!("0x0 font atlas page {name}").into());
@@ -1678,7 +1673,11 @@ fn verify_loose_gen10_disc(
     );
 
     // 1. Decode GIM images (sample 16 in quick mode, 100% in --deep mode)
-    let gim_limit = if deep { gim_files.len() } else { gim_files.len().min(16) };
+    let gim_limit = if deep {
+        gim_files.len()
+    } else {
+        gim_files.len().min(16)
+    };
     for p in gim_files.iter().take(gim_limit) {
         let raw = vfs.umd_mut().read_file(p)?;
         let img = decode_gim(&raw).map_err(|e| format!("GIM decode {p}: {e}"))?;
@@ -3439,11 +3438,7 @@ fn verify_gen10_scripts_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::
             let n = obj.instructions.len();
             for insn in &obj.instructions {
                 unique_opcodes.insert(insn.opcode);
-                if insn.opcode == 0x01
-                    && insn
-                        .text
-                        .as_deref()
-                        .is_some_and(|t| !t.trim().is_empty())
+                if insn.opcode == 0x01 && insn.text.as_deref().is_some_and(|t| !t.trim().is_empty())
                 {
                     total_dialogues += 1;
                 }
@@ -3459,7 +3454,9 @@ fn verify_gen10_scripts_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::
             }
             let ir = obj.to_ir(Some(sid), Some(stem.clone()));
             if ir.instructions.len() != obj.instructions.len() {
-                return Err(format!("Gen 1.0 IR lowering length mismatch in #{sid} ({stem})").into());
+                return Err(
+                    format!("Gen 1.0 IR lowering length mismatch in #{sid} ({stem})").into(),
+                );
             }
             total_insns += n;
         }

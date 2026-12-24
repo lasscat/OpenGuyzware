@@ -196,8 +196,7 @@ pub fn build_synthetic_acb(items: &[(&str, u32)]) -> Vec<u8> {
     encode_utf_acb_header(&cue_name_utf, &cue_table_utf, &waveform_utf)
 }
 
-fn finish_utf(
-    name: &str,
+struct UtfTableParts {
     num_rows: usize,
     col_hdrs: Vec<u8>,
     rows_buf: Vec<u8>,
@@ -206,8 +205,19 @@ fn finish_utf(
     num_cols: u16,
     row_len: u16,
     name_off: u32,
-) -> Vec<u8> {
-    let _ = name;
+}
+
+fn finish_utf(table: UtfTableParts) -> Vec<u8> {
+    let UtfTableParts {
+        num_rows,
+        col_hdrs,
+        rows_buf,
+        strings,
+        data_blob,
+        num_cols,
+        row_len,
+        name_off,
+    } = table;
     let rows_off = 24 + col_hdrs.len();
     let strings_off = rows_off + rows_buf.len();
     let data_off = strings_off + strings.len();
@@ -255,17 +265,16 @@ fn encode_utf_cue_names(items: &[(&str, u32)]) -> Vec<u8> {
         rows.extend_from_slice(&off.to_be_bytes());
         rows.extend_from_slice(&(i as u16).to_be_bytes());
     }
-    finish_utf(
-        "CueName",
-        items.len(),
+    finish_utf(UtfTableParts {
+        num_rows: items.len(),
         col_hdrs,
-        rows,
+        rows_buf: rows,
         strings,
-        Vec::new(),
-        2,
-        6,
+        data_blob: Vec::new(),
+        num_cols: 2,
+        row_len: 6,
         name_off,
-    )
+    })
 }
 
 fn encode_utf_cues(count: usize) -> Vec<u8> {
@@ -289,17 +298,16 @@ fn encode_utf_cues(count: usize) -> Vec<u8> {
         rows.extend_from_slice(&(i as u32).to_be_bytes());
         rows.extend_from_slice(&(i as u16).to_be_bytes());
     }
-    finish_utf(
-        "Cue",
-        count,
+    finish_utf(UtfTableParts {
+        num_rows: count,
         col_hdrs,
-        rows,
+        rows_buf: rows,
         strings,
-        Vec::new(),
-        3,
-        6,
+        data_blob: Vec::new(),
+        num_cols: 3,
+        row_len: 6,
         name_off,
-    )
+    })
 }
 
 fn encode_utf_waveforms(items: &[(&str, u32)]) -> Vec<u8> {
@@ -327,17 +335,16 @@ fn encode_utf_waveforms(items: &[(&str, u32)]) -> Vec<u8> {
     for &(_, awb_id) in items {
         rows.extend_from_slice(&(awb_id as u16).to_be_bytes());
     }
-    finish_utf(
-        "Waveform",
-        items.len(),
+    finish_utf(UtfTableParts {
+        num_rows: items.len(),
         col_hdrs,
-        rows,
+        rows_buf: rows,
         strings,
-        Vec::new(),
-        4,
-        2,
+        data_blob: Vec::new(),
+        num_cols: 4,
+        row_len: 2,
         name_off,
-    )
+    })
 }
 
 fn encode_utf_acb_header(cue_names: &[u8], cues: &[u8], waveforms: &[u8]) -> Vec<u8> {
@@ -365,17 +372,16 @@ fn encode_utf_acb_header(cue_names: &[u8], cues: &[u8], waveforms: &[u8]) -> Vec
         col_hdrs.extend_from_slice(&(blob.len() as u32).to_be_bytes());
     }
 
-    finish_utf(
-        "Header",
-        1,
+    finish_utf(UtfTableParts {
+        num_rows: 1,
         col_hdrs,
-        Vec::new(),
+        rows_buf: Vec::new(),
         strings,
         data_blob,
-        4,
-        0,
+        num_cols: 4,
+        row_len: 0,
         name_off,
-    )
+    })
 }
 
 #[cfg(test)]

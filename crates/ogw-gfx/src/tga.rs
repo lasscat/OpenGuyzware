@@ -79,7 +79,9 @@ pub fn decode_tga_grayscale(bytes: &[u8]) -> Result<DecodedGrayscaleImage> {
     };
     let data_start = 18 + id_len + cmap_bytes;
     if data_start > bytes.len() {
-        return Err(GfxError::InvalidGim("TGA header exceeds file length".into()));
+        return Err(GfxError::InvalidGim(
+            "TGA header exceeds file length".into(),
+        ));
     }
     let payload = &bytes[data_start..];
     let pixel_count = width * height;
@@ -147,11 +149,9 @@ pub fn decode_tga_grayscale(bytes: &[u8]) -> Result<DecodedGrayscaleImage> {
         (2, 24) | (2, 32) => {
             let rgba = decode_tga_rgba(bytes)?;
             let mut data = Vec::with_capacity(pixel_count);
-            for px in rgba.rgba.chunks_exact(4) {
-                let luma = (u32::from(px[0]) * 77
-                    + u32::from(px[1]) * 150
-                    + u32::from(px[2]) * 29)
-                    >> 8;
+            for px in rgba.rgba.as_chunks::<4>().0 {
+                let luma =
+                    (u32::from(px[0]) * 77 + u32::from(px[1]) * 150 + u32::from(px[2]) * 29) >> 8;
                 data.push(luma as u8);
             }
             Ok(DecodedGrayscaleImage {
@@ -204,7 +204,9 @@ pub fn decode_tga_rgba(bytes: &[u8]) -> Result<DecodedRgbaImage> {
     let step = (bpp / 8) as usize;
     let needed = width * height * step;
     if data_start + needed > bytes.len() {
-        return Err(GfxError::InvalidGim("TGA truecolor payload truncated".into()));
+        return Err(GfxError::InvalidGim(
+            "TGA truecolor payload truncated".into(),
+        ));
     }
     let payload = &bytes[data_start..data_start + needed];
     let mut rgba = vec![0u8; width * height * 4];

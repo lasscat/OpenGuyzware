@@ -2,6 +2,7 @@
 name = "ogw-vfs"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Virtual filesystem, ISO9660/UMD reader, GPDA archive parser, seekmap tree, and engine-gen detector for OpenGuyzware."
 

@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use crate::cpk::{CpkArchive, CpkEntry};
-use crate::detect::{detect_disc_features, load_seekmap_from_first_dat, DiscFeatures, EngineGeneration};
+use crate::detect::{
+    detect_disc_features, load_seekmap_from_first_dat, DiscFeatures, EngineGeneration,
+};
 use crate::error::{Result, VfsError};
 use crate::gpda::GpdaArchive;
 use crate::gzip::maybe_gunzip;
@@ -124,12 +126,7 @@ impl MountedVfs {
                 .collect();
             for f in cpk_files {
                 if let Ok(archive) = CpkArchive::open_from_umd(&mut umd, &f.path) {
-                    let display_name = f
-                        .path
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(&f.path)
-                        .to_string();
+                    let display_name = f.path.rsplit('/').next().unwrap_or(&f.path).to_string();
                     let key = display_name.to_ascii_lowercase();
                     cpk_archives.insert(key, (display_name, archive));
                 }
@@ -475,7 +472,10 @@ impl MountedVfs {
     pub fn list_usrdir_files(&self, prefix: &str) -> Vec<crate::iso::UmdFileEntry> {
         let want = format!(
             "psp_game/usrdir/{}",
-            prefix.replace('\\', "/").trim_start_matches('/').to_ascii_lowercase()
+            prefix
+                .replace('\\', "/")
+                .trim_start_matches('/')
+                .to_ascii_lowercase()
         );
         self.umd
             .list_files()
@@ -758,12 +758,9 @@ mod tests {
             2048,
             &[("", "ANO00_CMD.DAT", 0, body.len() as u64, &packed)],
         );
-        let graph_cpk = crate::cpk::build_synthetic_cpk(1, 2048, &[("", "BG01.PSP", 0, 4, b"PSP!")]);
-        let se_cpk = crate::cpk::build_synthetic_cpk(
-            3,
-            2048,
-            &[("", "se001.hca", 6, 4, b"HCA\0")],
-        );
+        let graph_cpk =
+            crate::cpk::build_synthetic_cpk(1, 2048, &[("", "BG01.PSP", 0, 4, b"PSP!")]);
+        let se_cpk = crate::cpk::build_synthetic_cpk(3, 2048, &[("", "se001.hca", 6, 4, b"HCA\0")]);
 
         std::fs::write(usrdir.join("SCRIPT.cpk"), &script_cpk).unwrap();
         std::fs::write(usrdir.join("GRAPH.CPK"), &graph_cpk).unwrap();
@@ -773,8 +770,15 @@ mod tests {
         assert_eq!(vfs.features().generation, EngineGeneration::CpkAno);
         assert_eq!(vfs.cpk_archives().len(), 3);
         assert_eq!(vfs.cpk_entry_list("SCRIPT.cpk").unwrap().len(), 1);
-        assert_eq!(vfs.read_cpk_file("script.cpk", "ano00_cmd.dat").unwrap(), body);
-        assert_eq!(vfs.read_cpk_file_raw("SCRIPT.cpk", "ANO00_CMD.DAT").unwrap(), packed);
+        assert_eq!(
+            vfs.read_cpk_file("script.cpk", "ano00_cmd.dat").unwrap(),
+            body
+        );
+        assert_eq!(
+            vfs.read_cpk_file_raw("SCRIPT.cpk", "ANO00_CMD.DAT")
+                .unwrap(),
+            packed
+        );
         assert_eq!(vfs.read_cpk_file_by_id("SE.CPK", 6).unwrap(), b"HCA\0");
         assert_eq!(vfs.read_cpk_file("GRAPH", "BG01.PSP").unwrap(), b"PSP!");
 

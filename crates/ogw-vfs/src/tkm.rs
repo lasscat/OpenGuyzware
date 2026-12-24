@@ -149,11 +149,7 @@ impl<'a> TkmArchive<'a> {
 
 /// Builds a synthetic `TKM\0` archive in memory (for unit tests).
 pub fn build_synthetic_tkm(items: &[(&str, &[u8])]) -> Vec<u8> {
-    let names_joined = items
-        .iter()
-        .map(|(n, _)| *n)
-        .collect::<Vec<_>>()
-        .join(",");
+    let names_joined = items.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(",");
     let names_off = 0x20usize;
     let mut names_bytes = names_joined.into_bytes();
     names_bytes.push(0);

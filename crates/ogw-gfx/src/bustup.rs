@@ -114,7 +114,9 @@ impl BustUpBundle {
 
         let base_bytes = gpda.entry_bytes(2)?;
         if base_bytes.is_empty() {
-            return Err(GfxError::InvalidGim("bust-up slot 2 base GIM is empty".into()));
+            return Err(GfxError::InvalidGim(
+                "bust-up slot 2 base GIM is empty".into(),
+            ));
         }
 
         let mut patches = Vec::with_capacity(entries.len() - 3);
@@ -184,22 +186,22 @@ impl BustUpBundle {
     }
 
     /// Decodes the base body GIM and straight-alpha-blends selected GPDA patch slots at explicit `(x, y)` offsets.
-    pub fn compose_rgba_at(&self, active_patches: &[(usize, i32, i32)]) -> Result<DecodedRgbaImage> {
-        let base = self.decode_base()?;
-        let mut rgba = base.rgba;
-        let base_w = base.width;
-        let base_h = base.height;
+    pub fn compose_rgba_at(
+        &self,
+        active_patches: &[(usize, i32, i32)],
+    ) -> Result<DecodedRgbaImage> {
+        let mut base = self.decode_base()?;
 
         for &(slot, dst_x, dst_y) in active_patches {
             if let Some(patch) = self.decode_patch(slot)? {
-                alpha_blend_over(&mut rgba, base_w, base_h, &patch.rgba, patch.width, patch.height, dst_x, dst_y);
+                alpha_blend_over(&mut base, &patch, dst_x, dst_y);
             }
         }
 
         Ok(DecodedRgbaImage {
-            width: base_w,
-            height: base_h,
-            rgba,
+            width: base.width,
+            height: base.height,
+            rgba: base.rgba,
         })
     }
 
@@ -229,16 +231,11 @@ impl BustUpBundle {
     }
 }
 
-fn alpha_blend_over(
-    dst: &mut [u8],
-    dst_w: u32,
-    dst_h: u32,
-    src: &[u8],
-    src_w: u32,
-    src_h: u32,
-    off_x: i32,
-    off_y: i32,
-) {
+fn alpha_blend_over(dst: &mut DecodedGim, src: &DecodedGim, off_x: i32, off_y: i32) {
+    let dst_w = dst.width;
+    let dst_h = dst.height;
+    let src_w = src.width;
+    let src_h = src.height;
     let dw = dst_w as i32;
     let dh = dst_h as i32;
     let sw = src_w as i32;
@@ -255,29 +252,29 @@ fn alpha_blend_over(
                 continue;
             }
             let si = ((sy as usize) * (src_w as usize) + (sx as usize)) * 4;
-            let sa = src[si + 3];
+            let sa = src.rgba[si + 3];
             if sa == 0 {
                 continue;
             }
             let di = ((dy as usize) * (dst_w as usize) + (dx as usize)) * 4;
             if sa == 255 {
-                dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+                dst.rgba[di..di + 4].copy_from_slice(&src.rgba[si..si + 4]);
                 continue;
             }
             let sa_f = f32::from(sa) / 255.0;
-            let da_f = f32::from(dst[di + 3]) / 255.0;
+            let da_f = f32::from(dst.rgba[di + 3]) / 255.0;
             let out_a = sa_f + da_f * (1.0 - sa_f);
             if out_a <= f32::EPSILON {
-                dst[di..di + 4].copy_from_slice(&[0, 0, 0, 0]);
+                dst.rgba[di..di + 4].copy_from_slice(&[0, 0, 0, 0]);
                 continue;
             }
             for c in 0..3 {
-                let sc = f32::from(src[si + c]) / 255.0;
-                let dc = f32::from(dst[di + c]) / 255.0;
+                let sc = f32::from(src.rgba[si + c]) / 255.0;
+                let dc = f32::from(dst.rgba[di + c]) / 255.0;
                 let out_c = (sc * sa_f + dc * da_f * (1.0 - sa_f)) / out_a;
-                dst[di + c] = (out_c * 255.0).round().clamp(0.0, 255.0) as u8;
+                dst.rgba[di + c] = (out_c * 255.0).round().clamp(0.0, 255.0) as u8;
             }
-            dst[di + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            dst.rgba[di + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
 }
@@ -384,11 +381,11 @@ mod tests {
     #[test]
     fn parses_and_composes_13_slot_bustup_bundle() {
         let mut base = vec![0u8; 4 * 4 * 4];
-        for px in base.chunks_exact_mut(4) {
+        for px in base.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[0, 0, 255, 255]); // opaque blue
         }
         let mut patch = vec![0u8; 2 * 2 * 4];
-        for px in patch.chunks_exact_mut(4) {
+        for px in patch.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[255, 0, 0, 128]); // ~50% red
         }
         let base_gim = make_rgba8888_gim(4, 4, &base);
@@ -398,9 +395,24 @@ mod tests {
         patches[0] = Some(&patch_gim);
 
         let raw = build_synthetic_bustup_bundle(
-            BustUpRect { x: 1, y: 1, w: 2, h: 2 },
-            Some(BustUpRect { x: 1, y: 1, w: 2, h: 2 }),
-            Some(BustUpRect { x: 1, y: 2, w: 1, h: 1 }),
+            BustUpRect {
+                x: 1,
+                y: 1,
+                w: 2,
+                h: 2,
+            },
+            Some(BustUpRect {
+                x: 1,
+                y: 1,
+                w: 2,
+                h: 2,
+            }),
+            Some(BustUpRect {
+                x: 1,
+                y: 2,
+                w: 1,
+                h: 1,
+            }),
             &base_gim,
             &patches,
         );
@@ -410,9 +422,33 @@ mod tests {
         assert_eq!(bundle.slot_count, 13);
         assert_eq!(bundle.patch_count(), 10);
         assert_eq!(bundle.non_empty_patch_slots(), vec![3]);
-        assert_eq!(bundle.canvas_rect, BustUpRect { x: 1, y: 1, w: 2, h: 2 });
-        assert_eq!(bundle.eye_rect, Some(BustUpRect { x: 1, y: 1, w: 2, h: 2 }));
-        assert_eq!(bundle.mouth_rect, Some(BustUpRect { x: 1, y: 2, w: 1, h: 1 }));
+        assert_eq!(
+            bundle.canvas_rect,
+            BustUpRect {
+                x: 1,
+                y: 1,
+                w: 2,
+                h: 2
+            }
+        );
+        assert_eq!(
+            bundle.eye_rect,
+            Some(BustUpRect {
+                x: 1,
+                y: 1,
+                w: 2,
+                h: 2
+            })
+        );
+        assert_eq!(
+            bundle.mouth_rect,
+            Some(BustUpRect {
+                x: 1,
+                y: 2,
+                w: 1,
+                h: 1
+            })
+        );
 
         let composed = bundle.compose_rgba(&[3, 4]).unwrap(); // slot 4 empty -> ignored
         assert_eq!(composed.width, 4);

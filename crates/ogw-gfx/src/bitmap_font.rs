@@ -23,7 +23,9 @@ impl ToaruBitmapFont {
     /// Parses a `.fnt` bitmap font buffer (16-byte header + packed glyph bitmaps).
     pub fn parse(data: &[u8]) -> Result<Self> {
         if data.len() < 16 {
-            return Err(GfxError::InvalidGim(".fnt buffer shorter than 16 bytes".into()));
+            return Err(GfxError::InvalidGim(
+                ".fnt buffer shorter than 16 bytes".into(),
+            ));
         }
         let glyph_width = u16::from_le_bytes([data[0], data[1]]);
         let glyph_height = u16::from_le_bytes([data[2], data[3]]);
@@ -47,7 +49,9 @@ impl ToaruBitmapFont {
             return Err(GfxError::InvalidGim(format!(".fnt unsupported bpp={bpp}")));
         }
 
-        let payload_end = (data_size as usize).min(data.len()).max(header_size as usize);
+        let payload_end = (data_size as usize)
+            .min(data.len())
+            .max(header_size as usize);
         let payload = &data[header_size as usize..payload_end];
         let stride_sz = stride as usize;
         let glyph_count = payload.len() / stride_sz;
@@ -295,8 +299,7 @@ mod tests {
     }
 
     fn make_rgba8888_gim(w: u16, h: u16, px: [u8; 4]) -> Vec<u8> {
-        let rgba: Vec<u8> = std::iter::repeat(px)
-            .take((w as usize) * (h as usize))
+        let rgba: Vec<u8> = std::iter::repeat_n(px, (w as usize) * (h as usize))
             .flatten()
             .collect();
         let mut p = vec![0u8; 64];

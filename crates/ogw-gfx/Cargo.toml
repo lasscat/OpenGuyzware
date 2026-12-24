@@ -2,6 +2,7 @@
 name = "ogw-gfx"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "PSP GIM texture decoder, HiDPI wgpu 2D scene compositor, and Japanese text/ruby renderer for OpenGuyzware."
 

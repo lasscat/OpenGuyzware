@@ -2,6 +2,7 @@
 name = "ogw-android"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Android native GameActivity + Vulkan/GLES wgpu + AAudio visual novel shell for OpenGuyzware."
 

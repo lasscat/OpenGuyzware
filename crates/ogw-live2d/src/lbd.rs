@@ -44,7 +44,7 @@ pub struct LbdMetadataChunk {
 ///   - `0`: raw Live2D 1.x `.moc` (`param_a` = exact `.moc` byte length)
 ///   - `1`: raw `MIG.00.1PSP` `.gim` texture atlas (`param_a` = exact `.gim` byte length)
 ///   - `2`: motion entry (`param_a` = string-table name offset, `param_b` = exact `.mtn` byte length;
-///          payload starts with `u32le flags` followed by `param_b` UTF-8 `.mtn` bytes)
+///     payload starts with `u32le flags` followed by `param_b` UTF-8 `.mtn` bytes)
 ///   - `3..=7`: metadata / variant flag chunks (`7` marks variant bundles such as `*_no_wanshou_model.lbd`)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LbdBundle {
@@ -456,7 +456,10 @@ mod tests {
         assert_eq!(bundle.gim_atlases()[2], gim2);
         assert_eq!(bundle.motion_names(), &["mot01A", "mot02G"]);
         assert_eq!(bundle.motion_bytes(), vec![&mtn0[..], &mtn1[..]]);
-        assert_eq!(bundle.param_names(), &["PARAM_ANGLE_X", "PARAM_EYE_L_OPEN", "PARAM_WANSHO"]);
+        assert_eq!(
+            bundle.param_names(),
+            &["PARAM_ANGLE_X", "PARAM_EYE_L_OPEN", "PARAM_WANSHO"]
+        );
         assert!(bundle.has_variant_flag());
         assert_eq!(bundle.variant_flags().len(), 1);
         assert_eq!(

@@ -44,7 +44,9 @@ impl<'a> FontGfArchive<'a> {
     /// Parses a `Font.gf` archive from `data`.
     pub fn parse(data: &'a [u8]) -> Result<Self> {
         if data.len() < 16 {
-            return Err(VfsError::InvalidFontGf("buffer shorter than 16 bytes".into()));
+            return Err(VfsError::InvalidFontGf(
+                "buffer shorter than 16 bytes".into(),
+            ));
         }
         if &data[0..4] != FONT_GF_MAGIC {
             return Err(VfsError::InvalidFontGf(format!(

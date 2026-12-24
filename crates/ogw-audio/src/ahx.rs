@@ -91,7 +91,7 @@ pub fn parse_yakusoku_voice_dat(data: &[u8]) -> Result<YakusokuVoiceDat> {
     let audio_offset = u32::from_le_bytes(data[4..8].try_into().unwrap());
     let aoff = audio_offset as usize;
     let mut lip_sync_i16 = Vec::with_capacity((aoff - 8) / 2);
-    for chunk in data[8..aoff].chunks_exact(2) {
+    for chunk in data[8..aoff].as_chunks::<2>().0 {
         lip_sync_i16.push(i16::from_le_bytes([chunk[0], chunk[1]]));
     }
     let ahx_header = parse_ahx_header(&data[aoff..])?;

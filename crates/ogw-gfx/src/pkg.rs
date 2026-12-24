@@ -55,7 +55,11 @@ impl PkgSpriteSheet {
         let anim_table_offset = u32::from_le_bytes(data[4..8].try_into().unwrap());
         let sec1_start = cell_table_offset as usize;
         let sec2_start = anim_table_offset as usize;
-        if sec1_start < 16 || sec1_start > data.len() || sec2_start < sec1_start || sec2_start > data.len() {
+        if sec1_start < 16
+            || sec1_start > data.len()
+            || sec2_start < sec1_start
+            || sec2_start > data.len()
+        {
             return Err(GfxError::InvalidGim(format!(
                 "invalid PKG section offsets ({cell_table_offset}, {anim_table_offset}) for len {}",
                 data.len()
@@ -66,7 +70,7 @@ impl PkgSpriteSheet {
         let mut cells = Vec::new();
         if sec1.len() >= 2 {
             let first_rel = u16::from_le_bytes([sec1[0], sec1[1]]) as usize;
-            if first_rel >= 2 && first_rel % 2 == 0 && first_rel <= sec1.len() {
+            if first_rel >= 2 && first_rel.is_multiple_of(2) && first_rel <= sec1.len() {
                 let cell_count = first_rel / 2;
                 for i in 0..cell_count {
                     let rel = u16::from_le_bytes([sec1[i * 2], sec1[i * 2 + 1]]) as usize;
@@ -166,7 +170,10 @@ mod tests {
         let pkg = PkgSpriteSheet::parse(&buf).unwrap();
         assert_eq!(pkg.cells.len(), 1);
         let l = pkg.primary_layer(0).unwrap();
-        assert_eq!((l.offset_x, l.width, l.height, l.scale_x_pct), (16, 80, 96, 100));
+        assert_eq!(
+            (l.offset_x, l.width, l.height, l.scale_x_pct),
+            (16, 80, 96, 100)
+        );
         assert_eq!(pkg.anim_steps.len(), 1);
         assert_eq!(pkg.anim_steps[0].duration_frames, 6);
     }

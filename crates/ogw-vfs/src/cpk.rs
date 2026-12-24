@@ -78,7 +78,9 @@ impl UtfTable {
     pub fn parse(raw: &[u8]) -> Result<Self> {
         let buf = decrypt_utf_if_needed(raw)?;
         if buf.len() < 8 {
-            return Err(VfsError::InvalidCpk("@UTF buffer shorter than 8 bytes".into()));
+            return Err(VfsError::InvalidCpk(
+                "@UTF buffer shorter than 8 bytes".into(),
+            ));
         }
         let table_size = u32::from_be_bytes(buf[4..8].try_into().unwrap()) as usize;
         let end = 8usize
@@ -219,7 +221,9 @@ impl UtfTable {
         let mut pos = 24usize;
         for _ in 0..num_cols {
             if pos.saturating_add(5) > t.len() {
-                return Err(VfsError::InvalidCpk("@UTF column header out of bounds".into()));
+                return Err(VfsError::InvalidCpk(
+                    "@UTF column header out of bounds".into(),
+                ));
             }
             let flags = t[pos];
             pos += 1;
@@ -267,7 +271,9 @@ impl UtfTable {
 
 fn decrypt_utf_if_needed(raw: &[u8]) -> Result<Cow<'_, [u8]>> {
     if raw.len() < 4 {
-        return Err(VfsError::InvalidCpk("@UTF buffer shorter than 4 bytes".into()));
+        return Err(VfsError::InvalidCpk(
+            "@UTF buffer shorter than 4 bytes".into(),
+        ));
     }
     if &raw[0..4] == UTF_MAGIC {
         return Ok(Cow::Borrowed(raw));
@@ -344,34 +350,31 @@ pub fn decompress_crilayla(data: &[u8]) -> Result<Vec<u8>> {
     let mut bit_pool: u32 = 0;
     let mut bits_left: u32 = 0;
 
-    let read_bits = |n: u32,
-                     input_pos: &mut isize,
-                     bit_pool: &mut u32,
-                     bits_left: &mut u32|
-     -> Result<u32> {
-        let mut result: u32 = 0;
-        let mut remaining = n;
-        while remaining > 0 {
-            if *bits_left == 0 {
-                if *input_pos < 0x10 {
-                    return Err(VfsError::InvalidCrilayla(
-                        "unexpected end of backward bitstream".into(),
-                    ));
+    let read_bits =
+        |n: u32, input_pos: &mut isize, bit_pool: &mut u32, bits_left: &mut u32| -> Result<u32> {
+            let mut result: u32 = 0;
+            let mut remaining = n;
+            while remaining > 0 {
+                if *bits_left == 0 {
+                    if *input_pos < 0x10 {
+                        return Err(VfsError::InvalidCrilayla(
+                            "unexpected end of backward bitstream".into(),
+                        ));
+                    }
+                    *bit_pool = u32::from(data[*input_pos as usize]);
+                    *input_pos -= 1;
+                    *bits_left = 8;
                 }
-                *bit_pool = u32::from(data[*input_pos as usize]);
-                *input_pos -= 1;
-                *bits_left = 8;
+                let take = remaining.min(*bits_left);
+                let shift = *bits_left - take;
+                let mask = (1u32 << take) - 1;
+                let chunk = (*bit_pool >> shift) & mask;
+                result = (result << take) | chunk;
+                *bits_left -= take;
+                remaining -= take;
             }
-            let take = remaining.min(*bits_left);
-            let shift = *bits_left - take;
-            let mask = (1u32 << take) - 1;
-            let chunk = (*bit_pool >> shift) & mask;
-            result = (result << take) | chunk;
-            *bits_left -= take;
-            remaining -= take;
-        }
-        Ok(result)
-    };
+            Ok(result)
+        };
 
     let output_end = total_out - 1;
     let mut bytes_output = 0usize;
@@ -612,7 +615,10 @@ impl CpkArchive {
                 } else {
                     format!("{}/{file_name}", dir_name.trim_end_matches('/'))
                 };
-                let rel_offset = row.get("FileOffset").and_then(UtfValue::as_u64).unwrap_or(0);
+                let rel_offset = row
+                    .get("FileOffset")
+                    .and_then(UtfValue::as_u64)
+                    .unwrap_or(0);
                 let abs_offset = base_offset.saturating_add(rel_offset);
                 let file_size = row.get("FileSize").and_then(UtfValue::as_u64).unwrap_or(0);
                 let extract_size = row
@@ -1128,11 +1134,7 @@ pub fn build_synthetic_cpk(
     let toc_chunk = wrap_chunk(TOC_MAGIC, &toc_utf);
 
     let gtoc_chunk = if cpk_mode == 3 {
-        let gdata = encode_utf_table(
-            "Gdata",
-            1,
-            &[SynthCol::StrPerRow("GroupName", vec!["SE"])],
-        );
+        let gdata = encode_utf_table("Gdata", 1, &[SynthCol::StrPerRow("GroupName", vec!["SE"])]);
         let fdata = encode_utf_table(
             "Fdata",
             items.len(),
@@ -1221,7 +1223,7 @@ mod tests {
             }
         };
         // 3 literals: 'C', 'B', 'A' (written to indices 265, 264, 263)
-        for ch in [b'C', b'B', b'A'] {
+        for ch in *b"CBA" {
             push(0, 1);
             push(u32::from(ch), 8);
         }

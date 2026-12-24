@@ -214,11 +214,7 @@ impl AssetCatalog {
                 .map(|f| f.path)
                 .collect();
             for cpk_path in cpk_paths {
-                let cpk_name = cpk_path
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&cpk_path)
-                    .to_string();
+                let cpk_name = cpk_path.rsplit('/').next().unwrap_or(&cpk_path).to_string();
                 if let Ok(cpk) = CpkArchive::open_from_umd(vfs.umd_mut(), &cpk_path) {
                     let group_entries = group_map.entry(cpk_name.clone()).or_default();
                     for ce in cpk.entries() {
@@ -485,7 +481,10 @@ impl AssetCatalog {
 
         // Index Gen 1.0 loose sound folders (`sound/bgm`, `sound/se`) as virtual banks in Audio Explorer
         if vfs.features().is_loose_filesystem {
-            for (prefix, label) in [("sound/bgm/", "sound/bgm (ADX)"), ("sound/se/", "sound/se (ADX/AHX)")] {
+            for (prefix, label) in [
+                ("sound/bgm/", "sound/bgm (ADX)"),
+                ("sound/se/", "sound/se (ADX/AHX)"),
+            ] {
                 let mut paths: Vec<String> = vfs
                     .list_usrdir_files(prefix)
                     .into_iter()
@@ -874,8 +873,8 @@ impl AssetCatalog {
             let awb_bytes = cpk
                 .read_entry_decompressed_from_umd(self.vfs.umd_mut(), &ce)
                 .map_err(|e| e.to_string())?;
-            let mut awb = AwbReader::open(std::io::Cursor::new(&awb_bytes))
-                .map_err(|e| e.to_string())?;
+            let mut awb =
+                AwbReader::open(std::io::Cursor::new(&awb_bytes)).map_err(|e| e.to_string())?;
             let raw = awb.read_entry(track_index).map_err(|e| e.to_string())?;
             return decode_audio(&raw).map_err(|e| e.to_string());
         }

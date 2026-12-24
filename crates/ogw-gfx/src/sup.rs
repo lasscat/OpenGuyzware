@@ -63,7 +63,9 @@ impl SupSprite {
     /// Parses a `.sup` sprite container from raw bytes.
     pub fn parse(data: &[u8]) -> Result<Self> {
         if data.len() < 20 {
-            return Err(GfxError::InvalidGim(".sup buffer shorter than 20 bytes".into()));
+            return Err(GfxError::InvalidGim(
+                ".sup buffer shorter than 20 bytes".into(),
+            ));
         }
         let header_type = u32::from_le_bytes(data[0..4].try_into().unwrap());
         let total_size = u32::from_le_bytes(data[4..8].try_into().unwrap());
@@ -112,7 +114,8 @@ impl SupSprite {
         let parse_end = data.len().min(total_size.max(tex_end as u32) as usize);
         while pos + 8 <= parse_end {
             let chunk_type = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
-            let chunk_size = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let chunk_size =
+                u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
             if chunk_size < 8 || pos + chunk_size > data.len() {
                 return Err(GfxError::InvalidGim(format!(
                     ".sup invalid TLV chunk (type={chunk_type}, size={chunk_size}) at 0x{pos:x}"
@@ -137,8 +140,8 @@ impl SupSprite {
                         let mut sp = pos + 32;
                         while sp + 8 <= chunk_end {
                             let sct = u32::from_le_bytes(data[sp..sp + 4].try_into().unwrap());
-                            let scsz =
-                                u32::from_le_bytes(data[sp + 4..sp + 8].try_into().unwrap()) as usize;
+                            let scsz = u32::from_le_bytes(data[sp + 4..sp + 8].try_into().unwrap())
+                                as usize;
                             if scsz < 8 || sp + scsz > chunk_end {
                                 break;
                             }
@@ -192,8 +195,9 @@ impl SupSprite {
                             let mut fp = sp + 12;
                             while fp + 20 <= sp + scsz {
                                 let ft = u32::from_le_bytes(data[fp..fp + 4].try_into().unwrap());
-                                let fsz = u32::from_le_bytes(data[fp + 4..fp + 8].try_into().unwrap())
-                                    as usize;
+                                let fsz =
+                                    u32::from_le_bytes(data[fp + 4..fp + 8].try_into().unwrap())
+                                        as usize;
                                 if fsz < 8 || fp + fsz > sp + scsz {
                                     break;
                                 }
@@ -279,7 +283,9 @@ impl SbdStrip {
     /// Parses a `.sbd` strip from raw bytes.
     pub fn parse(data: &[u8]) -> Result<Self> {
         if data.len() < 12 {
-            return Err(GfxError::InvalidGim(".sbd buffer shorter than 12 bytes".into()));
+            return Err(GfxError::InvalidGim(
+                ".sbd buffer shorter than 12 bytes".into(),
+            ));
         }
         let header_type = u32::from_le_bytes(data[0..4].try_into().unwrap());
         let gim_hdr_off = u32::from_le_bytes(data[4..8].try_into().unwrap());
@@ -448,8 +454,7 @@ mod tests {
     }
 
     fn make_rgba8888_gim(w: u16, h: u16, px: [u8; 4]) -> Vec<u8> {
-        let rgba: Vec<u8> = std::iter::repeat(px)
-            .take((w as usize) * (h as usize))
+        let rgba: Vec<u8> = std::iter::repeat_n(px, (w as usize) * (h as usize))
             .flatten()
             .collect();
         let mut p = vec![0u8; 64];
@@ -508,16 +513,38 @@ mod tests {
         let raw = build_synthetic_sup(
             1.0,
             &gim,
-            SupRect { x: 0, y: 0, w: 214, h: 289 },
-            &[SupSubRect { id: 1, x: 85, y: 42, w: 54, h: 29 }],
+            SupRect {
+                x: 0,
+                y: 0,
+                w: 214,
+                h: 289,
+            },
+            &[SupSubRect {
+                id: 1,
+                x: 85,
+                y: 42,
+                w: 54,
+                h: 29,
+            }],
             &tracks,
         );
         let sup = SupSprite::parse(&raw).unwrap();
-        assert_eq!(sup.canvas_rect, Some(SupRect { x: 0, y: 0, w: 214, h: 289 }));
+        assert_eq!(
+            sup.canvas_rect,
+            Some(SupRect {
+                x: 0,
+                y: 0,
+                w: 214,
+                h: 289
+            })
+        );
         assert_eq!(sup.sub_rects.len(), 1);
         assert_eq!(sup.anim_tracks.len(), 2);
         assert_eq!(sup.find_track("eye").unwrap().param, Some(400));
-        assert_eq!(sup.find_track("speak").unwrap().parts[0].frames[0].src_x, 91);
+        assert_eq!(
+            sup.find_track("speak").unwrap().parts[0].frames[0].src_x,
+            91
+        );
         let dec = sup.decode_rgba().unwrap();
         assert_eq!(&dec.rgba[0..4], &[10, 20, 30, 255]);
     }

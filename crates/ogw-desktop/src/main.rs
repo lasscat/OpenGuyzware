@@ -29,9 +29,7 @@ use winit::window::{Window, WindowId};
 use crate::audio_player::AudioPlayer;
 use crate::gamepad::GamepadController;
 use crate::library_ui::{render_library_ui, LibraryAction, LibraryCoverTextures};
-use crate::model::{
-    filter_seekmap_entries, is_previewable_asset_name, AssetCatalog, DecodedLayer,
-};
+use crate::model::{filter_seekmap_entries, is_previewable_asset_name, AssetCatalog, DecodedLayer};
 use crate::vn_player::VnSession;
 
 #[derive(Parser)]

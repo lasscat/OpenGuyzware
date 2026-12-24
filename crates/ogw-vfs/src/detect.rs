@@ -210,8 +210,7 @@ pub fn detect_disc_features(umd: &mut UmdSource) -> Result<DiscFeatures> {
         && !has_awb
         && files.iter().any(|f| {
             let p = f.path.to_ascii_lowercase();
-            p.starts_with("psp_game/usrdir/sound/")
-                && (p.ends_with(".adx") || p.ends_with(".ahx"))
+            p.starts_with("psp_game/usrdir/sound/") && (p.ends_with(".adx") || p.ends_with(".ahx"))
         });
     let has_loose_scripts = files.iter().any(|f| {
         let p = f.path.to_ascii_lowercase();
@@ -302,8 +301,7 @@ pub fn detect_disc_features(umd: &mut UmdSource) -> Result<DiscFeatures> {
                 if text_sub.has_trailing_spaces() {
                     gpda_trailing_spaces = true;
                 }
-                if text_sub.find("vl_flg.txt.gz").is_some()
-                    || text_sub.find("vl_flg.txt").is_some()
+                if text_sub.find("vl_flg.txt.gz").is_some() || text_sub.find("vl_flg.txt").is_some()
                 {
                     has_vl_flg = true;
                 }
@@ -348,7 +346,9 @@ pub fn detect_disc_features(umd: &mut UmdSource) -> Result<DiscFeatures> {
                             && entry.name.to_ascii_lowercase().ends_with(".gim")
                             && entry.size >= 16;
                         if is_chara_gim {
-                            if let Ok(raw) = umd.read_range(res_path, entry.offset, entry.size as usize) {
+                            if let Ok(raw) =
+                                umd.read_range(res_path, entry.offset, entry.size as usize)
+                            {
                                 if let Ok(dec) = maybe_gunzip(&raw) {
                                     if GpdaArchive::is_gpda(&dec) {
                                         has_layered_sprite_gpda = true;
@@ -377,8 +377,7 @@ pub fn detect_disc_features(umd: &mut UmdSource) -> Result<DiscFeatures> {
                     if let Some(ref res_path) = resource_archive_path {
                         let mut peeked = 0usize;
                         for entry in seekmap.leaf_entries() {
-                            if entry.name.to_ascii_lowercase().ends_with(".gim")
-                                && entry.size >= 2
+                            if entry.name.to_ascii_lowercase().ends_with(".gim") && entry.size >= 2
                             {
                                 if let Ok(hdr) = umd.read_range(res_path, entry.offset, 2) {
                                     if is_gzip(&hdr) {
@@ -494,7 +493,7 @@ mod tests {
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use std::io::Write;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn make_temp_dir(label: &str) -> PathBuf {
         let unique = format!(
@@ -518,7 +517,7 @@ mod tests {
     }
 
     fn build_live2d_gen20_base(
-        root: &PathBuf,
+        root: &Path,
         unsuffixed_gim_gz: bool,
         with_font_dat: bool,
         with_vl_flg: bool,
@@ -680,7 +679,11 @@ mod tests {
         std::fs::create_dir_all(&usrdir).unwrap();
         std::fs::create_dir_all(&insdir).unwrap();
         std::fs::write(usrdir.join("envpsp.dat"), b"ENV").unwrap();
-        std::fs::write(usrdir.join("Font.gf"), b"FONT\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00").unwrap();
+        std::fs::write(
+            usrdir.join("Font.gf"),
+            b"FONT\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        )
+        .unwrap();
         std::fs::write(usrdir.join("voice.awb"), b"AFS2\x00\x00\x00\x00").unwrap();
 
         let sprite_gz = gz(&build_synthetic_gpda(&[("", b"0,0,256,512,")]));
@@ -703,7 +706,10 @@ mod tests {
         let f = detect_disc_features(&mut umd).unwrap();
         assert_eq!(f.generation, EngineGeneration::Gen2_2);
         assert_eq!(f.audio_middleware, AudioMiddleware::CriAwbHca);
-        assert_eq!(f.portrait_backend, PortraitBackend::Live2dAndLayeredSprite2d);
+        assert_eq!(
+            f.portrait_backend,
+            PortraitBackend::Live2dAndLayeredSprite2d
+        );
         assert!(f.has_font_gf);
         assert!(f.has_layered_sprite_gpda);
         let _ = std::fs::remove_dir_all(&dir);
