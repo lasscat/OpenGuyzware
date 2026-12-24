@@ -1022,6 +1022,8 @@ pub struct SceneState {
     window_fade_speed: f32,
     pub chapter_title: Option<String>,
     pub banner_text: Option<String>,
+    pub banner_texture_key: Option<String>,
+    pub banner_texture: Option<Arc<DecodedGim>>,
     pub banner_remaining_secs: f32,
     pub dialogue: Option<DialoguePresentation>,
     pub choice: Option<ChoicePresentation>,
@@ -1086,6 +1088,8 @@ impl Default for SceneState {
             window_fade_speed: 4.0,
             chapter_title: None,
             banner_text: None,
+            banner_texture_key: None,
+            banner_texture: None,
             banner_remaining_secs: 0.0,
             dialogue: None,
             choice: None,
@@ -2494,10 +2498,16 @@ impl SceneHost {
                                 mp.instance.play_fmot(clip, true);
                                 mp.active_motion_name = Some(mname);
                             }
-                            Ok(None) => self.missing(
-                                Category::Portrait,
-                                format!(".funi motion {mot} not found"),
-                            ),
+                            Ok(None) => {
+                                // Some Gen 2.0b scripts pass an `ON,BLINK`/`ON,TALK` expression
+                                // label on `subcmd=3` instead of an `ON,ACTION` name.
+                                if !self.assets.has_union_expression(&mut self.vfs, query, mot) {
+                                    self.missing(
+                                        Category::Portrait,
+                                        format!(".funi motion {mot} not found"),
+                                    );
+                                }
+                            }
                             Err(err) => self.resolution_error(
                                 Category::Portrait,
                                 format!(".funi motion {mot}: {err}"),
@@ -5208,7 +5218,24 @@ impl SceneHost {
                 if !asset_name.trim().is_empty() {
                     let clean = asset_name.trim().to_string();
                     self.state.chapter_title = Some(clean.clone());
-                    self.state.banner_text = Some(clean.clone());
+                    match self.assets.resolve_seekmap_gim(&mut self.vfs, &clean) {
+                        Ok(Some(asset)) => {
+                            if let Some(gim) = asset.layers.first().cloned() {
+                                self.state.banner_texture_key = Some(asset.path);
+                                self.state.banner_texture = Some(Arc::new(gim));
+                                self.state.banner_text = None;
+                            } else {
+                                self.state.banner_texture_key = None;
+                                self.state.banner_texture = None;
+                                self.state.banner_text = Some(clean.clone());
+                            }
+                        }
+                        _ => {
+                            self.state.banner_texture_key = None;
+                            self.state.banner_texture = None;
+                            self.state.banner_text = Some(clean.clone());
+                        }
+                    }
                     self.state.banner_remaining_secs = 3.5;
                     self.state.visited_flowchart_nodes.insert(clean);
                 }
@@ -5814,6 +5841,8 @@ impl SceneRuntime {
                 (self.host.state.banner_remaining_secs - dt).max(0.0);
             if self.host.state.banner_remaining_secs <= 0.0 {
                 self.host.state.banner_text = None;
+                self.host.state.banner_texture_key = None;
+                self.host.state.banner_texture = None;
             }
         }
         if self.host.state.last_ois_hit_remaining_secs > 0.0 {

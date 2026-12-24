@@ -162,11 +162,7 @@ impl GalleryCatalog {
         }
         if !group.loose_gim_paths.is_empty() {
             return group.loose_gim_paths.iter().any(|p| {
-                let stem = p
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(p)
-                    .to_ascii_lowercase();
+                let stem = p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase();
                 let stem_no_ext = stem.strip_suffix(".gim").unwrap_or(&stem);
                 unlocked_cgs.contains(&format!("{}:{stem_no_ext}", self.disc_id))
                     || unlocked_cgs.contains(&format!("{}:{stem}", self.disc_id))
@@ -189,9 +185,7 @@ impl GalleryCatalog {
             return true;
         }
         if track.is_loose_file {
-            let stem = track
-                .bank_label
-                .to_ascii_lowercase();
+            let stem = track.bank_label.to_ascii_lowercase();
             let stem_no_ext = stem.strip_suffix(".adx").unwrap_or(&stem);
             return unlocked_bgms.contains(&format!("{}:{stem_no_ext}", self.disc_id))
                 || unlocked_bgms.contains(&format!("{}:{stem}", self.disc_id));
@@ -456,7 +450,11 @@ fn build_cg_gallery_groups(
             let ids: Vec<usize> = (0..paths.len()).collect();
             out.push(CgGalleryGroup {
                 index: idx,
-                title: format!("Event CG {} ({} var)", prefix.to_ascii_uppercase(), paths.len()),
+                title: format!(
+                    "Event CG {} ({} var)",
+                    prefix.to_ascii_uppercase(),
+                    paths.len()
+                ),
                 event_image_ids: ids,
                 commentary_ids: Vec::new(),
                 thumbnail_path: None,

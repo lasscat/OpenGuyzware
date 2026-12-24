@@ -1,8 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use ogw_script::{
-    AnoOp, HennekoFlowchartCsv, ObjOperands, ObjScript, ObjV1Script, TmkMapData,
-};
+use ogw_script::{AnoOp, HennekoFlowchartCsv, ObjOperands, ObjScript, ObjV1Script, TmkMapData};
 use ogw_vfs::EngineGeneration;
 use serde::{Deserialize, Serialize};
 
@@ -354,10 +352,8 @@ impl FlowchartGraph {
             });
         }
 
-        let id_by_sid: HashMap<usize, String> = nodes
-            .iter()
-            .map(|n| (n.script_id, n.id.clone()))
-            .collect();
+        let id_by_sid: HashMap<usize, String> =
+            nodes.iter().map(|n| (n.script_id, n.id.clone())).collect();
         for (sid, _stem, obj) in scripts {
             if !valid_sids.contains(sid) {
                 continue;
@@ -882,7 +878,10 @@ impl FlowchartGraph {
         }
 
         // Put the Start node first so layout roots on `s_0000ess0`
-        if let Some(pos) = nodes.iter().position(|n| n.kind == FlowchartNodeKind::Start) {
+        if let Some(pos) = nodes
+            .iter()
+            .position(|n| n.kind == FlowchartNodeKind::Start)
+        {
             if pos > 0 {
                 let start = nodes.remove(pos);
                 nodes.insert(0, start);
@@ -1579,7 +1578,10 @@ fn extract_tsuisou_timeline_flowchart(
         }
     }
 
-    if let Some(pos) = nodes.iter().position(|n| n.kind == FlowchartNodeKind::Start) {
+    if let Some(pos) = nodes
+        .iter()
+        .position(|n| n.kind == FlowchartNodeKind::Start)
+    {
         if pos > 0 {
             let start = nodes.remove(pos);
             nodes.insert(0, start);
@@ -1857,17 +1859,18 @@ mod tests {
         // 2. Gen 2.2 (Henneko) — sequential rows from flowchart_data_c00.csv
         let chart = HennekoFlowchartCsv {
             rows: vec![
-                vec!["ON".into(), "A_K00_prologue.txt".into(), "宿命の始まり".into()],
+                vec![
+                    "ON".into(),
+                    "A_K00_prologue.txt".into(),
+                    "宿命の始まり".into(),
+                ],
                 vec!["ON".into(), "A_K01_main.txt".into(), "変態王子".into()],
             ],
         };
         let hen_g = FlowchartGraph::extract_from_henneko_charts(
             "ULJM-06305",
             &[chart],
-            &[
-                (0, "A_K00_prologue".into()),
-                (1, "A_K01_main".into()),
-            ],
+            &[(0, "A_K00_prologue".into()), (1, "A_K01_main".into())],
         );
         assert_eq!(hen_g.nodes.len(), 2);
         assert_eq!(hen_g.edges.len(), 1);
@@ -1878,7 +1881,11 @@ mod tests {
             "ULJM-06115",
             &[
                 (0, "ANO00_00_00_00".into(), vec!["ANO00_00_01_01".into()]),
-                (1, "ANO00_00_01_01".into(), vec!["ANO80_00_00_01".into(), "ANO90_02_00_00".into()]),
+                (
+                    1,
+                    "ANO00_00_01_01".into(),
+                    vec!["ANO80_00_00_01".into(), "ANO90_02_00_00".into()],
+                ),
                 (2, "ANO80_00_00_01".into(), vec![]),
                 (3, "ANO90_02_00_00".into(), vec![]),
             ],

@@ -152,6 +152,7 @@ pub struct SceneAssetResolver {
     union_csv_entries: Vec<SeekmapEntry>,
     union_actions_loaded: bool,
     union_actions: UnionActorActionTable,
+    seekmap_gim_by_stem: HashMap<String, SeekmapEntry>,
     loose_gim_by_stem: HashMap<String, String>,
     loose_bgm_by_stem: HashMap<String, String>,
     loose_se_by_stem: HashMap<String, String>,
@@ -204,6 +205,7 @@ impl SceneAssetResolver {
         let mut funi_entries: Vec<SeekmapEntry> = Vec::new();
         let mut funi_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
         let mut union_csv_entries: Vec<SeekmapEntry> = Vec::new();
+        let mut seekmap_gim_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
         let mut fskl_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
         let mut fmdl_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
         let mut fgeo2_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
@@ -345,6 +347,16 @@ impl SceneAssetResolver {
                         && entry.path.to_ascii_lowercase().contains("union")
                     {
                         union_csv_entries.push(entry.clone());
+                    }
+                    if low.ends_with(".gim") || low.ends_with(".gim.gz") {
+                        let stem = low
+                            .strip_suffix(".gim.gz")
+                            .or_else(|| low.strip_suffix(".gim"))
+                            .unwrap_or(&low)
+                            .to_string();
+                        seekmap_gim_by_stem
+                            .entry(stem)
+                            .or_insert_with(|| entry.clone());
                     }
                 }
             }
@@ -611,6 +623,7 @@ impl SceneAssetResolver {
             union_csv_entries,
             union_actions_loaded: false,
             union_actions: UnionActorActionTable::default(),
+            seekmap_gim_by_stem,
             loose_gim_by_stem,
             loose_bgm_by_stem,
             loose_se_by_stem,
@@ -1200,7 +1213,10 @@ impl SceneAssetResolver {
         for (idx, sub) in funi.entries.iter().enumerate() {
             if sub.size > 0 && sub.kind == FuniEntryKind::Gim {
                 if let Some(sub_bytes) = funi.entry_bytes(idx) {
-                    let gim = decode_gim(sub_bytes)?;
+                    let mut gim = decode_gim(sub_bytes)?;
+                    if let Some(cropped) = crop_padded_512_right_black_bar(&gim) {
+                        gim = cropped;
+                    }
                     return Ok(Some(ResolvedGimAsset {
                         path: format!("{}/{}", entry.path, sub.name),
                         layers: Arc::new(vec![gim]),
@@ -1209,6 +1225,38 @@ impl SceneAssetResolver {
             }
         }
         Ok(None)
+    }
+
+    /// Resolves a named `.gim` / `.gim.gz` entry from the seekmap (e.g. Gen 2.0b `OP 1800`
+    /// graphic chapter banners such as `"sg_titlename14"`), caching decoded output.
+    pub fn resolve_seekmap_gim(
+        &mut self,
+        vfs: &mut MountedVfs,
+        query: &str,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        let clean = query.trim().to_ascii_lowercase();
+        let stem = clean
+            .strip_suffix(".gim.gz")
+            .or_else(|| clean.strip_suffix(".gim"))
+            .unwrap_or(&clean);
+        if stem.is_empty() {
+            return Ok(None);
+        }
+        let cache_key = format!("seekmap_gim/{stem}");
+        if let Some(cached) = self.loose_gim_cache.get(&cache_key) {
+            return Ok(Some(cached.clone()));
+        }
+        let Some(entry) = self.seekmap_gim_by_stem.get(stem).cloned() else {
+            return Ok(None);
+        };
+        let raw = vfs.read_seekmap_entry(&entry)?;
+        let gim = decode_gim(&raw)?;
+        let asset = ResolvedGimAsset {
+            path: entry.path,
+            layers: Arc::new(vec![gim]),
+        };
+        self.loose_gim_cache.insert(cache_key, asset.clone());
+        Ok(Some(asset))
     }
 
     /// Resolves and loads only a matching `.fmot` clip from an already-active `.funi` archive
@@ -1252,12 +1300,15 @@ impl SceneAssetResolver {
         let funi = FuniArchive::parse(&raw)
             .map_err(|e| EngineError::Runtime(format!(".funi {}: {e}", entry.path)))?;
 
-        // Extract first skeleton (`.fskl`), all v2 models (`.fmdl`), all embedded `.gim` textures,
-        // and optionally the requested or first `.fmot` motion clip.
+        // Extract first skeleton (`.fskl`), all v2 models (`.fmdl`) indexed by entry index,
+        // all embedded `.gim` textures indexed by both stem and entry index, and optionally the
+        // requested or first `.fmot` motion clip.
         let mut skeleton_opt: Option<Arc<FsklSkeleton>> = None;
-        let mut models: Vec<(String, Arc<FmdlModel>)> = Vec::new();
+        let mut models_by_entry: HashMap<usize, (String, Arc<FmdlModel>)> = HashMap::new();
+        let mut model_order: Vec<usize> = Vec::new();
         let mut textures: DecodedTextureMap = HashMap::new();
         let mut tex_by_stem: HashMap<String, String> = HashMap::new();
+        let mut tex_by_entry: HashMap<usize, String> = HashMap::new();
         let mut first_motion: Option<(String, Arc<FmotClip>)> = None;
 
         let stem_prefix = entry
@@ -1295,7 +1346,8 @@ impl SceneAssetResolver {
                     if let Ok(mdl) = FmdlModel::parse(sub_bytes) {
                         // Skip degenerate placeholder meshes (e.g. `NoPoly`)
                         if mdl.triangle_count() > 0 {
-                            models.push((sub.name.clone(), Arc::new(mdl)));
+                            models_by_entry.insert(idx, (sub.name.clone(), Arc::new(mdl)));
+                            model_order.push(idx);
                         }
                     }
                 }
@@ -1306,6 +1358,7 @@ impl SceneAssetResolver {
                         let gpu_key = format!("funi/{stem_prefix}/{tstem}");
                         tex_by_stem.insert(low, gpu_key.clone());
                         tex_by_stem.insert(tstem, gpu_key.clone());
+                        tex_by_entry.insert(idx, gpu_key.clone());
                         textures.insert(gpu_key, Arc::new(gim));
                     }
                 }
@@ -1326,17 +1379,20 @@ impl SceneAssetResolver {
         let Some(skeleton) = skeleton_opt else {
             return Ok(None);
         };
-        if models.is_empty() {
+        if models_by_entry.is_empty() {
             return Ok(None);
         }
 
         let fallback_tex_key = textures.keys().next().cloned().unwrap_or_default();
-        let mut parts = Vec::with_capacity(models.len());
-        for (order, (alias, model)) in models.into_iter().enumerate() {
-            let mat_tex = model
+        let resolve_model_tex = |model: &FmdlModel, tex_override: Option<usize>| -> String {
+            if let Some(te_idx) = tex_override {
+                if let Some(gk) = tex_by_entry.get(&te_idx) {
+                    return gk.clone();
+                }
+            }
+            model
                 .primary_texture_name()
-                .map(|s| s.trim().to_ascii_lowercase());
-            let gpu_key = mat_tex
+                .map(|s| s.trim().to_ascii_lowercase())
                 .as_deref()
                 .and_then(|t| {
                     let ts = t
@@ -1346,8 +1402,34 @@ impl SceneAssetResolver {
                         .unwrap_or(t);
                     tex_by_stem.get(t).or_else(|| tex_by_stem.get(ts)).cloned()
                 })
-                .unwrap_or_else(|| fallback_tex_key.clone());
-            parts.push(RigPart::new(alias, model, gpu_key, order as i32));
+                .unwrap_or_else(|| fallback_tex_key.clone())
+        };
+
+        let mut parts = Vec::new();
+        if !funi.parts.is_empty() {
+            // Respect `.funi` `PARTS`/`MDL_REFS`/`TEX_REFS` default visibility & draw order so
+            // default-hidden overlays (`NoPoly`: half-blink lashes, tears, blush) stay hidden and
+            // default texture overrides (e.g. open-eye double-lid shadow instead of closed-lid
+            // opaque skin) apply automatically.
+            for binding in funi.default_part_bindings() {
+                if let Some((alias, model)) = models_by_entry.get(&binding.model_entry_index) {
+                    let gpu_key = resolve_model_tex(model, binding.texture_entry_index);
+                    parts.push(RigPart::new(
+                        alias.clone(),
+                        Arc::clone(model),
+                        gpu_key,
+                        binding.part_index as i32,
+                    ));
+                }
+            }
+        }
+        if parts.is_empty() {
+            for (order, entry_idx) in model_order.into_iter().enumerate() {
+                if let Some((alias, model)) = models_by_entry.remove(&entry_idx) {
+                    let gpu_key = resolve_model_tex(&model, None);
+                    parts.push(RigPart::new(alias, model, gpu_key, order as i32));
+                }
+            }
         }
 
         let mut inst = MotionPortraitInstance::from_rig(skeleton, parts);
@@ -3187,20 +3269,54 @@ fn resolve_funi_motion_entry(
     if let Some(e) = funi.find_motion_entry(pref, None) {
         return Some((e.index, pref.to_string()));
     }
-    let directives = union_actions.action_motions(actor_query, pref);
-    // Prefer full-body movement track (`"全体"`) before secondary tracks (hair/ribbon/chest)
-    for pass in 0..2 {
-        for dir in directives {
-            let is_body = dir.movement_name == "全体";
-            if (pass == 0 && !is_body) || (pass == 1 && is_body) {
-                continue;
-            }
-            if let Some(e) = funi.find_motion_entry(&dir.motion_name, Some(&dir.movement_name)) {
-                return Some((e.index, pref.to_string()));
+    for directives in union_actions.action_motion_candidates(actor_query, pref) {
+        // Prefer full-body movement track (`"全体"`) before secondary tracks (hair/ribbon/chest)
+        for pass in 0..2 {
+            for dir in directives {
+                let is_body = dir.movement_name == "全体";
+                if (pass == 0 && !is_body) || (pass == 1 && is_body) {
+                    continue;
+                }
+                if let Some(e) = funi.find_motion_entry(&dir.motion_name, Some(&dir.movement_name))
+                {
+                    return Some((e.index, pref.to_string()));
+                }
             }
         }
     }
     None
+}
+
+/// Crops a `512×512` background `.gim` (e.g. Gen 2.0b `MG_BG*.funi` textures) whose right
+/// margin (`482..512`, allowing 1–2 px bilinear edge bleed past `480`) and/or bottom margin
+/// (`274..512`) are solid near-black padding down to `480×512` or `480×272`.
+pub(crate) fn crop_padded_512_right_black_bar(src: &DecodedGim) -> Option<DecodedGim> {
+    if src.width != 512 || src.height != 512 || src.rgba.len() != 512 * 512 * 4 {
+        return None;
+    }
+    let has_content_in_right_pad = (0..512usize).any(|y| {
+        let row_start = (y * 512 + 482) * 4;
+        let row_end = (y * 512 + 512) * 4;
+        src.rgba[row_start..row_end]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] > 4 || px[1] > 4 || px[2] > 4)
+    });
+    if has_content_in_right_pad {
+        return None;
+    }
+    let has_content_in_bottom_pad = (274..512usize).any(|y| {
+        let row_start = y * 512 * 4;
+        let row_end = (y * 512 + 480) * 4;
+        src.rgba[row_start..row_end]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] > 4 || px[1] > 4 || px[2] > 4)
+    });
+    let h = if has_content_in_bottom_pad { 512 } else { 272 };
+    Some(crop_gim(src, 0, 0, 480, h))
 }
 
 /// Crops a `512×512` top-aligned Gen 1.0 background/CG texture whose bottom rows are 100%
@@ -3633,11 +3749,8 @@ pub fn infer_live2d_textures_for_model(
 fn strip_usrdir_prefix(umd_path: &str) -> Option<String> {
     let norm = umd_path.replace('\\', "/");
     let low = norm.to_ascii_lowercase();
-    if let Some(idx) = low.find("psp_game/usrdir/") {
-        Some(norm[idx + "psp_game/usrdir/".len()..].to_string())
-    } else {
-        None
-    }
+    low.find("psp_game/usrdir/")
+        .map(|idx| norm[idx + "psp_game/usrdir/".len()..].to_string())
 }
 
 fn extract_mp_bundle_prefix(path: &str) -> Option<(String, String, Option<String>)> {
@@ -3708,6 +3821,55 @@ mod tests {
             file_info: None,
         };
         assert!(crop_padded_512_top_layer(&full).is_none());
+    }
+
+    #[test]
+    fn crops_padded_512x512_right_black_bar() {
+        let mut rgba = vec![0u8; 512 * 512 * 4];
+        for y in 0..512 {
+            for x in 0..480 {
+                let i = (y * 512 + x) * 4;
+                rgba[i..i + 4].copy_from_slice(&[120, 90, 60, 255]);
+            }
+            for x in 480..512 {
+                let i = (y * 512 + x) * 4;
+                rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+        let padded = DecodedGim {
+            width: 512,
+            height: 512,
+            rgba,
+            pixel_format: ogw_gfx::GimPixelFormat::Rgba5650,
+            swizzled: false,
+            file_info: None,
+        };
+        let cropped = crop_padded_512_right_black_bar(&padded).expect("crops 480x512");
+        assert_eq!((cropped.width, cropped.height), (480, 512));
+
+        // 480x272 content embedded in 512x512 with 1px bleed at x=480 crops to 480x272
+        let mut rgba272 = vec![0u8; 512 * 512 * 4];
+        for y in 0..272 {
+            for x in 0..=480 {
+                let i = (y * 512 + x) * 4;
+                rgba272[i..i + 4].copy_from_slice(&[80, 120, 160, 255]);
+            }
+        }
+        let padded272 = DecodedGim {
+            width: 512,
+            height: 512,
+            rgba: rgba272,
+            pixel_format: ogw_gfx::GimPixelFormat::Rgba5650,
+            swizzled: false,
+            file_info: None,
+        };
+        let cropped272 = crop_padded_512_right_black_bar(&padded272).expect("crops 480x272");
+        assert_eq!((cropped272.width, cropped272.height), (480, 272));
+
+        let mut non_black = padded;
+        let idx = (10 * 512 + 500) * 4;
+        non_black.rgba[idx] = 200;
+        assert!(crop_padded_512_right_black_bar(&non_black).is_none());
     }
 }
 

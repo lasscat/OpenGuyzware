@@ -1051,10 +1051,24 @@ impl MotionPortraitInstance {
         // opaque white sclera with eyelid shading, so it MUST draw behind the iris texture.
         let blink_open = (1.0 - self.blink_closed()).clamp(0.05, 1.0);
         let push_eyes = |meshes: &mut Vec<RenderMesh>, order: &mut i32, z_bias: f32| {
+            // In MotionPortrait v1 (`eyes_behind_face`), `leye*.gim` / `reye*.gim` are authored
+            // in viewer-left / viewer-right screen orientation (`x < 0.5` / `x > 0.5`), opposite
+            // the anatomical `ITOM` contour/anchor order.
+            let (leye_center, reye_center) = if bundle.eyes_behind_face {
+                (
+                    bundle.face.right_eye_center(),
+                    bundle.face.left_eye_center(),
+                )
+            } else {
+                (
+                    bundle.face.left_eye_center(),
+                    bundle.face.right_eye_center(),
+                )
+            };
             let eye_specs = [
                 (
                     "leye",
-                    bundle.face.left_eye_center(),
+                    leye_center,
                     [
                         self.gaze[0].clamp(-0.15, 0.15),
                         self.gaze[1].clamp(-0.1, 0.1),
@@ -1068,7 +1082,7 @@ impl MotionPortraitInstance {
                 ),
                 (
                     "reye",
-                    bundle.face.right_eye_center(),
+                    reye_center,
                     [
                         self.gaze[2].clamp(-0.15, 0.15),
                         self.gaze[3].clamp(-0.1, 0.1),
@@ -1083,6 +1097,11 @@ impl MotionPortraitInstance {
             ];
             for (label, center, g_off, files) in eye_specs {
                 let z_eye = bundle.zmap.sample_face_z(center[0], 1.0 - center[1]) + z_bias;
+                // In MotionPortrait v1 (`eyes_behind_face`), `face.gim` cuts transparent eye
+                // sockets into a 512×512 canvas while eye textures are 128×128 (native 1:1 texel
+                // ratio = 0.25). Keep the base eye background (`fi == 0`) unshrunk and fully
+                // opaque so background pixels never bleed through the cutout socket during blinks.
+                let base_scale = if bundle.eyes_behind_face { 0.25 } else { 0.14 };
                 for (fi, fname) in files.iter().enumerate() {
                     if let Some(tk) = lookup_tex(fname) {
                         let gaze_scale = if fi == 0 { 0.0 } else { 0.22 };
@@ -1090,15 +1109,23 @@ impl MotionPortraitInstance {
                             center[0] + g_off[0] * gaze_scale,
                             center[1] + g_off[1] * gaze_scale,
                         ];
+                        let (scale, opacity) = if bundle.eyes_behind_face && fi == 0 {
+                            ([base_scale, base_scale], self.alpha)
+                        } else {
+                            (
+                                [base_scale, base_scale * blink_open],
+                                self.alpha * blink_open.sqrt(),
+                            )
+                        };
                         push_layer_quad(
                             meshes,
                             &format!("{label}_{fi}"),
                             tk,
                             c,
-                            [0.14, 0.14 * blink_open],
+                            scale,
                             z_eye,
                             &head_rot,
-                            self.alpha * blink_open.sqrt(),
+                            opacity,
                             *order,
                         );
                         *order += 1;
@@ -1462,6 +1489,41 @@ mod tests {
             reflect < face_i,
             "v1 eye stack must draw behind face cutout"
         );
+        // Native 128/512 scale and unshrunk base eye backing even when closed/blinking
+        let mut blinking = MotionPortraitInstance::from_mp_bundle(MpBundleAssets {
+            bundle_name: "MPV1_TEST".into(),
+            face: Arc::new(ItomFaceData::parse(&build_synthetic_itom()).unwrap()),
+            zmap: Arc::new(ZmapDepthGrid::parse(&build_synthetic_zmap()).unwrap()),
+            change_list: Arc::new(MpChangeList::default()),
+            texture_keys: [
+                ("face.gim", "mp/face.gim"),
+                ("leye_shadow.gim", "mp/leye_shadow.gim"),
+                ("leye.gim", "mp/leye.gim"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+            eyes_behind_face: true,
+        });
+        blinking.set_manual_blink(Some(1.0));
+        let bm = blinking.evaluate_meshes();
+        let bs = bm
+            .iter()
+            .find(|m| m.texture_key == "mp/leye_shadow.gim")
+            .unwrap();
+        let bi = bm.iter().find(|m| m.texture_key == "mp/leye.gim").unwrap();
+        let bs_w = (bs.positions[1][0] - bs.positions[0][0]).abs();
+        let bs_h = (bs.positions[2][1] - bs.positions[0][1]).abs();
+        assert!(
+            bs_h / bs_w.max(1e-4) > 0.9,
+            "base eye backing stays unshrunk"
+        );
+        assert!((bs.opacity - 1.0).abs() < 1e-4);
+        assert!(bi.opacity < 0.35, "pupil fades/shrinks on blink");
+        // Verify viewer-left `leye` maps to the smaller X eye anchor when `eyes_behind_face` is set
+        let mid_x = (bs.positions[0][0] + bs.positions[1][0]) * 0.5;
+        let vp_mid = blinking.viewport[0] + blinking.viewport[2] * 0.5;
+        assert!(mid_x < vp_mid, "v1 leye must sit on viewer-left side");
     }
 
     #[test]

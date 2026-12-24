@@ -491,7 +491,9 @@ impl FmdlModel {
         let mut uv_pool = Vec::with_capacity(uv_cnt);
         for _ in 0..uv_cnt {
             let u = get_f(u16::from_le_bytes(data[cur..cur + 2].try_into().unwrap()))?;
-            let v = get_f(u16::from_le_bytes(data[cur + 2..cur + 4].try_into().unwrap()))?;
+            let v = get_f(u16::from_le_bytes(
+                data[cur + 2..cur + 4].try_into().unwrap(),
+            ))?;
             cur += 4;
             uv_pool.push([u, v]);
         }
@@ -499,8 +501,12 @@ impl FmdlModel {
         let mut pos_vec3 = Vec::with_capacity(pos_vec3_cnt);
         for _ in 0..pos_vec3_cnt {
             let x = get_f(u16::from_le_bytes(data[cur..cur + 2].try_into().unwrap()))?;
-            let y = get_f(u16::from_le_bytes(data[cur + 2..cur + 4].try_into().unwrap()))?;
-            let z = get_f(u16::from_le_bytes(data[cur + 4..cur + 6].try_into().unwrap()))?;
+            let y = get_f(u16::from_le_bytes(
+                data[cur + 2..cur + 4].try_into().unwrap(),
+            ))?;
+            let z = get_f(u16::from_le_bytes(
+                data[cur + 4..cur + 6].try_into().unwrap(),
+            ))?;
             cur += 6;
             pos_vec3.push([x, y, z]);
         }
@@ -508,8 +514,12 @@ impl FmdlModel {
         let mut norm_vec3 = Vec::with_capacity(norm_vec3_cnt);
         for _ in 0..norm_vec3_cnt {
             let x = get_f(u16::from_le_bytes(data[cur..cur + 2].try_into().unwrap()))?;
-            let y = get_f(u16::from_le_bytes(data[cur + 2..cur + 4].try_into().unwrap()))?;
-            let z = get_f(u16::from_le_bytes(data[cur + 4..cur + 6].try_into().unwrap()))?;
+            let y = get_f(u16::from_le_bytes(
+                data[cur + 2..cur + 4].try_into().unwrap(),
+            ))?;
+            let z = get_f(u16::from_le_bytes(
+                data[cur + 4..cur + 6].try_into().unwrap(),
+            ))?;
             cur += 6;
             norm_vec3.push([x, y, z]);
         }
@@ -517,9 +527,15 @@ impl FmdlModel {
         let mut weight4_pool = Vec::with_capacity(weight4_cnt);
         for _ in 0..weight4_cnt {
             let w0 = get_f(u16::from_le_bytes(data[cur..cur + 2].try_into().unwrap()))?;
-            let w1 = get_f(u16::from_le_bytes(data[cur + 2..cur + 4].try_into().unwrap()))?;
-            let w2 = get_f(u16::from_le_bytes(data[cur + 4..cur + 6].try_into().unwrap()))?;
-            let _w3 = get_f(u16::from_le_bytes(data[cur + 6..cur + 8].try_into().unwrap()))?;
+            let w1 = get_f(u16::from_le_bytes(
+                data[cur + 2..cur + 4].try_into().unwrap(),
+            ))?;
+            let w2 = get_f(u16::from_le_bytes(
+                data[cur + 4..cur + 6].try_into().unwrap(),
+            ))?;
+            let _w3 = get_f(u16::from_le_bytes(
+                data[cur + 6..cur + 8].try_into().unwrap(),
+            ))?;
             cur += 8;
             weight4_pool.push([w0, w1, w2]);
         }

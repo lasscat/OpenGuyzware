@@ -480,7 +480,12 @@ pub fn build_synthetic_gmo(
     let mesh_children = make_half_chunk(GMO_CHUNK_MESH_SET_MATERIAL, &0x0008_2000u32.to_le_bytes());
     let mesh = make_full_chunk(GMO_CHUNK_MESH, "mesh-0", &mesh_children, &[]);
     model_children.extend_from_slice(&make_full_chunk(GMO_CHUNK_PART, "body", &mesh, &[]));
-    model_children.extend_from_slice(&make_full_chunk(GMO_CHUNK_ARRAYS, "arrays-0", &[], &[0; 16]));
+    model_children.extend_from_slice(&make_full_chunk(
+        GMO_CHUNK_ARRAYS,
+        "arrays-0",
+        &[],
+        &[0; 16],
+    ));
     model_children.extend_from_slice(&make_full_chunk(GMO_CHUNK_MATERIAL, "mat-0", &[], &[]));
 
     let mut tex_children = make_half_chunk(GMO_CHUNK_FILE_NAME, b"tex.gim\0");
@@ -490,21 +495,37 @@ pub fn build_synthetic_gmo(
         img_payload.extend_from_slice(gim);
         tex_children.extend_from_slice(&make_half_chunk(GMO_CHUNK_FILE_IMAGE, &img_payload));
     }
-    model_children.extend_from_slice(&make_full_chunk(GMO_CHUNK_TEXTURE, texture_name, &tex_children, &[]));
+    model_children.extend_from_slice(&make_full_chunk(
+        GMO_CHUNK_TEXTURE,
+        texture_name,
+        &tex_children,
+        &[],
+    ));
 
     if let Some(mname) = motion_name {
         let mut mot_children = Vec::new();
         let mut loop_payload = [0u8; 8];
         loop_payload[0..4].copy_from_slice(&1.0f32.to_le_bytes());
         loop_payload[4..8].copy_from_slice(&60.0f32.to_le_bytes());
-        mot_children.extend_from_slice(&make_half_chunk(GMO_CHUNK_MOTION_FRAME_LOOP, &loop_payload));
+        mot_children
+            .extend_from_slice(&make_half_chunk(GMO_CHUNK_MOTION_FRAME_LOOP, &loop_payload));
         mot_children.extend_from_slice(&make_half_chunk(
             GMO_CHUNK_MOTION_FRAME_RATE,
             &30.0f32.to_le_bytes(),
         ));
         mot_children.extend_from_slice(&make_half_chunk(GMO_CHUNK_MOTION_ANIMATE, &[0; 12]));
-        mot_children.extend_from_slice(&make_full_chunk(GMO_CHUNK_FCURVE, "fcurve-0", &[], &[0; 16]));
-        model_children.extend_from_slice(&make_full_chunk(GMO_CHUNK_MOTION, mname, &mot_children, &[]));
+        mot_children.extend_from_slice(&make_full_chunk(
+            GMO_CHUNK_FCURVE,
+            "fcurve-0",
+            &[],
+            &[0; 16],
+        ));
+        model_children.extend_from_slice(&make_full_chunk(
+            GMO_CHUNK_MOTION,
+            mname,
+            &mot_children,
+            &[],
+        ));
     }
 
     let model = make_full_chunk(GMO_CHUNK_MODEL, model_name, &model_children, &[]);
@@ -545,7 +566,10 @@ mod tests {
         assert_eq!(gmo.material_count, 1);
         assert_eq!(gmo.textures.len(), 1);
         assert_eq!(gmo.textures[0].file_name.as_deref(), Some("tex.gim"));
-        assert_eq!(gmo.embedded_gim_images(), vec![("file0", fake_gim.as_slice())]);
+        assert_eq!(
+            gmo.embedded_gim_images(),
+            vec![("file0", fake_gim.as_slice())]
+        );
         assert_eq!(gmo.motions.len(), 1);
         assert_eq!(gmo.motions[0].name, "Take 001");
         assert_eq!(gmo.motions[0].frame_rate, Some(30.0));

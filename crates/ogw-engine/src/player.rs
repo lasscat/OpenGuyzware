@@ -4301,10 +4301,11 @@ impl VnPlayerCore {
                 ))
             } else if let Some(match_id) = state.henneko.daihinmin_match_id {
                 Some(format!("Daihinmin • Match #{match_id}"))
-            } else if let Some(manpu_id) = state.henneko.manpu_id {
-                Some(format!("Manpu #{manpu_id}"))
             } else {
-                None
+                state
+                    .henneko
+                    .manpu_id
+                    .map(|manpu_id| format!("Manpu #{manpu_id}"))
             };
             if state.calendar_date.is_some()
                 || sos_hud_label.is_some()
@@ -4337,6 +4338,32 @@ impl VnPlayerCore {
                     banner_alpha,
                     vp_scale,
                 );
+            } else if let (Some(ref key), Some(ref img)) =
+                (&state.banner_texture_key, &state.banner_texture)
+            {
+                let banner_alpha = state.banner_remaining_secs.clamp(0.0, 1.0);
+                if banner_alpha > 0.001 && img.width > 0 && img.height > 0 {
+                    compositor.ensure_texture(device, queue, key, img.width, img.height, &img.rgba);
+                    let iw = img.width as f32;
+                    let ih = img.height as f32;
+                    let rect = if ih > iw {
+                        // Vertical side-margin graphic banner (e.g. `sg_titlename*.gim`).
+                        let scale = (144.0 / ih).min(1.0);
+                        let w = iw * scale;
+                        let h = ih * scale;
+                        [VIRTUAL_WIDTH - w - 8.0, 34.0, w, h]
+                    } else {
+                        let scale = (240.0 / iw).min(48.0 / ih).min(1.0);
+                        let w = iw * scale;
+                        let h = ih * scale;
+                        [(VIRTUAL_WIDTH - w) * 0.5, 30.0, w, h]
+                    };
+                    ui_quads.push(QuadCommand::textured_hud(
+                        key.clone(),
+                        rect,
+                        [1.0, 1.0, 1.0, banner_alpha],
+                    ));
+                }
             }
 
             // Gen 2.0c (*Haganai Portable*) keyword unlock toast (`OP 1004`).

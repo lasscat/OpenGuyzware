@@ -1124,28 +1124,34 @@ mod tests {
         ookami.layer_group_stack.push(42);
         ookami.alt_scene = true;
 
-        let mut henneko = HennekoSubsystemState::default();
-        henneko.manpu_id = Some(5);
-        henneko.manpu_slot = 1;
-        henneko.manpu_ox = 12;
-        henneko.manpu_oy = -8;
-        henneko.portrait_tint_rgb = [255, 229, 178];
+        let mut henneko = HennekoSubsystemState {
+            manpu_id: Some(5),
+            manpu_slot: 1,
+            manpu_ox: 12,
+            manpu_oy: -8,
+            portrait_tint_rgb: [255, 229, 178],
+            daihinmin_match_id: Some(3),
+            daihinmin_wins: 2,
+            live2d_interactive_active: true,
+            ..Default::default()
+        };
         henneko.active_accessories.push("耳".into());
-        henneko.daihinmin_match_id = Some(3);
-        henneko.daihinmin_wins = 2;
-        henneko.live2d_interactive_active = true;
         henneko.visited_map_places.insert(17);
 
-        let mut anohana = AnohanaSubsystemState::default();
+        let mut anohana = AnohanaSubsystemState {
+            current_speaker_name: Some("めんま".into()),
+            ..Default::default()
+        };
         anohana.unlocked_keywords.insert(10);
         anohana.active_map_pins.push((120, 80, 4));
-        anohana.current_speaker_name = Some("めんま".into());
         anohana
             .active_sprite_slots
             .insert(0, "CHR01_00_00_00.PSP".into());
 
-        let mut toaru = ToaruSubsystemState::default();
-        toaru.current_day_hour_tag = Some("D1_0700_KMJ".into());
+        let mut toaru = ToaruSubsystemState {
+            current_day_hour_tag: Some("D1_0700_KMJ".into()),
+            ..Default::default()
+        };
         toaru.unlocked_scenario_ids.insert(0);
         toaru.active_actors.insert(0, "mikoto_model.lbd".into());
         toaru.route_flags.insert("ESPER".into(), 1);

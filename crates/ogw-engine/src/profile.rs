@@ -226,7 +226,10 @@ mod tests {
         let yakusoku = lookup_known_game("ULJS-00124").unwrap();
         assert_eq!(yakusoku.expected_generation, EngineGeneration::Gen1_0);
         assert_eq!(yakusoku.expected_audio, AudioMiddleware::CriLooseAdxAhx);
-        assert_eq!(yakusoku.expected_portrait, PortraitBackend::MotionPortraitV1);
+        assert_eq!(
+            yakusoku.expected_portrait,
+            PortraitBackend::MotionPortraitV1
+        );
 
         let tsuisou = lookup_known_game("ULJS-00371").unwrap();
         assert_eq!(tsuisou.expected_generation, EngineGeneration::Gen2_0b);
@@ -262,10 +265,7 @@ mod tests {
         let anohana = lookup_known_game("ULJM-06115").unwrap();
         assert_eq!(anohana.expected_generation, EngineGeneration::CpkAno);
         assert_eq!(anohana.expected_audio, AudioMiddleware::CriAwbHca);
-        assert_eq!(
-            anohana.expected_portrait,
-            PortraitBackend::Sprite2dAndGmo3d
-        );
+        assert_eq!(anohana.expected_portrait, PortraitBackend::Sprite2dAndGmo3d);
         assert_eq!(canonical_series_save_id("ULJM-06114"), "ULJM-06115");
         assert_eq!(canonical_series_save_id("NPJH-50625"), "ULJM-06115");
 

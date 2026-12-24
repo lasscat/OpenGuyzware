@@ -68,6 +68,10 @@ pub struct ItomFaceData {
     pub version: u32,
     pub contours: Vec<ItomContour>,
     pub layer_transforms: Vec<ItomLayerTransform>,
+    /// Explicit `(left_eye, right_eye)` normalized Y-up centers stored at `0x1278` in `ITOM` v1
+    /// bundles (matching the cutout eye sockets in `face.gim` more tightly than contour centroids).
+    #[serde(default)]
+    pub eye_centers_v1: Option<[[f32; 2]; 2]>,
 }
 
 impl ItomFaceData {
@@ -149,26 +153,44 @@ impl ItomFaceData {
             }
         }
 
+        let eye_centers_v1 = if version == 1 && data.len() >= 0x1288 {
+            let lx = f32::from_le_bytes(data[0x1278..0x127C].try_into().unwrap());
+            let ly = f32::from_le_bytes(data[0x127C..0x1280].try_into().unwrap());
+            let rx = f32::from_le_bytes(data[0x1280..0x1284].try_into().unwrap());
+            let ry = f32::from_le_bytes(data[0x1284..0x1288].try_into().unwrap());
+            let in_bounds = |v: f32| v.is_finite() && (0.15..=0.85).contains(&v);
+            if in_bounds(lx) && in_bounds(ly) && in_bounds(rx) && in_bounds(ry) && lx > rx {
+                Some([[lx, ly], [rx, ry]])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             version,
             contours,
             layer_transforms,
+            eye_centers_v1,
         })
     }
 
-    /// Normalized Y-up center of left eye contour (`contours[1]`).
+    /// Normalized Y-up center of left eye (uses `ITOM` v1 anchor at `0x1278` when available,
+    /// otherwise `contours[1]` centroid).
     pub fn left_eye_center(&self) -> [f32; 2] {
-        self.contours
-            .get(1)
-            .and_then(ItomContour::centroid)
+        self.eye_centers_v1
+            .map(|c| c[0])
+            .or_else(|| self.contours.get(1).and_then(ItomContour::centroid))
             .unwrap_or([0.58, 0.66])
     }
 
-    /// Normalized Y-up center of right eye contour (`contours[2]`).
+    /// Normalized Y-up center of right eye (uses `ITOM` v1 anchor at `0x1278` when available,
+    /// otherwise `contours[2]` centroid).
     pub fn right_eye_center(&self) -> [f32; 2] {
-        self.contours
-            .get(2)
-            .and_then(ItomContour::centroid)
+        self.eye_centers_v1
+            .map(|c| c[1])
+            .or_else(|| self.contours.get(2).and_then(ItomContour::centroid))
             .unwrap_or([0.43, 0.66])
     }
 
@@ -564,5 +586,20 @@ mod tests {
         let cl = MpChangeList::parse(cl_txt.as_bytes()).unwrap();
         assert_eq!(cl.presets.len(), 1);
         assert_eq!(cl.presets[0].layer_files[7].len(), 3);
+    }
+
+    #[test]
+    fn parses_itom_v1_explicit_eye_centers() {
+        let mut raw = vec![0u8; ITOM_V1_FILE_SIZE];
+        raw[0..4].copy_from_slice(ITOM_MAGIC);
+        raw[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
+        for (i, v) in [0.616f32, 0.511, 0.426, 0.512].iter().enumerate() {
+            let o = 0x1278 + i * 4;
+            raw[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let face = ItomFaceData::parse(&raw).unwrap();
+        assert_eq!(face.version, 1);
+        assert!((face.left_eye_center()[0] - 0.616).abs() < 1e-4);
+        assert!((face.right_eye_center()[0] - 0.426).abs() < 1e-4);
     }
 }

@@ -68,6 +68,48 @@ pub struct FuniNamedRef {
     pub entry_index: usize,
 }
 
+/// Logical unit record (14 bytes) inside a `.funi` metadata table grouping parts, skeletons,
+/// and movement ranges.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FuniUnit {
+    pub name: String,
+    pub part_start: usize,
+    pub part_count: usize,
+    pub skl_ref_start: usize,
+    pub skl_ref_count: usize,
+    pub mvm_start: usize,
+    pub mvm_count: usize,
+}
+
+/// Logical part record (14 bytes) inside a `.funi` metadata table defining draw order, flags,
+/// selectable model references, and selectable texture references.
+///
+/// The first entry in `mdl_ref_start..mdl_ref_start + mdl_ref_count` is the part's default
+/// mesh (commonly `NoPoly` for default-hidden overlays such as half-blink lashes, tears, or
+/// blush). When `tex_ref_start` is `Some(ts)` and `tex_ref_count > 0`, `texture_refs[ts]`
+/// overrides the `.fmdl` material's baked default texture (e.g. binding transparent open-eye
+/// double-lid shadow instead of an opaque closed-eyelid skin texture).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FuniPart {
+    pub name: String,
+    pub flags: u16,
+    pub mdl_ref_start: usize,
+    pub mdl_ref_count: usize,
+    pub tex_ref_start: Option<usize>,
+    pub tex_ref_count: usize,
+}
+
+/// Default visible part binding resolved from a `.funi` archive's `PARTS` / `MDL_REFS` /
+/// `TEX_REFS` metadata tables in draw order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuniDefaultPartBinding {
+    pub part_index: usize,
+    pub part_name: String,
+    pub flags: u16,
+    pub model_entry_index: usize,
+    pub texture_entry_index: Option<usize>,
+}
+
 /// Parsed Gen 2.0b (*Suzumiya Haruhi no Tsuisou*) `.funi` ("Union") 3D skinned rig bundle.
 ///
 /// Verified across 171/171 `.funi` bundles (1,608 `FMDL` v2, 168 `FSKL`, 29,494 `FMOT`, 4,666 `GIM`).
@@ -84,6 +126,8 @@ pub struct FuniArchive {
     pub motion_ref_count: u16,
     pub data_base: usize,
     pub entries: Vec<FuniEntry>,
+    pub units: Vec<FuniUnit>,
+    pub parts: Vec<FuniPart>,
     pub movements: Vec<FuniMovement>,
     pub motion_refs: Vec<FuniMotionRef>,
     pub model_refs: Vec<FuniNamedRef>,
@@ -187,10 +231,62 @@ impl FuniArchive {
             });
         }
 
-        // Parse Union metadata tables between `dir_end` and `data_base` so logical
-        // movement/motion/model/texture names map directly onto embedded entry indices.
+        // Parse Union metadata tables between `dir_end` and `data_base` so default part
+        // visibility/textures and logical movement/motion names map directly onto entries.
         let mut meta_cur = dir_end;
-        meta_cur += (unit_count as usize) * 14 + (part_count as usize) * 14;
+
+        let mut units = Vec::with_capacity(unit_count as usize);
+        for _ in 0..unit_count as usize {
+            if meta_cur + 14 > data_base {
+                break;
+            }
+            let name_off = u16::from_le_bytes([raw[meta_cur], raw[meta_cur + 1]]) as usize;
+            let part_start = u16::from_le_bytes([raw[meta_cur + 2], raw[meta_cur + 3]]) as usize;
+            let part_count_u = u16::from_le_bytes([raw[meta_cur + 4], raw[meta_cur + 5]]) as usize;
+            let skl_ref_start = u16::from_le_bytes([raw[meta_cur + 6], raw[meta_cur + 7]]) as usize;
+            let skl_ref_count = u16::from_le_bytes([raw[meta_cur + 8], raw[meta_cur + 9]]) as usize;
+            let mvm_start = u16::from_le_bytes([raw[meta_cur + 10], raw[meta_cur + 11]]) as usize;
+            let mvm_count_u = u16::from_le_bytes([raw[meta_cur + 12], raw[meta_cur + 13]]) as usize;
+            meta_cur += 14;
+            if let Ok(name) = read_sjis_cstr(str_tbl, name_off) {
+                units.push(FuniUnit {
+                    name,
+                    part_start,
+                    part_count: part_count_u,
+                    skl_ref_start,
+                    skl_ref_count,
+                    mvm_start,
+                    mvm_count: mvm_count_u,
+                });
+            }
+        }
+
+        let mut parts = Vec::with_capacity(part_count as usize);
+        for _ in 0..part_count as usize {
+            if meta_cur + 14 > data_base {
+                break;
+            }
+            let name_off = u16::from_le_bytes([raw[meta_cur], raw[meta_cur + 1]]) as usize;
+            let flags = u16::from_le_bytes([raw[meta_cur + 2], raw[meta_cur + 3]]);
+            // bytes +4..+6 are reserved (0 across 171/171 retail archives)
+            let mdl_ref_start = u16::from_le_bytes([raw[meta_cur + 6], raw[meta_cur + 7]]) as usize;
+            let mdl_ref_count = u16::from_le_bytes([raw[meta_cur + 8], raw[meta_cur + 9]]) as usize;
+            let tex_ref_raw = u16::from_le_bytes([raw[meta_cur + 10], raw[meta_cur + 11]]);
+            let tex_ref_count =
+                u16::from_le_bytes([raw[meta_cur + 12], raw[meta_cur + 13]]) as usize;
+            meta_cur += 14;
+            let tex_ref_start = (tex_ref_raw != 0x7FFF).then_some(tex_ref_raw as usize);
+            if let Ok(name) = read_sjis_cstr(str_tbl, name_off) {
+                parts.push(FuniPart {
+                    name,
+                    flags,
+                    mdl_ref_start,
+                    mdl_ref_count,
+                    tex_ref_start,
+                    tex_ref_count,
+                });
+            }
+        }
 
         let mut model_refs = Vec::with_capacity(model_ref_count as usize);
         for _ in 0..model_ref_count as usize {
@@ -263,12 +359,56 @@ impl FuniArchive {
             motion_ref_count,
             data_base,
             entries,
+            units,
+            parts,
             movements,
             motion_refs,
             model_refs,
             texture_refs,
             raw,
         })
+    }
+
+    /// Resolves the default visible `(model, optional texture override)` binding for each part
+    /// in `PARTS` draw order. Parts whose default model reference points to an empty/missing entry
+    /// or a placeholder `NoPoly` mesh are omitted so expression overlays remain hidden by default.
+    pub fn default_part_bindings(&self) -> Vec<FuniDefaultPartBinding> {
+        let mut out = Vec::with_capacity(self.parts.len());
+        for (part_index, part) in self.parts.iter().enumerate() {
+            if part.mdl_ref_count == 0 {
+                continue;
+            }
+            let Some(mref) = self.model_refs.get(part.mdl_ref_start) else {
+                continue;
+            };
+            let Some(mentry) = self.entries.get(mref.entry_index) else {
+                continue;
+            };
+            if mentry.size == 0
+                || mentry.kind != FuniEntryKind::Fmdl
+                || mentry.name.eq_ignore_ascii_case("nopoly")
+            {
+                continue;
+            }
+            let texture_entry_index = part
+                .tex_ref_start
+                .filter(|_| part.tex_ref_count > 0)
+                .and_then(|ts| self.texture_refs.get(ts))
+                .and_then(|tr| {
+                    self.entries
+                        .get(tr.entry_index)
+                        .filter(|e| e.size > 0 && e.kind == FuniEntryKind::Gim)
+                        .map(|_| tr.entry_index)
+                });
+            out.push(FuniDefaultPartBinding {
+                part_index,
+                part_name: part.name.clone(),
+                flags: part.flags,
+                model_entry_index: mref.entry_index,
+                texture_entry_index,
+            });
+        }
+        out
     }
 
     pub fn entry_bytes(&self, index: usize) -> Option<&[u8]> {
@@ -544,42 +684,258 @@ impl UnionActorActionTable {
     }
 
     /// Returns `(movement, motion)` pairs declared for `(actor_id, action_name)`.
-    /// Falls back to matching with Japanese particle `を` stripped when a script name and
-    /// `Actor.csv` key differ only by that particle (e.g. `肩をすくませため息_通常` vs
-    /// `肩すくませため息_通常`).
+    /// Falls back through particle `を` removal, hiragana dakuten normalization, prefix/verb
+    /// matching, and sibling actor blocks sharing the same character suffix (e.g. `MG_M_NAGA`
+    /// -> `MG_K_NAGA`).
     pub fn action_motions(&self, actor_id: &str, action_name: &str) -> &[UnionActionMotion] {
         let key = actor_id.trim().to_ascii_lowercase();
         let act = action_name.trim();
-        let Some(map) = self.actions.get(&key) else {
+        if act.is_empty() {
             return &[];
-        };
-        if let Some(exact) = map.get(act) {
-            return exact.as_slice();
         }
-        let norm = act.replace('を', "");
-        map.iter()
-            .find(|(k, _)| k.replace('を', "") == norm)
-            .map(|(_, v)| v.as_slice())
-            .unwrap_or(&[])
+        if let Some(map) = self.actions.get(&key) {
+            if let Some(found) = lookup_action_in_map(map, act) {
+                return found;
+            }
+        }
+        for (_, map) in self.sibling_action_maps(&key) {
+            if let Some(found) = lookup_action_in_map(map, act) {
+                return found;
+            }
+        }
+        // Compound `VERB_POSE` fallback: match another action with same `_POSE` whose verb
+        // contains `VERB` (or vice versa), then same `VERB_` prefix, then base `POSE` action.
+        if let Some((verb, pose)) = act.split_once('_') {
+            let verb_n = normalize_action_key(verb);
+            let pose_n = normalize_action_key(pose);
+            if let Some(map) = self.actions.get(&key) {
+                if let Some(found) = lookup_compound_action(map, &verb_n, &pose_n, pose) {
+                    return found;
+                }
+            }
+            for (_, map) in self.sibling_action_maps(&key) {
+                if let Some(found) = lookup_compound_action(map, &verb_n, &pose_n, pose) {
+                    return found;
+                }
+            }
+            if let Some(map) = self.actions.get(&key) {
+                if let Some(found) = lookup_action_in_map(map, pose) {
+                    return found;
+                }
+            }
+            for (_, map) in self.sibling_action_maps(&key) {
+                if let Some(found) = lookup_action_in_map(map, pose) {
+                    return found;
+                }
+            }
+        }
+        &[]
     }
 
-    /// Returns `true` when `name` is a declared `ON,BLINK` / `ON,TALK` expression (or prefix
-    /// match stripping a 2-digit index prefix like `"01"`).
+    /// Returns candidate `(movement, motion)` directive lists ordered by match specificity for
+    /// `(actor_id, action_name)`. Callers checking against a specific `.funi` archive should walk
+    /// these in order so an earlier actor-specific match that lacks a clip can fall through to a
+    /// sibling costume match whose clips exist in the bundle.
+    pub fn action_motion_candidates<'a>(
+        &'a self,
+        actor_id: &str,
+        action_name: &str,
+    ) -> Vec<&'a [UnionActionMotion]> {
+        let key = actor_id.trim().to_ascii_lowercase();
+        let act = action_name.trim();
+        if act.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut push_unique = |slice: &'a [UnionActionMotion]| {
+            if !slice.is_empty()
+                && !out
+                    .iter()
+                    .any(|s: &&[UnionActionMotion]| std::ptr::eq(*s, slice))
+            {
+                out.push(slice);
+            }
+        };
+        if let Some(map) = self.actions.get(&key) {
+            if let Some(found) = lookup_action_in_map(map, act) {
+                push_unique(found);
+            }
+        }
+        for (_, map) in self.sibling_action_maps(&key) {
+            if let Some(found) = lookup_action_in_map(map, act) {
+                push_unique(found);
+            }
+        }
+        if let Some((verb, pose)) = act.split_once('_') {
+            let verb_n = normalize_action_key(verb);
+            let pose_n = normalize_action_key(pose);
+            if let Some(map) = self.actions.get(&key) {
+                if let Some(found) = lookup_compound_action(map, &verb_n, &pose_n, pose) {
+                    push_unique(found);
+                }
+            }
+            for (_, map) in self.sibling_action_maps(&key) {
+                if let Some(found) = lookup_compound_action(map, &verb_n, &pose_n, pose) {
+                    push_unique(found);
+                }
+            }
+            if let Some(map) = self.actions.get(&key) {
+                if let Some(found) = lookup_action_in_map(map, pose) {
+                    push_unique(found);
+                }
+            }
+            for (_, map) in self.sibling_action_maps(&key) {
+                if let Some(found) = lookup_action_in_map(map, pose) {
+                    push_unique(found);
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns `true` when `name` is a declared `ON,BLINK` / `ON,TALK` expression on `actor_id`
+    /// or on a sibling actor sharing the same character suffix (stripping optional 2-digit index
+    /// prefixes like `"01"`).
     pub fn has_expression(&self, actor_id: &str, expr_name: &str) -> bool {
         let key = actor_id.trim().to_ascii_lowercase();
         let target = expr_name.trim();
         if target.is_empty() {
             return false;
         }
-        let Some(set) = self.expressions.get(&key) else {
-            return false;
+        let matches_set = |set: &std::collections::HashSet<String>| {
+            set.contains(target)
+                || set.iter().any(|e| {
+                    let stripped = e.trim_start_matches(|c: char| c.is_ascii_digit());
+                    stripped == target || e.contains(target)
+                })
         };
-        set.contains(target)
-            || set.iter().any(|e| {
-                let stripped = e.trim_start_matches(|c: char| c.is_ascii_digit());
-                stripped == target || e.contains(target)
-            })
+        if self.expressions.get(&key).is_some_and(matches_set) {
+            return true;
+        }
+        if let Some(suffix) = actor_character_suffix(&key) {
+            return self
+                .expressions
+                .iter()
+                .any(|(k, set)| k != &key && k.ends_with(suffix) && matches_set(set));
+        }
+        false
     }
+
+    fn sibling_action_maps<'a>(
+        &'a self,
+        actor_key: &str,
+    ) -> Vec<(
+        &'a str,
+        &'a std::collections::HashMap<String, Vec<UnionActionMotion>>,
+    )> {
+        let Some(suffix) = actor_character_suffix(actor_key) else {
+            return Vec::new();
+        };
+        let mut siblings: Vec<_> = self
+            .actions
+            .iter()
+            .filter(|(k, _)| k.as_str() != actor_key && k.ends_with(suffix))
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        siblings.sort_by_key(|(k, _)| *k);
+        siblings
+    }
+}
+
+fn actor_character_suffix(actor_key: &str) -> Option<&str> {
+    let idx = actor_key.rfind('_')?;
+    let suffix = &actor_key[idx..];
+    (suffix.len() >= 4).then_some(suffix)
+}
+
+fn strip_hiragana_dakuten(c: char) -> char {
+    match c {
+        'が' => 'か',
+        'ぎ' => 'き',
+        'ぐ' => 'く',
+        'げ' => 'け',
+        'ご' => 'こ',
+        'ざ' => 'さ',
+        'じ' => 'し',
+        'ず' => 'す',
+        'ぜ' => 'せ',
+        'ぞ' => 'そ',
+        'だ' => 'た',
+        'ぢ' => 'ち',
+        'づ' => 'つ',
+        'で' => 'て',
+        'ど' => 'と',
+        'ば' | 'ぱ' => 'は',
+        'び' | 'ぴ' => 'ひ',
+        'ぶ' | 'ぷ' => 'ふ',
+        'べ' | 'ぺ' => 'へ',
+        'ぼ' | 'ぽ' => 'ほ',
+        other => other,
+    }
+}
+
+fn normalize_action_key(s: &str) -> String {
+    s.chars()
+        .filter(|&c| c != 'を')
+        .map(strip_hiragana_dakuten)
+        .collect()
+}
+
+fn lookup_action_in_map<'a>(
+    map: &'a std::collections::HashMap<String, Vec<UnionActionMotion>>,
+    act: &str,
+) -> Option<&'a [UnionActionMotion]> {
+    if let Some(exact) = map.get(act) {
+        return Some(exact.as_slice());
+    }
+    let no_wo = act.replace('を', "");
+    if let Some((_, v)) = map.iter().find(|(k, _)| k.replace('を', "") == no_wo) {
+        return Some(v.as_slice());
+    }
+    let norm = normalize_action_key(act);
+    if let Some((_, v)) = map.iter().find(|(k, _)| normalize_action_key(k) == norm) {
+        return Some(v.as_slice());
+    }
+    // Truncated pose suffix (e.g. `foo_お姫様` -> `foo_お姫様ポーズ`)
+    if let Some((_, v)) = map
+        .iter()
+        .find(|(k, _)| k.starts_with(act) || normalize_action_key(k).starts_with(&norm))
+    {
+        return Some(v.as_slice());
+    }
+    None
+}
+
+fn lookup_compound_action<'a>(
+    map: &'a std::collections::HashMap<String, Vec<UnionActionMotion>>,
+    verb_norm: &str,
+    pose_norm: &str,
+    raw_pose: &str,
+) -> Option<&'a [UnionActionMotion]> {
+    // 1. Same `_POSE` with matching/containing verb (`否定_不安` -> `固い否定_不安`)
+    if let Some((_, v)) = map.iter().find(|(k, _)| {
+        if let Some((kv, kp)) = k.split_once('_') {
+            let kpn = normalize_action_key(kp);
+            let kvn = normalize_action_key(kv);
+            (kp == raw_pose || kpn == pose_norm)
+                && !verb_norm.is_empty()
+                && (kvn.contains(verb_norm) || verb_norm.contains(kvn.as_str()))
+        } else {
+            false
+        }
+    }) {
+        return Some(v.as_slice());
+    }
+    // 2. Same `VERB_` prefix with alternate base pose (`首かしげ_普通` -> `首かしげ_通常`)
+    if !verb_norm.is_empty() {
+        if let Some((_, v)) = map.iter().find(|(k, _)| {
+            k.split_once('_')
+                .is_some_and(|(kv, _)| normalize_action_key(kv) == verb_norm)
+        }) {
+            return Some(v.as_slice());
+        }
+    }
+    None
 }
 
 fn read_sjis_cstr(pool: &[u8], offset: usize) -> Result<String> {
@@ -768,5 +1124,173 @@ mod tests {
         let (sjis_jp, _, _) = SHIFT_JIS.encode(csv_jp);
         actions.merge_csv(&sjis_jp).unwrap();
         assert_eq!(actions.action_motions("MG_DEMO", "ActionをBase").len(), 1);
+    }
+
+    #[test]
+    fn parses_funi_units_parts_default_bindings_and_hides_nopoly() {
+        let mdl_face = build_synthetic_fmdl("baked_face", "Face");
+        let mdl_lid = build_synthetic_fmdl("baked_closed_lid", "Face");
+        let mdl_nopoly = build_synthetic_fmdl("unused", "Face");
+        let tex_open_lid = b"MIG.OPEN";
+        let entries: &[(FuniEntryKind, &str, &[u8])] = &[
+            (FuniEntryKind::Fmdl, "Char_Face", &mdl_face),
+            (FuniEntryKind::Fmdl, "Char_Mabuta", &mdl_lid),
+            (FuniEntryKind::Fmdl, "NoPoly", &mdl_nopoly),
+            (FuniEntryKind::Gim, "Char_Hutaeshadow", tex_open_lid),
+        ];
+
+        let mut str_tbl = Vec::new();
+        let mut push_s = |s: &str| -> u16 {
+            let off = str_tbl.len() as u16;
+            str_tbl.extend_from_slice(s.as_bytes());
+            str_tbl.push(0);
+            off
+        };
+        let entry_name_offs: Vec<u16> = entries.iter().map(|&(_, n, _)| push_s(n)).collect();
+        let unit_name_off = push_s("UnitMain");
+        let p0_name = push_s("Face");
+        let p1_name = push_s("Lid");
+        let p2_name = push_s("HalfLash");
+        let def_name = push_s("default");
+
+        let dir_end = 38 + str_tbl.len() + entries.len() * 15;
+        let meta_len = 14 + 3 * 14 + 4 * 4 + 4;
+        let data_base = (dir_end + meta_len).div_ceil(4) * 4;
+        let mut data_blob = Vec::new();
+        let mut rel_offs = Vec::new();
+        let mut sizes = Vec::new();
+        for &(_, _, payload) in entries {
+            while data_blob.len() % 4 != 0 {
+                data_blob.push(0);
+            }
+            rel_offs.push(data_blob.len() as u32);
+            data_blob.extend_from_slice(payload);
+            sizes.push(payload.len() as u32);
+        }
+
+        let total_len = data_base + data_blob.len();
+        let mut raw = Vec::with_capacity(total_len);
+        raw.extend_from_slice(FUNI_MAGIC);
+        raw.extend_from_slice(&FUNI_VERSION);
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&((total_len - 16) as u32).to_le_bytes());
+        for c in [
+            str_tbl.len() as u16,
+            entries.len() as u16,
+            1, // units
+            3, // parts
+            4, // model_refs
+            1, // texture_refs
+            0,
+            0,
+            0,
+        ] {
+            raw.extend_from_slice(&c.to_le_bytes());
+        }
+        raw.extend_from_slice(&((data_base - 16) as u32).to_le_bytes());
+        raw.extend_from_slice(&str_tbl);
+        for (i, &(kind, _, _)) in entries.iter().enumerate() {
+            let rk = match kind {
+                FuniEntryKind::Fmdl => 0u8,
+                FuniEntryKind::Gim => 1u8,
+                FuniEntryKind::Fskl => 2u8,
+                FuniEntryKind::Fmot => 3u8,
+                FuniEntryKind::Unknown(v) => v,
+            };
+            raw.push(rk);
+            raw.extend_from_slice(&entry_name_offs[i].to_le_bytes());
+            raw.extend_from_slice(&0u32.to_le_bytes());
+            raw.extend_from_slice(&rel_offs[i].to_le_bytes());
+            raw.extend_from_slice(&sizes[i].to_le_bytes());
+        }
+        // 1 unit (14B)
+        for v in [unit_name_off, 0, 3, 0, 1, 0, 0] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        // 3 parts (14B each): Face (no tex_ref), Lid (tex_ref[0]), HalfLash (default NoPoly)
+        for vals in [
+            [p0_name, 0x1291, 0, 0, 1, 0x7FFF, 0],
+            [p1_name, 0x0291, 0, 1, 2, 0, 1],
+            [p2_name, 0x12B1, 0, 3, 1, 0x7FFF, 0],
+        ] {
+            for v in vals {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        // 4 model_refs: [0]=Face, [1]=Lid, [2]=NoPoly, [3]=NoPoly
+        for ei in [0u16, 1, 2, 2] {
+            raw.extend_from_slice(&def_name.to_le_bytes());
+            raw.extend_from_slice(&ei.to_le_bytes());
+        }
+        // 1 texture_ref: [0]=entry 3
+        raw.extend_from_slice(&def_name.to_le_bytes());
+        raw.extend_from_slice(&3u16.to_le_bytes());
+        raw.resize(data_base, 0);
+        raw.extend_from_slice(&data_blob);
+
+        let arc = FuniArchive::parse(&raw).unwrap();
+        assert_eq!(arc.units.len(), 1);
+        assert_eq!(arc.units[0].part_count, 3);
+        assert_eq!(arc.parts.len(), 3);
+        let bindings = arc.default_part_bindings();
+        assert_eq!(
+            bindings.len(),
+            2,
+            "HalfLash defaulting to NoPoly must be omitted"
+        );
+        assert_eq!(bindings[0].model_entry_index, 0);
+        assert_eq!(bindings[0].texture_entry_index, None);
+        assert_eq!(bindings[1].model_entry_index, 1);
+        assert_eq!(bindings[1].texture_entry_index, Some(3));
+    }
+
+    #[test]
+    fn action_table_supports_dakuten_sibling_compound_and_prefix_fallbacks() {
+        let csv = concat!(
+            "ON,ACTOR,MG_K_TEST,UnitK\r\n",
+            "ON,ACTION,深呼吸_吸う,IDLE,90\r\n",
+            "ON,MOTION,0,全体,BreathIn,1\r\n",
+            "ON,ACTION,首を傾げる_通常,BEHAVE,60\r\n",
+            "ON,MOTION,0,全体,TiltHead,1\r\n",
+            "ON,BLINK,困る\r\n",
+            "ON,ACTOR,MG_M_TEST,UnitM\r\n",
+            "ON,ACTION,固い否定_不安,BEHAVE,90\r\n",
+            "ON,MOTION,0,全体,FirmNo,1\r\n",
+            "ON,ACTION,首かしげ_通常,BEHAVE,60\r\n",
+            "ON,MOTION,0,全体,TiltCasual,1\r\n",
+            "ON,ACTION,見つめる_お姫様ポーズ,IDLE,120\r\n",
+            "ON,MOTION,0,全体,GazePrincess,1\r\n",
+        );
+        let (sjis, _, _) = SHIFT_JIS.encode(csv);
+        let mut tbl = UnionActorActionTable::default();
+        tbl.merge_csv(&sjis).unwrap();
+
+        // Sibling costume fallback
+        assert_eq!(
+            tbl.action_motions("MG_M_TEST", "深呼吸_吸う")[0].motion_name,
+            "BreathIn"
+        );
+        // Dakuten normalization (`傾ける` -> `傾げる`)
+        assert_eq!(
+            tbl.action_motions("MG_M_TEST", "首を傾ける_通常")[0].motion_name,
+            "TiltHead"
+        );
+        // Compound VERB_POSE fallback (`否定_不安` -> `固い否定_不安`)
+        assert_eq!(
+            tbl.action_motions("MG_M_TEST", "否定_不安")[0].motion_name,
+            "FirmNo"
+        );
+        // Same-verb alternate pose fallback (`首かしげ_普通` -> `首かしげ_通常`)
+        assert_eq!(
+            tbl.action_motions("MG_M_TEST", "首かしげ_普通")[0].motion_name,
+            "TiltCasual"
+        );
+        // Truncated suffix prefix match
+        assert_eq!(
+            tbl.action_motions("MG_M_TEST", "見つめる_お姫様")[0].motion_name,
+            "GazePrincess"
+        );
+        // Sibling expression lookup
+        assert!(tbl.has_expression("MG_M_TEST", "困る"));
     }
 }

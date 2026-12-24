@@ -72,6 +72,8 @@ struct ComposedSpriteCache {
     image: Arc<DecodedGim>,
 }
 
+type CompositePlan = (Vec<(usize, i32, i32)>, u32, u32, [f32; 4]);
+
 /// Static-sprite `PortraitActor` implementation backed by `image_charactor/*.gim` GPDA bundles
 /// (Toradora layered expression sheets, Gen 1.0 loose bust sprites, and fallback 2D sprites).
 #[derive(Debug, Clone)]
@@ -394,7 +396,7 @@ impl StaticSpritePortrait {
         // pre-cropped to its own uniquely sized texture as well. Sampling full `0..1` UVs
         // with ClampToEdge avoids bilinear bleed from neighboring atlas frames/transparency,
         // which otherwise shows up as seam lines/cutouts at the patch boundaries.
-        if layers.first().is_some() {
+        if !layers.is_empty() {
             parts.push(PortraitRenderPart {
                 layer_index: 0,
                 src_uv: [0.0, 0.0, 1.0, 1.0],
@@ -423,7 +425,7 @@ impl StaticSpritePortrait {
 
     /// Computes native-pixel layer placements when this portrait has 2+ overlapping layers
     /// that should be flattened at full opacity before applying `self.alpha`.
-    fn active_composite_plan(&self) -> Option<(Vec<(usize, i32, i32)>, u32, u32, [f32; 4])> {
+    fn active_composite_plan(&self) -> Option<CompositePlan> {
         let layers = self.layers.as_ref()?;
         if layers.len() < 2 {
             return None;
