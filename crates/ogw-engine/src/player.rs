@@ -348,6 +348,19 @@ pub fn dispatch_audio_cues(runtime: &mut SceneRuntime, audio: &mut impl AudioOut
         let track = match result {
             Ok(Some(track)) => track,
             Ok(None) => {
+                // On `CpkAno` (*Anohana*), silent ellipsis-only lines (e.g. `"「…………」"`)
+                // occasionally carry sequential unrecorded voice tags absent from `VOICE.acb`.
+                let silent_ano_voice = runtime.host().generation()
+                    == ogw_vfs::EngineGeneration::CpkAno
+                    && matches!(cue, AudioCue::PlayNamedVoice { .. })
+                    && runtime
+                        .state()
+                        .dialogue
+                        .as_ref()
+                        .is_some_and(|d| crate::scene::is_silence_only_dialogue(&d.line));
+                if silent_ano_voice {
+                    continue;
+                }
                 let bank = if runtime.host().generation() == ogw_vfs::EngineGeneration::CpkAno
                     && !matches!(cue, AudioCue::PlayNamedSe { .. })
                 {

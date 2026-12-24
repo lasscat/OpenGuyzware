@@ -671,6 +671,7 @@ impl RuntimeDiagnostics {
                 slot.into(),
                 p.visible,
                 [p.x, p.y, p.scale, p.scale, p.alpha],
+                p.is_intentional_offscreen_tween(),
             );
         }
         for (&slot, p) in &state.live2d_portraits {
@@ -679,6 +680,7 @@ impl RuntimeDiagnostics {
                 slot,
                 p.visible,
                 [p.x, p.y, p.scale_x, p.scale_y, p.tint[3]],
+                false,
             );
         }
         if let Some(mp) = &state.motion_portrait {
@@ -688,6 +690,7 @@ impl RuntimeDiagnostics {
                 mp.model_id as u32,
                 mp.instance.visible,
                 [x, y, w, h, mp.instance.alpha],
+                false,
             );
         }
         self.anomalies.retain(|a| a.3);
@@ -699,13 +702,17 @@ impl RuntimeDiagnostics {
         slot: u32,
         visible: bool,
         transform: [f32; 5],
+        suppress_offscreen: bool,
     ) {
         let [x, y, sx, sy, _] = transform;
         let code = if !transform.iter().all(|v| v.is_finite()) {
             "nan_transform"
         } else if sx == 0.0 || sy == 0.0 {
             "zero_scale"
-        } else if visible && (!(-240.0..=720.0).contains(&x) || !(-240.0..=720.0).contains(&y)) {
+        } else if visible
+            && !suppress_offscreen
+            && (!(-240.0..=720.0).contains(&x) || !(-240.0..=720.0).contains(&y))
+        {
             "offscreen_portrait"
         } else {
             return;
@@ -1094,5 +1101,49 @@ mod tests {
         ] {
             assert_eq!(d.events().iter().filter(|e| e.code == code).count(), 1);
         }
+    }
+
+    #[test]
+    fn offscreen_slide_in_and_slide_out_tweens_do_not_false_positive() {
+        let mut s = SceneState::default();
+        // Slot 1: staged off-right at x=752, sliding onscreen to x=240
+        let mut slide_in = StaticSpritePortrait::new(1);
+        slide_in.visible = true;
+        slide_in.set_position(752.0, 0.0);
+        slide_in.move_to(240.0, 0.0, 480);
+        s.portraits.insert(1, slide_in);
+
+        // Slot 2: started onscreen at x=128, slid off-right to x=728
+        let mut slide_out = StaticSpritePortrait::new(2);
+        slide_out.visible = true;
+        slide_out.set_position(128.0, 0.0);
+        slide_out.move_to(728.0, 0.0, 480);
+        crate::profile::PortraitActor::update(&mut slide_out, 0.6);
+        assert_eq!(slide_out.x, 728.0);
+        s.portraits.insert(2, slide_out);
+
+        let mut d = RuntimeDiagnostics::default();
+        d.check_scene_anomalies(&s, &s.stats);
+        assert_eq!(
+            d.events()
+                .iter()
+                .filter(|e| e.code == "offscreen_portrait")
+                .count(),
+            0
+        );
+
+        // Static offscreen portrait without any tween still triggers offscreen_portrait.
+        let mut static_bad = StaticSpritePortrait::new(3);
+        static_bad.visible = true;
+        static_bad.set_position(752.0, 0.0);
+        s.portraits.insert(3, static_bad);
+        d.check_scene_anomalies(&s, &s.stats);
+        assert_eq!(
+            d.events()
+                .iter()
+                .filter(|e| e.code == "offscreen_portrait")
+                .count(),
+            1
+        );
     }
 }

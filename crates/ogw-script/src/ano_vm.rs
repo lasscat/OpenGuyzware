@@ -685,14 +685,18 @@ impl AnoScript {
                     sub,
                 } => {
                     let key = ano_label_key(*pad, *chap_scene, *sub);
-                    let (candidate, target_id) = resolve_target_script(key);
-                    if let Some(tid) = target_id {
-                        IrOp::JumpScript {
-                            target_script_id: tid,
-                        }
+                    if let Some(&target_insn) = label_to_ir_idx.get(&key) {
+                        IrOp::Jump { target_insn }
                     } else {
-                        IrOp::JumpScriptByName {
-                            script_name: candidate,
+                        let (candidate, target_id) = resolve_target_script(key);
+                        if let Some(tid) = target_id {
+                            IrOp::JumpScript {
+                                target_script_id: tid,
+                            }
+                        } else {
+                            IrOp::JumpScriptByName {
+                                script_name: candidate,
+                            }
                         }
                     }
                 }
@@ -1309,6 +1313,37 @@ mod tests {
         assert!(matches!(
             ir.instructions[14].op,
             IrOp::GameCommand { opcode: 0x00F0, .. }
+        ));
+    }
+
+    #[test]
+    fn ano_unconditional_jump_resolves_local_label_before_cross_script() {
+        let mut cmd = Vec::new();
+        // [0] (00, FF) script header label 00 00 02 09 00 00
+        cmd.extend_from_slice(&[0x00, 0xFF, 0x00, 0x00, 0x02, 0x09, 0x00, 0x00]);
+        // [1] (00, F6) intra-script jump to label 00 00 02 09 00 02 (same stem, different sub)
+        cmd.extend_from_slice(&[0x00, 0xF6, 0x00, 0x00, 0x02, 0x09, 0x00, 0x02]);
+        // [2] (00, F6) cross-script jump to ANO00_00_03_00
+        cmd.extend_from_slice(&[0x00, 0xF6, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00]);
+        // [3] (00, FF) local target label 00 00 02 09 00 02
+        cmd.extend_from_slice(&[0x00, 0xFF, 0x00, 0x00, 0x02, 0x09, 0x00, 0x02]);
+
+        let script = AnoScript::parse(&cmd).unwrap();
+        let mes = AnoMesTable::parse(&[]).unwrap();
+        let ir = script.to_ir(&mes, 139, "ANO00_00_02_09", &|name| match name {
+            "ANO00_00_02_09" => Some(139),
+            "ANO00_00_03_00" => Some(140),
+            _ => None,
+        });
+        assert!(matches!(
+            ir.instructions[1].op,
+            IrOp::Jump { target_insn: 3 }
+        ));
+        assert!(matches!(
+            ir.instructions[2].op,
+            IrOp::JumpScript {
+                target_script_id: 140
+            }
         ));
     }
 }

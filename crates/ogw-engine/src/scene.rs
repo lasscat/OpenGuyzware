@@ -682,6 +682,51 @@ impl DialoguePresentation {
     }
 }
 
+/// Returns `true` when `line` contains only silence/ellipsis/punctuation/quotes/whitespace
+/// and no spoken alphanumeric, kana, or CJK characters (e.g. `"「……」"`).
+pub(crate) fn is_silence_only_dialogue(line: &DialogueLine) -> bool {
+    let mut saw_char = false;
+    for seg in &line.segments {
+        let text = match seg {
+            TextSegment::Text(t) => t.as_str(),
+            TextSegment::Ruby { base, .. } => base.as_str(),
+            TextSegment::Tag { content, .. } => content.as_str(),
+            TextSegment::LineBreak
+            | TextSegment::Pause { .. }
+            | TextSegment::VoiceSync { .. }
+            | TextSegment::Color { .. } => continue,
+        };
+        for ch in text.chars() {
+            if ch.is_whitespace() {
+                continue;
+            }
+            saw_char = true;
+            if is_spoken_char(ch) {
+                return false;
+            }
+        }
+    }
+    saw_char
+}
+
+fn is_spoken_char(ch: char) -> bool {
+    if ch.is_ascii_alphanumeric() {
+        return true;
+    }
+    matches!(
+        ch as u32,
+        0x3041..=0x309F // Hiragana
+            | 0x30A1..=0x30FA // Katakana (excludes middle dot ・ and prolonged ー)
+            | 0x3400..=0x4DBF // CJK Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFF10..=0xFF19 // Fullwidth digits
+            | 0xFF21..=0xFF3A // Fullwidth uppercase
+            | 0xFF41..=0xFF5A // Fullwidth lowercase
+            | 0xFF66..=0xFF9F // Halfwidth Katakana
+    )
+}
+
 /// Counts visible glyph units across a `DialogueLine` for typewriter character reveal.
 pub fn count_visible_chars(line: &DialogueLine) -> usize {
     line.segments
@@ -6239,7 +6284,7 @@ impl SceneRuntime {
                             .is_some_and(|e| !e.steps.is_empty() && e.duration_ms > 0)
                         {
                             self.host.state.stats.voicepack_entries_synced += 1;
-                        } else {
+                        } else if !is_silence_only_dialogue(&line) {
                             self.host.diagnostics.emit(
                                 Severity::Warn,
                                 Category::Audio,
@@ -10729,5 +10774,17 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn silence_only_dialogue_detector_distinguishes_ellipsis_from_speech() {
+        assert!(is_silence_only_dialogue(&DialogueLine::parse("「……」")));
+        assert!(is_silence_only_dialogue(&DialogueLine::parse("「…………」")));
+        assert!(is_silence_only_dialogue(&DialogueLine::parse("……！？")));
+        assert!(!is_silence_only_dialogue(&DialogueLine::parse(
+            "「えっ……」"
+        )));
+        assert!(!is_silence_only_dialogue(&DialogueLine::parse("Hello...")));
+        assert!(!is_silence_only_dialogue(&DialogueLine::parse("   ")));
     }
 }

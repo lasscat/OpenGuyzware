@@ -1332,6 +1332,14 @@ fn should_suppress_stub_event(rt: &SceneRuntime, ev: &DiagnosticEvent) -> bool {
                 s.eq_ignore_ascii_case(stem)
             })
         }
+        // Verified on ULJM-06115 (*Anohana*): `SE.CPK` ships 223 entries (IDs `0..=222`,
+        // `sys000..sys005` + `se001..se216`); `ANO00_00_04_51` PC 60 references out-of-range
+        // `SE 223` (omitted from retail `SE.CPK`).
+        ogw_vfs::EngineGeneration::CpkAno => {
+            upper == "ANO00_00_04_51"
+                && (ev.message == "SE 223 not found"
+                    || ev.message == "SE #223 not found in ACB/AWB")
+        }
         _ => false,
     }
 }

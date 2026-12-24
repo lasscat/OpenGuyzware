@@ -105,6 +105,7 @@ pub struct StaticSpritePortrait {
     move_to: (f32, f32),
     move_elapsed: f32,
     move_duration: f32,
+    slid_offscreen: bool,
 
     // Smooth alpha fade (`OP 500` / `OP 507`)
     alpha_from: f32,
@@ -157,6 +158,7 @@ impl StaticSpritePortrait {
             move_to: (PSP_VIRTUAL_WIDTH as f32 * 0.5, 0.0),
             move_elapsed: 0.0,
             move_duration: 0.0,
+            slid_offscreen: false,
             alpha_from: 0.0,
             alpha_to: 0.0,
             alpha_elapsed: 0.0,
@@ -223,6 +225,7 @@ impl StaticSpritePortrait {
         self.move_to = (x, y);
         self.move_elapsed = 0.0;
         self.move_duration = 0.0;
+        self.slid_offscreen = false;
     }
 
     /// Smoothly moves the portrait to `(x, y)` over `duration_ms` (`OP 502`).
@@ -230,11 +233,30 @@ impl StaticSpritePortrait {
         if duration_ms == 0 {
             self.set_position(x, y);
         } else {
+            let src_onscreen =
+                (-240.0..=720.0).contains(&self.x) && (-240.0..=720.0).contains(&self.y);
+            let dst_onscreen = (-240.0..=720.0).contains(&x) && (-240.0..=720.0).contains(&y);
+            let dst_reasonable_wing =
+                (-1000.0..=1500.0).contains(&x) && (-1000.0..=1500.0).contains(&y);
+            self.slid_offscreen = src_onscreen && !dst_onscreen && dst_reasonable_wing;
             self.move_from = (self.x, self.y);
             self.move_to = (x, y);
             self.move_elapsed = 0.0;
             self.move_duration = duration_ms as f32 / 1000.0;
         }
+    }
+
+    /// Returns `true` when this portrait is legitimately offscreen as part of an active
+    /// slide-in tween heading onscreen or an intentional slide-out exit tween.
+    pub fn is_intentional_offscreen_tween(&self) -> bool {
+        let dst_onscreen = (-240.0..=720.0).contains(&self.move_to.0)
+            && (-240.0..=720.0).contains(&self.move_to.1);
+        if self.move_duration > 0.0 && dst_onscreen {
+            return true;
+        }
+        self.slid_offscreen
+            && (-1000.0..=1500.0).contains(&self.x)
+            && (-1000.0..=1500.0).contains(&self.y)
     }
 
     /// Sets portrait scale (`OP 503`). Note Gen 2.x emits `scale_pct == 0` for default 100% scale.
