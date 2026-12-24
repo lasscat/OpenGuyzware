@@ -5,6 +5,7 @@ pub mod fmdl;
 pub mod fmot;
 pub mod fskl;
 pub mod funi;
+pub mod gmo;
 pub mod itom;
 pub mod manifest;
 pub mod runtime;
@@ -26,6 +27,14 @@ pub use fskl::{build_synthetic_fskl, FsklBone, FsklIkChain, FsklSkeleton, FSKL_M
 pub use funi::{
     build_synthetic_funi, FuniArchive, FuniEntry, FuniEntryKind, UnionActorBinding,
     UnionBindingTable, FUNI_MAGIC, FUNI_VERSION,
+};
+pub use gmo::{
+    build_synthetic_gmo, GmoBone, GmoChunk, GmoFCurve, GmoFile, GmoMesh, GmoMotion, GmoPart,
+    GmoTexture, GMO_CHUNK_ARRAYS, GMO_CHUNK_BONE, GMO_CHUNK_BONE_PARENT, GMO_CHUNK_FCURVE,
+    GMO_CHUNK_FILE, GMO_CHUNK_FILE_IMAGE, GMO_CHUNK_FILE_NAME, GMO_CHUNK_LAYER, GMO_CHUNK_MATERIAL,
+    GMO_CHUNK_MESH, GMO_CHUNK_MESH_DRAW_ARRAYS, GMO_CHUNK_MESH_SET_MATERIAL, GMO_CHUNK_MODEL,
+    GMO_CHUNK_MOTION, GMO_CHUNK_MOTION_ANIMATE, GMO_CHUNK_MOTION_FRAME_LOOP,
+    GMO_CHUNK_MOTION_FRAME_RATE, GMO_CHUNK_PART, GMO_CHUNK_TEXTURE, GMO_MAGIC,
 };
 pub use itom::{
     build_synthetic_itom, build_synthetic_zmap, ItomContour, ItomFaceData, ItomLayerTransform,

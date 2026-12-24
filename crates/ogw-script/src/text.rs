@@ -549,6 +549,10 @@ impl SeList {
 pub struct LoadScriptImageEntry {
     pub script_name: String,
     pub flags: Vec<i32>,
+    /// Optional 5th flag column present in *Ookami Kakushi*'s 6-column CSV (`col[5]`,
+    /// matching `OP 708` `ALT_SCENE_MARK` 28/28).
+    #[serde(default)]
+    pub extra_flag: Option<u32>,
 }
 
 /// Parsed `first.dat/text/loadscriptimage.csv(.gz)` preload flag table.
@@ -582,9 +586,11 @@ impl LoadScriptImageTable {
                 })?;
                 flags.push(v);
             }
+            let extra_flag = flags.get(4).map(|&v| v.max(0) as u32);
             entries.push(LoadScriptImageEntry {
                 script_name: cols[0].trim().to_string(),
                 flags,
+                extra_flag,
             });
         }
         Ok(Self { entries })
@@ -978,6 +984,461 @@ impl HaganaiAlbumList {
     }
 }
 
+// --- Ookami Kakushi (Gen 1.1b) Table Parsers ---
+
+/// Parsed *Ookami Kakushi* `first.dat/text.dat/ap.dat.gz` (79-entry Shift-JIS GPDA).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OokamiActpedia {
+    pub entries: Vec<String>,
+}
+
+impl OokamiActpedia {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let raw = maybe_gunzip(data)?;
+        let gpda = ogw_vfs::GpdaArchive::parse(&raw)?;
+        let mut entries = Vec::with_capacity(gpda.entries().len());
+        for i in 0..gpda.entries().len() {
+            let bytes = gpda.entry_bytes(i)?;
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            entries.push(decode_shift_jis(&bytes[..end]));
+        }
+        Ok(Self { entries })
+    }
+}
+
+/// Parsed *Ookami Kakushi* `first.dat/text.dat/apmap.dat.gz` (11 progressive flowchart snapshots).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OokamiActpediaMap {
+    pub snapshots: Vec<String>,
+}
+
+impl OokamiActpediaMap {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let raw = maybe_gunzip(data)?;
+        let gpda = ogw_vfs::GpdaArchive::parse(&raw)?;
+        let mut snapshots = Vec::with_capacity(gpda.entries().len());
+        for i in 0..gpda.entries().len() {
+            let bytes = gpda.entry_bytes(i)?;
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            snapshots.push(decode_shift_jis(&bytes[..end]));
+        }
+        Ok(Self { snapshots })
+    }
+}
+
+/// Parsed *Ookami Kakushi* `first.dat/text.dat/actpedia.txt.gz` (Shift-JIS box-drawing layout).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OokamiActpediaLayout {
+    pub lines: Vec<String>,
+    pub node_ids: Vec<(String, String, String)>,
+}
+
+impl OokamiActpediaLayout {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let raw = maybe_gunzip(data)?;
+        let text = decode_shift_jis(&raw);
+        let mut lines = Vec::new();
+        let mut node_ids = Vec::new();
+        for line in text.lines() {
+            let line = line.trim_end_matches('\r');
+            lines.push(line.to_string());
+            for cell in line.split('\t') {
+                let parts: Vec<&str> = cell.split(',').collect();
+                if parts.len() == 3 && parts[2].starts_with("AP") {
+                    node_ids.push((
+                        parts[0].to_string(),
+                        parts[1].to_string(),
+                        parts[2].to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(Self { lines, node_ids })
+    }
+}
+
+/// Parsed *Ookami Kakushi* `first.dat/text.dat/actpedialinklist.txt.gz` (79 cross-ref rows).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OokamiActpediaLinks {
+    pub links: Vec<Vec<u32>>,
+}
+
+impl OokamiActpediaLinks {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let raw = maybe_gunzip(data)?;
+        let text = decode_utf8(&raw);
+        let mut links = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim_end_matches('\r').trim();
+            if trimmed.is_empty() {
+                links.push(Vec::new());
+                continue;
+            }
+            let ids: Vec<u32> = trimmed
+                .split(',')
+                .filter_map(|p| p.trim().parse::<u32>().ok())
+                .collect();
+            links.push(ids);
+        }
+        Ok(Self { links })
+    }
+}
+
+/// Parsed *Ookami Kakushi* `first.dat/text.dat/albumlist.txt.gz` (81 CG slots).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OokamiAlbumList {
+    pub slots: Vec<Vec<u32>>,
+}
+
+impl OokamiAlbumList {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let raw = maybe_gunzip(data)?;
+        let text = decode_utf8(&raw);
+        let mut slots = Vec::new();
+        for line in split_nonempty_lines(&text) {
+            let ids: Vec<u32> = line
+                .split(',')
+                .filter_map(|p| p.trim().parse::<u32>().ok())
+                .collect();
+            slots.push(ids);
+        }
+        Ok(Self { slots })
+    }
+}
+
+// --- Henneko (Gen 2.2) Table Parsers ---
+
+/// Entry in *Henneko* `first.dat/text.dat/Name.csv`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HennekoNameEntry {
+    pub id: u32,
+    pub image_name: String,
+    pub display_name: String,
+}
+
+/// Parsed *Henneko* `first.dat/text.dat/Name.csv` (89 `ON` character rows).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HennekoNameTable {
+    pub entries: Vec<HennekoNameEntry>,
+}
+
+impl HennekoNameTable {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let raw = maybe_gunzip(data)?;
+        let text = decode_shift_jis(&raw);
+        let mut entries = Vec::new();
+        for line in text.lines() {
+            let cols: Vec<&str> = line.trim_end_matches('\r').split(',').collect();
+            if cols.len() >= 4 && cols[0].trim() == "ON" {
+                if let Ok(id) = cols[1].trim().parse::<u32>() {
+                    entries.push(HennekoNameEntry {
+                        id,
+                        image_name: cols[2].trim().to_string(),
+                        display_name: cols[3].trim().to_string(),
+                    });
+                }
+            }
+        }
+        Ok(Self { entries })
+    }
+}
+
+/// Entry in *Henneko* `first.dat/text.dat/chara_face.txt`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HennekoCharaFaceEntry {
+    pub id: u32,
+    pub body_name: String,
+    pub face_count: u32,
+    pub start_offset: u32,
+}
+
+/// Parsed *Henneko* `first.dat/text.dat/chara_face.txt` (181 body-to-face rows).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HennekoCharaFaceTable {
+    pub entries: Vec<HennekoCharaFaceEntry>,
+}
+
+impl HennekoCharaFaceTable {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let raw = maybe_gunzip(data)?;
+        let text = decode_shift_jis(&raw);
+        let mut entries = Vec::new();
+        for line in split_nonempty_lines(&text) {
+            let cols: Vec<&str> = line.split(',').collect();
+            if cols.len() >= 4 {
+                if let (Ok(id), Ok(face_count), Ok(start_offset)) = (
+                    cols[0].trim().parse::<u32>(),
+                    cols[2].trim().parse::<u32>(),
+                    cols[3].trim().parse::<u32>(),
+                ) {
+                    entries.push(HennekoCharaFaceEntry {
+                        id,
+                        body_name: cols[1].trim().to_string(),
+                        face_count,
+                        start_offset,
+                    });
+                }
+            }
+        }
+        Ok(Self { entries })
+    }
+}
+
+/// Entry in *Henneko* `first.dat/text.dat/ManpMap.csv`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HennekoManpuRow {
+    pub facing: String,
+    pub chara_id: u32,
+    pub side: u32,
+    pub offsets: Vec<(i32, i32)>,
+}
+
+/// Parsed *Henneko* `first.dat/text.dat/ManpMap.csv` (emoticon anchor coordinates).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HennekoManpuMap {
+    pub rows: Vec<HennekoManpuRow>,
+}
+
+impl HennekoManpuMap {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let raw = maybe_gunzip(data)?;
+        let text = decode_shift_jis(&raw);
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            let cols: Vec<&str> = line.trim_end_matches('\r').split(',').collect();
+            if cols.len() >= 6 && cols[0].trim() == "ON" {
+                let chara_id = cols[2].trim().parse::<u32>().unwrap_or(0);
+                let side = cols[3].trim().parse::<u32>().unwrap_or(0);
+                let mut offsets = Vec::new();
+                let mut i = 4usize;
+                while i + 1 < cols.len() {
+                    let x = cols[i].trim().parse::<i32>().unwrap_or(0);
+                    let y = cols[i + 1].trim().parse::<i32>().unwrap_or(0);
+                    offsets.push((x, y));
+                    i += 2;
+                }
+                rows.push(HennekoManpuRow {
+                    facing: cols[1].trim().to_string(),
+                    chara_id,
+                    side,
+                    offsets,
+                });
+            }
+        }
+        Ok(Self { rows })
+    }
+}
+
+/// Parsed *Henneko* `first.dat/text.dat/CharaLinqData.txt` (accessory overlay CSV).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HennekoCharaLinq {
+    pub rows: Vec<Vec<String>>,
+}
+
+impl HennekoCharaLinq {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let raw = maybe_gunzip(data)?;
+        let text = decode_shift_jis(&raw);
+        let rows = text
+            .lines()
+            .map(|l| l.trim_end_matches('\r'))
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.split(',').map(|c| c.trim().to_string()).collect())
+            .collect();
+        Ok(Self { rows })
+    }
+}
+
+/// Parsed *Henneko* `first.dat/text.dat/flowchart_data_c00..c06.csv` (`ON` rows).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HennekoFlowchartCsv {
+    pub rows: Vec<Vec<String>>,
+}
+
+impl HennekoFlowchartCsv {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let raw = maybe_gunzip(data)?;
+        let text = decode_shift_jis(&raw);
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            let cols: Vec<String> = line
+                .trim_end_matches('\r')
+                .split(',')
+                .map(|c| c.trim().to_string())
+                .collect();
+            if cols.first().map(String::as_str) == Some("ON") {
+                rows.push(cols);
+            }
+        }
+        Ok(Self { rows })
+    }
+}
+
+/// Single CG group entry in *Henneko* `cginfo.dat/AlbumList.txt`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HennekoAlbumEntry {
+    pub index: usize,
+    pub title: String,
+    pub group: u32,
+    pub event_image_ids: Vec<usize>,
+    pub commentary_ids: Vec<usize>,
+}
+
+/// Parsed *Henneko* `cginfo.dat/AlbumList.txt` (80 entries; parenthesized `(N)` IDs).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HennekoAlbumList {
+    pub entries: Vec<HennekoAlbumEntry>,
+}
+
+impl HennekoAlbumList {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let raw = maybe_gunzip(data)?;
+        let text = decode_shift_jis(&raw);
+        let mut entries = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.starts_with("\"#line")
+                || trimmed.starts_with("//")
+            {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split(',').collect();
+            if cols.len() < 3 {
+                continue;
+            }
+            let title = cols[0].trim().trim_matches('"').trim().to_string();
+            if title.is_empty() {
+                continue;
+            }
+            let group = cols[1]
+                .trim()
+                .trim_matches('"')
+                .parse::<u32>()
+                .unwrap_or(0);
+            let parse_paren_id = |s: &str| -> Option<usize> {
+                let t = s.trim().trim_matches(|c| c == '(' || c == ')' || c == '"');
+                if t.is_empty() {
+                    None
+                } else {
+                    t.parse::<i32>().ok().map(|v| v.unsigned_abs() as usize)
+                }
+            };
+            let cg_end = cols.len().saturating_sub(1).max(2);
+            let mut event_image_ids = Vec::new();
+            for c in &cols[2..cg_end] {
+                if let Some(id) = parse_paren_id(c) {
+                    event_image_ids.push(id);
+                }
+            }
+            let mut commentary_ids = Vec::new();
+            if let Some(last) = cols.last() {
+                if let Some(id) = parse_paren_id(last) {
+                    commentary_ids.push(id);
+                }
+            }
+            if event_image_ids.is_empty() {
+                continue;
+            }
+            entries.push(HennekoAlbumEntry {
+                index: entries.len(),
+                title,
+                group,
+                event_image_ids,
+                commentary_ids,
+            });
+        }
+        Ok(Self { entries })
+    }
+}
+
+/// Entry in *Henneko* `map_select.dat/.../sharing_data.csv`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HennekoMapPlace {
+    pub data_id: u32,
+    pub image_id: u32,
+    pub name: String,
+}
+
+/// Parsed *Henneko* `sharing_data.csv` (58 places).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HennekoMapSelectCsv {
+    pub places: Vec<HennekoMapPlace>,
+}
+
+impl HennekoMapSelectCsv {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let raw = maybe_gunzip(data)?;
+        let text = decode_shift_jis(&raw);
+        let mut places = Vec::new();
+        for line in text.lines() {
+            let cols: Vec<&str> = line.trim_end_matches('\r').split(',').collect();
+            if cols.len() >= 5 && cols[0].trim() == "ON" && cols[1].trim() == "SET" {
+                if let (Ok(data_id), Ok(image_id)) =
+                    (cols[2].trim().parse::<u32>(), cols[3].trim().parse::<u32>())
+                {
+                    places.push(HennekoMapPlace {
+                        data_id,
+                        image_id,
+                        name: cols[4].trim().to_string(),
+                    });
+                }
+            }
+        }
+        Ok(Self { places })
+    }
+}
+
+/// Entry in *Henneko* `omake.dat/.../nekogami_data.csv` (Stony Cat wish shop).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HennekoNekogamiWish {
+    pub id: u32,
+    pub kind: u32,
+    pub unlock_type: i32,
+    pub unlock_value: i32,
+    pub cost: u32,
+    pub name: String,
+    pub description: String,
+}
+
+/// Parsed *Henneko* `nekogami_data.csv` (34 wishes).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HennekoNekogamiCsv {
+    pub wishes: Vec<HennekoNekogamiWish>,
+}
+
+impl HennekoNekogamiCsv {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let raw = maybe_gunzip(data)?;
+        let text = decode_shift_jis(&raw);
+        let mut wishes = Vec::new();
+        for line in text.lines() {
+            let cols: Vec<&str> = line.trim_end_matches('\r').split(',').collect();
+            if cols.len() >= 8 && cols[0].trim() == "ON" {
+                if let (Ok(id), Ok(kind), Ok(unlock_type), Ok(unlock_value), Ok(cost)) = (
+                    cols[1].trim().parse::<u32>(),
+                    cols[2].trim().parse::<u32>(),
+                    cols[3].trim().parse::<i32>(),
+                    cols[4].trim().parse::<i32>(),
+                    cols[5].trim().parse::<u32>(),
+                ) {
+                    wishes.push(HennekoNekogamiWish {
+                        id,
+                        kind,
+                        unlock_type,
+                        unlock_value,
+                        cost,
+                        name: cols[6].trim().to_string(),
+                        description: cols[7].trim().to_string(),
+                    });
+                }
+            }
+        }
+        Ok(Self { wishes })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1133,5 +1594,61 @@ mod tests {
         assert_eq!(album.entries[0].commentary_ids, vec![0]);
         assert_eq!(album.entries[1].event_image_ids, vec![2]);
         assert_eq!(album.entries[1].commentary_ids, vec![1]);
+    }
+
+    #[test]
+    fn parses_ookami_and_henneko_tables() {
+        let lsi6 = LoadScriptImageTable::parse(b"A_AA01A.txt,0,0,1,1,1\r\n").unwrap();
+        assert_eq!(lsi6.entries[0].extra_flag, Some(1));
+
+        let (ap_entry, _, _) = SHIFT_JIS.encode("START:\r\n九澄博士");
+        let ap_gpda = ogw_vfs::build_synthetic_gpda(&[("", &ap_entry)]);
+        let ap = OokamiActpedia::parse(&ap_gpda).unwrap();
+        assert_eq!(ap.entries.len(), 1);
+        let apm = OokamiActpediaMap::parse(&ap_gpda).unwrap();
+        assert_eq!(apm.snapshots.len(), 1);
+
+        let (layout_sjis, _, _) = SHIFT_JIS.encode("\t人,九澄博士,AP01\t\r\n");
+        let layout = OokamiActpediaLayout::parse(&layout_sjis).unwrap();
+        assert_eq!(layout.node_ids.len(), 1);
+        assert_eq!(layout.node_ids[0].2, "AP01");
+
+        let links = OokamiActpediaLinks::parse(b"32, 25, 72, \r\n").unwrap();
+        assert_eq!(links.links[0], vec![32, 25, 72]);
+
+        let ok_album = OokamiAlbumList::parse(b"143\r\n4,5,6\r\n").unwrap();
+        assert_eq!(ok_album.slots, vec![vec![143], vec![4, 5, 6]]);
+
+        let (name_sjis, _, _) = SHIFT_JIS.encode("ON,0,CN_00,横寺\r\n");
+        let hname = HennekoNameTable::parse(&name_sjis).unwrap();
+        assert_eq!(hname.entries[0].display_name, "横寺");
+
+        let hface = HennekoCharaFaceTable::parse(b"0,AZUM_2C,19,0\r\n").unwrap();
+        assert_eq!(hface.entries[0].face_count, 19);
+
+        let hmanpu = HennekoManpuMap::parse(b"ON,C,175,0,10,-20\r\n").unwrap();
+        assert_eq!(hmanpu.rows[0].offsets, vec![(10, -20)]);
+
+        let (linq_sjis, _, _) = SHIFT_JIS.encode(",0,耳\r\n");
+        let hlinq = HennekoCharaLinq::parse(&linq_sjis).unwrap();
+        assert_eq!(hlinq.rows[0][2], "耳");
+
+        let (fc_sjis, _, _) = SHIFT_JIS.encode("ON,TIME_ZONE,0,朝\r\n");
+        let hfc = HennekoFlowchartCsv::parse(&fc_sjis).unwrap();
+        assert_eq!(hfc.rows.len(), 1);
+
+        let (ha_sjis, _, _) = SHIFT_JIS.encode("\"イベント０１\",\"0\",(0),(1),,,(0)\r\n");
+        let halbum = HennekoAlbumList::parse(&ha_sjis).unwrap();
+        assert_eq!(halbum.entries[0].event_image_ids, vec![0, 1]);
+        assert_eq!(halbum.entries[0].commentary_ids, vec![0]);
+
+        let (ms_sjis, _, _) = SHIFT_JIS.encode("ON,SET,0,0,梓のクラス\r\n");
+        let hms = HennekoMapSelectCsv::parse(&ms_sjis).unwrap();
+        assert_eq!(hms.places[0].name, "梓のクラス");
+
+        let (nk_sjis, _, _) = SHIFT_JIS.encode("ON,17,0,-1,-1,200,色変更,説明\r\n");
+        let hnk = HennekoNekogamiCsv::parse(&nk_sjis).unwrap();
+        assert_eq!(hnk.wishes[0].unlock_type, -1);
+        assert_eq!(hnk.wishes[0].cost, 200);
     }
 }

@@ -5,12 +5,12 @@ use std::sync::Arc;
 use ogw_gfx::{ColorFilterKind, DecodedGim, PostEffectState, TransitionKind};
 use ogw_motionportrait::MpEmotionLevel;
 use ogw_script::{
-    AaaChoiceEntry, ChoiceOption, DialogueLine, IrOp, IrScript, LayerImageCmd, LayerSlot,
-    ObjOperands, ObjScript, ObjV1Script, OisChoiceOption, PortraitOp, ScriptError, ScriptVm,
-    Sos2TopicGroup, TextSegment, TopicMenuOption, VmHost, VmYield, VoicePack, VoicePackEntry,
-    Zz1Table, Zz2Table, Zz3Table,
+    AaaChoiceEntry, AnoMesTable, AnoScript, ChoiceOption, DialogueLine, IrOp, IrScript,
+    LayerImageCmd, LayerSlot, ObjOperands, ObjScript, ObjV1Script, OisChoiceOption, PortraitOp,
+    ScriptError, ScriptVm, Sos2TopicGroup, SsbScript, TextSegment, TopicMenuOption, VmHost,
+    VmYield, VoicePack, VoicePackEntry, Zz1Table, Zz2Table, Zz3Table,
 };
-use ogw_vfs::{format_disc_id, DiscSlot, EngineGeneration, MountedVfs, MultiDiscMount};
+use ogw_vfs::{format_disc_id, CpkArchive, DiscSlot, EngineGeneration, MountedVfs, MultiDiscMount};
 use serde::{Deserialize, Serialize};
 
 use crate::assets::{
@@ -25,13 +25,15 @@ use crate::profile::{
     canonical_series_save_id, PortraitActor, PSP_VIRTUAL_HEIGHT, PSP_VIRTUAL_WIDTH,
 };
 use crate::save::{
-    build_dialogue_preview, BacklogEntry, HaganaiAaaBubbleState, HaganaiAaaSlotBinding,
-    HaganaiKeywordRecord, HaganaiSubsystemState, InventoryItem, OreimoDocumentKind,
-    OreimoDocumentPopup, SaveSnapshot, Sos2State, SosState, SystemSave, TownMapPin,
-    SAVE_THUMB_HEIGHT, SAVE_THUMB_WIDTH,
+    build_dialogue_preview, AnohanaSubsystemState, BacklogEntry, HaganaiAaaBubbleState,
+    HaganaiAaaSlotBinding, HaganaiKeywordRecord, HaganaiSubsystemState, HennekoSubsystemState,
+    InventoryItem, OokamiSubsystemState, OreimoDocumentKind, OreimoDocumentPopup, SaveSnapshot,
+    Sos2State, SosState, SystemSave, ToaruSubsystemState, TownMapPin, SAVE_THUMB_HEIGHT,
+    SAVE_THUMB_WIDTH,
 };
 use crate::script_host::{
-    load_disc_text_tables, resolve_disc_scripts, DiscTextTables, ResolvedScriptEntry,
+    load_disc_text_tables, ookami_speaker_name, resolve_disc_scripts, DiscTextTables,
+    ResolvedScriptEntry,
 };
 use crate::settings::UserSettings;
 use crate::translation::{
@@ -919,6 +921,14 @@ pub struct SceneState {
     pub sos2_state: Sos2State,
     /// Gen 2.0c (*Haganai Portable*) keywords, Neighbor's Club AAA, flowmap, and rank state.
     pub haganai: HaganaiSubsystemState,
+    /// Gen 1.1b (*Ookami Kakushi*) Actpedia and layer-group state.
+    pub ookami: OokamiSubsystemState,
+    /// Gen 2.2 (*Henneko*) Manpu, tint, accessories, Daihinmin, and Live2D interactive state.
+    pub henneko: HennekoSubsystemState,
+    /// `CpkAno` (*Anohana*) keywords, Chichibu map pins, speaker, and `.PSP` sprite slots.
+    pub anohana: AnohanaSubsystemState,
+    /// `CpkSsb` (*Toaru Ensemble*) Day/Hour/Route tag, scenario IDs, actors, and route flags.
+    pub toaru: ToaruSubsystemState,
     /// Active Gen 2.0c `OP 1005` interactive destination map overlay.
     pub map_select: Option<MapSelectPresentation>,
     /// Active Gen 2.0c `OP 1010` Neighbor's Club `AAA` timed choice overlay.
@@ -978,6 +988,10 @@ impl Default for SceneState {
             sos_state: SosState::default(),
             sos2_state: Sos2State::default(),
             haganai: HaganaiSubsystemState::default(),
+            ookami: OokamiSubsystemState::default(),
+            henneko: HennekoSubsystemState::default(),
+            anohana: AnohanaSubsystemState::default(),
+            toaru: ToaruSubsystemState::default(),
             map_select: None,
             aaa_choice: None,
             keyword_toast: None,
@@ -1080,11 +1094,12 @@ impl SceneHost {
     /// Opens a `SceneHost` over an owned `MountedVfs`.
     pub fn open(mut vfs: MountedVfs) -> Result<Self> {
         let generation = vfs.features().generation;
-        let is_loose = vfs.features().is_loose_filesystem;
+        let is_non_gpda = vfs.features().is_loose_filesystem
+            || matches!(generation, EngineGeneration::CpkAno | EngineGeneration::CpkSsb);
         let disc_id = vfs.disc_id().unwrap_or("UNKNOWN").to_string();
         let tables = load_disc_text_tables(&mut vfs)?;
 
-        let (zz1, zz2, zz3) = if is_loose {
+        let (zz1, zz2, zz3) = if is_non_gpda {
             (
                 Zz1Table {
                     entries: Vec::new(),
@@ -1208,6 +1223,12 @@ impl SceneHost {
             }
             return 0;
         }
+        if self.generation == EngineGeneration::Gen1_1b {
+            if let Some(found) = self.tables.script_list.find("A_AA01A") {
+                return found.script_id;
+            }
+            return 0;
+        }
         if self.generation == EngineGeneration::Gen2_0b {
             if let Some(found) = self.tables.script_list.find("A01_07AA0") {
                 return found.script_id;
@@ -1217,6 +1238,43 @@ impl SceneHost {
             if let Some(found) = self.tables.script_list.find("_0011ess0") {
                 return found.script_id;
             }
+        }
+        if self.generation == EngineGeneration::Gen2_2 {
+            if let Some(found) = self.tables.script_list.find("A_K00_prologue") {
+                return found.script_id;
+            }
+            return 0;
+        }
+        if self.generation == EngineGeneration::CpkAno {
+            for cand in ["ANO00_00_00_00", "ANO00_00_01_01"] {
+                if let Some(found) = self.tables.script_list.find(cand) {
+                    return found.script_id;
+                }
+            }
+            return 0;
+        }
+        if self.generation == EngineGeneration::CpkSsb {
+            if let Some(ref map) = self.tables.toaru_map_data {
+                for e in &map.entries {
+                    let stem = e
+                        .ssb_name
+                        .strip_suffix(".ssb")
+                        .or_else(|| e.ssb_name.strip_suffix(".SSB"))
+                        .unwrap_or(&e.ssb_name);
+                    if stem.eq_ignore_ascii_case("D1_0700_PAN") {
+                        continue;
+                    }
+                    if let Some(found) = self.tables.script_list.find(stem) {
+                        return found.script_id;
+                    }
+                }
+            }
+            for r in &self.resolved_scripts {
+                if !r.stem.eq_ignore_ascii_case("D1_0700_PAN") {
+                    return r.script_id;
+                }
+            }
+            return 0;
         }
         for candidate in ["STARTPOINT", "AASTARTPOINT", "_AASTARTPOINT"] {
             if let Some(found) = self.tables.script_list.find(candidate) {
@@ -1228,14 +1286,24 @@ impl SceneHost {
 
     /// Returns the first playable story script ID:
     /// - Gen 1.0 (*Yakusoku*): `s_0000ess0`
+    /// - Gen 1.1b (*Ookami Kakushi*): `A_AA01A`
     /// - Gen 2.0b (*Tsuisou*): `A01_07AA0`
     /// - Gen 2.0c (*Haganai Portable*): `_0011ess0`
+    /// - Gen 2.2 (*Henneko*): `A_K00_prologue`
+    /// - `CpkAno` (*Anohana*): `ANO00_00_00_00`
+    /// - `CpkSsb` (*Toaru Ensemble*): first non-debug script in `MapData.dat`
     /// - Gen 1.1 / 2.0 / 2.1: script `1` when script `0` is a debug jump menu `STARTPOINT`/`AASTARTPOINT`
     pub fn first_story_script_id(&self) -> usize {
         let entry = self.entry_script_id();
         if matches!(
             self.generation,
-            EngineGeneration::Gen1_0 | EngineGeneration::Gen2_0b | EngineGeneration::Gen2_0c
+            EngineGeneration::Gen1_0
+                | EngineGeneration::Gen1_1b
+                | EngineGeneration::Gen2_0b
+                | EngineGeneration::Gen2_0c
+                | EngineGeneration::Gen2_2
+                | EngineGeneration::CpkAno
+                | EngineGeneration::CpkSsb
         ) {
             return entry;
         }
@@ -1260,6 +1328,58 @@ impl SceneHost {
         self.parse_obj_v1(script_id)
     }
 
+    /// Parses and returns an *Anohana* `AnoScript` + `AnoMesTable` pair from `SCRIPT.cpk`.
+    pub fn parse_ano_public(&mut self, script_id: usize) -> Result<(AnoScript, AnoMesTable)> {
+        let stem = self
+            .resolved_scripts
+            .get(script_id)
+            .map(|r| r.stem.clone())
+            .ok_or_else(|| {
+                EngineError::Script(ScriptError::VmError(format!(
+                    "script_id {script_id} out of bounds"
+                )))
+            })?;
+        let cpk_bytes = self.vfs.umd_mut().read_file("PSP_GAME/USRDIR/SCRIPT.cpk")?;
+        let cpk = CpkArchive::parse(&cpk_bytes)?;
+        let cmd_name = format!("{stem}_CMD.DAT");
+        let mes_name = format!("{stem}_MES.DAT");
+        let cmd_entry = cpk
+            .find(&cmd_name)
+            .ok_or_else(|| EngineError::Vfs(ogw_vfs::VfsError::NotFound(cmd_name)))?;
+        let cmd_raw = cpk.read_entry_decompressed(&cpk_bytes, cmd_entry)?;
+        let ano = AnoScript::parse(&cmd_raw)?;
+        let mes = if let Some(mes_entry) = cpk.find(&mes_name) {
+            let mes_raw = cpk.read_entry_decompressed(&cpk_bytes, mes_entry)?;
+            AnoMesTable::parse(&mes_raw)?
+        } else {
+            AnoMesTable {
+                messages: Vec::new(),
+            }
+        };
+        Ok((ano, mes))
+    }
+
+    /// Parses and returns a *Toaru Ensemble* `.ssb` script from `DATA.cpk`.
+    pub fn parse_ssb_public(&mut self, script_id: usize) -> Result<SsbScript> {
+        let stem = self
+            .resolved_scripts
+            .get(script_id)
+            .map(|r| r.stem.clone())
+            .ok_or_else(|| {
+                EngineError::Script(ScriptError::VmError(format!(
+                    "script_id {script_id} out of bounds"
+                )))
+            })?;
+        let cpk_bytes = self.vfs.umd_mut().read_file("PSP_GAME/USRDIR/DATA.cpk")?;
+        let cpk = CpkArchive::parse(&cpk_bytes)?;
+        let ssb_name = format!("{stem}.ssb");
+        let ssb_entry = cpk
+            .find(&ssb_name)
+            .ok_or_else(|| EngineError::Vfs(ogw_vfs::VfsError::NotFound(ssb_name)))?;
+        let ssb_raw = cpk.read_entry_decompressed(&cpk_bytes, ssb_entry)?;
+        Ok(SsbScript::parse(&ssb_raw)?)
+    }
+
     /// Parses and lowers `script_id` to unified [`IrScript`] regardless of engine generation.
     pub fn parse_ir_public(&mut self, script_id: usize) -> Result<IrScript> {
         let stem = self
@@ -1275,6 +1395,19 @@ impl SceneHost {
         if self.generation == EngineGeneration::Gen1_0 {
             let v1 = self.parse_obj_v1(script_id)?;
             Ok(v1.to_ir(Some(script_id), Some(stem)))
+        } else if self.generation == EngineGeneration::CpkAno {
+            let (ano, mes) = self.parse_ano_public(script_id)?;
+            let lookup_map: HashMap<String, usize> = self
+                .resolved_scripts
+                .iter()
+                .map(|r| (r.stem.to_ascii_uppercase(), r.script_id))
+                .collect();
+            Ok(ano.to_ir(&mes, script_id, &stem, &|target: &str| {
+                lookup_map.get(&target.to_ascii_uppercase()).copied()
+            }))
+        } else if self.generation == EngineGeneration::CpkSsb {
+            let ssb = self.parse_ssb_public(script_id)?;
+            Ok(ssb.to_ir(script_id, &stem))
         } else {
             let obj = self.parse_obj(script_id)?;
             Ok(IrScript::lower(&obj, Some(script_id), Some(stem)))
@@ -1289,25 +1422,42 @@ impl SceneHost {
             .flatten()
     }
 
-    /// Decodes a loose Gen 1.0 BGM `.adx` track by path or stem.
+    /// Decodes a named BGM track (Gen 1.0 loose `.adx`, `CpkAno` `BGM.acb`/`BGM.AWB`, or `CpkSsb` `STRM.cpk`).
     pub fn decode_named_bgm(&mut self, path_or_stem: &str) -> Result<Option<ResolvedAudioTrack>> {
-        self.assets.decode_loose_bgm(&mut self.vfs, path_or_stem)
+        match self.generation {
+            EngineGeneration::CpkAno => self.assets.decode_ano_bgm(&mut self.vfs, path_or_stem),
+            EngineGeneration::CpkSsb => self
+                .assets
+                .decode_toaru_stream_audio(&mut self.vfs, path_or_stem),
+            _ => self.assets.decode_loose_bgm(&mut self.vfs, path_or_stem),
+        }
     }
 
-    /// Decodes a loose Gen 1.0 SE `.adx` track by path or stem.
+    /// Decodes a named SE track (Gen 1.0 loose `.adx` or `CpkSsb` `STRM.cpk`).
     pub fn decode_named_se(&mut self, path_or_stem: &str) -> Result<Option<ResolvedAudioTrack>> {
-        self.assets.decode_loose_se(&mut self.vfs, path_or_stem)
+        match self.generation {
+            EngineGeneration::CpkSsb => self
+                .assets
+                .decode_toaru_stream_audio(&mut self.vfs, path_or_stem),
+            _ => self.assets.decode_loose_se(&mut self.vfs, path_or_stem),
+        }
     }
 
-    /// Decodes a loose Gen 1.0 voice `.dat`/`.ahx` clip by path or stem.
+    /// Decodes a named voice clip (Gen 1.0 loose `.dat`/`.ahx`, `CpkAno` `VOICE.acb`/`VOICE.AWB`, or `CpkSsb` `STRM.cpk`).
     pub fn decode_named_voice(
         &mut self,
         path_or_stem: &str,
     ) -> Result<Option<ResolvedAudioTrack>> {
-        Ok(self
-            .assets
-            .decode_loose_voice(&mut self.vfs, path_or_stem)?
-            .map(|(track, _)| track))
+        match self.generation {
+            EngineGeneration::CpkAno => self.assets.decode_ano_voice(&mut self.vfs, path_or_stem),
+            EngineGeneration::CpkSsb => self
+                .assets
+                .decode_toaru_stream_audio(&mut self.vfs, path_or_stem),
+            _ => Ok(self
+                .assets
+                .decode_loose_voice(&mut self.vfs, path_or_stem)?
+                .map(|(track, _)| track)),
+        }
     }
 
     /// Looks up the companion `VoicePackEntry` synced to `(script_id, insn_index)`.
@@ -1321,14 +1471,45 @@ impl SceneHost {
         pack.entries.get(ordinal).cloned()
     }
 
-    /// Resolves a speaker display name from inline prefix, Gen 2.0c speaker IDs, or Gen 1.1 `charaname.txt`.
+    /// Resolves a speaker display name from inline prefix, generation-specific name tables, or `charaname.txt`.
     pub fn resolve_speaker_name(&self, speaker_id: i16, line: &DialogueLine) -> Option<String> {
         if let Some(ref name) = line.speaker_name {
             return Some(name.clone());
         }
+        if self.generation == EngineGeneration::CpkAno {
+            if let Some(ref name) = self.state.anohana.current_speaker_name {
+                if !name.is_empty() {
+                    return Some(name.clone());
+                }
+            }
+        }
         if speaker_id >= 0 {
+            if self.generation == EngineGeneration::Gen1_1b {
+                if let Some(name) = ookami_speaker_name(speaker_id) {
+                    return Some(name.to_string());
+                }
+            }
             if self.generation == EngineGeneration::Gen2_0c {
                 if let Some(name) = haganai_speaker_name(speaker_id) {
+                    return Some(name.to_string());
+                }
+            }
+            if self.generation == EngineGeneration::Gen2_2 {
+                if let Some(ref table) = self.tables.henneko_names {
+                    if let Some(entry) = table
+                        .entries
+                        .iter()
+                        .find(|e| e.id == speaker_id as u32)
+                        .or_else(|| table.entries.get(speaker_id as usize))
+                    {
+                        if !entry.display_name.is_empty() {
+                            return Some(entry.display_name.clone());
+                        }
+                    }
+                }
+            }
+            if self.generation == EngineGeneration::CpkSsb {
+                if let Some(name) = toaru_speaker_name(speaker_id) {
                     return Some(name.to_string());
                 }
             }
@@ -2496,6 +2677,37 @@ impl VmHost for SceneHost {
                 other => ScriptError::VmError(other.to_string()),
             })?;
             v1.to_ir(Some(script_id), Some(stem.clone()))
+        } else if self.generation == EngineGeneration::CpkAno {
+            let (ano, mes) = self.parse_ano_public(script_id).map_err(|e| match e {
+                EngineError::Script(se) => se,
+                EngineError::Vfs(ve) => ScriptError::Vfs(ve),
+                other => ScriptError::VmError(other.to_string()),
+            })?;
+            let lookup_map: HashMap<String, usize> = self
+                .resolved_scripts
+                .iter()
+                .map(|r| (r.stem.to_ascii_uppercase(), r.script_id))
+                .collect();
+            ano.to_ir(&mes, script_id, &stem, &|target: &str| {
+                lookup_map.get(&target.to_ascii_uppercase()).copied()
+            })
+        } else if self.generation == EngineGeneration::CpkSsb {
+            let ssb = self.parse_ssb_public(script_id).map_err(|e| match e {
+                EngineError::Script(se) => se,
+                EngineError::Vfs(ve) => ScriptError::Vfs(ve),
+                other => ScriptError::VmError(other.to_string()),
+            })?;
+            if let Some(ref map) = self.tables.toaru_map_data {
+                if map
+                    .entries
+                    .iter()
+                    .any(|e| e.ssb_name.to_ascii_uppercase().starts_with(&stem.to_ascii_uppercase()))
+                {
+                    self.state.toaru.current_day_hour_tag = Some(stem.clone());
+                    self.state.toaru.unlocked_scenario_ids.insert(script_id as u32);
+                }
+            }
+            ssb.to_ir(script_id, &stem)
         } else {
             let obj = self.parse_obj(script_id).map_err(|e| match e {
                 EngineError::Script(se) => se,
@@ -3213,6 +3425,175 @@ impl VmHost for SceneHost {
         let rank = self.state.haganai.compute_tomo_rank();
         self.state.haganai.last_tomo_rank = Some(rank);
         Some(rank)
+    }
+
+    fn on_actpedia_unlock(&mut self, ap_id: u32, update_level: u32, message: &str) {
+        self.state
+            .ookami
+            .actpedia_unlocked
+            .insert(ap_id, update_level);
+        if !message.trim().is_empty() {
+            let msg = message.replace('_', " ");
+            self.state.ookami.actpedia_toast = Some(msg.clone());
+            self.state.banner_text = Some(msg);
+            self.state.banner_remaining_secs = 2.6;
+        }
+    }
+
+    fn on_manpu(&mut self, manpu_id: i32, slot: i32, ox: i32, oy: i32, flag: i32) {
+        if manpu_id < 0 || flag == 0 {
+            self.state.henneko.manpu_id = None;
+        } else {
+            self.state.henneko.manpu_id = Some(manpu_id);
+            self.state.henneko.manpu_slot = slot;
+            self.state.henneko.manpu_ox = ox;
+            self.state.henneko.manpu_oy = oy;
+        }
+    }
+
+    fn on_daihinmin(&mut self, opcode: u16, match_id: i32, _next_script_id: Option<i32>) {
+        if opcode == 1004 {
+            self.state.henneko.daihinmin_match_id = Some(match_id);
+            self.state.banner_text = Some(format!("大富豪 Match #{match_id}"));
+            self.state.banner_remaining_secs = 2.0;
+        } else if opcode == 1005 {
+            self.state.henneko.daihinmin_match_id = None;
+        }
+    }
+
+    fn on_speaker_name(&mut self, name: &str) {
+        let trimmed = name.trim();
+        self.state.anohana.current_speaker_name = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+
+    fn on_play_voice_by_name(&mut self, name: &str) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            self.state.audio_cues.push(AudioCue::PlayNamedVoice {
+                path: trimmed.to_string(),
+                lip_sync: None,
+            });
+        }
+    }
+
+    fn on_play_bgm_by_name(&mut self, name: &str, _fade_ms: u32) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            self.state.active_bgm_label[0] = Some(trimmed.to_string());
+            let bgm_key = format!("{}:{trimmed}", format_disc_id(&self.disc_id));
+            self.state.unlocked_bgms.insert(bgm_key);
+            self.state.audio_cues.push(AudioCue::PlayNamedBgm {
+                path: trimmed.to_string(),
+                volume: 0.85,
+            });
+        }
+    }
+
+    fn on_play_se_by_name(&mut self, name: &str) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            self.state.last_se_label = Some(trimmed.to_string());
+            self.state.audio_cues.push(AudioCue::PlayNamedSe {
+                path: trimmed.to_string(),
+                volume: 0.90,
+            });
+        }
+    }
+
+    fn on_load_bg_by_name(&mut self, name: &str, _sub: u16) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let resolved = match self.generation {
+            EngineGeneration::CpkAno => self
+                .assets
+                .resolve_ano_psp_tex(&mut self.vfs, trimmed)
+                .ok()
+                .flatten(),
+            EngineGeneration::CpkSsb => self
+                .assets
+                .resolve_toaru_gim(&mut self.vfs, trimmed)
+                .ok()
+                .flatten(),
+            _ => self.resolve_loose_gim_asset(trimmed),
+        };
+        if let Some(asset) = resolved {
+            self.state.stats.bg_resolved += 1;
+            let cg_stem = trimmed
+                .rsplit('/')
+                .next()
+                .unwrap_or(trimmed)
+                .to_ascii_lowercase();
+            if cg_stem.starts_with("eve") || cg_stem.starts_with("cg") {
+                self.state
+                    .unlocked_cgs
+                    .insert(format!("{}:{cg_stem}", format_disc_id(&self.disc_id)));
+                self.state.stats.cg_resolved += 1;
+            }
+            let cmd = LayerImageCmd {
+                layer: LayerSlot::Background,
+                image_id: 0,
+                alpha_from: 255,
+                alpha_to: 255,
+                duration_ms: 0,
+                mode: 0,
+                scale_pct: 100,
+            };
+            self.state.layers.insert(
+                LayerSlot::Background,
+                VisualLayerState::from_cmd(&cmd, Some(asset)),
+            );
+        }
+    }
+
+    fn on_load_sprite_by_name(&mut self, slot: u16, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        match self.generation {
+            EngineGeneration::CpkAno => {
+                self.state
+                    .anohana
+                    .active_sprite_slots
+                    .insert(slot, trimmed.to_string());
+                if let Ok(Some(asset)) = self.assets.resolve_ano_psp_tex(&mut self.vfs, trimmed) {
+                    self.state.stats.portrait_resolved += 1;
+                    let p = self.ensure_portrait_loaded(slot);
+                    p.set_asset(asset.path, asset.layers);
+                    p.show(255, 255, 0);
+                }
+            }
+            EngineGeneration::CpkSsb => {
+                self.state
+                    .toaru
+                    .active_actors
+                    .insert(slot, trimmed.to_string());
+                if let Ok(Some(asset)) = self.assets.resolve_toaru_gim(&mut self.vfs, trimmed) {
+                    self.state.stats.portrait_resolved += 1;
+                    let p = self.ensure_portrait_loaded(slot);
+                    p.set_asset(asset.path, asset.layers);
+                    p.show(255, 255, 0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_keyword_unlock_raw(&mut self, raw: &[u8]) {
+        if raw.len() >= 2 {
+            let kw_id = u16::from_le_bytes([raw[0], raw[1]]) as u32;
+            self.state.anohana.unlocked_keywords.insert(kw_id);
+            let title = self
+                .tables
+                .ano_key_table
+                .as_ref()
+                .and_then(|t| t.titles.get(kw_id as usize).cloned())
+                .unwrap_or_else(|| format!("Keyword #{kw_id}"));
+            self.state.banner_text = Some(format!("今日の思い出: {title}"));
+            self.state.banner_remaining_secs = 2.6;
+        }
     }
 
     fn on_game_command(&mut self, opcode: u16, _mnemonic: &str, operands: &ObjOperands) {
@@ -5604,6 +5985,26 @@ impl SceneRuntime {
             } else {
                 None
             },
+            ookami_state: if self.host.generation == EngineGeneration::Gen1_1b {
+                Some(self.host.state.ookami.clone())
+            } else {
+                None
+            },
+            henneko_state: if self.host.generation == EngineGeneration::Gen2_2 {
+                Some(self.host.state.henneko.clone())
+            } else {
+                None
+            },
+            anohana_state: if self.host.generation == EngineGeneration::CpkAno {
+                Some(self.host.state.anohana.clone())
+            } else {
+                None
+            },
+            toaru_state: if self.host.generation == EngineGeneration::CpkSsb {
+                Some(self.host.state.toaru.clone())
+            } else {
+                None
+            },
         }
     }
 
@@ -5665,6 +6066,10 @@ impl SceneRuntime {
         self.host.state.sos_state = snap.sos_state.unwrap_or_default();
         self.host.state.sos2_state = snap.sos2_state.unwrap_or_default();
         self.host.state.haganai = snap.haganai_state.unwrap_or_default();
+        self.host.state.ookami = snap.ookami_state.unwrap_or_default();
+        self.host.state.henneko = snap.henneko_state.unwrap_or_default();
+        self.host.state.anohana = snap.anohana_state.unwrap_or_default();
+        self.host.state.toaru = snap.toaru_state.unwrap_or_default();
         self.host.state.map_select = None;
         self.host.state.aaa_choice = None;
         self.host.state.keyword_toast = None;
@@ -5925,6 +6330,36 @@ pub fn haganai_speaker_name(speaker_id: i16) -> Option<&'static str> {
         5 => Some("マリア"),
         6 => Some("天馬"),
         7 => Some("小鷹"),
+        _ => None,
+    }
+}
+
+/// Verified speaker ID table (`1..=22, 24`) for `CpkSsb` (*Toaru Majutsu to Kagaku no Ensemble*).
+pub fn toaru_speaker_name(speaker_id: i16) -> Option<&'static str> {
+    match speaker_id {
+        1 => Some("上条当麻"),
+        2 => Some("インデックス"),
+        3 => Some("ステイル"),
+        4 => Some("神裂火織"),
+        5 => Some("土御門"),
+        6 => Some("舞夏"),
+        7 => Some("御坂美琴"),
+        8 => Some("白井黒子"),
+        9 => Some("佐天涙子"),
+        10 => Some("初春飾利"),
+        11 => Some("総監督"),
+        12 => Some("ウレアパディ"),
+        13 => Some("ひびき"),
+        14 => Some("フレンダ"),
+        15 => Some("マス"),
+        16 => Some("パン"),
+        17 => Some("御坂妹"),
+        18 => Some("一方通行"),
+        19 => Some("打ち止め"),
+        20 => Some("小萌"),
+        21 => Some("アレ"),
+        22 => Some("ヘブン"),
+        24 => Some("婚后光子"),
         _ => None,
     }
 }

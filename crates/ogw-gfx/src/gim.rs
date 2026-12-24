@@ -373,6 +373,72 @@ fn align_up(value: usize, align: usize) -> usize {
     value.div_ceil(align) * align
 }
 
+/// Unswizzles PSP GE 16-byte × 8-row hardware-tiled surface bytes into linear row-major order.
+pub(crate) fn unswizzle_psp_bytes(
+    src: &[u8],
+    stride: usize,
+    height: usize,
+    height_align: usize,
+) -> Result<Vec<u8>> {
+    let needed = stride.saturating_mul(height);
+    let swiz_stride = align_up(stride, 16);
+    let aligned_h = align_up(height, height_align.max(8));
+    let swiz_needed = swiz_stride.saturating_mul(aligned_h);
+    if src.len() < swiz_needed {
+        return Err(GfxError::InvalidGim(format!(
+            "swizzled pixel buffer too small: need {swiz_needed}, have {}",
+            src.len()
+        )));
+    }
+
+    let row_blocks = swiz_stride / 16;
+    let mut out = vec![0u8; needed];
+    for y in 0..height {
+        let block_y = y / 8;
+        let inner_y = y % 8;
+        for bx in 0..row_blocks {
+            let src_off = ((block_y * row_blocks + bx) * 8 + inner_y) * 16;
+            let dst_x = bx * 16;
+            let copy_len = 16usize.min(stride.saturating_sub(dst_x));
+            if copy_len > 0 {
+                let dst_off = y * stride + dst_x;
+                out[dst_off..dst_off + copy_len].copy_from_slice(&src[src_off..src_off + copy_len]);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Swizzles linear row-major bytes into PSP GE 16-byte × 8-row hardware-tiled blocks.
+pub(crate) fn swizzle_psp_bytes(
+    linear: &[u8],
+    stride: usize,
+    height: usize,
+    height_align: usize,
+) -> Vec<u8> {
+    let swiz_stride = align_up(stride, 16);
+    let aligned_h = align_up(height, height_align.max(8));
+    let mut out = vec![0u8; swiz_stride.saturating_mul(aligned_h)];
+    let row_blocks = swiz_stride / 16;
+    for y in 0..height {
+        let block_y = y / 8;
+        let inner_y = y % 8;
+        for bx in 0..row_blocks {
+            let dst_off = ((block_y * row_blocks + bx) * 8 + inner_y) * 16;
+            let src_x = bx * 16;
+            let copy_len = 16usize.min(stride.saturating_sub(src_x));
+            if copy_len > 0 {
+                let src_off = y * stride + src_x;
+                if src_off + copy_len <= linear.len() {
+                    out[dst_off..dst_off + copy_len]
+                        .copy_from_slice(&linear[src_off..src_off + copy_len]);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn linearize_surface(s: &RawSurface<'_>) -> Result<Vec<u8>> {
     let row_bytes = s.width.saturating_mul(s.bpp).div_ceil(8);
     let stride = align_up(row_bytes, s.pitch_align);
@@ -389,33 +455,7 @@ fn linearize_surface(s: &RawSurface<'_>) -> Result<Vec<u8>> {
     }
 
     // PSP GE hardware swizzle: 16-byte wide x 8-row tall blocks
-    let swiz_stride = align_up(stride, 16);
-    let aligned_h = align_up(s.height, s.height_align.max(8));
-    let swiz_needed = swiz_stride.saturating_mul(aligned_h);
-    if s.pixels.len() < swiz_needed {
-        return Err(GfxError::InvalidGim(format!(
-            "swizzled pixel buffer too small: need {swiz_needed}, have {}",
-            s.pixels.len()
-        )));
-    }
-
-    let row_blocks = swiz_stride / 16;
-    let mut out = vec![0u8; needed];
-    for y in 0..s.height {
-        let block_y = y / 8;
-        let inner_y = y % 8;
-        for bx in 0..row_blocks {
-            let src_off = ((block_y * row_blocks + bx) * 8 + inner_y) * 16;
-            let dst_x = bx * 16;
-            let copy_len = 16usize.min(stride.saturating_sub(dst_x));
-            if copy_len > 0 {
-                let dst_off = y * stride + dst_x;
-                out[dst_off..dst_off + copy_len]
-                    .copy_from_slice(&s.pixels[src_off..src_off + copy_len]);
-            }
-        }
-    }
-    Ok(out)
+    unswizzle_psp_bytes(s.pixels, stride, s.height, s.height_align)
 }
 
 fn decode_direct_colors(

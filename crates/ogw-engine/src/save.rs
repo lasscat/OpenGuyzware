@@ -221,6 +221,93 @@ impl HaganaiSubsystemState {
     }
 }
 
+/// Gen 1.1b (*Ookami Kakushi*) subsystem state serialized with Save/Load snapshots.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OokamiSubsystemState {
+    /// Unlocked Actpedia encyclopedia entries (`ap_id -> update_level`).
+    #[serde(default)]
+    pub actpedia_unlocked: BTreeMap<u32, u32>,
+    /// Most recent Actpedia unlock toast banner message (`OP 709`).
+    #[serde(default)]
+    pub actpedia_toast: Option<String>,
+    /// Active nested layer setup group stack (`OP 222` / `OP 224`).
+    #[serde(default)]
+    pub layer_group_stack: Vec<i32>,
+    /// Marks alternate-branch/variant scene (`OP 708` / `OP 700 is_alt`).
+    #[serde(default)]
+    pub alt_scene: bool,
+}
+
+/// Gen 2.2 (*Hentai Ouji to Warawanai Neko.*) subsystem state serialized with Save/Load snapshots.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HennekoSubsystemState {
+    /// Active Manpu anime emoticon overlay (`OP 1009`, `0..=18`).
+    #[serde(default)]
+    pub manpu_id: Option<i32>,
+    #[serde(default)]
+    pub manpu_slot: i32,
+    #[serde(default)]
+    pub manpu_ox: i32,
+    #[serde(default)]
+    pub manpu_oy: i32,
+    /// Active 2D portrait lighting RGB tint (`OP 512`).
+    #[serde(default = "default_henneko_tint_rgb")]
+    pub portrait_tint_rgb: [u8; 3],
+    /// Active Stony Cat wish accessories (`CharaLinqData.txt`).
+    #[serde(default)]
+    pub active_accessories: Vec<String>,
+    /// Active or last Daihinmin minigame match ID (`OP 1004` / `OP 1005`).
+    #[serde(default)]
+    pub daihinmin_match_id: Option<i32>,
+    /// Cumulative Daihinmin match wins.
+    #[serde(default)]
+    pub daihinmin_wins: u32,
+    /// True while inside a Live2D interactive scene (`OP 1007` / `OP 1008`).
+    #[serde(default)]
+    pub live2d_interactive_active: bool,
+    /// Visited map select destination IDs (`OP 1003` / `sharing_data.csv`).
+    #[serde(default)]
+    pub visited_map_places: BTreeSet<i32>,
+}
+
+fn default_henneko_tint_rgb() -> [u8; 3] {
+    [255, 255, 255]
+}
+
+/// `CpkAno` (*Anohana*) subsystem state serialized with Save/Load snapshots.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AnohanaSubsystemState {
+    /// Unlocked "Kyou no Omoide" / flower diary keyword IDs (`0x00DD` / `dat_key_flag.dat`).
+    #[serde(default)]
+    pub unlocked_keywords: BTreeSet<u32>,
+    /// Active Chichibu map pins `(x, y, loc_id)`.
+    #[serde(default)]
+    pub active_map_pins: Vec<(u16, u16, u16)>,
+    /// Current speaker name override (`0x00F8`).
+    #[serde(default)]
+    pub current_speaker_name: Option<String>,
+    /// Active `.PSP` sprite slots (`slot -> filename`).
+    #[serde(default)]
+    pub active_sprite_slots: BTreeMap<u16, String>,
+}
+
+/// `CpkSsb` (*Toaru Majutsu to Kagaku no Ensemble*) subsystem state serialized with Save/Load snapshots.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToaruSubsystemState {
+    /// Current Day/Hour/Route tag from `MapData.dat` (e.g. `D1_0700_KMJ`).
+    #[serde(default)]
+    pub current_day_hour_tag: Option<String>,
+    /// Unlocked scenario IDs from `MapData.dat` (`0..=147`).
+    #[serde(default)]
+    pub unlocked_scenario_ids: BTreeSet<u32>,
+    /// Active `.lbd` Live2D or `.sup` stand-up sprite actors (`slot -> filename`).
+    #[serde(default)]
+    pub active_actors: BTreeMap<u16, String>,
+    /// Esper/Magic route status flags tracked by `.ssb` `SYS 201`.
+    #[serde(default)]
+    pub route_flags: BTreeMap<String, i32>,
+}
+
 /// Shared cross-disc **System Save** persisted separately from story save slots in `system.json`.
 ///
 /// Stores global flags (`G[id]`), per-disc `zz2.tmp` visited choices, per-disc `zz3.tmp` read
@@ -392,6 +479,18 @@ pub struct SaveSnapshot {
     /// Gen 2.0c (*Haganai Portable*) keywords, AAA conversation, flowmap, and rank state.
     #[serde(default)]
     pub haganai_state: Option<HaganaiSubsystemState>,
+    /// Gen 1.1b (*Ookami Kakushi*) Actpedia and layer-group state.
+    #[serde(default)]
+    pub ookami_state: Option<OokamiSubsystemState>,
+    /// Gen 2.2 (*Henneko*) Manpu, tint, accessories, Daihinmin, and Live2D interactive state.
+    #[serde(default)]
+    pub henneko_state: Option<HennekoSubsystemState>,
+    /// `CpkAno` (*Anohana*) keywords, Chichibu map pins, speaker, and `.PSP` sprite slots.
+    #[serde(default)]
+    pub anohana_state: Option<AnohanaSubsystemState>,
+    /// `CpkSsb` (*Toaru Ensemble*) Day/Hour/Route tag, scenario IDs, actors, and route flags.
+    #[serde(default)]
+    pub toaru_state: Option<ToaruSubsystemState>,
 }
 
 impl SaveSnapshot {
@@ -856,6 +955,10 @@ mod tests {
             sos_state: None,
             sos2_state: None,
             haganai_state: None,
+            ookami_state: None,
+            henneko_state: None,
+            anohana_state: None,
+            toaru_state: None,
         };
 
         mgr.save_slot(1, &snap).unwrap();
@@ -958,6 +1061,10 @@ mod tests {
             sos_state: None,
             sos2_state: None,
             haganai_state: None,
+            ookami_state: None,
+            henneko_state: None,
+            anohana_state: None,
+            toaru_state: None,
         };
 
         // Pass an oversized 320x180 RGBA buffer to verify automatic 160x90 downscaling
@@ -1002,5 +1109,91 @@ mod tests {
         assert!(!mgr.slot_thumbnail_path(2).exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn milestone11_subsystem_states_roundtrip_and_stay_backwards_compatible() {
+        let mut ookami = OokamiSubsystemState::default();
+        ookami.actpedia_unlocked.insert(1, 2);
+        ookami.actpedia_toast = Some("九澄博士の情報が登録されました。".into());
+        ookami.layer_group_stack.push(42);
+        ookami.alt_scene = true;
+
+        let mut henneko = HennekoSubsystemState::default();
+        henneko.manpu_id = Some(5);
+        henneko.manpu_slot = 1;
+        henneko.manpu_ox = 12;
+        henneko.manpu_oy = -8;
+        henneko.portrait_tint_rgb = [255, 229, 178];
+        henneko.active_accessories.push("耳".into());
+        henneko.daihinmin_match_id = Some(3);
+        henneko.daihinmin_wins = 2;
+        henneko.live2d_interactive_active = true;
+        henneko.visited_map_places.insert(17);
+
+        let mut anohana = AnohanaSubsystemState::default();
+        anohana.unlocked_keywords.insert(10);
+        anohana.active_map_pins.push((120, 80, 4));
+        anohana.current_speaker_name = Some("めんま".into());
+        anohana
+            .active_sprite_slots
+            .insert(0, "CHR01_00_00_00.PSP".into());
+
+        let mut toaru = ToaruSubsystemState::default();
+        toaru.current_day_hour_tag = Some("D1_0700_KMJ".into());
+        toaru.unlocked_scenario_ids.insert(0);
+        toaru
+            .active_actors
+            .insert(0, "mikoto_model.lbd".into());
+        toaru.route_flags.insert("ESPER".into(), 1);
+
+        let snap = SaveSnapshot {
+            schema_version: 1,
+            disc_id: "ULJM-05413".into(),
+            script_name: "A_AA01A".into(),
+            chapter_title: Some("黄泉比良坂編".into()),
+            last_speaker: Some("博士".into()),
+            last_dialogue: "朝の教室だ。".into(),
+            dialogue_preview: "博士: 朝の教室だ。".into(),
+            play_time_secs: 60,
+            saved_at_unix: 1_700_000_000,
+            vm_state: VmState::default(),
+            scene_layers: BTreeMap::new(),
+            portraits: Vec::new(),
+            live2d_portraits: Vec::new(),
+            motion_portrait: None,
+            portrait_tint: [1.0, 1.0, 1.0],
+            backlog: Vec::new(),
+            location_name: None,
+            location_bg_id: None,
+            calendar_date: None,
+            map_pins: Vec::new(),
+            inventory: Vec::new(),
+            document_popup: None,
+            sos_state: None,
+            sos2_state: None,
+            haganai_state: None,
+            ookami_state: Some(ookami),
+            henneko_state: Some(henneko),
+            anohana_state: Some(anohana),
+            toaru_state: Some(toaru),
+        };
+
+        let json = snap.to_json().unwrap();
+        let loaded = SaveSnapshot::from_json(&json).unwrap();
+        assert_eq!(loaded, snap);
+
+        // Verify legacy JSON omitting Milestone 11 fields still parses cleanly as `None`.
+        let mut val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        obj.remove("ookami_state");
+        obj.remove("henneko_state");
+        obj.remove("anohana_state");
+        obj.remove("toaru_state");
+        let legacy = SaveSnapshot::from_json(&serde_json::to_string(&val).unwrap()).unwrap();
+        assert!(legacy.ookami_state.is_none());
+        assert!(legacy.henneko_state.is_none());
+        assert!(legacy.anohana_state.is_none());
+        assert!(legacy.toaru_state.is_none());
     }
 }

@@ -27,6 +27,14 @@ Guyzware (ガイズウェア, 2006–2019; later merged into Colorful Inc.) iter
   - Audio: CRI **AFS** (`bgm.afs`, `bgm2.afs`, `se.afs`, `voice.afs`) + raw `.adx` & `.ahx` inside `first.dat` / `resource.dat`.
   - Scripts: 363 pairs (`<NAME>.obj.gz` + `<NAME>.dat.gz`), UTF-16LE `OP 100` without mode byte, entry script `STARTPOINT`.
 
+### Gen 1.1b — Layered 2D Sprite + CRI AFS Era (Aug 2009)
+- **Verified Title**: *Ookami Kakushi* (`ULJM-05413`, PSP, Aug 2009, Konami / Guyzware)
+- **Verified Structure**:
+  - Shares Gen 1.1 packaging: `USRDIR/first.dat` (7 containers; `text.dat` inner entries have 10/10 trailing spaces), `USRDIR/resource.dat` (284.9 MB, 7 containers, 0 trailing spaces), `USRDIR/1flist.dir` (5 AFS banks, no `3flist.dir`), direct gzip `seekmap.dat` (4,577 entries / 3,513 leaves), un-suffixed gzip on all 2,470 `.gim` files in `resource.dat`.
+  - Character animation: **2D Layered Bust-Up Sprite Bundles** (855 gzipped **13-entry anonymous GPDAs** named `*.gim`: `[0]` canvas rect ASCII, `[1]` eye/mouth rect ASCII, `[2]` `512×512` linear `INDEX8` base body, `[3..12]` expression/eye/mouth patches; zero MotionPortrait/Live2D/3D).
+  - Audio: CRI **AFS** (`bgm.afs`, `bgm2.afs`, `se.afs`, `comment.afs`, `voice.afs`) + `first.dat/systemse.dat` (13 ADX) + 691 preloaded SE copies; 44.1 kHz ADX v4 & **44.1 kHz AHX v6**, 100% unencrypted (`flags=0`). 4 `PSMF0015` `.pmf` cutscenes.
+  - Scripts: 176 `.obj.gz` + `.dat.gz` voicepacks (76,071 insns, 59 opcodes, 10 new opcodes `101, 102, 207, 210, 217, 222, 224, 403, 708, 709`, `OP 100`/`104` trailing `u32 wait_flag`, `OP 700` trailing `(u16, u32)`, `OP 602` → `se.afs`, `《base：reading》` ruby). Real entry script: `A_AA01A` (`sid=0`); `StartPoint` (`sid=175`) is a debug menu. Actpedia encyclopedia tables (`ap.dat.gz`, `apmap.dat.gz`, `actpedia.txt.gz`, `actpedialinklist.txt.gz`).
+
 ### Gen 2.0 — First Live2D + CRI ADX2 Era (2011)
 - **Verified Title**: *Ore no Imouto ga Konna ni Kawaii Wake ga Nai Portable* (`ULJS-00358`, PSP, Jan 2011)
 - **Verified Structure**:
@@ -58,7 +66,6 @@ Guyzware (ガイズウェア, 2006–2019; later merged into Colorful Inc.) iter
 
 ### Gen 2.1 — Stripped Extensions + Multi-Disc Live2D Era (2012)
 - **Verified Titles**: *Oreimo Portable ga Tsuzuku Wake ga Nai* (`NPJH-50568` Disc 1 & `NPJH-50569` Disc 2, PSP, May 2012)
-- **Other Expected Gen 2.1 Titles**: *Anohana* (Aug 2012, 5pb.)
 - **Verified Structure**:
   - `first.dat` top-level GPDA entries **dropped `.dat`** (`image_sharing`, `logo`, `save`, `script`, `seekmap`, `systemse`, `text`, `voice`) and `RES.DAT` containers likewise dropped `.dat` (`image_bg`, `live2d`, `script`, etc.).
   - `seekmap` became a **nested GPDA** containing a single entry `res.map.gz` (root named `res.dat`).
@@ -66,9 +73,32 @@ Guyzware (ガイズウェア, 2006–2019; later merged into Colorful Inc.) iter
   - Scripts renamed with numeric prefixes: Disc 1 uses `000scriptAASTARTPOINT.obj.gz` + `001voicepack.gz` (300 scripts); Disc 2 uses `000script_AASTARTPOINT.obj.gz` + `001voicepack.gz` (269 scripts).
   - Multi-disc architecture with shared save/install data and `INSDIR/DUMMY.DAT` padding.
 
-### Gen 2.2 — Late PSP Live2D Era (2013)
-- **Representative Titles**: *Toaru Majutsu to Kagaku no Ensemble* (`NPJH-50694`, Feb 2013), *Hentai Ouji to Warawanai Neko.* (*Henneko*, `NPJH-50811`, Oct 2013).
-- **Status**: Planned; expected to match Gen 2.1 with minor opcode/Live2D updates.
+### Gen 2.2 — Late PSP Hybrid 2D/Live2D + Overhauled `.obj` Era (Oct 2013)
+- **Verified Title**: *Hentai Ouji to Warawanai Neko.* (*Henneko*, `ULJM-06305`, PSP, Oct 2013, Frontier Works / Guyzware; previously estimated as `NPJH-50811`)
+- **Verified Structure**:
+  - Retains **Gen 2.0 packaging** (`INSDIR/RES.DAT` 26 containers incl. `adummy.dat` and `save_icon.dat`, `USRDIR/envpsp.dat`, `first.dat` 7 entries with trailing spaces, direct gzip `seekmap.dat`, un-suffixed gzip on all 5,180 `.gim`s).
+  - Adds **`USRDIR/Font.gf`** (`FONT` container: 5 uncompressed `512×512` `INDEX4` swizzled GIMs + 2,292×10-byte glyph table) and `USRDIR/thema/HENNEKO_01..08.ptf`.
+  - Audio: 100% **`AFS2` v1** across all 5 `.awb` banks (15,900 tracks) + 15 `systemse.dat` + 1,307 `RES.DAT` `.hca` (`0x0103`/`0x0200`, 100% unencrypted `ciph=0`). 7 `PSMF0015` `.pmf` cutscenes.
+  - Portraits: Hybrid **22-slot nameless GPDA 2D bust-up sprite bundles** (181 in `script_charactor.dat` + 3,439 faces + 19 `manpu` emoticons) + **Live2D 1.x** (`moc\x09`, 18 models, 78 UTF-8 `.mtn`, 26 `.gim` atlases) controlled by renumbered **`OP 1080`**.
+  - Scripts: 322 `.obj.gz` + voicepacks (112,042 insns, 50 opcodes, entry `A_K00_prologue` `sid=0`), appending trailing `u32 source_line[icnt]` + UTF-16LE filename footer, 6-word `OP 0`, **UTF-16LE expression strings in `OP 1`**, 16-byte `OP 100`, renumbered `OP 101` choice, `OP 102` sync, `OP 1006` timed choice, `OP 1009` Manpu, `OP 1080` Live2D, `OP 1003` Map Select, `OP 1004/1005` Daihinmin minigame, `OP 1007/1008` Live2D interactive scene (`zz2=241` across `{101, 1006, 1008}`).
+
+### CPK-5pb (`Gen 2.3` / `CpkAno`) — 5pb. `CRI CPK` + `ANO` + `.PSP`/`.GMO` Era (Aug 2012)
+- **Verified Title**: *Anohana: Ano Hi Mita Hana no Namae o Bokutachi wa Mada Shiranai.* (`ULJM-06115`, PSP, Aug 2012, 5pb.)
+- **Verified Structure**:
+  - **Completely non-GPDA**: zero `first.dat`, `RES.DAT`, `seekmap`, `envpsp.dat`, `.obj`, Live2D, or MotionPortrait.
+  - Archives: 3 unencrypted **CRI `CPK ` v7.1** containers (`USRDIR/SCRIPT.cpk` 1,133 `.dat` w/ `CRILAYLA`, `USRDIR/GRAPH.CPK` 860 files w/ `CRILAYLA`, `USRDIR/SE.CPK` 223 uncompressed `.hca` w/ `GTOC`); `INSDIR/{GRAPH,SE}.DNS` are Sony `\x00PGD` mirrors (ignored).
+  - Audio & Video: `BGM.acb`+`BGM.AWB` (32), `VOICE.acb`+`VOICE.AWB` (24,752), `SE.CPK` (223) — 25,007 unencrypted HCA `0x0103` @ 22.05 kHz (`ciph=0`). 3 `PSMF0015` `.pmf` cutscenes. `FONT00.PGF` (`PGF0` DFMinchoP-W5).
+  - Graphics & 3D: 769 custom **`.PSP`** swizzled textures (`16` B header, `fmt ∈ {3: RGBA4444, 9: INDEX8+RGBA5551, 11: INDEX8+RGBA8888}`), 18 linear `.gim`, 73 Sony **`OMG.00.1PSP` `.gmo`** 3D models/motions (`menma.gmo` 146 bones + 67 motion clips + 4 BGs + shadow).
+  - Scripts: 534 **`ANO*_CMD.DAT`** / **`ANO*_MES.DAT`** pairs (209,261 insns, 35 `(u8 sub, u8 op)` opcodes, 27,519 × 144 B `3×48` B CP932 messages; entry `ANO00_00_00_00` → `ANO00_00_01_01`), plus 59 `3d_start_*`/`ano3d_*` 3D choreography scripts and `dat_key*`/`dat_map`/`dat_uv` tables.
+
+### CPK-SSB (`Gen 2.4` / `CpkSsb`) — `CRI CPK` + `.ssb` Stack VM + `.lbd` Live2D Era (Feb 2013)
+- **Verified Title**: *Toaru Majutsu to Kagaku no Ensemble* (`NPJH-50700`, PSP, Feb 2013, Bandai Namco / Guyzware; previously estimated as `NPJH-50694`)
+- **Verified Structure**:
+  - **Completely non-GPDA**: zero `first.dat`, `RES.DAT`, `seekmap`, `envpsp.dat`, or `.obj`.
+  - Archives: 2 unencrypted, uncompressed **CRI `CPK ` v7.1** archives (`USRDIR/DATA.cpk` 1,574 flat entries; `USRDIR/STRM.cpk` 7,780 flat entries; `INSDIR/INS*.DNS` `\x00PGD` mirrors ignored) + 8 POSIX `.tar` UI/font bundles (`FONT.TAR` `.fnt`) + `MAP_PARTS.dat` (`TKM\0`, 119 `.gim`) + `MapData.dat` (`TMK\0`, 148 timeline nodes) + `albumData.bin` (99 gallery entries).
+  - Graphics & Portraits: 983 `.sup` TLV stand-up sprites + **10 `.lbd` Live2D v9 bundles** (10 `moc\x09`, 180 UTF-8 `.mtn`, 22 `512×512` `.gim`) + 347 loose `.gim` + 48 `.tar` `.gim` + 119 `TKM\0` `.gim` + 2 `.sbd` strips = **1,521 raw `MIG.00.1PSP` GIMs** (0 errors, 0 gzip).
+  - Audio & Video: `STRM.cpk` (7,559 unencrypted HCA `0x0200` + 221 ADX v4) + `DATA.cpk/systemSE.awb` (`AFS2` v1, 25 tracks: 24 ADX + 1 HCA `0x0200`) + 2 `PSMF0015` `.pmf` (`ToaruOP.pmf`, `ToaruED.pmf`).
+  - Scripts: 220 **`.ssb` 32-bit stack-VM** scripts (1,707,709 words, 7,369 dialogue lines via `SYS 63`, 127 `SYSCALL` IDs, 3 `SYSFUNC` IDs, `¶base《reading》` ruby, `▼`/`◆` waits).
 
 ### Gen 3.0 — Post-PSP Era (PS3 / PS Vita / PS4 / Switch, 2013–2017)
 - **Representative Titles**: *Oreimo Happy End* (PS3, 2013), *Oregairu* (Vita, 2013), *Saekano: Blessing Flowers* (Vita, 2015), *Oregairu Zoku* (Vita, 2016).
@@ -80,16 +110,16 @@ Guyzware (ガイズウェア, 2006–2019; later merged into Colorful Inc.) iter
 
 OpenGuyzware detects an engine profile from UMD layout and file headers rather than hardcoding game titles everywhere:
 
-| Capability Flag | Gen 1.0 (Yakusoku) | Gen 1.1 (Toradora) | Gen 2.0 (Oreimo 1) | Gen 2.0b (Tsuisou) | Gen 2.0c (Haganai) | Gen 2.1 (Oreimo 2) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `is_loose_filesystem` | **yes** (`USRDIR/data/`) | no | no | no | no | no |
-| `resource_path` | *(none — loose files)* | `USRDIR/resource.dat` | `INSDIR/RES.DAT` | `INSDIR/RES.DAT` | `INSDIR/RES.DAT` | `INSDIR/RES.DAT` |
-| `gpda_trim_trailing_spaces` | n/a | safe (none) | **required** | **required** | **required** | safe (none) |
-| `gpda_extensionless_dirs` | n/a | no | no | no | no | **yes** |
-| `seekmap_nested_in_gpda` | n/a | no (`seekmap.dat`) | no (`seekmap.dat`) | no (`seekmap.dat`) | no (`seekmap.dat`) | **yes** (`seekmap/res.map.gz`) |
-| `unsuffixed_gzip_members` | no | partial (`.fmdl`/`.fskl`) | partial | partial | **yes** (1,900 `.gim`) | **yes** |
-| `script_format` | `OBJ\0` (Shift-JIS) | `.obj` v1 (UTF-16LE) | `.obj` v2 (UTF-16LE) | `.obj` v1+2.0b (UTF-16LE) | `.obj` v2+2.0c (UTF-16LE) | `.obj` v2.1 (UTF-16LE) |
-| `audio_backend` | `CriLoose (ADX/AHX)` | `CriAfs (ADX/AHX)` | `CriAwb/CPK (HCA)` | `CriAwb/CPK (HCA)` | `CriAwb/CPK+AFS2 (HCA)` | `CriAwb/AFS2 (HCA)` |
-| `portrait_backend` | `MotionPortrait v1` | `MotionPortrait v2 + FMDL v1` | `Live2D v1` | `MotionPortrait Union (.funi + FMDL v2)` | `Live2D v1 (v9)` | `Live2D v1` |
-| `config_file` | *(none)* | `1flist.dir` + `text/utf*.txt` | `USRDIR/envpsp.dat` | `USRDIR/envpsp.dat` | `USRDIR/envpsp.dat` | `USRDIR/envpsp.dat` |
-| `multi_disc` | no | no | no | no | no | **yes (2 discs)** |
+| Capability Flag | Gen 1.0 (Yakusoku) | Gen 1.1 (Toradora) | Gen 1.1b (Ookami) | Gen 2.0 (Oreimo 1) | Gen 2.0b (Tsuisou) | Gen 2.0c (Haganai) | Gen 2.1 (Oreimo 2) | Gen 2.2 (Henneko) | CpkAno (Anohana) | CpkSsb (Toaru) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `is_loose_filesystem` | **yes** | no | no | no | no | no | no | no | no | no |
+| `resource_path` | *(loose)* | `resource.dat` | `resource.dat` | `RES.DAT` | `RES.DAT` | `RES.DAT` | `RES.DAT` | `RES.DAT` | `*.CPK` (3) | `DATA/STRM.cpk` |
+| `gpda_trim_trailing_spaces` | n/a | no | **inner `text.dat`** | **yes** | **yes** | **yes** | no | **yes** | n/a | n/a |
+| `gpda_extensionless_dirs` | n/a | no | no | no | no | no | **yes** | no | n/a | n/a |
+| `seekmap_nested_in_gpda` | n/a | no | no | no | no | no | **yes** | no | n/a | n/a |
+| `unsuffixed_gzip_members` | no | partial | **yes** (2,470 `.gim`) | partial | partial | **yes** (1,900 `.gim`) | **yes** | **yes** (5,180 `.gim`) | no (`CRILAYLA`) | no |
+| `script_format` | `OBJ\0` | `.obj` v1 | `.obj` v1b | `.obj` v2 | `.obj` v1+2.0b | `.obj` v2+2.0c | `.obj` v2.1 | `.obj` v2.2 | `ANO_CMD/MES` | `.ssb` stack VM |
+| `audio_backend` | `CriLoose` | `CriAfs` | `CriAfs (44k AHX)` | `CriAwb/CPK` | `CriAwb/CPK` | `CPK+AFS2` | `AFS2` | `AFS2 (HCA 2.0)` | `AFS2+CPK (HCA)` | `CPK+AFS2 (HCA 2.0/ADX)` |
+| `portrait_backend` | `MP v1` | `MP v2 + FMDL` | `2D GPDA (13-slot)` | `Live2D v1` | `Union .funi` | `Live2D v1` | `Live2D v1` | `Live2D + 2D (22-slot)` | `2D .PSP + .GMO 3D` | `Live2D (.lbd) + .sup` |
+| `config_file` | *(none)* | `1flist/utf*` | `1flist/utf*` | `envpsp.dat` | `envpsp.dat` | `envpsp.dat` | `envpsp.dat` | `envpsp.dat` + `Font.gf` | `FONT00.PGF` | `.tar` + `TMK`/`TKM` |
+| `multi_disc` | no | no | no | no | no | no | **yes (2 discs)** | no | no | no |

@@ -153,7 +153,20 @@ fn parse_segments(input: &str) -> Vec<TextSegment> {
             }
         }
 
-        // 3. Ruby / furigana: `《base：reading》` or `《base:reading》`
+        // 3. Toaru Ensemble ruby / furigana: `¶base《reading》`
+        if ch == '¶' {
+            if let Some((base, reading, consumed_bytes)) = parse_toaru_ruby(&input[byte_idx..]) {
+                flush_buf(&mut buf, &mut segments);
+                segments.push(TextSegment::Ruby { base, reading });
+                let after_close = byte_idx + consumed_bytes;
+                while i < chars.len() && chars[i].0 < after_close {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+
+        // 4. Ruby / furigana: `《base：reading》` or `《base:reading》`
         if ch == '《' {
             if let Some(close_rel) = input[byte_idx + ch.len_utf8()..].find('》') {
                 let inner_start = byte_idx + ch.len_utf8();
@@ -233,6 +246,47 @@ fn parse_segments(input: &str) -> Vec<TextSegment> {
 
     flush_buf(&mut buf, &mut segments);
     segments
+}
+
+fn parse_toaru_ruby(s: &str) -> Option<(String, String, usize)> {
+    const MARKER: &str = "¶";
+    if !s.starts_with(MARKER) {
+        return None;
+    }
+    let after_marker = &s[MARKER.len()..];
+    let open_rel = after_marker.find('《')?;
+    let base = &after_marker[..open_rel];
+    // Reject implausibly long or multiline base spans so stray `¶` stays plain text.
+    if base.is_empty()
+        || base.chars().count() > 24
+        || base.contains('\n')
+        || base.contains('》')
+        || base.contains('¶')
+    {
+        return None;
+    }
+    let after_open = &after_marker[open_rel + '《'.len_utf8()..];
+    let close_rel = after_open.find('》')?;
+    let reading = &after_open[..close_rel];
+    if reading.is_empty() || reading.contains(':') || reading.contains('：') {
+        return None;
+    }
+    let consumed =
+        MARKER.len() + open_rel + '《'.len_utf8() + close_rel + '》'.len_utf8();
+    Some((base.to_string(), reading.to_string(), consumed))
+}
+
+/// Strips trailing *Toaru Ensemble* wait markers (`▼` page/click wait, `◆` forced wait)
+/// without mutating Gen 1.0–2.1 `DialogueLine::parse` semantics.
+pub fn strip_toaru_wait_markers(raw: &str) -> (&str, Option<char>) {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if let Some(rest) = trimmed.strip_suffix('▼') {
+        (rest, Some('▼'))
+    } else if let Some(rest) = trimmed.strip_suffix('◆') {
+        (rest, Some('◆'))
+    } else {
+        (raw, None)
+    }
 }
 
 fn parse_haganai_ruby(s: &str) -> Option<(String, String, usize)> {
@@ -367,5 +421,27 @@ mod tests {
             line.plain_text(),
             "そんな楽園を俺たち『隣人部(りんじんぶ)』と無知蒙昧(むちもうまい)と漢字(かんじ)"
         );
+    }
+
+    #[test]
+    fn parses_toaru_ruby_and_strips_wait_markers() {
+        let (body, marker) =
+            strip_toaru_wait_markers("「ここはわたくしの¶接吻《ベーゼ》で現実に――」▼");
+        assert_eq!(marker, Some('▼'));
+        let line = DialogueLine::parse(body);
+        assert!(line.has_ruby());
+        assert_eq!(
+            line.segments,
+            vec![
+                TextSegment::Text("「ここはわたくしの".into()),
+                TextSegment::Ruby {
+                    base: "接吻".into(),
+                    reading: "ベーゼ".into(),
+                },
+                TextSegment::Text("で現実に――」".into()),
+            ]
+        );
+        assert_eq!(strip_toaru_wait_markers("次へ◆"), ("次へ", Some('◆')));
+        assert_eq!(strip_toaru_wait_markers("通常"), ("通常", None));
     }
 }

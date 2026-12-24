@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VfsError};
 use crate::gpda::GpdaArchive;
-use crate::gzip::is_gzip;
+use crate::gzip::{is_gzip, maybe_gunzip};
 use crate::iso::UmdSource;
 use crate::seekmap::Seekmap;
 
@@ -13,6 +13,8 @@ pub enum EngineGeneration {
     Gen1_0,
     /// 2009: Mature MotionPortrait + CRI AFS/ADX/AHX + `USRDIR/resource.dat` (e.g., *Toradora! Portable!*)
     Gen1_1,
+    /// Aug 2009: `first.dat` + `resource.dat` + CRI AFS + 2D layered GPDA sprites (e.g., *Ookami Kakushi*)
+    Gen1_1b,
     /// 2011: First Live2D + CRI AWB/HCA + `INSDIR/RES.DAT` + trailing spaces in GPDA (e.g., *Oreimo Portable*)
     Gen2_0,
     /// 2011: Cross-platform bridge — `INSDIR/RES.DAT` + `CPK `-AWB/HCA + `.funi` Union 3D rigs (e.g., *Suzumiya Haruhi no Tsuisou*)
@@ -21,6 +23,12 @@ pub enum EngineGeneration {
     Gen2_0c,
     /// 2012–2013: Live2D + CRI AWB/HCA + extension-less GPDA + nested `seekmap/res.map.gz` (e.g., *Oreimo Tsuzuku*)
     Gen2_1,
+    /// Oct 2013: `INSDIR/RES.DAT` + `first.dat` + `USRDIR/Font.gf` + `AFS2` HCA `0x0200` + Live2D + 22-slot sprites (e.g., *Henneko*)
+    Gen2_2,
+    /// Aug 2012: Non-GPDA 5pb. `SCRIPT.cpk` + `GRAPH.CPK` + `SE.CPK` + `BGM/VOICE.AWB` + `.PSP`/`.GMO` (e.g., *Anohana*)
+    CpkAno,
+    /// Feb 2013: Non-GPDA `DATA.cpk` + `STRM.cpk` + `.ssb` stack VM + `.lbd` + `.sup` (e.g., *Toaru Ensemble*)
+    CpkSsb,
     /// Unrecognized / non-standard Guyzware build
     Unknown,
 }
@@ -31,6 +39,8 @@ pub enum AudioMiddleware {
     CriLooseAdxAhx,
     CriAfsAdxAhx,
     CriAwbHca,
+    /// `CPK`-packed HCA+ADX audio with embedded `systemSE.awb` and no loose `USRDIR/*.awb` (*Toaru Ensemble*).
+    CriCpkHcaAdx,
     Unknown,
 }
 
@@ -42,6 +52,14 @@ pub enum PortraitBackend {
     MotionPortrait,
     /// Gen 2.0b `S.O.S. II` `.funi` ("Union") 3D skinned rigs (`FMDL` v2 + `FSKL` + `FMOT` + `GIM`).
     MotionPortraitUnion,
+    /// Gen 1.1b 2D layered GPDA bust-up sprite bundles (*Ookami Kakushi*).
+    LayeredSprite2d,
+    /// Gen 2.2 hybrid Live2D 1.x + 22-slot 2D layered GPDA bust-up sprites (*Henneko*).
+    Live2dAndLayeredSprite2d,
+    /// 5pb. 2D `.PSP` sprites + Sony `.GMO` 3D character models (*Anohana*).
+    Sprite2dAndGmo3d,
+    /// Live2D `.lbd` bundles + `.sup` TLV stand-up sprites (*Toaru Ensemble*).
+    Live2dAndSup2d,
     Live2dV1,
     Unknown,
 }
@@ -90,6 +108,21 @@ pub struct DiscFeatures {
     /// Gen 2.0c mixed AWB bank containers (both `CPK ` and `AFS2` `.awb` files in `USRDIR`).
     #[serde(default)]
     pub has_mixed_awb_containers: bool,
+    /// Gen 2.2 font container (`PSP_GAME/USRDIR/Font.gf` with `b"FONT"` magic).
+    #[serde(default)]
+    pub has_font_gf: bool,
+    /// Data `.cpk` archives present under `PSP_GAME/USRDIR/`.
+    #[serde(default)]
+    pub has_cpk_archives: bool,
+    /// Anonymous GPDA sprite bundles under `image_charactor` or `script_charactor`.
+    #[serde(default)]
+    pub has_layered_sprite_gpda: bool,
+    /// Actpedia encyclopedia assets (`actpedia.dat`) present in seekmap.
+    #[serde(default)]
+    pub has_actpedia: bool,
+    /// Sony `FONT00.PGF` font present under `PSP_GAME/USRDIR/`.
+    #[serde(default)]
+    pub has_pgf_font: bool,
     pub pmf_count: usize,
     pub eboot_module_name: Option<String>,
 }
@@ -130,6 +163,22 @@ pub fn detect_disc_features(umd: &mut UmdSource) -> Result<DiscFeatures> {
     let has_flist_dir = umd.exists("PSP_GAME/USRDIR/1flist.dir");
     let mut has_font_dat = umd.exists("PSP_GAME/USRDIR/font.dat");
     let mut has_vl_flg = false;
+
+    let has_font_gf = umd
+        .read_range("PSP_GAME/USRDIR/Font.gf", 0, 4)
+        .map(|m| m.as_slice() == b"FONT")
+        .unwrap_or(false);
+    let has_pgf_font = umd.exists("PSP_GAME/USRDIR/FONT00.PGF");
+
+    let has_script_cpk = umd.exists("PSP_GAME/USRDIR/SCRIPT.cpk");
+    let has_graph_cpk = umd.exists("PSP_GAME/USRDIR/GRAPH.CPK");
+    let has_se_cpk = umd.exists("PSP_GAME/USRDIR/SE.CPK");
+    let has_data_cpk = umd.exists("PSP_GAME/USRDIR/DATA.cpk");
+    let has_strm_cpk = umd.exists("PSP_GAME/USRDIR/STRM.cpk");
+    let has_cpk_archives = files.iter().any(|f| {
+        let p = f.path.to_ascii_lowercase();
+        p.starts_with("psp_game/usrdir/") && p.ends_with(".cpk")
+    });
 
     let has_afs = files
         .iter()
@@ -172,14 +221,25 @@ pub fn detect_disc_features(umd: &mut UmdSource) -> Result<DiscFeatures> {
         let p = f.path.to_ascii_lowercase();
         p.starts_with("psp_game/usrdir/data/mp_") && p.ends_with(".mpb")
     });
-    let is_loose_filesystem = !has_first_dat && resource_archive_path.is_none() && has_loose_scripts;
+    let is_loose_filesystem =
+        !has_first_dat && resource_archive_path.is_none() && !has_cpk_archives && has_loose_scripts;
 
     let pmf_count = files
         .iter()
         .filter(|f| f.path.to_ascii_lowercase().ends_with(".pmf"))
         .count();
 
-    let audio_middleware = if has_awb {
+    let is_cpk_ano = !has_first_dat
+        && resource_archive_path.is_none()
+        && has_script_cpk
+        && has_graph_cpk
+        && has_se_cpk;
+    let is_cpk_ssb =
+        !has_first_dat && resource_archive_path.is_none() && has_data_cpk && has_strm_cpk;
+
+    let mut audio_middleware = if is_cpk_ssb {
+        AudioMiddleware::CriCpkHcaAdx
+    } else if has_awb {
         AudioMiddleware::CriAwbHca
     } else if has_afs {
         AudioMiddleware::CriAfsAdxAhx
@@ -214,7 +274,14 @@ pub fn detect_disc_features(umd: &mut UmdSource) -> Result<DiscFeatures> {
     let mut has_unsuffixed_gzip = false;
     let mut has_funi_union = false;
     let mut has_saveicon_dat = false;
-    let mut portrait_backend = if has_mpb_v1 {
+    let mut has_layered_sprite_gpda = false;
+    let mut has_actpedia = false;
+    let mut has_script_charactor = false;
+    let mut portrait_backend = if is_cpk_ano {
+        PortraitBackend::Sprite2dAndGmo3d
+    } else if is_cpk_ssb {
+        PortraitBackend::Live2dAndSup2d
+    } else if has_mpb_v1 {
         PortraitBackend::MotionPortraitV1
     } else {
         PortraitBackend::Unknown
@@ -232,6 +299,9 @@ pub fn detect_disc_features(umd: &mut UmdSource) -> Result<DiscFeatures> {
                 has_font_dat = true;
             }
             if let Ok(text_sub) = first_gpda.open_nested("text") {
+                if text_sub.has_trailing_spaces() {
+                    gpda_trailing_spaces = true;
+                }
                 if text_sub.find("vl_flg.txt.gz").is_some()
                     || text_sub.find("vl_flg.txt").is_some()
                 {
@@ -257,13 +327,48 @@ pub fn detect_disc_features(umd: &mut UmdSource) -> Result<DiscFeatures> {
             if let Ok((seekmap, nested)) = load_seekmap_from_first_dat(&first_gpda) {
                 seekmap_nested_in_gpda = nested;
                 let hist = seekmap.extension_histogram();
-                if hist.contains_key("funi") {
+                let has_moc_or_mtn = hist.contains_key("moc") || hist.contains_key("mtn");
+                let has_fmdl_or_fgeo2 = hist.contains_key("fmdl") || hist.contains_key("fgeo2");
+                let has_funi = hist.contains_key("funi");
+
+                has_actpedia = seekmap.entries.iter().any(|e| {
+                    let p = e.name.to_ascii_lowercase();
+                    p == "actpedia.dat" || p == "actpedia"
+                });
+                has_script_charactor = seekmap.entries.iter().any(|e| {
+                    let p = e.name.to_ascii_lowercase();
+                    p == "script_charactor.dat" || p == "script_charactor"
+                });
+
+                if let Some(ref res_path) = resource_archive_path {
+                    for entry in seekmap.leaf_entries() {
+                        let pl = entry.path.to_ascii_lowercase();
+                        let is_chara_gim = (pl.contains("/image_charactor")
+                            || pl.contains("/script_charactor"))
+                            && entry.name.to_ascii_lowercase().ends_with(".gim")
+                            && entry.size >= 16;
+                        if is_chara_gim {
+                            if let Ok(raw) = umd.read_range(res_path, entry.offset, entry.size as usize) {
+                                if let Ok(dec) = maybe_gunzip(&raw) {
+                                    if GpdaArchive::is_gpda(&dec) {
+                                        has_layered_sprite_gpda = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if has_funi {
                     has_funi_union = true;
                     portrait_backend = PortraitBackend::MotionPortraitUnion;
-                } else if hist.contains_key("moc") || hist.contains_key("mtn") {
+                } else if has_moc_or_mtn {
                     portrait_backend = PortraitBackend::Live2dV1;
-                } else if hist.contains_key("fmdl") || hist.contains_key("fgeo2") {
+                } else if has_fmdl_or_fgeo2 {
                     portrait_backend = PortraitBackend::MotionPortrait;
+                } else if has_layered_sprite_gpda {
+                    portrait_backend = PortraitBackend::LayeredSprite2d;
                 }
 
                 // Peek a few non-`.gz` `.gim` entries in the resource archive to catch
@@ -293,35 +398,64 @@ pub fn detect_disc_features(umd: &mut UmdSource) -> Result<DiscFeatures> {
         }
     }
 
-    let generation = match (
-        audio_middleware,
-        portrait_backend,
-        gpda_extensionless_containers || seekmap_nested_in_gpda,
-        has_insdir_res || has_envpsp_dat,
-    ) {
-        (AudioMiddleware::CriAwbHca, _, true, _) => EngineGeneration::Gen2_1,
-        (AudioMiddleware::CriAwbHca, PortraitBackend::MotionPortraitUnion, false, true) => {
-            EngineGeneration::Gen2_0b
+    let is_gen2_2 = has_insdir_res && has_first_dat && has_envpsp_dat && has_font_gf;
+    if is_cpk_ano {
+        audio_middleware = AudioMiddleware::CriAwbHca;
+        portrait_backend = PortraitBackend::Sprite2dAndGmo3d;
+    } else if is_cpk_ssb {
+        audio_middleware = AudioMiddleware::CriCpkHcaAdx;
+        portrait_backend = PortraitBackend::Live2dAndSup2d;
+    } else if is_gen2_2 {
+        audio_middleware = AudioMiddleware::CriAwbHca;
+        portrait_backend = if has_script_charactor || has_layered_sprite_gpda {
+            PortraitBackend::Live2dAndLayeredSprite2d
+        } else {
+            PortraitBackend::Live2dV1
+        };
+    }
+
+    let generation = if is_cpk_ano {
+        EngineGeneration::CpkAno
+    } else if is_cpk_ssb {
+        EngineGeneration::CpkSsb
+    } else if is_gen2_2 {
+        EngineGeneration::Gen2_2
+    } else {
+        match (
+            audio_middleware,
+            portrait_backend,
+            gpda_extensionless_containers || seekmap_nested_in_gpda,
+            has_insdir_res || has_envpsp_dat,
+        ) {
+            (AudioMiddleware::CriAwbHca, _, true, _) => EngineGeneration::Gen2_1,
+            (AudioMiddleware::CriAwbHca, PortraitBackend::MotionPortraitUnion, false, true) => {
+                EngineGeneration::Gen2_0b
+            }
+            (AudioMiddleware::CriAwbHca, PortraitBackend::Live2dV1, false, true)
+                if has_font_dat || has_vl_flg || has_mixed_awb_containers =>
+            {
+                EngineGeneration::Gen2_0c
+            }
+            (AudioMiddleware::CriAwbHca, _, false, true) => EngineGeneration::Gen2_0,
+            (AudioMiddleware::CriAfsAdxAhx, PortraitBackend::MotionPortrait, _, false) => {
+                EngineGeneration::Gen1_1
+            }
+            (AudioMiddleware::CriAfsAdxAhx, PortraitBackend::LayeredSprite2d, _, false)
+                if has_first_dat && has_resource_dat =>
+            {
+                EngineGeneration::Gen1_1b
+            }
+            (AudioMiddleware::CriLooseAdxAhx, _, _, false) if is_loose_filesystem => {
+                EngineGeneration::Gen1_0
+            }
+            (_, PortraitBackend::MotionPortraitV1, _, false) if is_loose_filesystem => {
+                EngineGeneration::Gen1_0
+            }
+            (AudioMiddleware::CriAfsAdxAhx, _, _, false) if has_resource_dat => {
+                EngineGeneration::Gen1_0
+            }
+            _ => EngineGeneration::Unknown,
         }
-        (AudioMiddleware::CriAwbHca, PortraitBackend::Live2dV1, false, true)
-            if has_font_dat || has_vl_flg || has_mixed_awb_containers =>
-        {
-            EngineGeneration::Gen2_0c
-        }
-        (AudioMiddleware::CriAwbHca, _, false, true) => EngineGeneration::Gen2_0,
-        (AudioMiddleware::CriAfsAdxAhx, PortraitBackend::MotionPortrait, _, false) => {
-            EngineGeneration::Gen1_1
-        }
-        (AudioMiddleware::CriLooseAdxAhx, _, _, false) if is_loose_filesystem => {
-            EngineGeneration::Gen1_0
-        }
-        (_, PortraitBackend::MotionPortraitV1, _, false) if is_loose_filesystem => {
-            EngineGeneration::Gen1_0
-        }
-        (AudioMiddleware::CriAfsAdxAhx, _, _, false) if has_resource_dat => {
-            EngineGeneration::Gen1_0
-        }
-        _ => EngineGeneration::Unknown,
     };
 
     Ok(DiscFeatures {
@@ -343,6 +477,11 @@ pub fn detect_disc_features(umd: &mut UmdSource) -> Result<DiscFeatures> {
         has_font_dat,
         has_vl_flg,
         has_mixed_awb_containers,
+        has_font_gf,
+        has_cpk_archives,
+        has_layered_sprite_gpda,
+        has_actpedia,
+        has_pgf_font,
         pmf_count,
         eboot_module_name,
     })
@@ -491,5 +630,116 @@ mod tests {
             EngineGeneration::Gen2_0c
         );
         let _ = std::fs::remove_dir_all(&dir_mix);
+    }
+
+    #[test]
+    fn detects_gen11b_with_layered_sprite_gpda_and_inner_trailing_spaces() {
+        let dir = make_temp_dir("gen11b");
+        let usrdir = dir.join("PSP_GAME/USRDIR");
+        std::fs::create_dir_all(&usrdir).unwrap();
+        std::fs::write(usrdir.join("bgm.afs"), b"AFS\0").unwrap();
+        std::fs::write(usrdir.join("1flist.dir"), b"bgm.afs\r\n").unwrap();
+
+        let sprite_gpda = build_synthetic_gpda(&[("", b"0,0,280,512,\r\n")]);
+        let sprite_gz = gz(&sprite_gpda);
+        let mut res = vec![0u8; 4096];
+        res[2048..2048 + sprite_gz.len()].copy_from_slice(&sprite_gz);
+        std::fs::write(usrdir.join("resource.dat"), &res).unwrap();
+
+        let sm_text = format!(
+            "resource.dat 0 4096 0 0 2 \r\n\
+             \tactpedia.dat 2048 0 0 0 0 \r\n\
+             \timage_charactor.dat 2048 2048 0 0 1 \r\n\
+             \t\tAN_A1.gim 2048 {} 0 \r\n",
+            sprite_gz.len()
+        );
+        let text_sub = build_synthetic_gpda(&[("utf8.txt.gz ", &gz(b"ULJM05413"))]);
+        let first = build_synthetic_gpda(&[
+            ("seekmap.dat", &gz(sm_text.as_bytes())),
+            ("text.dat", &text_sub),
+        ]);
+        std::fs::write(usrdir.join("first.dat"), &first).unwrap();
+
+        let mut umd = UmdSource::open(&dir).unwrap();
+        let f = detect_disc_features(&mut umd).unwrap();
+        assert_eq!(f.generation, EngineGeneration::Gen1_1b);
+        assert_eq!(f.audio_middleware, AudioMiddleware::CriAfsAdxAhx);
+        assert_eq!(f.portrait_backend, PortraitBackend::LayeredSprite2d);
+        assert!(f.gpda_trailing_spaces);
+        assert!(f.has_layered_sprite_gpda);
+        assert!(f.has_actpedia);
+        assert!(f.has_unsuffixed_gzip);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_gen22_with_font_gf_and_script_charactor() {
+        let dir = make_temp_dir("gen22");
+        let usrdir = dir.join("PSP_GAME/USRDIR");
+        let insdir = dir.join("PSP_GAME/INSDIR");
+        std::fs::create_dir_all(&usrdir).unwrap();
+        std::fs::create_dir_all(&insdir).unwrap();
+        std::fs::write(usrdir.join("envpsp.dat"), b"ENV").unwrap();
+        std::fs::write(usrdir.join("Font.gf"), b"FONT\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00").unwrap();
+        std::fs::write(usrdir.join("voice.awb"), b"AFS2\x00\x00\x00\x00").unwrap();
+
+        let sprite_gz = gz(&build_synthetic_gpda(&[("", b"0,0,256,512,")]));
+        let mut res = vec![0u8; 4096];
+        res[2048..2048 + sprite_gz.len()].copy_from_slice(&sprite_gz);
+        std::fs::write(insdir.join("RES.DAT"), &res).unwrap();
+
+        let sm_text = format!(
+            "resource.dat 0 4096 0 0 2 \r\n\
+             \tlive2d.dat  2048 0 0 0 1 \r\n\
+             \t\tAZ.moc 2048 0 0 \r\n\
+             \tscript_charactor.dat  2048 2048 0 0 1 \r\n\
+             \t\tAZ_A.gim 2048 {} 0 \r\n",
+            sprite_gz.len()
+        );
+        let first = build_synthetic_gpda(&[("seekmap.dat ", &gz(sm_text.as_bytes()))]);
+        std::fs::write(usrdir.join("first.dat"), &first).unwrap();
+
+        let mut umd = UmdSource::open(&dir).unwrap();
+        let f = detect_disc_features(&mut umd).unwrap();
+        assert_eq!(f.generation, EngineGeneration::Gen2_2);
+        assert_eq!(f.audio_middleware, AudioMiddleware::CriAwbHca);
+        assert_eq!(f.portrait_backend, PortraitBackend::Live2dAndLayeredSprite2d);
+        assert!(f.has_font_gf);
+        assert!(f.has_layered_sprite_gpda);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_cpk_ano_and_cpk_ssb() {
+        let dir_ano = make_temp_dir("cpk_ano");
+        let usr_ano = dir_ano.join("PSP_GAME/USRDIR");
+        std::fs::create_dir_all(&usr_ano).unwrap();
+        std::fs::write(usr_ano.join("SCRIPT.cpk"), b"CPK ").unwrap();
+        std::fs::write(usr_ano.join("GRAPH.CPK"), b"CPK ").unwrap();
+        std::fs::write(usr_ano.join("SE.CPK"), b"CPK ").unwrap();
+        std::fs::write(usr_ano.join("BGM.AWB"), b"AFS2").unwrap();
+        std::fs::write(usr_ano.join("FONT00.PGF"), b"PGF0").unwrap();
+        let mut umd_ano = UmdSource::open(&dir_ano).unwrap();
+        let fa = detect_disc_features(&mut umd_ano).unwrap();
+        assert_eq!(fa.generation, EngineGeneration::CpkAno);
+        assert_eq!(fa.audio_middleware, AudioMiddleware::CriAwbHca);
+        assert_eq!(fa.portrait_backend, PortraitBackend::Sprite2dAndGmo3d);
+        assert!(fa.has_cpk_archives);
+        assert!(fa.has_pgf_font);
+        let _ = std::fs::remove_dir_all(&dir_ano);
+
+        let dir_ssb = make_temp_dir("cpk_ssb");
+        let usr_ssb = dir_ssb.join("PSP_GAME/USRDIR");
+        std::fs::create_dir_all(&usr_ssb).unwrap();
+        std::fs::write(usr_ssb.join("DATA.cpk"), b"CPK ").unwrap();
+        std::fs::write(usr_ssb.join("STRM.cpk"), b"CPK ").unwrap();
+        let mut umd_ssb = UmdSource::open(&dir_ssb).unwrap();
+        let fs = detect_disc_features(&mut umd_ssb).unwrap();
+        assert_eq!(fs.generation, EngineGeneration::CpkSsb);
+        assert_eq!(fs.audio_middleware, AudioMiddleware::CriCpkHcaAdx);
+        assert_eq!(fs.portrait_backend, PortraitBackend::Live2dAndSup2d);
+        assert!(fs.has_cpk_archives);
+        assert!(!fs.has_pgf_font);
+        let _ = std::fs::remove_dir_all(&dir_ssb);
     }
 }

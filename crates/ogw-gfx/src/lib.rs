@@ -1,12 +1,21 @@
+pub mod bitmap_font;
+pub mod bustup;
 pub mod compositor;
 pub mod gim;
 pub mod hub_ui;
 pub mod image_io;
 pub mod pkg;
+pub mod psp_tex;
+pub mod sup;
 pub mod text;
 pub mod tga;
 pub mod vn_ui;
 
+pub use bitmap_font::{
+    build_synthetic_pgf_header, build_synthetic_toaru_font, FontGfAtlasSet, PgfFontHeader,
+    ToaruBitmapFont, PGF_MAGIC,
+};
+pub use bustup::{build_synthetic_bustup_bundle, BustUpBundle, BustUpRect};
 pub use compositor::{
     BlendMode, CameraTransform, ColorFilterKind, DrawCommand, MeshCommand, MeshTransform,
     PostEffectState, PostEffectUniforms, QuadCommand, SceneCompositor, TextureRef, TransitionKind,
@@ -25,6 +34,13 @@ pub use hub_ui::{
 };
 pub use image_io::{decode_png_rgba, downscale_rgba_bilinear, encode_png_rgba, DecodedRgbaImage};
 pub use pkg::{PkgAnimStep, PkgSpriteCell, PkgSpriteLayer, PkgSpriteSheet};
+pub use psp_tex::{
+    build_synthetic_psp_tex, decode_psp_tex, DecodedPspTex, PspTexFormat, PSP_TEX_HEADER_SIZE,
+};
+pub use sup::{
+    build_synthetic_sbd, build_synthetic_sup, SbdStrip, SupAnimFrame, SupAnimPart, SupAnimTrack,
+    SupRect, SupSprite, SupSubRect,
+};
 pub use text::{GlyphAtlas, JapaneseFont, RasterizedGlyph};
 pub use tga::{
     build_synthetic_grayscale_tga, decode_tga_grayscale, decode_tga_rgba, DecodedGrayscaleImage,

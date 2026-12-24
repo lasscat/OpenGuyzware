@@ -383,9 +383,177 @@ pub enum ObjOperands {
         tag: String,
         args: Vec<i32>,
     },
+    /// Gen 1.1b `OP 709`: Ookami Kakushi Actpedia entry unlock/update.
+    ActpediaUnlock {
+        ap_id: u32,
+        update_level: u32,
+        message: String,
+    },
+    /// Gen 2.2 `OP 1`: Henneko UTF-16LE boolean expression guard with branch targets.
+    Gen22IfGuard {
+        expr: String,
+        then_target: u32,
+        else_target: i32,
+        end_target: u32,
+    },
+    /// Gen 2.2 `OP 1003`: Henneko map select `(script_id, place_id, char_icon_id)` triples.
+    MapSelectChoice {
+        entries: Vec<(i32, i32, i32)>,
+    },
+    /// Gen 2.2 `OP 1006`: Henneko 6s timed choice prompt.
+    TimedChoice {
+        default_flag: i32,
+        timeout_ms: u32,
+        options: Vec<(u32, i32, String)>,
+    },
+    /// Gen 2.2 `OP 1009`: Henneko Manpu anime emoticon overlay (`0..18`).
+    Manpu {
+        manpu_id: i32,
+        slot: i32,
+        ox: i32,
+        oy: i32,
+        flag: i32,
+    },
     MixedWords {
         words: Vec<u32>,
     },
+}
+
+/// Evaluates a Gen 2.2 (*Henneko*) UTF-16LE `OP 1` boolean expression against `VmState`.
+///
+/// Supports `?L<n>`, `?G<n>`, signed integer literals, `==`, `!=`, `>=`, `<=`, `>`, `<`,
+/// `&&`, `||`, unary `!`, and parentheses. Returns `false` for malformed expressions.
+pub fn eval_gen22_expr(expr: &str, state: &crate::vm::VmState) -> bool {
+    struct Parser<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+        state: &'a crate::vm::VmState,
+    }
+    impl<'a> Parser<'a> {
+        fn skip_ws(&mut self) {
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            }
+        }
+        fn starts_with(&self, tok: &str) -> bool {
+            self.bytes[self.pos..].starts_with(tok.as_bytes())
+        }
+        fn consume(&mut self, tok: &str) -> bool {
+            self.skip_ws();
+            if self.starts_with(tok) {
+                self.pos += tok.len();
+                true
+            } else {
+                false
+            }
+        }
+        fn parse_or(&mut self) -> Option<bool> {
+            let mut val = self.parse_and()?;
+            while self.consume("||") {
+                let rhs = self.parse_and()?;
+                val = val || rhs;
+            }
+            Some(val)
+        }
+        fn parse_and(&mut self) -> Option<bool> {
+            let mut val = self.parse_not()?;
+            while self.consume("&&") {
+                let rhs = self.parse_not()?;
+                val = val && rhs;
+            }
+            Some(val)
+        }
+        fn parse_not(&mut self) -> Option<bool> {
+            self.skip_ws();
+            if self.starts_with("!") && !self.starts_with("!=") {
+                self.pos += 1;
+                return Some(!self.parse_not()?);
+            }
+            self.parse_cmp()
+        }
+        fn parse_cmp(&mut self) -> Option<bool> {
+            self.skip_ws();
+            if self.consume("(") {
+                let inner = self.parse_or()?;
+                if !self.consume(")") {
+                    return None;
+                }
+                return Some(inner);
+            }
+            let lhs = self.parse_val()?;
+            self.skip_ws();
+            let op = if self.consume("==") {
+                0
+            } else if self.consume("!=") {
+                1
+            } else if self.consume(">=") {
+                2
+            } else if self.consume("<=") {
+                3
+            } else if self.consume(">") {
+                4
+            } else if self.consume("<") {
+                5
+            } else {
+                return Some(lhs != 0);
+            };
+            let rhs = self.parse_val()?;
+            Some(match op {
+                0 => lhs == rhs,
+                1 => lhs != rhs,
+                2 => lhs >= rhs,
+                3 => lhs <= rhs,
+                4 => lhs > rhs,
+                5 => lhs < rhs,
+                _ => false,
+            })
+        }
+        fn parse_val(&mut self) -> Option<i32> {
+            self.skip_ws();
+            if self.consume("?") {
+                let scope_byte = *self.bytes.get(self.pos)?;
+                self.pos += 1;
+                let id = self.parse_u32()?;
+                return match scope_byte {
+                    b'L' | b'l' => Some(self.state.local_vars.get(&id).copied().unwrap_or(0)),
+                    b'G' | b'g' => Some(self.state.global_vars.get(&id).copied().unwrap_or(0)),
+                    _ => None,
+                };
+            }
+            let neg = self.consume("-");
+            let n = self.parse_u32()? as i32;
+            Some(if neg { n.wrapping_neg() } else { n })
+        }
+        fn parse_u32(&mut self) -> Option<u32> {
+            let start = self.pos;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == start {
+                return None;
+            }
+            std::str::from_utf8(&self.bytes[start..self.pos])
+                .ok()?
+                .parse()
+                .ok()
+        }
+    }
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let mut p = Parser {
+        bytes: trimmed.as_bytes(),
+        pos: 0,
+        state,
+    };
+    let result = p.parse_or();
+    p.skip_ws();
+    if p.pos == p.bytes.len() {
+        result.unwrap_or(false)
+    } else {
+        false
+    }
 }
 
 /// Single parsed instruction record in a Guyzware `.obj` bytecode file.
@@ -411,6 +579,12 @@ pub struct ObjScript {
     pub generation: EngineGeneration,
     pub header: ObjHeader,
     pub instructions: Vec<ObjInstruction>,
+    /// Gen 2.2 (*Henneko*) trailing source-line mapping (`source_lines.len() == instruction_count`).
+    #[serde(default)]
+    pub source_lines: Vec<u32>,
+    /// Gen 2.2 (*Henneko*) trailing UTF-16LE original source filename (e.g. `"A_K00_prologue.txt"`).
+    #[serde(default)]
+    pub source_filename: Option<String>,
 }
 
 impl ObjScript {
@@ -476,17 +650,58 @@ impl ObjScript {
             pos += size as usize;
         }
 
+        let mut source_lines = Vec::new();
+        let mut source_filename = None;
         if pos != raw.len() {
-            return Err(ScriptError::InvalidObj(format!(
-                "trailing unparsed bytes: ended at 0x{pos:x} of 0x{:x}",
-                raw.len()
-            )));
+            if table.is_gen22() {
+                let count = instruction_count as usize;
+                let lines_bytes = count.checked_mul(4).ok_or_else(|| {
+                    ScriptError::InvalidObj("Gen 2.2 footer line table overflow".into())
+                })?;
+                if pos.saturating_add(lines_bytes + 4) > raw.len() {
+                    return Err(ScriptError::InvalidObj(format!(
+                        "Gen 2.2 footer truncated at 0x{pos:x} (len=0x{:x}, insns={count})",
+                        raw.len()
+                    )));
+                }
+                source_lines = Vec::with_capacity(count);
+                for k in 0..count {
+                    let off = pos + k * 4;
+                    source_lines.push(u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()));
+                }
+                pos += lines_bytes;
+                let fn_len = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                let fn_bytes = fn_len.checked_mul(2).ok_or_else(|| {
+                    ScriptError::InvalidObj("Gen 2.2 footer filename length overflow".into())
+                })?;
+                if pos.saturating_add(fn_bytes) > raw.len() {
+                    return Err(ScriptError::InvalidObj(format!(
+                        "Gen 2.2 footer filename ({fn_len} chars) exceeds EOF"
+                    )));
+                }
+                source_filename = Some(decode_utf16le(&raw[pos..pos + fn_bytes])?);
+                pos += fn_bytes;
+                if pos != raw.len() {
+                    return Err(ScriptError::InvalidObj(format!(
+                        "Gen 2.2 trailing bytes after footer: ended at 0x{pos:x} of 0x{:x}",
+                        raw.len()
+                    )));
+                }
+            } else {
+                return Err(ScriptError::InvalidObj(format!(
+                    "trailing unparsed bytes: ended at 0x{pos:x} of 0x{:x}",
+                    raw.len()
+                )));
+            }
         }
 
         Ok(Self {
             generation,
             header,
             instructions,
+            source_lines,
+            source_filename,
         })
     }
 
@@ -589,6 +804,17 @@ fn decode_operands(
         }
     } else if table.is_gen20c() && opcode == 1005 {
         OperandFormat::HaganaiMapSelect
+    } else if table.is_gen22() {
+        match opcode {
+            1 => OperandFormat::Gen22IfGuard,
+            900 => OperandFormat::FixedI32,
+            1003 => OperandFormat::HennekoMapSelect,
+            1004 | 1005 | 1007 | 1008 | 1010 | 1011 => OperandFormat::FixedI32,
+            1006 => OperandFormat::TimedChoice,
+            1009 => OperandFormat::ManpuOverlay,
+            1080 => OperandFormat::Live2dCommand,
+            _ => fmt,
+        }
     } else {
         fmt
     };
@@ -608,6 +834,17 @@ fn decode_operands(
                 } else {
                     (Some(VarScope::from_raw(raw_rhs_scope as u32)), rhs_val)
                 }
+            } else if table.is_gen22() && pay.len() >= 20 {
+                // Empirically verified across all 322 Henneko scripts:
+                // 6-word (scope, var_id, op, rhs_type=2, rhs_value, 0).
+                let rhs_type = read_u32(pay, 12)?;
+                let rhs_val = read_i32(pay, 16)?;
+                let rs = match rhs_type {
+                    0 => Some(VarScope::Local),
+                    1 => Some(VarScope::Global),
+                    _ => None,
+                };
+                (rs, rhs_val)
             } else {
                 (None, read_i32(pay, 12)?)
             };
@@ -635,7 +872,18 @@ fn decode_operands(
             Ok(ObjOperands::CondGuard { clauses })
         }
         OperandFormat::DialogueText => {
-            let (mode, voice_id, speaker_id, mut pos) = if table.has_gen2_dialogue_header() {
+            let (mode, voice_id, speaker_id, mut pos) = if table.is_gen22() {
+                if pay.len() < 16 {
+                    return Err(ScriptError::InvalidObj(format!(
+                        "insn {insn_index} op {opcode}: payload too short for Gen 2.2 dialogue"
+                    )));
+                }
+                // Gen 2.2 16-byte header: (u32 flags, i32 voice_id, i32 speaker_id, u32 char_len, utf16le)
+                let flags = read_u32(pay, 0)? as u8;
+                let voice_id = read_i32(pay, 4)? as i16;
+                let speaker_id = read_i32(pay, 8)? as i16;
+                (flags, voice_id, speaker_id, 12usize)
+            } else if table.has_gen2_dialogue_header() {
                 if pay.len() < 9 {
                     return Err(ScriptError::InvalidObj(format!(
                         "insn {insn_index} op {opcode}: payload too short for Gen 2 dialogue"
@@ -653,6 +901,13 @@ fn decode_operands(
             let text = read_utf16_prefixed(pay, &mut pos)?;
             let auto_wait_ms = if mode == 2 && pos + 4 <= pay.len() {
                 Some(read_u32(pay, pos)?)
+            } else if table.is_gen11b() && pos + 4 <= pay.len() {
+                let wait_flag = read_u32(pay, pos)?;
+                if wait_flag != 0 {
+                    Some(wait_flag)
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -674,7 +929,9 @@ fn decode_operands(
                 let target_insn = read_u32(pay, pos)?;
                 pos += 4;
                 let text = read_utf16_prefixed(pay, &mut pos)?;
-                let cond_count = if pos + 4 <= pay.len() {
+                let cond_count = if table.is_gen11b() && opcode == 101 {
+                    0
+                } else if pos + 4 <= pay.len() {
                     let f = read_u32(pay, pos)?;
                     pos += 4;
                     f as usize
@@ -726,12 +983,20 @@ fn decode_operands(
             let mut pos = 0usize;
             let text = read_utf16_prefixed(pay, &mut pos)?;
             let mut extra_u32 = Vec::new();
-            while pos + 4 <= pay.len() {
-                let w = read_u32(pay, pos)?;
-                if w != 0 {
-                    extra_u32.push(w);
+            if table.is_gen11b() && opcode == 700 && pos + 6 <= pay.len() {
+                // Gen 1.1b OP 700: (str_len, utf16, is_alt: u16, flag: u32)
+                let is_alt = read_u16(pay, pos)? as u32;
+                let flag = read_u32(pay, pos + 2)?;
+                extra_u32.push(is_alt);
+                extra_u32.push(flag);
+            } else {
+                while pos + 4 <= pay.len() {
+                    let w = read_u32(pay, pos)?;
+                    if w != 0 {
+                        extra_u32.push(w);
+                    }
+                    pos += 4;
                 }
-                pos += 4;
             }
             Ok(ObjOperands::SingleString { text, extra_u32 })
         }
@@ -1233,6 +1498,73 @@ fn decode_operands(
                 expr_ids,
             })
         }
+        OperandFormat::ActpediaUnlock => {
+            let ap_id = read_u32(pay, 0)?;
+            let update_level = read_u32(pay, 4)?;
+            let mut pos = 8usize;
+            let message = read_utf16_prefixed(pay, &mut pos)?;
+            Ok(ObjOperands::ActpediaUnlock {
+                ap_id,
+                update_level,
+                message,
+            })
+        }
+        OperandFormat::Gen22IfGuard => {
+            let mut pos = 0usize;
+            let expr = read_utf16_prefixed(pay, &mut pos)?;
+            let then_target = read_u32(pay, pos)?;
+            let else_target = read_i32(pay, pos + 4)?;
+            let end_target = read_u32(pay, pos + 8)?;
+            Ok(ObjOperands::Gen22IfGuard {
+                expr,
+                then_target,
+                else_target,
+                end_target,
+            })
+        }
+        OperandFormat::HennekoMapSelect => {
+            let count = read_u32(pay, 0)? as usize;
+            let mut entries = Vec::with_capacity(count);
+            for k in 0..count {
+                let base = 4 + k * 12;
+                entries.push((
+                    read_i32(pay, base)?,
+                    read_i32(pay, base + 4)?,
+                    read_i32(pay, base + 8)?,
+                ));
+            }
+            Ok(ObjOperands::MapSelectChoice { entries })
+        }
+        OperandFormat::TimedChoice => {
+            let count = read_u32(pay, 0)? as usize;
+            let default_flag = read_i32(pay, 4)?;
+            let timeout_ms = read_u32(pay, 8)?;
+            let mut pos = 12usize;
+            let mut options = Vec::with_capacity(count);
+            for _ in 0..count {
+                let target = read_u32(pay, pos)?;
+                let flag = read_i32(pay, pos + 4)?;
+                pos += 8;
+                let label = read_utf16_prefixed(pay, &mut pos)?;
+                options.push((target, flag, label));
+            }
+            Ok(ObjOperands::TimedChoice {
+                default_flag,
+                timeout_ms,
+                options,
+            })
+        }
+        OperandFormat::ManpuOverlay => Ok(ObjOperands::Manpu {
+            manpu_id: read_i32(pay, 0)?,
+            slot: read_i32(pay, 4)?,
+            ox: read_i32(pay, 8)?,
+            oy: read_i32(pay, 12)?,
+            flag: if pay.len() >= 20 {
+                read_i32(pay, 16)?
+            } else {
+                0
+            },
+        }),
         OperandFormat::MixedWords => {
             let words: Vec<u32> = pay
                 .as_chunks::<4>()
@@ -1511,6 +1843,30 @@ fn format_operands(ops: &ObjOperands) -> String {
             expr_ids,
         } => format!("slot={slot} base={base_expr} exprs={expr_ids:?}"),
         ObjOperands::NamedStringArgs { tag, args } => format!("{tag:?} args={args:?}"),
+        ObjOperands::ActpediaUnlock {
+            ap_id,
+            update_level,
+            message,
+        } => format!("ap={ap_id} lv={update_level} {message:?}"),
+        ObjOperands::Gen22IfGuard {
+            expr,
+            then_target,
+            else_target,
+            end_target,
+        } => format!("if ({expr}) then=@{then_target} else={else_target} end=@{end_target}"),
+        ObjOperands::MapSelectChoice { entries } => format!("map_select={entries:?}"),
+        ObjOperands::TimedChoice {
+            default_flag,
+            timeout_ms,
+            options,
+        } => format!("timed({timeout_ms}ms default={default_flag}) {options:?}"),
+        ObjOperands::Manpu {
+            manpu_id,
+            slot,
+            ox,
+            oy,
+            flag,
+        } => format!("manpu={manpu_id} slot={slot} off=({ox},{oy}) flag={flag}"),
         ObjOperands::MixedWords { words } => {
             let trim_end = words
                 .iter()
@@ -1815,5 +2171,206 @@ mod tests {
             ObjOperands::MixedWords { ref words }
                 if (f32::from_bits(words[1]) - 0.22).abs() < 1e-5
         ));
+    }
+
+    #[test]
+    fn parses_gen11b_ookami_opcodes_and_lowers_actpedia() {
+        let mut op100 = Vec::new();
+        op100.extend_from_slice(&5i16.to_le_bytes()); // voice_id
+        op100.extend_from_slice(&12i16.to_le_bytes()); // speaker_id
+        op100.extend_from_slice(&encode_utf16_str("テスト《神人：かみびと》"));
+        op100.extend_from_slice(&2u32.to_le_bytes()); // wait_flag = 2
+
+        let mut op101 = Vec::new();
+        op101.extend_from_slice(&2u32.to_le_bytes());
+        op101.extend_from_slice(&3u32.to_le_bytes());
+        op101.extend_from_slice(&encode_utf16_str("上へ"));
+        op101.extend_from_slice(&4u32.to_le_bytes());
+        op101.extend_from_slice(&encode_utf16_str("下へ"));
+
+        let op102 = [0u8; 8];
+        let layer: Vec<u8> = [1i32, 0, 255, 500, 0, 100]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let grp: Vec<u8> = [42i32, 0].into_iter().flat_map(i32::to_le_bytes).collect();
+        let fx403: Vec<u8> = [1i32, 45, 0, 0, 0, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let mut op700 = encode_utf16_str("黄泉比良坂編");
+        op700.extend_from_slice(&1u16.to_le_bytes()); // is_alt
+        op700.extend_from_slice(&1u32.to_le_bytes()); // flag
+        let op708 = [0u8; 8];
+        let mut op709 = Vec::new();
+        op709.extend_from_slice(&7u32.to_le_bytes());
+        op709.extend_from_slice(&2u32.to_le_bytes());
+        op709.extend_from_slice(&encode_utf16_str("登録完了"));
+
+        let blob = build_synthetic_obj(
+            "2009/06/01",
+            &[
+                (700, &op700),
+                (708, &op708),
+                (222, &grp),
+                (207, &layer),
+                (210, &layer),
+                (217, &layer),
+                (224, &grp),
+                (403, &fx403),
+                (100, &op100),
+                (102, &op102),
+                (101, &op101),
+                (709, &op709),
+            ],
+        );
+
+        let script = ObjScript::parse(&blob, EngineGeneration::Gen1_1b).unwrap();
+        assert_eq!(script.instructions.len(), 12);
+        assert!(matches!(
+            script.instructions[0].operands,
+            ObjOperands::SingleString { ref extra_u32, .. } if extra_u32 == &[1, 1]
+        ));
+        assert!(matches!(
+            script.instructions[8].operands,
+            ObjOperands::Dialogue {
+                voice_id: 5,
+                speaker_id: 12,
+                auto_wait_ms: Some(2),
+                ..
+            }
+        ));
+        assert!(matches!(
+            script.instructions[10].operands,
+            ObjOperands::ChoiceMenu { ref options, .. } if options.len() == 2 && options[0].text == "上へ"
+        ));
+        assert!(matches!(
+            script.instructions[11].operands,
+            ObjOperands::ActpediaUnlock {
+                ap_id: 7,
+                update_level: 2,
+                ref message
+            } if message == "登録完了"
+        ));
+    }
+
+    #[test]
+    fn parses_gen22_henneko_opcodes_footer_and_eval_expr() {
+        let op0: Vec<u8> = [0i32, 310, 0, 2, 1, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let mut op1 = encode_utf16_str("(?L310==1&&?G9==0)||?L1>=10");
+        op1.extend_from_slice(&2u32.to_le_bytes());
+        op1.extend_from_slice(&(-1i32).to_le_bytes());
+        op1.extend_from_slice(&5u32.to_le_bytes());
+
+        let mut op100 = Vec::new();
+        op100.extend_from_slice(&0u32.to_le_bytes());
+        op100.extend_from_slice(&8714i32.to_le_bytes());
+        op100.extend_from_slice(&0i32.to_le_bytes());
+        op100.extend_from_slice(&encode_utf16_str("横寺「テスト」"));
+
+        let mut op101 = Vec::new();
+        op101.extend_from_slice(&2u32.to_le_bytes());
+        op101.extend_from_slice(&10u32.to_le_bytes());
+        op101.extend_from_slice(&encode_utf16_str("A"));
+        op101.extend_from_slice(&0u32.to_le_bytes());
+        op101.extend_from_slice(&11u32.to_le_bytes());
+        op101.extend_from_slice(&encode_utf16_str("B"));
+        op101.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut op1006 = Vec::new();
+        op1006.extend_from_slice(&2u32.to_le_bytes());
+        op1006.extend_from_slice(&(-1i32).to_le_bytes());
+        op1006.extend_from_slice(&6000u32.to_le_bytes());
+        op1006.extend_from_slice(&20u32.to_le_bytes());
+        op1006.extend_from_slice(&(-1i32).to_le_bytes());
+        op1006.extend_from_slice(&encode_utf16_str("選択なし"));
+        op1006.extend_from_slice(&21u32.to_le_bytes());
+        op1006.extend_from_slice(&0i32.to_le_bytes());
+        op1006.extend_from_slice(&encode_utf16_str("見に行く"));
+
+        let op1003: Vec<u8> = [2i32, 3, 0, 2, 6, 1, -1]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let op1004: Vec<u8> = [8i32, 0].into_iter().flat_map(i32::to_le_bytes).collect();
+        let op1005: Vec<u8> = [276i32, 0, -1, 1, 8, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let op1009: Vec<u8> = [4i32, 5, 35, -10, 1, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let op1080: Vec<u8> = [7i32, 1, 2, 0, 0, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let op512: Vec<u8> = [255u16, 229, 178, 0]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+
+        let records: &[(u16, &[u8])] = &[
+            (0, &op0),
+            (1, &op1),
+            (100, &op100),
+            (101, &op101),
+            (1006, &op1006),
+            (1003, &op1003),
+            (1004, &op1004),
+            (1005, &op1005),
+            (1009, &op1009),
+            (1080, &op1080),
+            (512, &op512),
+        ];
+        let mut blob = build_synthetic_obj("2013/07/01", records);
+        for line in 1u32..=(records.len() as u32) {
+            blob.extend_from_slice(&line.to_le_bytes());
+        }
+        blob.extend_from_slice(&encode_utf16_str("A_K00_prologue.txt"));
+
+        let script = ObjScript::parse(&blob, EngineGeneration::Gen2_2).unwrap();
+        assert_eq!(script.source_lines.len(), records.len());
+        assert_eq!(script.source_filename.as_deref(), Some("A_K00_prologue.txt"));
+        assert!(matches!(
+            script.instructions[2].operands,
+            ObjOperands::Dialogue {
+                voice_id: 8714,
+                speaker_id: 0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            script.instructions[4].operands,
+            ObjOperands::TimedChoice {
+                timeout_ms: 6000,
+                ref options,
+                ..
+            } if options.len() == 2 && options[1].2 == "見に行く"
+        ));
+        assert!(matches!(
+            script.instructions[8].operands,
+            ObjOperands::Manpu {
+                manpu_id: 4,
+                slot: 5,
+                ox: 35,
+                oy: -10,
+                flag: 1
+            }
+        ));
+
+        let mut state = crate::vm::VmState::default();
+        state.local_vars.insert(310, 1);
+        state.global_vars.insert(9, 0);
+        assert!(eval_gen22_expr("(?L310==1&&?G9==0)||?L1>=10", &state));
+        state.global_vars.insert(9, 1);
+        assert!(!eval_gen22_expr("(?L310==1&&?G9==0)||?L1>=10", &state));
+        state.local_vars.insert(1, 10);
+        assert!(eval_gen22_expr("(?L310==1&&?G9==0)||?L1>=10", &state));
+        assert!(eval_gen22_expr("?L1!=5 && !(?G9==0)", &state));
+        assert!(!eval_gen22_expr("?L1<<bad", &state));
     }
 }

@@ -11,6 +11,9 @@ pub enum AudioError {
     #[error("invalid AWB container: {0}")]
     InvalidAwb(String),
 
+    #[error("invalid ACB cue table: {0}")]
+    InvalidAcb(String),
+
     #[error("invalid ADX stream: {0}")]
     InvalidAdx(String),
 

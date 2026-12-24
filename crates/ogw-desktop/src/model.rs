@@ -7,13 +7,18 @@ use ogw_engine::{
     infer_live2d_textures_for_model, lookup_known_game, DecodedTextureMap, MpBundleIndex,
     SceneAssetResolver,
 };
-use ogw_gfx::{decode_gim, DecodedGim, GIM_MAGIC};
-use ogw_live2d::{MocModel, MotionClip};
+use ogw_gfx::{
+    decode_gim, decode_png_rgba, decode_psp_tex, BustUpBundle, DecodedGim, GimPixelFormat,
+    SbdStrip, SupSprite, GIM_MAGIC,
+};
+use ogw_live2d::{LbdBundle, MocModel, MotionClip};
 use ogw_motionportrait::{
-    AimScene, Fgeo2Geometry, FmotClip, MotionPortraitInstance, MpBundleAssets, RigManifest, RigPart,
+    AimScene, Fgeo2Geometry, FmotClip, GmoFile, MotionPortraitInstance, MpBundleAssets,
+    RigManifest, RigPart,
 };
 use ogw_vfs::{
-    maybe_gunzip, AssetLocation, GpdaArchive, MountedVfs, ParamSfo, SeekmapEntry, UmdData,
+    maybe_gunzip, AssetLocation, CpkArchive, EngineGeneration, GpdaArchive, MountedVfs, ParamSfo,
+    SeekmapEntry, UmdData,
 };
 use ogw_video::{PsmfDemuxer, PsmfHeader};
 
@@ -193,6 +198,48 @@ impl AssetCatalog {
                     fmdl_entries.push(entry.clone());
                 }
             }
+        } else if matches!(
+            vfs.features().generation,
+            EngineGeneration::CpkAno | EngineGeneration::CpkSsb
+        ) {
+            // Populate Asset Explorer from mounted CPK archives without requiring seekmap.dat
+            let cpk_paths: Vec<String> = vfs
+                .umd()
+                .list_files()
+                .into_iter()
+                .filter(|f| {
+                    let low = f.path.to_ascii_lowercase();
+                    low.starts_with("psp_game/usrdir/") && low.ends_with(".cpk")
+                })
+                .map(|f| f.path)
+                .collect();
+            for cpk_path in cpk_paths {
+                let cpk_name = cpk_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&cpk_path)
+                    .to_string();
+                if let Ok(cpk) = CpkArchive::open_from_umd(vfs.umd_mut(), &cpk_path) {
+                    let group_entries = group_map.entry(cpk_name.clone()).or_default();
+                    for ce in cpk.entries() {
+                        let vpath = format!("{cpk_path}::{}", ce.file_name);
+                        let name_low = ce.file_name.to_ascii_lowercase();
+                        let entry = SeekmapEntry {
+                            depth: 1,
+                            name: ce.file_name.clone(),
+                            path: vpath,
+                            offset: ce.id.unwrap_or(0) as u64,
+                            size: ce.extract_size,
+                            crc32: 0,
+                            child_count: None,
+                        };
+                        if name_low.ends_with(".lbd") {
+                            live2d_models.push(entry.clone());
+                        }
+                        group_entries.push(entry);
+                    }
+                }
+            }
         } else if vfs.features().is_loose_filesystem {
             // Expose Gen 1.0 loose USRDIR files grouped by folder in the Asset Explorer
             for f in vfs.umd().list_files() {
@@ -369,6 +416,70 @@ impl AssetCatalog {
                     size: f.size,
                     header,
                 });
+            }
+        }
+
+        // Index CPK-backed audio banks for CpkAno (`SE.CPK`) and CpkSsb (`DATA.cpk/systemSE.awb`, `STRM.cpk`)
+        if matches!(
+            vfs.features().generation,
+            EngineGeneration::CpkAno | EngineGeneration::CpkSsb
+        ) {
+            for (cpk_rel, label) in [
+                ("PSP_GAME/USRDIR/SE.CPK", "SE.CPK"),
+                ("PSP_GAME/USRDIR/STRM.cpk", "STRM.cpk"),
+            ] {
+                if vfs.umd().exists(cpk_rel) {
+                    if let Ok(cpk) = CpkArchive::open_from_umd(vfs.umd_mut(), cpk_rel) {
+                        let track_names: Vec<String> = cpk
+                            .entries()
+                            .iter()
+                            .filter(|e| {
+                                let low = e.file_name.to_ascii_lowercase();
+                                low.ends_with(".adx")
+                                    || low.ends_with(".hca")
+                                    || low.ends_with(".ahx")
+                            })
+                            .map(|e| e.file_name.clone())
+                            .collect();
+                        if !track_names.is_empty() {
+                            audio_banks.push(AudioBankInfo {
+                                umd_path: cpk_rel.to_string(),
+                                display_name: label.to_string(),
+                                is_afs: false,
+                                track_count: track_names.len(),
+                                track_names,
+                                loose_umd_paths: Vec::new(),
+                            });
+                        }
+                    }
+                }
+            }
+            if vfs.umd().exists("PSP_GAME/USRDIR/DATA.cpk") {
+                if let Ok(cpk) =
+                    CpkArchive::open_from_umd(vfs.umd_mut(), "PSP_GAME/USRDIR/DATA.cpk")
+                {
+                    if let Some(sys_entry) = cpk.find("systemSE.awb").cloned() {
+                        if let Ok(awb_bytes) =
+                            cpk.read_entry_decompressed_from_umd(vfs.umd_mut(), &sys_entry)
+                        {
+                            if let Ok(awb) = AwbReader::open(std::io::Cursor::new(&awb_bytes)) {
+                                let track_names = awb
+                                    .entries()
+                                    .iter()
+                                    .map(|e| format!("cue_{:05}", e.cue_id))
+                                    .collect();
+                                audio_banks.push(AudioBankInfo {
+                                    umd_path: "PSP_GAME/USRDIR/DATA.cpk::systemSE.awb".to_string(),
+                                    display_name: "systemSE.awb (DATA.cpk)".to_string(),
+                                    is_afs: false,
+                                    track_count: awb.len(),
+                                    track_names,
+                                    loose_umd_paths: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -607,13 +718,39 @@ impl AssetCatalog {
         Ok((entry.name, geo))
     }
 
-    /// Loads a Live2D `.moc` model from `live2d_models[idx]` and auto-decodes its inferred `.gim` texture atlases.
+    /// Loads a Live2D `.moc` model (or `.lbd` Live2D bundle inside a CPK) from `live2d_models[idx]`
+    /// and auto-decodes its inferred (or embedded) `.gim` texture atlas layers.
     pub fn load_live2d_model(&mut self, idx: usize) -> Result<LoadedLive2dModel, String> {
         let entry = self
             .live2d_models
             .get(idx)
             .cloned()
             .ok_or_else(|| format!("Live2D model #{idx} out of range"))?;
+
+        if let Some((cpk_path, entry_name)) = entry.path.split_once("::") {
+            let cpk = CpkArchive::open_from_umd(self.vfs.umd_mut(), cpk_path)
+                .map_err(|e| e.to_string())?;
+            let ce = cpk
+                .find(entry_name)
+                .cloned()
+                .ok_or_else(|| format!("CPK entry {entry_name} not found in {cpk_path}"))?;
+            let raw = cpk
+                .read_entry_decompressed_from_umd(self.vfs.umd_mut(), &ce)
+                .map_err(|e| e.to_string())?;
+            let lbd = LbdBundle::parse(&raw).map_err(|e| e.to_string())?;
+            let model = Arc::new(lbd.parse_moc().map_err(|e| e.to_string())?);
+            let mut textures = Vec::with_capacity(lbd.gim_atlases().len());
+            for (gi, gbytes) in lbd.gim_atlases().iter().enumerate() {
+                let gim = decode_gim(gbytes).map_err(|e| e.to_string())?;
+                textures.push((format!("{}#tex{gi}", entry.path), gim));
+            }
+            return Ok(LoadedLive2dModel {
+                name: entry.name,
+                model,
+                textures,
+            });
+        }
+
         let raw = self
             .vfs
             .read_seekmap_entry(&entry)
@@ -659,12 +796,26 @@ impl AssetCatalog {
         Ok((entry.name, clip))
     }
 
-    /// Loads and decodes a seekmap entry as one or more GIM layers
-    /// (unpacking GPDA-wrapped character sprite bundles automatically).
+    /// Loads and decodes a seekmap, loose, or CPK entry as one or more previewable layers
+    /// (supporting `.gim`, `.gim.gz`, 13/22-slot bust-up bundles, GPDA sprite bundles, `.PSP`,
+    /// `.sup`, `.sbd`, `.PNG`, `.lbd` atlases, and `.gmo` embedded GIMs).
     pub fn load_seekmap_gim(
         &mut self,
         entry: &SeekmapEntry,
     ) -> Result<(Vec<DecodedLayer>, bool), String> {
+        if let Some((cpk_path, entry_name)) = entry.path.split_once("::") {
+            let cpk = CpkArchive::open_from_umd(self.vfs.umd_mut(), cpk_path)
+                .map_err(|e| e.to_string())?;
+            let ce = cpk
+                .find(entry_name)
+                .cloned()
+                .ok_or_else(|| format!("CPK entry {entry_name} not found in {cpk_path}"))?;
+            let raw = cpk
+                .read_entry_decompressed_from_umd(self.vfs.umd_mut(), &ce)
+                .map_err(|e| e.to_string())?;
+            let layers = decode_preview_asset(&entry.name, &raw)?;
+            return Ok((layers, false));
+        }
         let from_override = matches!(
             self.vfs.locate(&entry.path),
             Some(AssetLocation::Override(_))
@@ -678,7 +829,7 @@ impl AssetCatalog {
                 .read_seekmap_entry(entry)
                 .map_err(|e| e.to_string())?
         };
-        let layers = decode_gim_or_bundle(&entry.name, &raw)?;
+        let layers = decode_preview_asset(&entry.name, &raw)?;
         Ok((layers, from_override))
     }
 
@@ -699,7 +850,7 @@ impl AssetCatalog {
         decode_audio(&raw).map_err(|e| e.to_string())
     }
 
-    /// Streams and decodes a single track from a UMD `.afs` or `.awb` bank.
+    /// Streams and decodes a single track from a UMD `.afs`, `.awb`, loose folder, or CPK audio bank.
     pub fn load_bank_track(
         &mut self,
         bank: &AudioBankInfo,
@@ -710,6 +861,37 @@ impl AssetCatalog {
                 .vfs
                 .umd_mut()
                 .read_file(loose_path)
+                .map_err(|e| e.to_string())?;
+            return decode_audio(&raw).map_err(|e| e.to_string());
+        }
+        if let Some((cpk_path, inner_name)) = bank.umd_path.split_once("::") {
+            let cpk = CpkArchive::open_from_umd(self.vfs.umd_mut(), cpk_path)
+                .map_err(|e| e.to_string())?;
+            let ce = cpk
+                .find(inner_name)
+                .cloned()
+                .ok_or_else(|| format!("CPK entry {inner_name} not found in {cpk_path}"))?;
+            let awb_bytes = cpk
+                .read_entry_decompressed_from_umd(self.vfs.umd_mut(), &ce)
+                .map_err(|e| e.to_string())?;
+            let mut awb = AwbReader::open(std::io::Cursor::new(&awb_bytes))
+                .map_err(|e| e.to_string())?;
+            let raw = awb.read_entry(track_index).map_err(|e| e.to_string())?;
+            return decode_audio(&raw).map_err(|e| e.to_string());
+        }
+        if bank.umd_path.to_ascii_lowercase().ends_with(".cpk") {
+            let track_name = bank
+                .track_names
+                .get(track_index)
+                .ok_or_else(|| format!("track #{track_index} out of range"))?;
+            let cpk = CpkArchive::open_from_umd(self.vfs.umd_mut(), &bank.umd_path)
+                .map_err(|e| e.to_string())?;
+            let ce = cpk
+                .find(track_name)
+                .cloned()
+                .ok_or_else(|| format!("CPK entry {track_name} not found in {}", bank.umd_path))?;
+            let raw = cpk
+                .read_entry_decompressed_from_umd(self.vfs.umd_mut(), &ce)
                 .map_err(|e| e.to_string())?;
             return decode_audio(&raw).map_err(|e| e.to_string());
         }
@@ -728,9 +910,125 @@ impl AssetCatalog {
     }
 }
 
-/// Decodes either a standalone GIM (raw or gzipped) or a GPDA-wrapped multi-layer GIM sprite bundle.
+/// Returns `true` when `name` has an extension previewable in the Asset Explorer viewport.
+pub fn is_previewable_asset_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.ends_with(".gim")
+        || low.ends_with(".gim.gz")
+        || low.ends_with(".psp")
+        || low.ends_with(".sup")
+        || low.ends_with(".sbd")
+        || low.ends_with(".png")
+        || low.ends_with(".lbd")
+        || low.ends_with(".gmo")
+}
+
+/// Decodes any previewable image/sprite/bundle/model-texture asset (`.gim`, bust-up bundles,
+/// GPDA sprite bundles, `.PSP`, `.sup`, `.sbd`, `.PNG`, `.lbd` atlases, `.gmo` embedded GIMs).
+pub fn decode_preview_asset(label: &str, raw: &[u8]) -> Result<Vec<DecodedLayer>, String> {
+    let low = label.to_ascii_lowercase();
+    if low.ends_with(".psp") {
+        let tex = decode_psp_tex(raw).map_err(|e| e.to_string())?;
+        return Ok(vec![DecodedLayer {
+            label: format!("{label} (.PSP {:?})", tex.format),
+            image: DecodedGim {
+                width: tex.width,
+                height: tex.height,
+                rgba: tex.rgba,
+                pixel_format: GimPixelFormat::Rgba8888,
+                swizzled: true,
+                file_info: Some(label.to_string()),
+            },
+        }]);
+    }
+    if low.ends_with(".sup") {
+        let sup = SupSprite::parse(raw).map_err(|e| e.to_string())?;
+        let img = sup.decode_rgba().map_err(|e| e.to_string())?;
+        return Ok(vec![DecodedLayer {
+            label: format!("{label} (.sup)"),
+            image: img,
+        }]);
+    }
+    if low.ends_with(".sbd") {
+        let sbd = SbdStrip::parse(raw).map_err(|e| e.to_string())?;
+        let img = sbd.decode_rgba().map_err(|e| e.to_string())?;
+        return Ok(vec![DecodedLayer {
+            label: format!("{label} (.sbd)"),
+            image: img,
+        }]);
+    }
+    if low.ends_with(".png") {
+        let png = decode_png_rgba(raw).map_err(|e| e.to_string())?;
+        return Ok(vec![DecodedLayer {
+            label: format!("{label} (.png)"),
+            image: DecodedGim {
+                width: png.width,
+                height: png.height,
+                rgba: png.rgba,
+                pixel_format: GimPixelFormat::Rgba8888,
+                swizzled: false,
+                file_info: Some(label.to_string()),
+            },
+        }]);
+    }
+    if low.ends_with(".lbd") {
+        let lbd = LbdBundle::parse(raw).map_err(|e| e.to_string())?;
+        let mut layers = Vec::new();
+        for (idx, gbytes) in lbd.gim_atlases().iter().enumerate() {
+            let img = decode_gim(gbytes).map_err(|e| e.to_string())?;
+            layers.push(DecodedLayer {
+                label: format!("LBD Atlas #{idx}"),
+                image: img,
+            });
+        }
+        return if layers.is_empty() {
+            Err(format!("LBD bundle {label} contains no GIM atlases"))
+        } else {
+            Ok(layers)
+        };
+    }
+    if low.ends_with(".gmo") {
+        let gmo = GmoFile::parse(raw).map_err(|e| e.to_string())?;
+        let mut layers = Vec::new();
+        for (idx, (gname, gbytes)) in gmo.embedded_gim_images().into_iter().enumerate() {
+            let img = decode_gim(gbytes).map_err(|e| e.to_string())?;
+            layers.push(DecodedLayer {
+                label: format!("GMO Tex #{idx} ({gname})"),
+                image: img,
+            });
+        }
+        return if layers.is_empty() {
+            Err(format!(
+                "GMO {label} contains no embedded GIM textures ({})",
+                gmo.summary()
+            ))
+        } else {
+            Ok(layers)
+        };
+    }
+    decode_gim_or_bundle(label, raw)
+}
+
+/// Decodes either a standalone GIM (raw or gzipped), a 13/22-slot bust-up bundle,
+/// or a GPDA-wrapped multi-layer GIM sprite bundle.
 pub fn decode_gim_or_bundle(label: &str, raw: &[u8]) -> Result<Vec<DecodedLayer>, String> {
     let dec = maybe_gunzip(raw).map_err(|e| e.to_string())?;
+    if BustUpBundle::is_bustup_bundle(&dec) {
+        let bundle = BustUpBundle::parse(&dec).map_err(|e| e.to_string())?;
+        let mut layers = vec![DecodedLayer {
+            label: format!("Base ({})", bundle.patch_count()),
+            image: bundle.decode_base().map_err(|e| e.to_string())?,
+        }];
+        for slot in bundle.non_empty_patch_slots() {
+            if let Some(patch) = bundle.decode_patch(slot).map_err(|e| e.to_string())? {
+                layers.push(DecodedLayer {
+                    label: format!("Patch #{slot}"),
+                    image: patch,
+                });
+            }
+        }
+        return Ok(layers);
+    }
     if GpdaArchive::is_gpda(&dec) {
         let bundle = GpdaArchive::parse(&dec).map_err(|e| e.to_string())?;
         let mut layers = Vec::new();
@@ -769,8 +1067,7 @@ pub fn filter_seekmap_entries<'a>(
     entries
         .iter()
         .filter(|e| {
-            let low = e.name.to_ascii_lowercase();
-            if gim_only && !(low.ends_with(".gim") || low.ends_with(".gim.gz")) {
+            if gim_only && !is_previewable_asset_name(&e.name) {
                 return false;
             }
             q.is_empty() || e.path.to_ascii_lowercase().contains(&q)
@@ -808,5 +1105,35 @@ mod tests {
         assert_eq!(filter_seekmap_entries(&entries, "", true).len(), 1);
         assert_eq!(filter_seekmap_entries(&entries, "scene", false).len(), 1);
         assert_eq!(filter_seekmap_entries(&entries, "bg00", true).len(), 1);
+    }
+
+    #[test]
+    fn recognizes_and_decodes_new_title_preview_assets() {
+        assert!(is_previewable_asset_name("BG01.PSP"));
+        assert!(is_previewable_asset_name("stand_01.sup"));
+        assert!(is_previewable_asset_name("cut_01.sbd"));
+        assert!(is_previewable_asset_name("title_bg.gim"));
+        assert!(is_previewable_asset_name("logo.PNG"));
+        assert!(is_previewable_asset_name("char01.lbd"));
+        assert!(is_previewable_asset_name("menma.gmo"));
+        assert!(!is_previewable_asset_name("ANO00_CMD.DAT"));
+        assert!(!is_previewable_asset_name("D1_0700.ssb"));
+
+        // Synthetic 16x8 INDEX8+RGBA8888 .PSP texture decodes cleanly via decode_preview_asset
+        let mut clut = vec![0u8; 256 * 4];
+        clut[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0xFF]);
+        let pixels = vec![0u8; 16 * 8];
+        let raw_psp = ogw_gfx::build_synthetic_psp_tex(
+            ogw_gfx::PspTexFormat::Index8Rgba8888,
+            16,
+            8,
+            0x1234,
+            &clut,
+            &pixels,
+        );
+        let layers = decode_preview_asset("TEST.PSP", &raw_psp).unwrap();
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].image.width, 16);
+        assert_eq!(layers[0].image.height, 8);
     }
 }

@@ -45,25 +45,27 @@ pub use profile::{
     PSP_VIRTUAL_HEIGHT, PSP_VIRTUAL_WIDTH,
 };
 pub use save::{
-    build_dialogue_preview, format_play_time, BacklogEntry, HaganaiAaaBubbleState,
-    HaganaiAaaSlotBinding, HaganaiKeywordRecord, HaganaiSubsystemState, InventoryItem,
-    OreimoDocumentKind, OreimoDocumentPopup, SaveManager, SaveSlotInfo, SaveSnapshot, Sos2State,
-    SosState, SystemSave, TownMapPin, SAVE_THUMB_HEIGHT, SAVE_THUMB_WIDTH,
+    build_dialogue_preview, format_play_time, AnohanaSubsystemState, BacklogEntry,
+    HaganaiAaaBubbleState, HaganaiAaaSlotBinding, HaganaiKeywordRecord, HaganaiSubsystemState,
+    HennekoSubsystemState, InventoryItem, OokamiSubsystemState, OreimoDocumentKind,
+    OreimoDocumentPopup, SaveManager, SaveSlotInfo, SaveSnapshot, Sos2State, SosState, SystemSave,
+    ToaruSubsystemState, TownMapPin, SAVE_THUMB_HEIGHT, SAVE_THUMB_WIDTH,
 };
 pub use scene::{
     character_key_for_mp_bundle, count_visible_chars, decode_fade_rgb, haganai_speaker_name,
-    AaaChoicePresentation, AssetResolutionStats, AudioCue, CameraState, ChoiceItemView,
-    ChoicePresentation, ColorGradingState, DialoguePresentation, HaganaiKeywordToast,
-    Live2dHitResult, MapSelectPlaceView, MapSelectPresentation, MovieHandoff, MpTopicPresentation,
-    OisChoiceItemView, OisChoicePresentation, RuntimeBlock, SceneHost, SceneRuntime, SceneState,
-    SceneTransitionState, ScreenOverlayState, TopicMenuDispatch, TsukkomiPresentation,
-    VisualLayerState,
+    toaru_speaker_name, AaaChoicePresentation, AssetResolutionStats, AudioCue, CameraState,
+    ChoiceItemView, ChoicePresentation, ColorGradingState, DialoguePresentation,
+    HaganaiKeywordToast, Live2dHitResult, MapSelectPlaceView, MapSelectPresentation, MovieHandoff,
+    MpTopicPresentation, OisChoiceItemView, OisChoicePresentation, RuntimeBlock, SceneHost,
+    SceneRuntime, SceneState, SceneTransitionState, ScreenOverlayState, TopicMenuDispatch,
+    TsukkomiPresentation, VisualLayerState,
 };
 pub use script_host::{
-    load_disc_text_tables, parse_tsuisou_charaname_csv, parse_tsuisou_hintmail_csv,
-    parse_tsuisou_itemlist_csv, parse_tsuisou_pamphlet_csv, parse_tsuisou_stamp_csv,
-    resolve_disc_scripts, DiscTextTables, ResolvedScriptEntry, SmokeRunReport, TsuisouHintMail,
-    TsuisouPhaseSlot, TsuisouPhaseTable, TsuisouStampEntry, VfsScriptHost,
+    load_disc_text_tables, ookami_speaker_name, parse_tsuisou_charaname_csv,
+    parse_tsuisou_hintmail_csv, parse_tsuisou_itemlist_csv, parse_tsuisou_pamphlet_csv,
+    parse_tsuisou_stamp_csv, resolve_disc_scripts, DiscTextTables, ResolvedScriptEntry,
+    SmokeRunReport, TsuisouHintMail, TsuisouPhaseSlot, TsuisouPhaseTable, TsuisouStampEntry,
+    VfsScriptHost,
 };
 pub use settings::UserSettings;
 pub use translation::{

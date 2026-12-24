@@ -1,13 +1,18 @@
 use std::collections::{BTreeMap, HashMap};
 
 use ogw_script::{
-    decode_shift_jis, yakusoku_speaker_name, CharaNameEntry, CharaNameTable, DialogueLine,
-    EnvPspConfig, FlistDir, HaganaiMapCsv, HaganaiMapSettings, IrScript, ItemListEntry,
-    ItemListTable, LayerImageCmd, LoadScriptImageTable, ObjScript, ObjV1Script, PlaceNameTable,
-    PortraitOp, ScriptError, ScriptList, ScriptListEntry, ScriptVm, SeList, Utf16Table, Utf8Table,
-    VlFlagTable, VmHost, VmYield, VoicePack, Zz1Table, Zz2Table, Zz3Table,
+    decode_shift_jis, yakusoku_speaker_name, AnoKeyTable, AnoMapTable, AnoMesTable, AnoScript,
+    AnoUvTable, CharaNameEntry, CharaNameTable, DialogueLine, EnvPspConfig, FlistDir,
+    HaganaiMapCsv, HaganaiMapSettings, HennekoAlbumList, HennekoCharaFaceTable, HennekoCharaLinq,
+    HennekoFlowchartCsv, HennekoManpuMap, HennekoMapSelectCsv, HennekoNameTable,
+    HennekoNekogamiCsv, IrScript, ItemListEntry, ItemListTable, LayerImageCmd,
+    LoadScriptImageTable, ObjScript, ObjV1Script, OokamiActpedia, OokamiActpediaLayout,
+    OokamiActpediaLinks, OokamiActpediaMap, OokamiAlbumList, PlaceNameTable, PortraitOp,
+    ScriptError, ScriptList, ScriptListEntry, ScriptVm, SeList, SsbScript, TmkMapData,
+    ToaruAlbumTable, Utf16Table, Utf8Table, VlFlagTable, VmHost, VmYield, VoicePack, Zz1Table,
+    Zz2Table, Zz3Table,
 };
-use ogw_vfs::{maybe_gunzip, EngineGeneration, MountedVfs, SeekmapEntry};
+use ogw_vfs::{maybe_gunzip, CpkArchive, EngineGeneration, MountedVfs, SeekmapEntry};
 
 use crate::fingerprint::{EngineError, Result};
 
@@ -49,7 +54,31 @@ pub struct TsuisouStampEntry {
     pub stamp_id: u32,
 }
 
-/// Parsed disc-level environment config and text/config metadata tables across Gen 1.0–2.1.
+/// Maps *Ookami Kakushi* (`ULJM-05413`, Gen 1.1b) `OP 100::speaker_id` (`0..=68`)
+/// to its canonical Japanese character name following `image_charactor.dat` alphabetical order
+/// (`AN`, `FU`, `HI`, `IS`, `JI`, `KA`, `KN`, `MA`, `MI`, `NE`, `OH`, `PA`, `SY`, `TU`, `ZO`).
+pub fn ookami_speaker_name(speaker_id: i16) -> Option<&'static str> {
+    match speaker_id {
+        0..=1 => Some("アン"),
+        2..=3 => Some("ふみ"),
+        4..=5 => Some("博士"),
+        6..=13 => Some("五十鈴"),
+        14 => Some("爺さん"),
+        15..=27 => Some("香織"),
+        28..=33 => Some("かなめ"),
+        34..=41 => Some("マナ"),
+        42 => Some("みゆき"),
+        43..=56 => Some("眠"),
+        57..=59 => Some("おやじ"),
+        60 => Some("パパン"),
+        61..=65 => Some("俊一郎"),
+        66 => Some("つぐみ"),
+        67..=68 => Some("臓"),
+        _ => None,
+    }
+}
+
+/// Parsed disc-level environment config and text/config metadata tables across Gen 1.0–2.2, `CpkAno`, and `CpkSsb`.
 #[derive(Debug, Clone)]
 pub struct DiscTextTables {
     pub envpsp: Option<EnvPspConfig>,
@@ -75,6 +104,42 @@ pub struct DiscTextTables {
     pub map_settings: Option<HaganaiMapSettings>,
     /// Gen 2.0c `image_map.dat/csv.dat/map*.csv` interactive destination maps keyed by map ID (`"0".."21"`).
     pub map_csvs: BTreeMap<String, HaganaiMapCsv>,
+    /// Gen 1.1b (*Ookami Kakushi*) `ap.dat.gz` (79 Actpedia entries).
+    pub ookami_actpedia: Option<OokamiActpedia>,
+    /// Gen 1.1b (*Ookami Kakushi*) `actpedia.txt.gz` box-drawing layout.
+    pub ookami_actpedia_layout: Option<OokamiActpediaLayout>,
+    /// Gen 1.1b (*Ookami Kakushi*) `actpedialinklist.txt.gz` cross-references.
+    pub ookami_actpedia_links: Option<OokamiActpediaLinks>,
+    /// Gen 1.1b (*Ookami Kakushi*) `apmap.dat.gz` (11 progressive flowchart snapshots).
+    pub ookami_actpedia_map: Option<OokamiActpediaMap>,
+    /// Gen 1.1b (*Ookami Kakushi*) `albumlist.txt.gz` (81 CG gallery slots).
+    pub ookami_album_list: Option<OokamiAlbumList>,
+    /// Gen 2.2 (*Henneko*) `Name.csv` (89 speaker names).
+    pub henneko_names: Option<HennekoNameTable>,
+    /// Gen 2.2 (*Henneko*) `chara_face.txt` (181 body-to-face mappings).
+    pub henneko_chara_faces: Option<HennekoCharaFaceTable>,
+    /// Gen 2.2 (*Henneko*) `CharaLinqData.txt` accessory overlay coordinates.
+    pub henneko_chara_linq: Option<HennekoCharaLinq>,
+    /// Gen 2.2 (*Henneko*) `ManpMap.csv` emoticon anchors.
+    pub henneko_manpu_map: Option<HennekoManpuMap>,
+    /// Gen 2.2 (*Henneko*) `flowchart_data_c00..c06.csv` (254 `ON` rows).
+    pub henneko_flowcharts: Vec<HennekoFlowchartCsv>,
+    /// Gen 2.2 (*Henneko*) `cginfo.dat/AlbumList.txt` (80 CG entries).
+    pub henneko_album_list: Option<HennekoAlbumList>,
+    /// Gen 2.2 (*Henneko*) `map_select.dat/.../sharing_data.csv` (58 places).
+    pub henneko_map_select: Option<HennekoMapSelectCsv>,
+    /// Gen 2.2 (*Henneko*) `omake.dat/.../nekogami_data.csv` (34 Stony Cat wishes).
+    pub henneko_nekogami: Option<HennekoNekogamiCsv>,
+    /// `CpkAno` (*Anohana*) keyword table (`ANO00_00_00_00_KEY.DAT` + `dat_key*`).
+    pub ano_key_table: Option<AnoKeyTable>,
+    /// `CpkAno` (*Anohana*) Chichibu map pin table (`dat_map.dat`).
+    pub ano_map_table: Option<AnoMapTable>,
+    /// `CpkAno` (*Anohana*) character sprite UV rect table (`dat_uv.dat`).
+    pub ano_uv_table: Option<AnoUvTable>,
+    /// `CpkSsb` (*Toaru Ensemble*) `MapData.dat` (`TMK\0`, 148 timeline nodes).
+    pub toaru_map_data: Option<TmkMapData>,
+    /// `CpkSsb` (*Toaru Ensemble*) `albumData.bin` (99 gallery entries).
+    pub toaru_album_table: Option<ToaruAlbumTable>,
 }
 
 /// Resolved script location (seekmap entry or Gen 1.0 loose UMD path) and optional voicepack.
@@ -134,10 +199,11 @@ impl<'a> VfsScriptHost<'a> {
     /// every scenario script + companion voicepack.
     pub fn open(vfs: &'a mut MountedVfs) -> Result<Self> {
         let generation = vfs.features().generation;
-        let is_loose = vfs.features().is_loose_filesystem;
+        let is_non_gpda = vfs.features().is_loose_filesystem
+            || matches!(generation, EngineGeneration::CpkAno | EngineGeneration::CpkSsb);
         let tables = load_disc_text_tables(vfs)?;
 
-        let (zz1, zz2, zz3) = if is_loose {
+        let (zz1, zz2, zz3) = if is_non_gpda {
             (
                 Zz1Table {
                     entries: Vec::new(),
@@ -265,6 +331,42 @@ impl<'a> VfsScriptHost<'a> {
         if self.generation == EngineGeneration::Gen1_0 {
             let v1 = self.parse_obj_v1(script_id)?;
             Ok(v1.to_ir(Some(script_id), Some(stem)))
+        } else if self.generation == EngineGeneration::CpkAno {
+            let cpk_bytes = self.vfs.umd_mut().read_file("PSP_GAME/USRDIR/SCRIPT.cpk")?;
+            let cpk = CpkArchive::parse(&cpk_bytes)?;
+            let cmd_name = format!("{stem}_CMD.DAT");
+            let mes_name = format!("{stem}_MES.DAT");
+            let cmd_entry = cpk.find(&cmd_name).ok_or_else(|| {
+                EngineError::Vfs(ogw_vfs::VfsError::NotFound(cmd_name.clone()))
+            })?;
+            let cmd_raw = cpk.read_entry_decompressed(&cpk_bytes, cmd_entry)?;
+            let ano = AnoScript::parse(&cmd_raw)?;
+            let mes = if let Some(mes_entry) = cpk.find(&mes_name) {
+                let mes_raw = cpk.read_entry_decompressed(&cpk_bytes, mes_entry)?;
+                AnoMesTable::parse(&mes_raw)?
+            } else {
+                AnoMesTable {
+                    messages: Vec::new(),
+                }
+            };
+            let lookup_map: HashMap<String, usize> = self
+                .resolved_scripts
+                .iter()
+                .map(|r| (r.stem.to_ascii_uppercase(), r.script_id))
+                .collect();
+            Ok(ano.to_ir(&mes, script_id, &stem, &|target: &str| {
+                lookup_map.get(&target.to_ascii_uppercase()).copied()
+            }))
+        } else if self.generation == EngineGeneration::CpkSsb {
+            let cpk_bytes = self.vfs.umd_mut().read_file("PSP_GAME/USRDIR/DATA.cpk")?;
+            let cpk = CpkArchive::parse(&cpk_bytes)?;
+            let ssb_name = format!("{stem}.ssb");
+            let ssb_entry = cpk.find(&ssb_name).ok_or_else(|| {
+                EngineError::Vfs(ogw_vfs::VfsError::NotFound(ssb_name.clone()))
+            })?;
+            let ssb_raw = cpk.read_entry_decompressed(&cpk_bytes, ssb_entry)?;
+            let ssb = SsbScript::parse(&ssb_raw)?;
+            Ok(ssb.to_ir(script_id, &stem))
         } else {
             let obj = self.parse_obj(script_id)?;
             Ok(IrScript::lower(&obj, Some(script_id), Some(stem)))
@@ -286,10 +388,14 @@ impl<'a> VfsScriptHost<'a> {
         }
     }
 
-    /// Finds the disc's entry-point script across Gen 1.0–2.1:
+    /// Finds the disc's entry-point script across Gen 1.0–2.2, `CpkAno`, and `CpkSsb`:
     /// - Gen 1.0 (*Yakusoku*): `s_0000ess0`
+    /// - Gen 1.1b (*Ookami Kakushi*): `A_AA01A` (`sid=0`, skipping debug menu `StartPoint` `sid=175`)
     /// - Gen 2.0b (*Tsuisou*): `A01_07AA0` (skipping developer debug menus `A00_00AA0`/`A00_00AA1`)
     /// - Gen 2.0c (*Haganai Portable*): `_0011ess0` (skipping developer jump menu `_0000Index`)
+    /// - Gen 2.2 (*Henneko*): `A_K00_prologue` (`sid=0`)
+    /// - `CpkAno` (*Anohana*): `ANO00_00_00_00` (jumps straight to `ANO00_00_01_01`)
+    /// - `CpkSsb` (*Toaru Ensemble*): first non-debug story script in `MapData.dat` (skipping `D1_0700_PAN`)
     /// - Gen 1.1 / 2.0 / 2.1: `STARTPOINT`, `AASTARTPOINT`, or `_AASTARTPOINT` (fallback `0`)
     pub fn entry_script_id(&self) -> usize {
         if self.generation == EngineGeneration::Gen1_0 {
@@ -297,6 +403,12 @@ impl<'a> VfsScriptHost<'a> {
                 if let Some(found) = self.tables.script_list.find(cand) {
                     return found.script_id;
                 }
+            }
+            return 0;
+        }
+        if self.generation == EngineGeneration::Gen1_1b {
+            if let Some(found) = self.tables.script_list.find("A_AA01A") {
+                return found.script_id;
             }
             return 0;
         }
@@ -309,6 +421,43 @@ impl<'a> VfsScriptHost<'a> {
             if let Some(found) = self.tables.script_list.find("_0011ess0") {
                 return found.script_id;
             }
+        }
+        if self.generation == EngineGeneration::Gen2_2 {
+            if let Some(found) = self.tables.script_list.find("A_K00_prologue") {
+                return found.script_id;
+            }
+            return 0;
+        }
+        if self.generation == EngineGeneration::CpkAno {
+            for cand in ["ANO00_00_00_00", "ANO00_00_01_01"] {
+                if let Some(found) = self.tables.script_list.find(cand) {
+                    return found.script_id;
+                }
+            }
+            return 0;
+        }
+        if self.generation == EngineGeneration::CpkSsb {
+            if let Some(ref map) = self.tables.toaru_map_data {
+                for e in &map.entries {
+                    let stem = e
+                        .ssb_name
+                        .strip_suffix(".ssb")
+                        .or_else(|| e.ssb_name.strip_suffix(".SSB"))
+                        .unwrap_or(&e.ssb_name);
+                    if stem.eq_ignore_ascii_case("D1_0700_PAN") {
+                        continue;
+                    }
+                    if let Some(found) = self.tables.script_list.find(stem) {
+                        return found.script_id;
+                    }
+                }
+            }
+            for r in &self.resolved_scripts {
+                if !r.stem.eq_ignore_ascii_case("D1_0700_PAN") {
+                    return r.script_id;
+                }
+            }
+            return 0;
         }
         for candidate in ["STARTPOINT", "AASTARTPOINT", "_AASTARTPOINT"] {
             if let Some(found) = self.tables.script_list.find(candidate) {
@@ -442,10 +591,16 @@ impl<'a> VfsScriptHost<'a> {
         }
 
         // Also smoke-step the first narrative scenario script (script #1 on Gen 1.1/2.0/2.1,
-        // or entry_script_id on Gen 1.0/2.0b/2.0c where script #0 may be a debug menu).
+        // or entry_script_id on generations with explicit story entry points).
         let narrative_sid = if matches!(
             self.generation,
-            EngineGeneration::Gen1_0 | EngineGeneration::Gen2_0b | EngineGeneration::Gen2_0c
+            EngineGeneration::Gen1_0
+                | EngineGeneration::Gen1_1b
+                | EngineGeneration::Gen2_0b
+                | EngineGeneration::Gen2_0c
+                | EngineGeneration::Gen2_2
+                | EngineGeneration::CpkAno
+                | EngineGeneration::CpkSsb
         ) {
             start_id
         } else {
@@ -650,6 +805,247 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
             vl_flags: None,
             map_settings: None,
             map_csvs: BTreeMap::new(),
+            ookami_actpedia: None,
+            ookami_actpedia_layout: None,
+            ookami_actpedia_links: None,
+            ookami_actpedia_map: None,
+            ookami_album_list: None,
+            henneko_names: None,
+            henneko_chara_faces: None,
+            henneko_chara_linq: None,
+            henneko_manpu_map: None,
+            henneko_flowcharts: Vec::new(),
+            henneko_album_list: None,
+            henneko_map_select: None,
+            henneko_nekogami: None,
+            ano_key_table: None,
+            ano_map_table: None,
+            ano_uv_table: None,
+            toaru_map_data: None,
+            toaru_album_table: None,
+        });
+    }
+
+    // `CpkAno` (*Anohana*, ULJM-06115): non-GPDA `SCRIPT.cpk` with ANO*_CMD.DAT / ANO*_MES.DAT + tables.
+    if vfs.features().generation == EngineGeneration::CpkAno {
+        let mut entries: Vec<ScriptListEntry> = Vec::new();
+        let mut ano_key_table: Option<AnoKeyTable> = None;
+        let mut ano_map_table: Option<AnoMapTable> = None;
+        let mut ano_uv_table: Option<AnoUvTable> = None;
+
+        if vfs.umd().exists("PSP_GAME/USRDIR/SCRIPT.cpk") {
+            let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/SCRIPT.cpk")?;
+            let cpk = CpkArchive::parse(&cpk_bytes)?;
+            let mut stems: Vec<String> = cpk
+                .entries()
+                .iter()
+                .filter_map(|e| {
+                    let up = e.file_name.to_ascii_uppercase();
+                    if up.starts_with("ANO") && up.ends_with("_CMD.DAT") {
+                        let stem = e
+                            .file_name
+                            .get(..e.file_name.len().saturating_sub("_CMD.DAT".len()))?;
+                        Some(stem.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            stems.sort_by_key(|s| s.to_ascii_uppercase());
+            stems.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+            entries = stems
+                .into_iter()
+                .enumerate()
+                .map(|(script_id, stem)| ScriptListEntry {
+                    script_id,
+                    raw_name: format!("{stem}_CMD.DAT"),
+                    stem,
+                })
+                .collect();
+
+            let read_cpk = |name: &str| -> Option<Vec<u8>> {
+                let entry = cpk.find(name)?;
+                cpk.read_entry_decompressed(&cpk_bytes, entry).ok()
+            };
+            if let (Some(k0), Some(k1), Some(k2), Some(k3)) = (
+                read_cpk("ANO00_00_00_00_KEY.DAT"),
+                read_cpk("dat_key.dat"),
+                read_cpk("dat_key_doc.dat"),
+                read_cpk("dat_key_flag.dat"),
+            ) {
+                ano_key_table = AnoKeyTable::from_parts(&k0, &k1, &k2, &k3).ok();
+            }
+            if let Some(m) = read_cpk("dat_map.dat") {
+                ano_map_table = AnoMapTable::parse(&m).ok();
+            }
+            if let Some(u) = read_cpk("dat_uv.dat") {
+                ano_uv_table = AnoUvTable::parse(&u).ok();
+            }
+        }
+
+        return Ok(DiscTextTables {
+            envpsp: None,
+            flist_umd: None,
+            flist_install: None,
+            utf8_table: None,
+            utf16_table: None,
+            script_list: ScriptList { entries },
+            chara_names: None,
+            place_names: None,
+            se_list: None,
+            load_script_image: None,
+            item_list: None,
+            hint_mails: Vec::new(),
+            pamphlet_phases: Vec::new(),
+            stamps: Vec::new(),
+            vl_flags: None,
+            map_settings: None,
+            map_csvs: BTreeMap::new(),
+            ookami_actpedia: None,
+            ookami_actpedia_layout: None,
+            ookami_actpedia_links: None,
+            ookami_actpedia_map: None,
+            ookami_album_list: None,
+            henneko_names: None,
+            henneko_chara_faces: None,
+            henneko_chara_linq: None,
+            henneko_manpu_map: None,
+            henneko_flowcharts: Vec::new(),
+            henneko_album_list: None,
+            henneko_map_select: None,
+            henneko_nekogami: None,
+            ano_key_table,
+            ano_map_table,
+            ano_uv_table,
+            toaru_map_data: None,
+            toaru_album_table: None,
+        });
+    }
+
+    // `CpkSsb` (*Toaru Ensemble*, NPJH-50700): non-GPDA `DATA.cpk` with `.ssb`, `MapData.dat`, `albumData.bin`.
+    if vfs.features().generation == EngineGeneration::CpkSsb {
+        let mut entries: Vec<ScriptListEntry> = Vec::new();
+        let mut toaru_map_data: Option<TmkMapData> = None;
+        let mut toaru_album_table: Option<ToaruAlbumTable> = None;
+
+        if vfs.umd().exists("PSP_GAME/USRDIR/DATA.cpk") {
+            let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/DATA.cpk")?;
+            let cpk = CpkArchive::parse(&cpk_bytes)?;
+
+            if let Some(me) = cpk.find("MapData.dat") {
+                if let Ok(raw) = cpk.read_entry_decompressed(&cpk_bytes, me) {
+                    toaru_map_data = TmkMapData::parse(&raw).ok();
+                }
+            }
+            if let Some(ae) = cpk.find("albumData.bin") {
+                if let Ok(raw) = cpk.read_entry_decompressed(&cpk_bytes, ae) {
+                    toaru_album_table = ToaruAlbumTable::parse(&raw).ok();
+                }
+            }
+
+            // Collect all `.ssb` filenames available in `DATA.cpk`.
+            let mut all_ssb: Vec<String> = cpk
+                .entries()
+                .iter()
+                .filter_map(|e| {
+                    if e.file_name.to_ascii_lowercase().ends_with(".ssb") {
+                        Some(e.file_name.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            all_ssb.sort_by_key(|s| s.to_ascii_uppercase());
+
+            let mut ordered: Vec<String> = Vec::new();
+            let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            // Order story timeline entries from MapData.dat first (excluding debug D1_0700_PAN.ssb).
+            if let Some(ref map) = toaru_map_data {
+                for m in &map.entries {
+                    let fname = if m.ssb_name.to_ascii_lowercase().ends_with(".ssb") {
+                        m.ssb_name.clone()
+                    } else {
+                        format!("{}.ssb", m.ssb_name)
+                    };
+                    if fname.eq_ignore_ascii_case("D1_0700_PAN.ssb") {
+                        continue;
+                    }
+                    let key = fname.to_ascii_uppercase();
+                    if all_ssb.iter().any(|s| s.to_ascii_uppercase() == key) && seen.insert(key) {
+                        ordered.push(fname);
+                    }
+                }
+            }
+            // Append remaining `.ssb` scripts alphabetically (with debug script last).
+            let mut debug_tail = Vec::new();
+            for fname in all_ssb {
+                let key = fname.to_ascii_uppercase();
+                if seen.contains(&key) {
+                    continue;
+                }
+                if fname.eq_ignore_ascii_case("D1_0700_PAN.ssb") {
+                    debug_tail.push(fname);
+                } else {
+                    seen.insert(key);
+                    ordered.push(fname);
+                }
+            }
+            ordered.extend(debug_tail);
+
+            entries = ordered
+                .into_iter()
+                .enumerate()
+                .map(|(script_id, raw_name)| {
+                    let stem = raw_name
+                        .strip_suffix(".ssb")
+                        .or_else(|| raw_name.strip_suffix(".SSB"))
+                        .unwrap_or(&raw_name)
+                        .to_string();
+                    ScriptListEntry {
+                        script_id,
+                        raw_name,
+                        stem,
+                    }
+                })
+                .collect();
+        }
+
+        return Ok(DiscTextTables {
+            envpsp: None,
+            flist_umd: None,
+            flist_install: None,
+            utf8_table: None,
+            utf16_table: None,
+            script_list: ScriptList { entries },
+            chara_names: None,
+            place_names: None,
+            se_list: None,
+            load_script_image: None,
+            item_list: None,
+            hint_mails: Vec::new(),
+            pamphlet_phases: Vec::new(),
+            stamps: Vec::new(),
+            vl_flags: None,
+            map_settings: None,
+            map_csvs: BTreeMap::new(),
+            ookami_actpedia: None,
+            ookami_actpedia_layout: None,
+            ookami_actpedia_links: None,
+            ookami_actpedia_map: None,
+            ookami_album_list: None,
+            henneko_names: None,
+            henneko_chara_faces: None,
+            henneko_chara_linq: None,
+            henneko_manpu_map: None,
+            henneko_flowcharts: Vec::new(),
+            henneko_album_list: None,
+            henneko_map_select: None,
+            henneko_nekogami: None,
+            ano_key_table: None,
+            ano_map_table: None,
+            ano_uv_table: None,
+            toaru_map_data,
+            toaru_album_table,
         });
     }
 
@@ -685,6 +1081,17 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
         load_script_image,
         mut item_list,
         vl_flags,
+        ookami_actpedia,
+        ookami_actpedia_layout,
+        ookami_actpedia_links,
+        ookami_actpedia_map,
+        ookami_album_list,
+        henneko_names,
+        henneko_chara_faces,
+        henneko_chara_linq,
+        henneko_manpu_map,
+        henneko_flowcharts,
+        mut henneko_album_list,
     ) = {
         let first = vfs.first_dat()?;
         let text_gpda = first.open_nested("text")?;
@@ -743,6 +1150,52 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
         let vl_flags = read_opt(&["vl_flg.txt.gz", "vl_flg.txt"])
             .map(VlFlagTable::parse)
             .transpose()?;
+        // Gen 1.1b (*Ookami Kakushi*) Actpedia & album tables
+        let ookami_actpedia = read_opt(&["ap.dat.gz", "ap.dat"])
+            .and_then(|b| OokamiActpedia::parse(b).ok());
+        let ookami_actpedia_layout = read_opt(&["actpedia.txt.gz", "actpedia.txt"])
+            .and_then(|b| OokamiActpediaLayout::parse(b).ok());
+        let ookami_actpedia_links = read_opt(&["actpedialinklist.txt.gz", "actpedialinklist.txt"])
+            .and_then(|b| OokamiActpediaLinks::parse(b).ok());
+        let ookami_actpedia_map = read_opt(&["apmap.dat.gz", "apmap.dat"])
+            .and_then(|b| OokamiActpediaMap::parse(b).ok());
+        let ookami_album_list = if generation == EngineGeneration::Gen1_1b {
+            read_opt(&["albumlist.txt.gz", "albumlist.txt"])
+                .and_then(|b| OokamiAlbumList::parse(b).ok())
+        } else {
+            None
+        };
+        // Gen 2.2 (*Henneko*) text/CSV tables (absent on earlier generations)
+        let henneko_names = read_opt(&["Name.csv", "name.csv"])
+            .and_then(|b| HennekoNameTable::parse(b).ok());
+        let henneko_chara_faces = read_opt(&["chara_face.txt"])
+            .and_then(|b| HennekoCharaFaceTable::parse(b).ok());
+        let henneko_chara_linq = read_opt(&["CharaLinqData.txt", "charalinqdata.txt"])
+            .and_then(|b| HennekoCharaLinq::parse(b).ok());
+        let henneko_manpu_map = read_opt(&["ManpMap.csv", "manpmap.csv"])
+            .and_then(|b| HennekoManpuMap::parse(b).ok());
+        let mut henneko_flowcharts = Vec::new();
+        for i in 0..=6 {
+            let name = format!("flowchart_data_c{i:02}.csv");
+            if let Some(raw) = read_opt(&[&name]) {
+                if let Ok(parsed) = HennekoFlowchartCsv::parse(raw) {
+                    henneko_flowcharts.push(parsed);
+                }
+            }
+        }
+        let henneko_album_list = if generation == EngineGeneration::Gen2_2 {
+            first
+                .open_nested("cginfo")
+                .ok()
+                .and_then(|cg| {
+                    cg.read_raw("AlbumList.txt")
+                        .or_else(|_| cg.read_raw("albumlist.txt"))
+                        .ok()
+                })
+                .and_then(|b| HennekoAlbumList::parse(b).ok())
+        } else {
+            None
+        };
         (
             utf8_table,
             utf16_table,
@@ -753,6 +1206,17 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
             load_script_image,
             item_list,
             vl_flags,
+            ookami_actpedia,
+            ookami_actpedia_layout,
+            ookami_actpedia_links,
+            ookami_actpedia_map,
+            ookami_album_list,
+            henneko_names,
+            henneko_chara_faces,
+            henneko_chara_linq,
+            henneko_manpu_map,
+            henneko_flowcharts,
+            henneko_album_list,
         )
     };
 
@@ -763,6 +1227,8 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
     let mut stamps = Vec::new();
     let mut map_settings: Option<HaganaiMapSettings> = None;
     let mut map_csvs: BTreeMap<String, HaganaiMapCsv> = BTreeMap::new();
+    let mut henneko_map_select: Option<HennekoMapSelectCsv> = None;
+    let mut henneko_nekogami: Option<HennekoNekogamiCsv> = None;
 
     if let Some(map) = vfs.seekmap().cloned() {
         let mut chara_csv_entry = None;
@@ -772,12 +1238,24 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
         let mut pamphlet_entries: Vec<(String, SeekmapEntry)> = Vec::new();
         let mut map_settings_entry = None;
         let mut map_csv_entries: Vec<(String, SeekmapEntry)> = Vec::new();
+        let mut henneko_sharing_entry = None;
+        let mut henneko_nekogami_entry = None;
+        let mut henneko_album_entry = None;
 
         for entry in map.leaf_entries() {
             let low = entry.name.to_ascii_lowercase();
             let path_low = entry.path.to_ascii_lowercase();
             if low == "charactersname.csv" {
                 chara_csv_entry = Some(entry.clone());
+            } else if low == "sharing_data.csv" && path_low.contains("map_select") {
+                henneko_sharing_entry = Some(entry.clone());
+            } else if low == "nekogami_data.csv" && path_low.contains("omake") {
+                henneko_nekogami_entry = Some(entry.clone());
+            } else if generation == EngineGeneration::Gen2_2
+                && low == "albumlist.txt"
+                && path_low.contains("omake")
+            {
+                henneko_album_entry = Some(entry.clone());
             } else if low == "itemlist.csv" && path_low.contains("itemlist.dat") {
                 item_csv_entry = Some(entry.clone());
             } else if low == "hintmail.csv" {
@@ -852,6 +1330,23 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
                 pamphlet_phases.push(parse_tsuisou_pamphlet_csv(&phase_id, &raw));
             }
         }
+        if let Some(entry) = henneko_sharing_entry {
+            if let Ok(raw) = vfs.read_seekmap_entry(&entry) {
+                henneko_map_select = HennekoMapSelectCsv::parse(&raw).ok();
+            }
+        }
+        if let Some(entry) = henneko_nekogami_entry {
+            if let Ok(raw) = vfs.read_seekmap_entry(&entry) {
+                henneko_nekogami = HennekoNekogamiCsv::parse(&raw).ok();
+            }
+        }
+        if henneko_album_list.is_none() {
+            if let Some(entry) = henneko_album_entry {
+                if let Ok(raw) = vfs.read_seekmap_entry(&entry) {
+                    henneko_album_list = HennekoAlbumList::parse(&raw).ok();
+                }
+            }
+        }
     }
 
     Ok(DiscTextTables {
@@ -872,6 +1367,24 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
         vl_flags,
         map_settings,
         map_csvs,
+        ookami_actpedia,
+        ookami_actpedia_layout,
+        ookami_actpedia_links,
+        ookami_actpedia_map,
+        ookami_album_list,
+        henneko_names,
+        henneko_chara_faces,
+        henneko_chara_linq,
+        henneko_manpu_map,
+        henneko_flowcharts,
+        henneko_album_list,
+        henneko_map_select,
+        henneko_nekogami,
+        ano_key_table: None,
+        ano_map_table: None,
+        ano_uv_table: None,
+        toaru_map_data: None,
+        toaru_album_table: None,
     })
 }
 
@@ -1073,6 +1586,58 @@ pub fn resolve_disc_scripts(
     vfs: &MountedVfs,
     script_list: &ScriptList,
 ) -> Result<Vec<ResolvedScriptEntry>> {
+    if vfs.features().generation == EngineGeneration::CpkAno {
+        return Ok(script_list
+            .entries
+            .iter()
+            .map(|s| {
+                let raw_name = format!("{}_CMD.DAT", s.stem);
+                let synthetic_entry = SeekmapEntry {
+                    depth: 1,
+                    name: raw_name.clone(),
+                    path: format!("SCRIPT.cpk/{raw_name}"),
+                    offset: 0,
+                    size: 0,
+                    crc32: 0,
+                    child_count: None,
+                };
+                ResolvedScriptEntry {
+                    script_id: s.script_id,
+                    stem: s.stem.clone(),
+                    obj_entry: synthetic_entry,
+                    voicepack_entry: None,
+                    loose_umd_path: Some(raw_name),
+                }
+            })
+            .collect());
+    }
+
+    if vfs.features().generation == EngineGeneration::CpkSsb {
+        return Ok(script_list
+            .entries
+            .iter()
+            .map(|s| {
+                let raw_name = format!("{}.ssb", s.stem);
+                let synthetic_entry = SeekmapEntry {
+                    depth: 1,
+                    name: raw_name.clone(),
+                    path: format!("DATA.cpk/{raw_name}"),
+                    offset: 0,
+                    size: 0,
+                    crc32: 0,
+                    child_count: None,
+                };
+                ResolvedScriptEntry {
+                    script_id: s.script_id,
+                    stem: s.stem.clone(),
+                    obj_entry: synthetic_entry,
+                    voicepack_entry: None,
+                    loose_umd_path: Some(raw_name),
+                }
+            })
+            .collect());
+    }
+
     if vfs.features().is_loose_filesystem {
         let mut by_stem: HashMap<String, (String, u64)> = HashMap::new();
         for f in vfs.umd().list_files() {
@@ -1318,6 +1883,174 @@ mod tests {
         assert_eq!(report.dialogues_seen, 1);
         assert_eq!(report.read_messages_recorded, 1);
         assert_eq!(report.final_yield, "Halted");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ookami_and_toaru_speaker_tables_cover_verified_ids() {
+        assert_eq!(ookami_speaker_name(0), Some("アン"));
+        assert_eq!(ookami_speaker_name(4), Some("博士"));
+        assert_eq!(ookami_speaker_name(43), Some("眠"));
+        assert_eq!(ookami_speaker_name(68), Some("臓"));
+        assert_eq!(ookami_speaker_name(69), None);
+        assert_eq!(ookami_speaker_name(-1), None);
+
+        assert_eq!(crate::scene::toaru_speaker_name(1), Some("上条当麻"));
+        assert_eq!(crate::scene::toaru_speaker_name(2), Some("インデックス"));
+        assert_eq!(crate::scene::toaru_speaker_name(7), Some("御坂美琴"));
+        assert_eq!(crate::scene::toaru_speaker_name(24), Some("婚后光子"));
+        assert_eq!(crate::scene::toaru_speaker_name(23), None);
+    }
+
+    #[test]
+    fn opens_synthetic_cpk_ano_and_runs_smoke_and_fingerprint() {
+        use ogw_vfs::build_synthetic_cpk;
+        let unique = format!(
+            "ogw_cpk_ano_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+        std::fs::write(
+            root.join("UMD_DATA.BIN"),
+            b"ULJM-06115|0000000000000000|0001|G             |",
+        )
+        .unwrap();
+
+        // Build synthetic ANO00_00_00_00_CMD.DAT: speaker "めんま" + show msg 0 + end (0x00E2)
+        let mut cmd = Vec::new();
+        cmd.extend_from_slice(&[0x00, 0xF8]);
+        let (spk_sjis, _, _) = encoding_rs::SHIFT_JIS.encode("めんま");
+        cmd.extend_from_slice(&spk_sjis);
+        cmd.push(0);
+        if cmd.len() % 2 != 0 {
+            cmd.push(0);
+        }
+        cmd.extend_from_slice(&[0x00, 0xFA, 0x00, 0x00]); // msg 0
+        cmd.extend_from_slice(&[0x00, 0xE2, 0x00, 0x00]); // terminator
+
+        // Build 144-byte ANO00_00_00_00_MES.DAT (3 x 48 bytes CP932)
+        let mut mes = vec![0u8; 144];
+        let (line_sjis, _, _) = encoding_rs::SHIFT_JIS.encode("じんたん、あそぼ");
+        mes[..line_sjis.len()].copy_from_slice(&line_sjis);
+
+        let script_cpk = build_synthetic_cpk(
+            1,
+            2048,
+            &[
+                ("", "ANO00_00_00_00_CMD.DAT", 0, cmd.len() as u64, &cmd),
+                ("", "ANO00_00_00_00_MES.DAT", 1, mes.len() as u64, &mes),
+            ],
+        );
+        let psp_tex = ogw_gfx::build_synthetic_psp_tex(
+            ogw_gfx::PspTexFormat::Rgba4444,
+            16,
+            8,
+            1,
+            &[],
+            &vec![0xFFu8; 16 * 8 * 2],
+        );
+        let graph_cpk = build_synthetic_cpk(
+            1,
+            2048,
+            &[("", "EVE001.PSP", 0, psp_tex.len() as u64, &psp_tex)],
+        );
+        let se_cpk = build_synthetic_cpk(1, 2048, &[]);
+        std::fs::write(root.join("PSP_GAME/USRDIR/SCRIPT.cpk"), &script_cpk).unwrap();
+        std::fs::write(root.join("PSP_GAME/USRDIR/GRAPH.CPK"), &graph_cpk).unwrap();
+        std::fs::write(root.join("PSP_GAME/USRDIR/SE.CPK"), &se_cpk).unwrap();
+        std::fs::write(root.join("PSP_GAME/USRDIR/BGM.AWB"), b"AFS2").unwrap();
+        std::fs::write(root.join("PSP_GAME/USRDIR/VOICE.AWB"), b"AFS2").unwrap();
+
+        let mut vfs = MountedVfs::open(&root).unwrap();
+        assert_eq!(vfs.features().generation, EngineGeneration::CpkAno);
+
+        let fp = crate::fingerprint::generate_fingerprint(vfs.umd_mut()).unwrap();
+        assert_eq!(fp.cpk_count, 3);
+        assert!(fp.first_dat.is_none());
+        assert!(fp.seekmap.is_none());
+        assert!(fp.zz_tables.is_none());
+        assert_eq!(
+            fp.known_catalog_title.as_deref(),
+            Some("Ano Hi Mita Hana no Namae o Bokutachi wa Mada Shiranai.")
+        );
+
+        let mut host = VfsScriptHost::open(&mut vfs).unwrap();
+        assert_eq!(host.entry_script_id(), 0);
+        let report = host.run_headless_smoke_test(16).unwrap();
+        assert!(report.save_state_roundtrip_ok);
+        assert_eq!(report.dialogues_seen, 1);
+
+        let mut resolver = crate::assets::SceneAssetResolver::index(&vfs);
+        let tex = resolver.resolve_ano_psp_tex(&mut vfs, "EVE001.PSP").unwrap();
+        assert!(tex.is_some());
+        let catalog = crate::gallery::GalleryCatalog::build(&mut vfs, &resolver);
+        assert_eq!(catalog.cg_groups.len(), 1);
+        assert_eq!(catalog.cg_groups[0].title, "EVE001");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opens_synthetic_cpk_ssb_and_runs_smoke_and_fingerprint() {
+        use ogw_vfs::build_synthetic_cpk;
+        let unique = format!(
+            "ogw_cpk_ssb_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+        std::fs::write(
+            root.join("UMD_DATA.BIN"),
+            b"NPJH-50700|0000000000000000|0001|G             |",
+        )
+        .unwrap();
+
+        // Build minimal `.ssb` header + RET (entry_word = 4)
+        let mut ssb = Vec::new();
+        for w in [0x0Du32, 0, 4, 0, 0x0Fu32] {
+            ssb.extend_from_slice(&w.to_le_bytes());
+        }
+        let data_cpk = build_synthetic_cpk(
+            1,
+            2048,
+            &[
+                ("", "D1_0700_PAN.ssb", 0, ssb.len() as u64, &ssb),
+                ("", "D1_0700_KMJ.ssb", 1, ssb.len() as u64, &ssb),
+            ],
+        );
+        let strm_cpk = build_synthetic_cpk(1, 2048, &[]);
+        std::fs::write(root.join("PSP_GAME/USRDIR/DATA.cpk"), &data_cpk).unwrap();
+        std::fs::write(root.join("PSP_GAME/USRDIR/STRM.cpk"), &strm_cpk).unwrap();
+
+        let mut vfs = MountedVfs::open(&root).unwrap();
+        assert_eq!(vfs.features().generation, EngineGeneration::CpkSsb);
+
+        let fp = crate::fingerprint::generate_fingerprint(vfs.umd_mut()).unwrap();
+        assert_eq!(fp.cpk_count, 2);
+        assert!(fp.first_dat.is_none());
+        assert!(fp.seekmap.is_none());
+        assert!(fp.zz_tables.is_none());
+        assert_eq!(
+            fp.known_catalog_title.as_deref(),
+            Some("Toaru Majutsu to Kagaku no Ensemble")
+        );
+
+        let mut host = VfsScriptHost::open(&mut vfs).unwrap();
+        // Should skip debug script D1_0700_PAN and pick D1_0700_KMJ!
+        let entry = host.entry_script_id();
+        assert_eq!(host.resolved_scripts()[entry].stem, "D1_0700_KMJ");
+        let report = host.run_headless_smoke_test(16).unwrap();
+        assert!(report.save_state_roundtrip_ok);
 
         let _ = std::fs::remove_dir_all(&root);
     }

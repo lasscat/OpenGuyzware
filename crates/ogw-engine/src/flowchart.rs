@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use ogw_script::{ObjOperands, ObjScript, ObjV1Script};
+use ogw_script::{
+    AnoOp, HennekoFlowchartCsv, ObjOperands, ObjScript, ObjV1Script, TmkMapData,
+};
 use ogw_vfs::EngineGeneration;
 use serde::{Deserialize, Serialize};
 
@@ -228,6 +230,56 @@ impl FlowchartGraph {
             return Self::extract_from_v1_scripts(&disc_id, &v1_scripts);
         }
 
+        if generation == EngineGeneration::CpkAno {
+            let mut ano_entries: Vec<(usize, String, Vec<String>)> =
+                Vec::with_capacity(script_count);
+            for sid in 0..script_count {
+                let stem = host.resolved_scripts()[sid].stem.clone();
+                let mut targets = Vec::new();
+                if let Ok((ano, _)) = host.parse_ano_public(sid) {
+                    for insn in &ano.instructions {
+                        if let AnoOp::JumpScript {
+                            chap_scene, sub, ..
+                        } = &insn.op
+                        {
+                            let target_name = format!(
+                                "ANO{:02}_{:02}_{:02}_{:02}",
+                                (chap_scene >> 8) & 0xFF,
+                                chap_scene & 0xFF,
+                                (sub >> 8) & 0xFF,
+                                sub & 0xFF
+                            );
+                            targets.push(target_name);
+                        }
+                    }
+                }
+                ano_entries.push((sid, stem, targets));
+            }
+            return Self::extract_from_anohana_scripts(&disc_id, &ano_entries);
+        }
+
+        if generation == EngineGeneration::CpkSsb {
+            let map_data = host.tables().toaru_map_data.clone();
+            let scripts: Vec<(usize, String)> = host
+                .resolved_scripts()
+                .iter()
+                .map(|r| (r.script_id, r.stem.clone()))
+                .collect();
+            return Self::extract_from_toaru_map(&disc_id, map_data.as_ref(), &scripts);
+        }
+
+        if generation == EngineGeneration::Gen2_2 {
+            let charts = host.tables().henneko_flowcharts.clone();
+            if !charts.is_empty() {
+                let scripts: Vec<(usize, String)> = host
+                    .resolved_scripts()
+                    .iter()
+                    .map(|r| (r.script_id, r.stem.clone()))
+                    .collect();
+                return Self::extract_from_henneko_charts(&disc_id, &charts, &scripts);
+            }
+        }
+
         let envpsp_titles = extract_envpsp_chapter_titles(host);
         let mut parsed_scripts: Vec<(usize, String, ObjScript)> = Vec::with_capacity(script_count);
         for sid in 0..script_count {
@@ -235,6 +287,10 @@ impl FlowchartGraph {
             if let Ok(obj) = host.parse_obj_public(sid) {
                 parsed_scripts.push((sid, stem, obj));
             }
+        }
+
+        if generation == EngineGeneration::Gen1_1b {
+            return Self::extract_from_ookami_scripts(&disc_id, &parsed_scripts);
         }
 
         if generation == EngineGeneration::Gen2_0c {
@@ -246,6 +302,338 @@ impl FlowchartGraph {
         }
 
         Self::extract_from_scripts(&disc_id, generation, &parsed_scripts, &envpsp_titles)
+    }
+
+    /// Builds the route flowchart for Gen 1.1b (*Ookami Kakushi*, `ULJM-05413`) from `A_`/`B_`/`C_`/`D_`
+    /// story chapters (excluding debug `StartPoint`) and `OP 703` jump edges.
+    pub fn extract_from_ookami_scripts(
+        disc_id: &str,
+        scripts: &[(usize, String, ObjScript)],
+    ) -> Self {
+        let mut nodes = Vec::new();
+        let mut edges = Vec::new();
+        let mut seen_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let mut valid_sids: BTreeSet<usize> = BTreeSet::new();
+
+        for (sid, stem, obj) in scripts {
+            if stem.eq_ignore_ascii_case("StartPoint") {
+                continue;
+            }
+            valid_sids.insert(*sid);
+            let title = find_first_chapter_title(obj).unwrap_or_else(|| stem.clone());
+            let upper = stem.to_ascii_uppercase();
+            let col = if upper.starts_with("A_") {
+                0
+            } else if upper.starts_with("B_") {
+                1
+            } else if upper.starts_with("C_") {
+                2
+            } else if upper.starts_with("D_") {
+                3
+            } else {
+                4
+            };
+            let kind = if upper == "A_AA01A" {
+                FlowchartNodeKind::Start
+            } else if upper.starts_with("D_") && upper.ends_with("12A") {
+                FlowchartNodeKind::Ending
+            } else {
+                FlowchartNodeKind::Chapter
+            };
+            nodes.push(FlowchartNode {
+                id: format!("OOKAMI_{stem}"),
+                title,
+                script_id: *sid,
+                script_stem: stem.clone(),
+                insn_index: 0,
+                requirements: Vec::new(),
+                oreimo_node_id: None,
+                column: col,
+                row: 0,
+                kind,
+            });
+        }
+
+        let id_by_sid: HashMap<usize, String> = nodes
+            .iter()
+            .map(|n| (n.script_id, n.id.clone()))
+            .collect();
+        for (sid, _stem, obj) in scripts {
+            if !valid_sids.contains(sid) {
+                continue;
+            }
+            for insn in &obj.instructions {
+                if insn.opcode == 703 {
+                    if let ObjOperands::SingleU32(target) = insn.operands {
+                        let tgt = target as usize;
+                        if tgt != *sid
+                            && valid_sids.contains(&tgt)
+                            && seen_edges.insert((*sid, tgt))
+                        {
+                            edges.push(FlowchartEdge {
+                                from_id: id_by_sid[sid].clone(),
+                                to_id: id_by_sid[&tgt].clone(),
+                                label: None,
+                                weight: 1,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut graph = Self {
+            disc_id: disc_id.to_string(),
+            generation: EngineGeneration::Gen1_1b,
+            nodes,
+            edges,
+            max_column: 0,
+            max_row: 0,
+        };
+        compute_layered_layout(&mut graph);
+        graph
+    }
+
+    /// Builds the route flowchart for Gen 2.2 (*Henneko*, `ULJM-06305`) from `flowchart_data_c00..c06.csv`.
+    pub fn extract_from_henneko_charts(
+        disc_id: &str,
+        charts: &[HennekoFlowchartCsv],
+        scripts: &[(usize, String)],
+    ) -> Self {
+        let sid_by_stem: HashMap<String, (usize, String)> = scripts
+            .iter()
+            .map(|(id, stem)| (stem.to_ascii_lowercase(), (*id, stem.clone())))
+            .collect();
+        let mut nodes = Vec::new();
+        let mut edges = Vec::new();
+        let mut max_column = 0usize;
+        let mut max_row = 0usize;
+
+        for (chart_idx, chart) in charts.iter().enumerate() {
+            let mut prev_id: Option<String> = None;
+            for (row_idx, cols) in chart.rows.iter().enumerate() {
+                let id = format!("HEN_C{chart_idx:02}_{row_idx:03}");
+                let title = cols
+                    .iter()
+                    .skip(1)
+                    .find(|c| !c.is_empty() && c.parse::<i32>().is_err())
+                    .cloned()
+                    .unwrap_or_else(|| format!("Route {chart_idx} #{row_idx}"));
+                let (script_id, script_stem) = cols
+                    .iter()
+                    .find_map(|c| {
+                        let clean = c.trim_end_matches(".txt").to_ascii_lowercase();
+                        sid_by_stem.get(&clean).cloned()
+                    })
+                    .unwrap_or_else(|| {
+                        scripts
+                            .first()
+                            .cloned()
+                            .unwrap_or((0, "A_K00_prologue".to_string()))
+                    });
+                let kind = if chart_idx == 0 && row_idx == 0 {
+                    FlowchartNodeKind::Start
+                } else {
+                    FlowchartNodeKind::Chapter
+                };
+                max_column = max_column.max(chart_idx);
+                max_row = max_row.max(row_idx);
+                nodes.push(FlowchartNode {
+                    id: id.clone(),
+                    title,
+                    script_id,
+                    script_stem,
+                    insn_index: 0,
+                    requirements: Vec::new(),
+                    oreimo_node_id: None,
+                    column: chart_idx,
+                    row: row_idx,
+                    kind,
+                });
+                if let Some(prev) = prev_id.take() {
+                    edges.push(FlowchartEdge {
+                        from_id: prev,
+                        to_id: id.clone(),
+                        label: None,
+                        weight: 1,
+                    });
+                }
+                prev_id = Some(id);
+            }
+        }
+
+        Self {
+            disc_id: disc_id.to_string(),
+            generation: EngineGeneration::Gen2_2,
+            nodes,
+            edges,
+            max_column,
+            max_row,
+        }
+    }
+
+    /// Builds the route flowchart for `CpkAno` (*Anohana*, `ULJM-06115`) from `ANO00_*`, `ANO80_*`,
+    /// and `ANO90_*` script stems and `0x00F6` jump edges.
+    pub fn extract_from_anohana_scripts(
+        disc_id: &str,
+        scripts: &[(usize, String, Vec<String>)],
+    ) -> Self {
+        let mut nodes = Vec::new();
+        let mut edges = Vec::new();
+        let mut id_by_stem: HashMap<String, String> = HashMap::new();
+        let mut seen_edges: BTreeSet<(String, String)> = BTreeSet::new();
+
+        for (sid, stem, _) in scripts {
+            let upper = stem.to_ascii_uppercase();
+            let id = format!("ANO_{upper}");
+            let kind = if upper == "ANO00_00_00_00" {
+                FlowchartNodeKind::Start
+            } else if upper.starts_with("ANO90_") {
+                FlowchartNodeKind::Ending
+            } else if upper.starts_with("ANO80_") {
+                FlowchartNodeKind::Extra
+            } else {
+                FlowchartNodeKind::Chapter
+            };
+            id_by_stem.insert(upper, id.clone());
+            nodes.push(FlowchartNode {
+                id,
+                title: stem.clone(),
+                script_id: *sid,
+                script_stem: stem.clone(),
+                insn_index: 0,
+                requirements: Vec::new(),
+                oreimo_node_id: None,
+                column: 0,
+                row: 0,
+                kind,
+            });
+        }
+
+        for (_sid, stem, targets) in scripts {
+            let from_key = stem.to_ascii_uppercase();
+            let Some(from_id) = id_by_stem.get(&from_key) else {
+                continue;
+            };
+            for tgt in targets {
+                let tgt_key = tgt.to_ascii_uppercase();
+                if let Some(to_id) = id_by_stem.get(&tgt_key) {
+                    if from_id != to_id && seen_edges.insert((from_id.clone(), to_id.clone())) {
+                        edges.push(FlowchartEdge {
+                            from_id: from_id.clone(),
+                            to_id: to_id.clone(),
+                            label: None,
+                            weight: 1,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut graph = Self {
+            disc_id: disc_id.to_string(),
+            generation: EngineGeneration::CpkAno,
+            nodes,
+            edges,
+            max_column: 0,
+            max_row: 0,
+        };
+        compute_layered_layout(&mut graph);
+        graph
+    }
+
+    /// Builds the route flowchart for `CpkSsb` (*Toaru Ensemble*, `NPJH-50700`) directly from
+    /// `MapData.dat` (`TMK\0`, excluding debug node `D1_0700_PAN.ssb`).
+    pub fn extract_from_toaru_map(
+        disc_id: &str,
+        map_data: Option<&TmkMapData>,
+        scripts: &[(usize, String)],
+    ) -> Self {
+        let sid_by_stem: HashMap<String, (usize, String)> = scripts
+            .iter()
+            .map(|(id, stem)| (stem.to_ascii_uppercase(), (*id, stem.clone())))
+            .collect();
+        let mut nodes = Vec::new();
+        let mut edges = Vec::new();
+        let mut col_rows: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut max_column = 0usize;
+        let mut max_row = 0usize;
+        let mut prev_id: Option<String> = None;
+
+        if let Some(map) = map_data {
+            for (idx, entry) in map.entries.iter().enumerate() {
+                let stem = entry
+                    .ssb_name
+                    .strip_suffix(".ssb")
+                    .or_else(|| entry.ssb_name.strip_suffix(".SSB"))
+                    .unwrap_or(&entry.ssb_name);
+                if stem.eq_ignore_ascii_case("D1_0700_PAN") {
+                    continue;
+                }
+                let (script_id, script_stem) = sid_by_stem
+                    .get(&stem.to_ascii_uppercase())
+                    .cloned()
+                    .unwrap_or((idx, stem.to_string()));
+                let col = if stem.starts_with("D1_") {
+                    0
+                } else if stem.starts_with("D2_") {
+                    1
+                } else if stem.starts_with("D3_") {
+                    2
+                } else {
+                    3
+                };
+                let row = *col_rows.get(&col).unwrap_or(&0);
+                col_rows.insert(col, row + 1);
+                max_column = max_column.max(col);
+                max_row = max_row.max(row);
+                let id = format!("TOARU_{stem}");
+                let title = if !entry.title_utf8.trim().is_empty() {
+                    entry.title_utf8.trim().to_string()
+                } else if !entry.title_sjis.trim().is_empty() {
+                    entry.title_sjis.trim().to_string()
+                } else {
+                    stem.to_string()
+                };
+                let kind = if nodes.is_empty() {
+                    FlowchartNodeKind::Start
+                } else if stem.starts_with("D4_") {
+                    FlowchartNodeKind::Ending
+                } else {
+                    FlowchartNodeKind::Chapter
+                };
+                nodes.push(FlowchartNode {
+                    id: id.clone(),
+                    title,
+                    script_id,
+                    script_stem,
+                    insn_index: 0,
+                    requirements: Vec::new(),
+                    oreimo_node_id: None,
+                    column: col,
+                    row,
+                    kind,
+                });
+                if let Some(prev) = prev_id.take() {
+                    edges.push(FlowchartEdge {
+                        from_id: prev,
+                        to_id: id.clone(),
+                        label: None,
+                        weight: 1,
+                    });
+                }
+                prev_id = Some(id);
+            }
+        }
+
+        Self {
+            disc_id: disc_id.to_string(),
+            generation: EngineGeneration::CpkSsb,
+            nodes,
+            edges,
+            max_column,
+            max_row,
+        }
     }
 
     /// Builds the full Gen 2.0c (*Haganai Portable*) flowchart from parsed `flowmap.dat/map.dat`
@@ -1416,5 +1804,135 @@ mod tests {
         assert_eq!(graph.nodes[1].column, 1);
         assert_eq!(graph.nodes[2].column, 1);
         assert_ne!(graph.nodes[1].row, graph.nodes[2].row);
+    }
+
+    #[test]
+    fn extracts_milestone11_flowcharts_for_all_four_titles() {
+        use ogw_script::{build_synthetic_obj, TmkMapEntry};
+
+        // 1. Gen 1.1b (Ookami Kakushi) — skips StartPoint, links A_AA01A -> D_AA12A
+        let utf16_s = |s: &str| {
+            let u: Vec<u16> = s.encode_utf16().collect();
+            let mut b = Vec::with_capacity(4 + u.len() * 2);
+            b.extend_from_slice(&(u.len() as u32).to_le_bytes());
+            for ch in u {
+                b.extend_from_slice(&ch.to_le_bytes());
+            }
+            b
+        };
+        let mut t0 = utf16_s("始まりの朝");
+        t0.extend_from_slice(&0u16.to_le_bytes());
+        t0.extend_from_slice(&1u32.to_le_bytes());
+        let a0 = ObjScript::parse(
+            &build_synthetic_obj(
+                "2009/05/01 00:00:00",
+                &[(700, &t0), (703, &1u32.to_le_bytes())],
+            ),
+            EngineGeneration::Gen1_1b,
+        )
+        .unwrap();
+        let d12 = ObjScript::parse(
+            &build_synthetic_obj("2009/05/01 00:00:00", &[(705, &[0; 4])]),
+            EngineGeneration::Gen1_1b,
+        )
+        .unwrap();
+        let dbg = ObjScript::parse(
+            &build_synthetic_obj("2009/05/01 00:00:00", &[(705, &[0; 4])]),
+            EngineGeneration::Gen1_1b,
+        )
+        .unwrap();
+        let ookami_g = FlowchartGraph::extract_from_ookami_scripts(
+            "ULJM-05413",
+            &[
+                (0, "A_AA01A".into(), a0),
+                (1, "D_AA12A".into(), d12),
+                (2, "StartPoint".into(), dbg),
+            ],
+        );
+        assert_eq!(ookami_g.nodes.len(), 2);
+        assert_eq!(ookami_g.nodes[0].kind, FlowchartNodeKind::Start);
+        assert_eq!(ookami_g.nodes[1].kind, FlowchartNodeKind::Ending);
+        assert_eq!(ookami_g.edges.len(), 1);
+
+        // 2. Gen 2.2 (Henneko) — sequential rows from flowchart_data_c00.csv
+        let chart = HennekoFlowchartCsv {
+            rows: vec![
+                vec!["ON".into(), "A_K00_prologue.txt".into(), "宿命の始まり".into()],
+                vec!["ON".into(), "A_K01_main.txt".into(), "変態王子".into()],
+            ],
+        };
+        let hen_g = FlowchartGraph::extract_from_henneko_charts(
+            "ULJM-06305",
+            &[chart],
+            &[
+                (0, "A_K00_prologue".into()),
+                (1, "A_K01_main".into()),
+            ],
+        );
+        assert_eq!(hen_g.nodes.len(), 2);
+        assert_eq!(hen_g.edges.len(), 1);
+        assert_eq!(hen_g.nodes[0].kind, FlowchartNodeKind::Start);
+
+        // 3. CpkAno (Anohana) — ANO00 start, ANO80 extra, ANO90 ending
+        let ano_g = FlowchartGraph::extract_from_anohana_scripts(
+            "ULJM-06115",
+            &[
+                (0, "ANO00_00_00_00".into(), vec!["ANO00_00_01_01".into()]),
+                (1, "ANO00_00_01_01".into(), vec!["ANO80_00_00_01".into(), "ANO90_02_00_00".into()]),
+                (2, "ANO80_00_00_01".into(), vec![]),
+                (3, "ANO90_02_00_00".into(), vec![]),
+            ],
+        );
+        assert_eq!(ano_g.nodes.len(), 4);
+        assert_eq!(ano_g.edges.len(), 3);
+        assert_eq!(ano_g.nodes[0].kind, FlowchartNodeKind::Start);
+        assert_eq!(ano_g.nodes[2].kind, FlowchartNodeKind::Extra);
+        assert_eq!(ano_g.nodes[3].kind, FlowchartNodeKind::Ending);
+
+        // 4. CpkSsb (Toaru Ensemble) — skips D1_0700_PAN debug entry
+        let map_data = TmkMapData {
+            entries: vec![
+                TmkMapEntry {
+                    tag: 0x0f,
+                    ssb_name: "D1_0700_KMJ.ssb".into(),
+                    index: 0,
+                    hour: 700,
+                    flags: 0,
+                    title_sjis: "Day 1".into(),
+                    title_utf8: "1日目 朝".into(),
+                },
+                TmkMapEntry {
+                    tag: 0x0f,
+                    ssb_name: "D1_0700_PAN.ssb".into(),
+                    index: 147,
+                    hour: 700,
+                    flags: 0,
+                    title_sjis: "Debug".into(),
+                    title_utf8: "デバッグ".into(),
+                },
+                TmkMapEntry {
+                    tag: 0x0f,
+                    ssb_name: "D4_1100_KMJ.ssb".into(),
+                    index: 146,
+                    hour: 1100,
+                    flags: 0,
+                    title_sjis: "End".into(),
+                    title_utf8: "エピローグ".into(),
+                },
+            ],
+        };
+        let toaru_g = FlowchartGraph::extract_from_toaru_map(
+            "NPJH-50700",
+            Some(&map_data),
+            &[
+                (0, "D1_0700_KMJ".into()),
+                (1, "D4_1100_KMJ".into()),
+                (2, "D1_0700_PAN".into()),
+            ],
+        );
+        assert_eq!(toaru_g.nodes.len(), 2);
+        assert_eq!(toaru_g.edges.len(), 1);
+        assert_eq!(toaru_g.nodes[0].kind, FlowchartNodeKind::Start);
+        assert_eq!(toaru_g.nodes[1].kind, FlowchartNodeKind::Ending);
     }
 }

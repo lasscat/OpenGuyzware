@@ -167,3 +167,27 @@ Verified across **674/674 scripts** (99,708 instructions, 58 unique opcodes, all
   - `1800` (`FLOWMAP_NODE`, 799×, `rsz=16`): `(node_id: u32 [0..441], 0)` matching `flowmap.dat/map.dat` (442 nodes, 552 edges).
   - `1900` (`HAGANAI_MODE_1900`, 85×, `rsz=16`): `(enable: u32 [0/1], mode_id: u32 [1..3])`.
   - `1500` (`LIVE2D_CMD`, 47,451×): adds subcmds `15, 19, 22, 24` (see `live2d-moc-mtn.md`).
+
+---
+
+## Gen 1.1b `.obj` Dialect Delta (*Ookami Kakushi*, `ULJM-05413`)
+
+Verified across **176/176 scripts** (76,071 instructions, 59 unique opcodes, `zz1=176`, `zz2=76` all `OP 101`, `zz3=34,413` exact `OP 100`, entry `A_AA01A` `sid=0`, debug menu `StartPoint` `sid=175`):
+- **`OP 100` / `OP 104`**: Gen 1.1 header `(i16 voice_id, i16 speaker_id, u32 char_len, utf16[len])` **+ mandatory trailing `u32 wait_flag`** (`0` or `2`).
+- **`OP 700` (`CHAPTER_TITLE`)**: `(str_len: u32, utf16[len], is_alt: u16, flag: u32)` (`is_alt==1` matches `OP 708` on all 27 story alt-scenes).
+- **`OP 602`**: routes IDs `3..193` to `se.afs` (looping ambient SE).
+- **10 New Opcodes**: `101` (`CHOICE`, 76×, `(count, [(target, str_len, utf16); count])`), `102` (`PAGE_WAIT`, 15,971×, `(0, 0)`), `207`/`210`/`217` (6-`i32` image layers), `222`/`224` (`LAYER_GROUP_BEGIN/END`, 169 matched pairs), `403` (`SCREEN_FX_403`, 38×), `708` (`ALT_SCENE_MARK`, 28× matching `loadscriptimage col[5]`), `709` (`ACTPEDIA_UNLOCK`, 184×, `(ap_id, update_level, str_len, utf16)`).
+
+---
+
+## Gen 2.2 `.obj` Dialect Delta (*Henneko*, `ULJM-06305`)
+
+Verified across **322/322 scripts** (112,042 instructions, 50 unique opcodes, `zz1=322`, `zz2=241` across `101/1006/1008`, `zz3=20,566` exact `OP 100`, entry `A_K00_prologue` `sid=0`):
+- **Trailing Line-Map / Filename Footer (322/322 exact)**: after the last instruction record, every `.obj` appends `u32le source_line[insn_count]` + `u32le fn_char_len` + `utf16le["<stem>.txt"]`.
+- **Breaking Core Opcode Layouts**:
+  - `OP 0` (`VAR_SET`, 15,131×): 6-word `(scope, var_id, op, rhs_type=2, rhs_value, 0)`.
+  - `OP 1` (`IF_GUARD`, 10,133×): **UTF-16LE expression string** `(u32 char_len, utf16le[char_len], u32 then_target, i32 else_or_mid_target, u32 end_target)` (e.g. `"?L310==1"`, `"?G9==0 && ?L10>=3"`).
+  - `OP 100` (`MSG`, 20,566×): **16-byte header** `(u32 flags=0, i32 voice_id, i32 speaker_id, u32 char_len, utf16le[char_len])`.
+  - `OP 101` (`CHOICE`, 159×): renumbered choice menu (`2..9` options, `(target, utf16 label, cond_count)`).
+  - `OP 1080` (`LIVE2D_CMD`, 5,050×): renumbered Live2D dispatch (same subcmd schema as `OP 1500`).
+- **Additional New / Repurposed Opcodes**: `102` (sync, 2,510×), `450` (screen fx, 53×), `512` (RGB portrait tint, 52×), `513` (slot clear, 10,078×), `515` (portrait state/accessory, 4,993×), `516` (portrait mode, 24×), `714` (screen zoom/offset, 53×), `1003` (Map Select, 19×), `1004`/`1005` (Daihinmin minigame, 18× each), `1006` (6s timed choice, 52×), `1007`/`1008` (Live2D interactive scene/branch, 97×/30×), `1009` (Manpu emoticon `0..18`, 1,284×), `1010`/`1011` (checkpoint/fx, 49×/8×).

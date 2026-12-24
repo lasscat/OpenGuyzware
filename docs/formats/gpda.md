@@ -49,12 +49,18 @@ Offset  Size  Type       Field
 3. **Un-Suffixed Gzip Payloads (Gen 2.0c / Gen 2.1)**:
    - Payloads named `BG01A.gim` (*Haganai*, **all 1,900 `.gim` files in `RES.DAT`**), or `ef_light.gim`, `tt_guyzware.gim`, `scriptname.txt` (*Oreimo 2*), begin with gzip magic `1F 8B 08 00` despite lacking a `.gz` suffix.
    - **Rule**: Always inspect the first 2 bytes (`[0x1F, 0x8B]`) to transparently gunzip payload streams.
-4. **Zero-Filled Padding Entry (Gen 2.0c — *Haganai Portable*)**:
-   - `INSDIR/RES.DAT` contains a 166,295,488-byte (~158.6 MB) raw zero-filled `dummy.dat` entry at slot 0 (`magic = 00 00 00 00`).
-5. **Recursive Nesting**:
+4. **Zero-Filled Padding Entries (Gen 2.0c & Gen 2.2)**:
+   - *Haganai Portable* (`RES.DAT/dummy.dat`, 166,295,488 B) and *Henneko* (`RES.DAT/adummy.dat`, 36,800,076 B) contain raw zero-filled alignment entries (`magic = 00 00 00 00`).
+5. **Inner Trailing Spaces (Gen 1.1b — *Ookami Kakushi*)**:
+   - `first.dat` and `resource.dat` top-level entries carry **0** trailing spaces, while all 10 inner entries of `first.dat/text.dat` carry trailing ASCII spaces (`"utf8.txt.gz "`, `"scriptname.txt.gz "`, ...).
+6. **Recursive Nesting**:
    - Entries whose payload starts with `GPDA` are nested child archives (offsets inside a nested GPDA are **relative to the start of that nested GPDA**, whereas offsets in `seekmap` are **absolute from the start of the root `resource.dat`/`RES.DAT`**).
-5. **Anonymous Index-Only GPDAs (`name_offset == 0`)**:
-   - Character sprite bundles stored under `image_charactor/*.gim` (in *Toradora*, *Oreimo 1*, and *Oreimo 2*) decompress to nested `GPDA` containers whose entries have `name_offset == 0` (no filename table). These pack multiple `MIG.00.1PSP` body/face layers alongside small layout blobs indexed purely by slot number.
+7. **Anonymous Index-Only GPDAs (`name_offset == 0`) — Layered 2D Bust-Up Sprite Bundles**:
+   - Character sprite bundles stored under `image_charactor/*.gim` (*Ookami Kakushi*, 855 × **13-slot** bundles, gzip `1F 8B 08 08`) and `script_charactor.dat/*.gim` (*Henneko*, 181 × **22-slot** bundles, gzip `1F 8B 08 00`) decompress to anonymous `GPDA` containers (`name_offset == 0`):
+     - Slot `0`: ASCII canvas/crop rect (`"x,y,w,h,"`)
+     - Slot `1`: ASCII two-line eye/face and mouth/lip-sync patch rects
+     - Slot `2`: `512×512` `INDEX8` linear (`order=0`) base body `MIG.00.1PSP`
+     - Slots `3..N-1`: optional linear `INDEX8` expression/blink/mouth patch GIMs (0 bytes when unused).
 
 ---
 

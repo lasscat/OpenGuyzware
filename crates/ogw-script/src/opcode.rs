@@ -92,6 +92,16 @@ pub enum OperandFormat {
     HaganaiAaaChoice,
     /// Gen 2.0c `OP 1014`: Haganai Neighbor's Club AAA character expression preset table
     HaganaiAaaExprPreset,
+    /// Gen 1.1b `OP 709`: Ookami Kakushi Actpedia unlock `(ap_id, update_level, utf16 msg)`.
+    ActpediaUnlock,
+    /// Gen 2.2 `OP 1`: Henneko UTF-16LE boolean expression guard `(expr, then, else, end)`.
+    Gen22IfGuard,
+    /// Gen 2.2 `OP 1003`: Henneko map select `(count, [(script_id, place_id, char_icon); count])`.
+    HennekoMapSelect,
+    /// Gen 2.2 `OP 1006`: Henneko timed choice prompt `(count, default_flag, timeout_ms, items)`.
+    TimedChoice,
+    /// Gen 2.2 `OP 1009`: Henneko Manpu emoticon overlay `(manpu_id, slot, ox, oy, flag, 0)`.
+    ManpuOverlay,
     /// Fixed float/int mixed records (`OP 407`, `OP 408`, `OP 811`, `OP 813`, `OP 815`, `OP 821`, `OP 1019`, `OP 1705`)
     MixedWords,
 }
@@ -146,12 +156,26 @@ impl OpcodeTable {
         matches!(self.generation, EngineGeneration::Gen2_0c)
     }
 
+    /// Returns true if this engine generation uses the Gen 1.1b (*Ookami Kakushi*)
+    /// dialect (`OP 100/104` trailing `u32 wait_flag`, `OP 101` choice, `OP 102` page wait,
+    /// `OP 700` trailing `(u16, u32)`, `OP 709` Actpedia unlock, `OP 602` -> `se.afs`).
+    pub const fn is_gen11b(&self) -> bool {
+        matches!(self.generation, EngineGeneration::Gen1_1b)
+    }
+
+    /// Returns true if this engine generation uses the Gen 2.2 (*Henneko*)
+    /// dialect (trailing source-line footer, `OP 1` UTF-16LE expr, 16-byte `OP 100`,
+    /// renumbered `OP 101`/`OP 1080`, `OP 1003..1011`).
+    pub const fn is_gen22(&self) -> bool {
+        matches!(self.generation, EngineGeneration::Gen2_2)
+    }
+
     /// Looks up the specification for `code`. Returns `None` only for genuinely unmapped opcodes.
     pub fn lookup(&self, code: u16) -> Option<&'static OpcodeSpec> {
         ALL_OPCODES.iter().find(|spec| spec.code == code)
     }
 
-    /// Returns all 124 registered opcode specifications.
+    /// Returns all 143 registered opcode specifications.
     pub fn all_specs() -> &'static [OpcodeSpec] {
         ALL_OPCODES
     }
@@ -1044,6 +1068,141 @@ pub const ALL_OPCODES: &[OpcodeSpec] = &[
         format: OperandFormat::FixedI32,
         description: "Gen 2.0c populate Tomo-chan Zannen-do rank score into L[997]",
     },
+    // --- Gen 1.1b (Ookami Kakushi) Opcodes ---
+    OpcodeSpec {
+        code: 101,
+        mnemonic: "CHOICE_101",
+        category: OpcodeCategory::Dialogue,
+        format: OperandFormat::ChoiceMenu,
+        description: "Gen 1.1b / Gen 2.2 player choice menu (indexed in zz2.tmp)",
+    },
+    OpcodeSpec {
+        code: 102,
+        mnemonic: "PAGE_WAIT",
+        category: OpcodeCategory::Dialogue,
+        format: OperandFormat::FixedI32,
+        description: "Gen 1.1b page break wait / Gen 2.2 message sync (0, 0)",
+    },
+    OpcodeSpec {
+        code: 207,
+        mnemonic: "LAYER_207_SET",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::ImageLayer,
+        description: "Gen 1.1b auxiliary image layer (slot 207)",
+    },
+    OpcodeSpec {
+        code: 210,
+        mnemonic: "LAYER_210_SET",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::ImageLayer,
+        description: "Gen 1.1b auxiliary image layer (slot 210)",
+    },
+    OpcodeSpec {
+        code: 217,
+        mnemonic: "LAYER_217_SET",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::ImageLayer,
+        description: "Gen 1.1b auxiliary image layer (slot 217)",
+    },
+    OpcodeSpec {
+        code: 222,
+        mnemonic: "LAYER_GROUP_BEGIN",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::FixedI32,
+        description: "Gen 1.1b begin paired layer setup group (group_id, 0)",
+    },
+    OpcodeSpec {
+        code: 224,
+        mnemonic: "LAYER_GROUP_END",
+        category: OpcodeCategory::VisualLayer,
+        format: OperandFormat::FixedI32,
+        description: "Gen 1.1b end paired layer setup group (group_id, 0)",
+    },
+    OpcodeSpec {
+        code: 403,
+        mnemonic: "SCREEN_FX_403",
+        category: OpcodeCategory::CameraEffect,
+        format: OperandFormat::FixedI32,
+        description: "Gen 1.1b paired screen filter/vignette toggle (6 i32 params)",
+    },
+    OpcodeSpec {
+        code: 708,
+        mnemonic: "ALT_SCENE_MARK",
+        category: OpcodeCategory::ScriptSystem,
+        format: OperandFormat::FixedI32,
+        description: "Gen 1.1b alternate-branch script marker (matches loadscriptimage col[5])",
+    },
+    OpcodeSpec {
+        code: 709,
+        mnemonic: "ACTPEDIA_UNLOCK",
+        category: OpcodeCategory::GameUi,
+        format: OperandFormat::ActpediaUnlock,
+        description: "Gen 1.1b unlock/update Actpedia entry (ap_id, update_level, utf16 message)",
+    },
+    // --- Gen 2.2 (Henneko) Opcodes ---
+    OpcodeSpec {
+        code: 450,
+        mnemonic: "SCREEN_FX_450",
+        category: OpcodeCategory::CameraEffect,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.2 screen blur/distortion effect (enable, mode, param, a, b, 0)",
+    },
+    OpcodeSpec {
+        code: 512,
+        mnemonic: "CHARA_RGB_TINT",
+        category: OpcodeCategory::Portrait,
+        format: OperandFormat::PortraitTint,
+        description: "Gen 2.2 2D portrait lighting RGB tint (u16 r, g, b)",
+    },
+    OpcodeSpec {
+        code: 513,
+        mnemonic: "CHARA_SLOT_CLEAR",
+        category: OpcodeCategory::Portrait,
+        format: OperandFormat::PortraitParam,
+        description: "Gen 2.2 portrait slot hide/clear trigger (slot, 0)",
+    },
+    OpcodeSpec {
+        code: 515,
+        mnemonic: "CHARA_STATE_515",
+        category: OpcodeCategory::Portrait,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.2 portrait state/accessory parameter (0, slot, val, -1, -1, -1)",
+    },
+    OpcodeSpec {
+        code: 516,
+        mnemonic: "CHARA_MODE_516",
+        category: OpcodeCategory::Portrait,
+        format: OperandFormat::FixedI16,
+        description: "Gen 2.2 special portrait mode toggle (slot, enable, param, ...)",
+    },
+    OpcodeSpec {
+        code: 714,
+        mnemonic: "SCREEN_ZOOM_714",
+        category: OpcodeCategory::CameraEffect,
+        format: OperandFormat::FixedI32,
+        description: "Gen 2.2 screen offset/zoom/fade (a, b, duration_ms, ...)",
+    },
+    OpcodeSpec {
+        code: 1006,
+        mnemonic: "TIMED_CHOICE",
+        category: OpcodeCategory::Dialogue,
+        format: OperandFormat::TimedChoice,
+        description: "Gen 2.2 6s timed choice prompt (indexed in zz2.tmp)",
+    },
+    OpcodeSpec {
+        code: 1009,
+        mnemonic: "MANPU_OVERLAY",
+        category: OpcodeCategory::Portrait,
+        format: OperandFormat::ManpuOverlay,
+        description: "Gen 2.2 Manpu anime emoticon overlay (manpu_id 0..18, slot, ox, oy, flag)",
+    },
+    OpcodeSpec {
+        code: 1080,
+        mnemonic: "LIVE2D_CMD_1080",
+        category: OpcodeCategory::Live2D,
+        format: OperandFormat::Live2dCommand,
+        description: "Gen 2.2 renumbered Live2D 1.x command dispatch (same schema as OP 1500)",
+    },
 ];
 
 #[cfg(test)]
@@ -1052,12 +1211,12 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn opcode_table_has_124_unique_entries() {
+    fn opcode_table_has_143_unique_entries() {
         let mut codes = BTreeSet::new();
         for spec in ALL_OPCODES {
             assert!(codes.insert(spec.code), "duplicate opcode {}", spec.code);
         }
-        assert_eq!(codes.len(), 124);
+        assert_eq!(codes.len(), 143);
         let tbl = OpcodeTable::for_generation(EngineGeneration::Gen2_1);
         assert_eq!(tbl.lookup(100).unwrap().mnemonic, "MSG");
         assert_eq!(tbl.lookup(713).unwrap().mnemonic, "PLACE_DISPLAY");

@@ -28,7 +28,9 @@ use winit::window::{Window, WindowId};
 use crate::audio_player::AudioPlayer;
 use crate::gamepad::GamepadController;
 use crate::library_ui::{render_library_ui, LibraryAction, LibraryCoverTextures};
-use crate::model::{filter_seekmap_entries, AssetCatalog, DecodedLayer};
+use crate::model::{
+    filter_seekmap_entries, is_previewable_asset_name, AssetCatalog, DecodedLayer,
+};
 use crate::vn_player::VnSession;
 
 #[derive(Parser)]
@@ -2024,7 +2026,7 @@ impl DesktopApp {
                                 ui.label("Filter:");
                                 ui.text_edit_singleline(&mut self.search_query);
                             });
-                            ui.checkbox(&mut self.gim_only, "GIM textures only");
+                            ui.checkbox(&mut self.gim_only, "Previewable textures / models only");
                             ui.separator();
 
                             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -2046,13 +2048,12 @@ impl DesktopApp {
                                                     .preview
                                                     .as_ref()
                                                     .is_some_and(|p| p.source_path == entry.path);
-                                                let low = entry.name.to_ascii_lowercase();
-                                                let is_gim = low.ends_with(".gim")
-                                                    || low.ends_with(".gim.gz");
+                                                let is_previewable =
+                                                    is_previewable_asset_name(&entry.name);
                                                 let label =
                                                     format!("{} ({} B)", entry.name, entry.size);
                                                 if ui.selectable_label(selected, label).clicked()
-                                                    && is_gim
+                                                    && is_previewable
                                                 {
                                                     pending_seekmap_gim = Some((*entry).clone());
                                                 }

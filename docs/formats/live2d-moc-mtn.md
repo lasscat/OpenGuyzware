@@ -132,6 +132,13 @@ Confirmed via live O.I.S. scripts (`AKYO_0020T`, `_BKIR_0004T`, `FAYA_0034T`) an
 
 ---
 
+## 5. Gen 2.2 (*Henneko*) & `.lbd` Bundles (*Toaru Ensemble*)
+
+- **Gen 2.2 (*Henneko*, `ULJM-06305`)**: 18 `moc\x09` models + 78 UTF-8 `.mtn` + 26 `512×512` `INDEX8` `.gim` atlases (11 swizzled `order=1`, 15 unswizzled `order=0`), controlled by **renumbered `OP 1080`** (5,050 calls across 47 scripts; `0` calls to `OP 1500`; subcmds `2, 3, 4, 6, 7, 12, 13, 14, 15, 16, 20`; `sub=2` always loads 2 models).
+- **Toaru Ensemble (`NPJH-50700`) `.lbd` Bundles**: 10 self-contained `.lbd` archives inside `DATA.cpk` (`u32 ver=8`, `u32 first_chunk_off`, ASCII motion + `PARAM_*` name list, then 16-byte chunk stream `(u32 type, u32 chunk_len, u32 param_a, u32 param_b)` where `type=0` is raw `moc\x09`, `type=1` is raw `512×512` `INDEX8` `MIG.00.1PSP`, `type=2` is UTF-8 `.mtn`, and `type=3..7` are metadata/variant flags). Total: 10 `.moc` (all `0x88888888` EOF), 180 UTF-8 `.mtn`, 22 `.gim` atlases.
+
+---
+
 ## HiDPI Advantage
 
 Because `.moc` drawables are floating-point triangle meshes textured from `.gim` atlases, `ogw-live2d` evaluates the deformer tree in full `f32` precision and `ogw-gfx::SceneCompositor` rasterizes the indexed `MeshCommand`s directly at **native display resolution (1080p/4K/mobile retina)** inside the `480×272` virtual coordinate space.

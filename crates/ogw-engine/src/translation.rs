@@ -242,6 +242,40 @@ pub fn extract_translation_template(
                     },
                 );
             }
+            IrOp::TimedChoice { options, .. } => {
+                let orig_opts: Vec<String> = options.iter().map(|o| o.text.clone()).collect();
+                let empty_opts = vec![String::new(); orig_opts.len()];
+                entries.insert(
+                    insn.source_index,
+                    TranslationEntry {
+                        kind: TranslationEntryKind::Choice,
+                        speaker: None,
+                        original: None,
+                        translation: None,
+                        original_options: orig_opts,
+                        options: empty_opts,
+                        original_cancel: None,
+                        cancel: None,
+                        ruby_tags: Vec::new(),
+                    },
+                );
+            }
+            IrOp::ActpediaUnlock { message, .. } if !message.is_empty() => {
+                entries.insert(
+                    insn.source_index,
+                    TranslationEntry {
+                        kind: TranslationEntryKind::Banner,
+                        speaker: None,
+                        original: Some(message.clone()),
+                        translation: Some(String::new()),
+                        original_options: Vec::new(),
+                        options: Vec::new(),
+                        original_cancel: None,
+                        cancel: None,
+                        ruby_tags: Vec::new(),
+                    },
+                );
+            }
             IrOp::SetChapterTitle { title } if !title.is_empty() => {
                 entries.insert(
                     insn.source_index,
@@ -428,6 +462,28 @@ pub fn apply_translation_overrides(
                     applied += 1;
                 }
             }
+            IrOp::TimedChoice { options, .. } => {
+                let mut changed = false;
+                if let Some((opt_trs, _)) = overrides.option_overrides.get(&idx) {
+                    for (opt, tr) in options.iter_mut().zip(opt_trs.iter()) {
+                        if !tr.is_empty() {
+                            opt.text = tr.clone();
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    applied += 1;
+                }
+            }
+            IrOp::ActpediaUnlock { message, .. } => {
+                if let Some(tr) = overrides.text_overrides.get(&idx) {
+                    if !tr.is_empty() {
+                        *message = tr.clone();
+                        applied += 1;
+                    }
+                }
+            }
             IrOp::SetChapterTitle { title } => {
                 if let Some(tr) = overrides.text_overrides.get(&idx) {
                     if !tr.is_empty() {
@@ -527,8 +583,8 @@ pub fn resolve_translation_override_file(
     None
 }
 
-/// Validates inline ruby (`《base：reading》`), emphasis (`≪...≫`), and extended angle tags
-/// (`<color=#RRGGBB>`, `<w=NNN>`, `<v=NNN>`) inside a translated string.
+/// Validates inline ruby (`《base：reading》` and Toaru `¶base《reading》`), emphasis (`≪...≫`),
+/// and extended angle tags (`<color=#RRGGBB>`, `<w=NNN>`, `<v=NNN>`) inside a translated string.
 pub fn validate_inline_tags(text: &str) -> Vec<String> {
     let mut errors = Vec::new();
     let chars: Vec<(usize, char)> = text.char_indices().collect();
@@ -536,6 +592,34 @@ pub fn validate_inline_tags(text: &str) -> Vec<String> {
     while i < chars.len() {
         let (bidx, ch) = chars[i];
         match ch {
+            '¶' => {
+                // *Toaru Ensemble* `.ssb` ruby syntax: `¶base《reading》`
+                let rest = &text[bidx + ch.len_utf8()..];
+                if let Some(open_rel) = rest.find('《') {
+                    let base = &rest[..open_rel];
+                    let after_open = &rest[open_rel + '《'.len_utf8()..];
+                    if let Some(close_rel) = after_open.find('》') {
+                        let reading = &after_open[..close_rel];
+                        if base.is_empty() || reading.is_empty() {
+                            errors.push(format!(
+                                "Toaru ruby tag ¶{base}《{reading}》 has empty base or reading"
+                            ));
+                        }
+                        let after = bidx
+                            + ch.len_utf8()
+                            + open_rel
+                            + '《'.len_utf8()
+                            + close_rel
+                            + '》'.len_utf8();
+                        while i < chars.len() && chars[i].0 < after {
+                            i += 1;
+                        }
+                        continue;
+                    } else {
+                        errors.push("unclosed Toaru ruby tag '¶...《' (missing '》')".into());
+                    }
+                }
+            }
             '《' => {
                 let rest = &text[bidx + ch.len_utf8()..];
                 if let Some(close_rel) = rest.find('》') {
@@ -884,5 +968,81 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validates_toaru_ruby_and_translates_timed_choice_and_actpedia() {
+        assert!(validate_inline_tags("これは¶空間移動《テレポート》だ").is_empty());
+        assert!(!validate_inline_tags("¶《テレポート》").is_empty());
+        assert!(!validate_inline_tags("¶空間移動《unclosed").is_empty());
+
+        use ogw_script::{ChoiceOption, IrInstruction};
+        let mut ir = IrScript {
+            script_id: Some(0),
+            name: Some("TEST".into()),
+            generation: ogw_vfs::EngineGeneration::Gen2_2,
+            compile_timestamp: String::new(),
+            instructions: vec![
+                IrInstruction {
+                    source_index: 1,
+                    opcode: 709,
+                    op: IrOp::ActpediaUnlock {
+                        ap_id: 1,
+                        update_level: 1,
+                        message: "九澄博士の情報が登録されました。".into(),
+                    },
+                },
+                IrInstruction {
+                    source_index: 2,
+                    opcode: 1006,
+                    op: IrOp::TimedChoice {
+                        default_flag: -1,
+                        timeout_ms: 6000,
+                        options: vec![
+                            ChoiceOption {
+                                target_insn: 3,
+                                text: "見に行く".into(),
+                                condition: None,
+                            },
+                            ChoiceOption {
+                                target_insn: 4,
+                                text: "逃げる".into(),
+                                condition: None,
+                            },
+                        ],
+                    },
+                },
+            ],
+        };
+
+        let tpl = extract_translation_template("ULJM-06305", 0, "TEST", &ir);
+        assert_eq!(tpl.entries.len(), 2);
+        assert_eq!(tpl.entries[&1].kind, TranslationEntryKind::Banner);
+        assert_eq!(tpl.entries[&2].kind, TranslationEntryKind::Choice);
+
+        let patch = r#"{
+            "1": "Hiroshi Kuzumi added to Actpedia.",
+            "2": ["Go look", "Run away"]
+        }"#;
+        let check = verify_script_translation(&ir, patch);
+        assert!(check.errors.is_empty());
+        assert_eq!(check.translated_entries, 2);
+
+        let ov = ScriptTranslationOverrides::from_json_str(patch).unwrap();
+        let applied = apply_translation_overrides(&mut ir, &ov);
+        assert_eq!(applied, 2);
+        match &ir.instructions[0].op {
+            IrOp::ActpediaUnlock { message, .. } => {
+                assert_eq!(message, "Hiroshi Kuzumi added to Actpedia.");
+            }
+            _ => panic!("expected ActpediaUnlock"),
+        }
+        match &ir.instructions[1].op {
+            IrOp::TimedChoice { options, .. } => {
+                assert_eq!(options[0].text, "Go look");
+                assert_eq!(options[1].text, "Run away");
+            }
+            _ => panic!("expected TimedChoice"),
+        }
     }
 }

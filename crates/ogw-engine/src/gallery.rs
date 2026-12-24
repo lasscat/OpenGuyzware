@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use ogw_audio::{AfsReader, AwbReader};
-use ogw_script::{decode_shift_jis, HaganaiAlbumList};
-use ogw_vfs::{format_disc_id, maybe_gunzip, EngineGeneration, MountedVfs, SeekmapEntry};
+use ogw_audio::{AcbCueTable, AfsReader, AwbReader};
+use ogw_script::{decode_shift_jis, HaganaiAlbumList, HennekoAlbumList, ToaruAlbumTable};
+use ogw_vfs::{
+    format_disc_id, maybe_gunzip, CpkArchive, EngineGeneration, MountedVfs, SeekmapEntry,
+};
 use ogw_video::PsmfDemuxer;
 use serde::{Deserialize, Serialize};
 
@@ -331,7 +333,106 @@ fn build_cg_gallery_groups(
     vfs: &mut MountedVfs,
     resolver: &SceneAssetResolver,
 ) -> Vec<CgGalleryGroup> {
-    // 0. Gen 1.0 loose filesystem CGs (`data/bg/cgNNN_M.gim` grouped by `cgNNN` prefix)
+    // 0. `CpkAno` (*Anohana*): CGs from `GRAPH.CPK` `EVE*.PSP` entries (131 CGs).
+    if vfs.features().generation == EngineGeneration::CpkAno {
+        if vfs.umd().exists("PSP_GAME/USRDIR/GRAPH.CPK") {
+            if let Ok(cpk_bytes) = vfs.umd_mut().read_file("PSP_GAME/USRDIR/GRAPH.CPK") {
+                if let Ok(cpk) = CpkArchive::parse(&cpk_bytes) {
+                    let mut eves: Vec<String> = cpk
+                        .entries()
+                        .iter()
+                        .filter_map(|e| {
+                            let up = e.file_name.to_ascii_uppercase();
+                            (up.starts_with("EVE") && up.ends_with(".PSP"))
+                                .then(|| e.file_name.clone())
+                        })
+                        .collect();
+                    eves.sort_by_key(|s| s.to_ascii_uppercase());
+                    return eves
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, name)| CgGalleryGroup {
+                            index,
+                            title: name.strip_suffix(".PSP").unwrap_or(&name).to_string(),
+                            event_image_ids: vec![index],
+                            commentary_ids: Vec::new(),
+                            thumbnail_path: None,
+                            album_voice_path: None,
+                            loose_gim_paths: vec![name],
+                        })
+                        .collect();
+                }
+            }
+        }
+        return Vec::new();
+    }
+
+    // 0b. `CpkSsb` (*Toaru Ensemble*): CGs from `DATA.cpk/albumData.bin` (97 CGs + 2 movies).
+    if vfs.features().generation == EngineGeneration::CpkSsb {
+        if vfs.umd().exists("PSP_GAME/USRDIR/DATA.cpk") {
+            if let Ok(cpk_bytes) = vfs.umd_mut().read_file("PSP_GAME/USRDIR/DATA.cpk") {
+                if let Ok(cpk) = CpkArchive::parse(&cpk_bytes) {
+                    if let Some(ae) = cpk.find("albumData.bin") {
+                        if let Ok(raw) = cpk.read_entry_decompressed(&cpk_bytes, ae) {
+                            if let Ok(table) = ToaruAlbumTable::parse(&raw) {
+                                return table
+                                    .entries
+                                    .into_iter()
+                                    .filter(|e| e.filename.to_ascii_lowercase().ends_with(".gim"))
+                                    .enumerate()
+                                    .map(|(index, e)| CgGalleryGroup {
+                                        index,
+                                        title: e.title,
+                                        event_image_ids: vec![e.id as usize],
+                                        commentary_ids: Vec::new(),
+                                        thumbnail_path: None,
+                                        album_voice_path: None,
+                                        loose_gim_paths: vec![e.filename],
+                                    })
+                                    .collect();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Vec::new();
+    }
+
+    // 0c. Gen 2.2 (*Henneko*): `first.dat/cginfo.dat/AlbumList.txt` (80 CGs).
+    if vfs.features().generation == EngineGeneration::Gen2_2 {
+        let raw_opt = vfs
+            .first_dat()
+            .ok()
+            .and_then(|first| first.open_nested("cginfo").ok())
+            .and_then(|cg| {
+                cg.read_raw("AlbumList.txt")
+                    .or_else(|_| cg.read_raw("albumlist.txt"))
+                    .ok()
+                    .map(|b| b.to_vec())
+            });
+        if let Some(raw) = raw_opt {
+            if let Ok(album) = HennekoAlbumList::parse(&raw) {
+                if !album.entries.is_empty() {
+                    return album
+                        .entries
+                        .into_iter()
+                        .map(|e| CgGalleryGroup {
+                            index: e.index,
+                            title: e.title,
+                            event_image_ids: e.event_image_ids,
+                            commentary_ids: e.commentary_ids,
+                            thumbnail_path: None,
+                            album_voice_path: None,
+                            loose_gim_paths: Vec::new(),
+                        })
+                        .collect();
+                }
+            }
+        }
+    }
+
+    // 0d. Gen 1.0 loose filesystem CGs (`data/bg/cgNNN_M.gim` grouped by `cgNNN` prefix)
     if vfs.features().is_loose_filesystem {
         let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for f in vfs.list_usrdir_files("data/bg/") {
@@ -470,11 +571,65 @@ fn build_cg_gallery_groups(
 }
 
 fn build_music_and_commentary_tracks(
-    vfs: &MountedVfs,
+    vfs: &mut MountedVfs,
     comment_titles: &BTreeMap<usize, String>,
 ) -> (Vec<MusicTrackEntry>, Vec<MusicTrackEntry>) {
     let mut bgm = Vec::new();
     let mut commentary = Vec::new();
+
+    if vfs.features().generation == EngineGeneration::CpkAno {
+        if vfs.umd().exists("PSP_GAME/USRDIR/BGM.acb") {
+            if let Ok(acb_bytes) = vfs.umd_mut().read_file("PSP_GAME/USRDIR/BGM.acb") {
+                if let Ok(acb) = AcbCueTable::parse(&acb_bytes) {
+                    for (idx, cue) in acb.cues().iter().enumerate() {
+                        bgm.push(MusicTrackEntry {
+                            index: idx,
+                            bank_path: "PSP_GAME/USRDIR/BGM.AWB".to_string(),
+                            bank_label: cue.name.clone(),
+                            is_afs: false,
+                            is_commentary: false,
+                            is_loose_file: true,
+                            track_id: cue.awb_id as usize,
+                            title: cue.name.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        return (bgm, commentary);
+    }
+
+    if vfs.features().generation == EngineGeneration::CpkSsb {
+        if vfs.umd().exists("PSP_GAME/USRDIR/STRM.cpk") {
+            if let Ok(cpk_bytes) = vfs.umd_mut().read_file("PSP_GAME/USRDIR/STRM.cpk") {
+                if let Ok(cpk) = CpkArchive::parse(&cpk_bytes) {
+                    let mut bgms: Vec<String> = cpk
+                        .entries()
+                        .iter()
+                        .filter_map(|e| {
+                            let up = e.file_name.to_ascii_uppercase();
+                            (up.starts_with("BGM") && up.ends_with(".ADX"))
+                                .then(|| e.file_name.clone())
+                        })
+                        .collect();
+                    bgms.sort_by_key(|s| s.to_ascii_uppercase());
+                    for (idx, name) in bgms.into_iter().enumerate() {
+                        bgm.push(MusicTrackEntry {
+                            index: idx,
+                            bank_path: "PSP_GAME/USRDIR/STRM.cpk".to_string(),
+                            bank_label: name.clone(),
+                            is_afs: false,
+                            is_commentary: false,
+                            is_loose_file: true,
+                            track_id: idx,
+                            title: name.strip_suffix(".adx").unwrap_or(&name).to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        return (bgm, commentary);
+    }
 
     if vfs.features().is_loose_filesystem {
         let mut loose_bgms: Vec<String> = vfs
@@ -519,7 +674,7 @@ fn build_music_and_commentary_tracks(
     for f in vfs.umd().list_files() {
         let base = f.path.rsplit('/').next().unwrap_or(&f.path);
         let low = base.to_ascii_lowercase();
-        let is_comment = low == "comment.awb";
+        let is_comment = low == "comment.awb" || low == "comment.afs";
         let is_bgm_bank = match low.as_str() {
             "bgm.afs" | "bgm2.afs" | "bgm.awb" => true,
             // On Gen 2.0c (*Haganai Portable*), `music.awb` mirrors `bgm.awb` (21 tracks);
@@ -543,17 +698,31 @@ fn build_music_and_commentary_tracks(
                     .name
                     .clone()
                     .unwrap_or_else(|| format!("{base} #{:02}", i + 1));
-                let idx = bgm.len();
-                bgm.push(MusicTrackEntry {
-                    index: idx,
-                    bank_path: f.path.clone(),
-                    bank_label: base.to_string(),
-                    is_afs: true,
-                    is_commentary: false,
-                    is_loose_file: false,
-                    track_id: i,
-                    title,
-                });
+                if is_comment {
+                    let idx = commentary.len();
+                    commentary.push(MusicTrackEntry {
+                        index: idx,
+                        bank_path: f.path.clone(),
+                        bank_label: base.to_string(),
+                        is_afs: true,
+                        is_commentary: true,
+                        is_loose_file: false,
+                        track_id: i,
+                        title,
+                    });
+                } else {
+                    let idx = bgm.len();
+                    bgm.push(MusicTrackEntry {
+                        index: idx,
+                        bank_path: f.path.clone(),
+                        bank_label: base.to_string(),
+                        is_afs: true,
+                        is_commentary: false,
+                        is_loose_file: false,
+                        track_id: i,
+                        title,
+                    });
+                }
             }
         } else {
             let Ok(awb) = AwbReader::open(reader) else {

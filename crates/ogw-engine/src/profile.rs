@@ -137,30 +137,39 @@ pub const KNOWN_GAMES: &[KnownGame] = &[
         disc_count: 2,
     },
     KnownGame {
-        disc_id: "NPJH-50625",
+        disc_id: "ULJM-05413",
+        title: "Ookami Kakushi",
+        year: 2009,
+        expected_generation: EngineGeneration::Gen1_1b,
+        expected_audio: AudioMiddleware::CriAfsAdxAhx,
+        expected_portrait: PortraitBackend::LayeredSprite2d,
+        disc_count: 1,
+    },
+    KnownGame {
+        disc_id: "ULJM-06115",
         title: "Ano Hi Mita Hana no Namae o Bokutachi wa Mada Shiranai.",
         year: 2012,
-        expected_generation: EngineGeneration::Gen2_1,
+        expected_generation: EngineGeneration::CpkAno,
         expected_audio: AudioMiddleware::CriAwbHca,
-        expected_portrait: PortraitBackend::Live2dV1,
+        expected_portrait: PortraitBackend::Sprite2dAndGmo3d,
         disc_count: 1,
     },
     KnownGame {
-        disc_id: "NPJH-50694",
+        disc_id: "NPJH-50700",
         title: "Toaru Majutsu to Kagaku no Ensemble",
         year: 2013,
-        expected_generation: EngineGeneration::Gen2_1,
-        expected_audio: AudioMiddleware::CriAwbHca,
-        expected_portrait: PortraitBackend::Live2dV1,
+        expected_generation: EngineGeneration::CpkSsb,
+        expected_audio: AudioMiddleware::CriCpkHcaAdx,
+        expected_portrait: PortraitBackend::Live2dAndSup2d,
         disc_count: 1,
     },
     KnownGame {
-        disc_id: "NPJH-50811",
+        disc_id: "ULJM-06305",
         title: "Hentai Ouji to Warawanai Neko.",
         year: 2013,
-        expected_generation: EngineGeneration::Gen2_1,
+        expected_generation: EngineGeneration::Gen2_2,
         expected_audio: AudioMiddleware::CriAwbHca,
-        expected_portrait: PortraitBackend::Live2dV1,
+        expected_portrait: PortraitBackend::Live2dAndLayeredSprite2d,
         disc_count: 1,
     },
 ];
@@ -184,6 +193,9 @@ pub fn canonical_series_save_id(disc_id: &str) -> String {
         "ULJS00123" | "ULJS00124" => "ULJS-00124".to_string(),
         "ULJS00370" | "ULJS00371" | "NPJH50401" => "ULJS-00371".to_string(),
         "ULJS00458" | "ULJS00459" | "NPJH50526" => "ULJS-00459".to_string(),
+        "ULJM06114" | "ULJM06115" | "NPJH50625" => "ULJM-06115".to_string(),
+        "NPJH50694" | "NPJH50700" => "NPJH-50700".to_string(),
+        "ULJM06304" | "ULJM06305" | "NPJH50811" => "ULJM-06305".to_string(),
         _ => ogw_vfs::format_disc_id(disc_id),
     }
 }
@@ -240,5 +252,40 @@ mod tests {
         );
         assert_eq!(canonical_series_save_id("ULJS-00458"), "ULJS-00459");
         assert_eq!(canonical_series_save_id("NPJH-50526"), "ULJS-00459");
+
+        // Milestone 11 verified titles
+        let ookami = lookup_known_game("ULJM-05413").unwrap();
+        assert_eq!(ookami.expected_generation, EngineGeneration::Gen1_1b);
+        assert_eq!(ookami.expected_audio, AudioMiddleware::CriAfsAdxAhx);
+        assert_eq!(ookami.expected_portrait, PortraitBackend::LayeredSprite2d);
+
+        let anohana = lookup_known_game("ULJM-06115").unwrap();
+        assert_eq!(anohana.expected_generation, EngineGeneration::CpkAno);
+        assert_eq!(anohana.expected_audio, AudioMiddleware::CriAwbHca);
+        assert_eq!(
+            anohana.expected_portrait,
+            PortraitBackend::Sprite2dAndGmo3d
+        );
+        assert_eq!(canonical_series_save_id("ULJM-06114"), "ULJM-06115");
+        assert_eq!(canonical_series_save_id("NPJH-50625"), "ULJM-06115");
+
+        let toaru = lookup_known_game("NPJH-50700").unwrap();
+        assert_eq!(toaru.expected_generation, EngineGeneration::CpkSsb);
+        assert_eq!(toaru.expected_audio, AudioMiddleware::CriCpkHcaAdx);
+        assert_eq!(toaru.expected_portrait, PortraitBackend::Live2dAndSup2d);
+        assert_eq!(canonical_series_save_id("NPJH-50694"), "NPJH-50700");
+
+        let henneko = lookup_known_game("ULJM-06305").unwrap();
+        assert_eq!(henneko.expected_generation, EngineGeneration::Gen2_2);
+        assert_eq!(henneko.expected_audio, AudioMiddleware::CriAwbHca);
+        assert_eq!(
+            henneko.expected_portrait,
+            PortraitBackend::Live2dAndLayeredSprite2d
+        );
+        assert_eq!(canonical_series_save_id("ULJM-06304"), "ULJM-06305");
+        assert_eq!(canonical_series_save_id("NPJH-50811"), "ULJM-06305");
+        assert!(lookup_known_game("NPJH-50625").is_none());
+        assert!(lookup_known_game("NPJH-50694").is_none());
+        assert!(lookup_known_game("NPJH-50811").is_none());
     }
 }

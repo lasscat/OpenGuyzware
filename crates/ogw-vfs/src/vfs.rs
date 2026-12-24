@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
-use crate::detect::{detect_disc_features, load_seekmap_from_first_dat, DiscFeatures};
+use crate::cpk::{CpkArchive, CpkEntry};
+use crate::detect::{detect_disc_features, load_seekmap_from_first_dat, DiscFeatures, EngineGeneration};
 use crate::error::{Result, VfsError};
 use crate::gpda::GpdaArchive;
 use crate::gzip::maybe_gunzip;
@@ -69,6 +71,7 @@ pub struct MountedVfs {
     disc_id: Option<String>,
     first_dat_bytes: Option<Vec<u8>>,
     seekmap: Option<Seekmap>,
+    cpk_archives: BTreeMap<String, (String, CpkArchive)>,
     override_dirs: Vec<PathBuf>,
     verify_crc: bool,
 }
@@ -105,15 +108,119 @@ impl MountedVfs {
             None
         };
 
+        let mut cpk_archives = BTreeMap::new();
+        if matches!(
+            features.generation,
+            EngineGeneration::CpkAno | EngineGeneration::CpkSsb
+        ) || (features.has_cpk_archives && !features.has_first_dat)
+        {
+            let cpk_files: Vec<_> = umd
+                .list_files()
+                .into_iter()
+                .filter(|f| {
+                    let p = f.path.to_ascii_lowercase();
+                    p.starts_with("psp_game/usrdir/") && p.ends_with(".cpk")
+                })
+                .collect();
+            for f in cpk_files {
+                if let Ok(archive) = CpkArchive::open_from_umd(&mut umd, &f.path) {
+                    let display_name = f
+                        .path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&f.path)
+                        .to_string();
+                    let key = display_name.to_ascii_lowercase();
+                    cpk_archives.insert(key, (display_name, archive));
+                }
+            }
+        }
+
         Ok(Self {
             umd,
             features,
             disc_id,
             first_dat_bytes,
             seekmap,
+            cpk_archives,
             override_dirs: Vec::new(),
             verify_crc: false,
         })
+    }
+
+    /// Returns the display names of all indexed CRI `CPK ` archives (e.g. `GRAPH.CPK`, `SCRIPT.cpk`, `SE.CPK`).
+    pub fn cpk_archives(&self) -> Vec<&str> {
+        self.cpk_archives
+            .values()
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
+    fn resolve_cpk_key(cpk_name: &str) -> String {
+        let base = cpk_name
+            .replace('\\', "/")
+            .rsplit('/')
+            .next()
+            .unwrap_or(cpk_name)
+            .to_ascii_lowercase();
+        if base.ends_with(".cpk") {
+            base
+        } else {
+            format!("{base}.cpk")
+        }
+    }
+
+    /// Returns the parsed index for a mounted `CPK ` archive by name (case-insensitive, optional `.cpk`).
+    pub fn cpk_archive(&self, cpk_name: &str) -> Option<&CpkArchive> {
+        let key = Self::resolve_cpk_key(cpk_name);
+        self.cpk_archives.get(&key).map(|(_, a)| a)
+    }
+
+    /// Returns the entry list of a mounted `CPK ` archive.
+    pub fn cpk_entry_list(&self, cpk_name: &str) -> Option<&[CpkEntry]> {
+        self.cpk_archive(cpk_name).map(CpkArchive::entries)
+    }
+
+    /// Reads an entry from a mounted `CPK ` archive by filename, transparently decompressing `CRILAYLA`.
+    pub fn read_cpk_file(&mut self, cpk_name: &str, filename: &str) -> Result<Vec<u8>> {
+        let key = Self::resolve_cpk_key(cpk_name);
+        let (_, archive) = self
+            .cpk_archives
+            .get(&key)
+            .ok_or_else(|| VfsError::NotFound(format!("CPK archive {cpk_name}")))?;
+        let entry = archive
+            .find(filename)
+            .ok_or_else(|| VfsError::NotFound(format!("{cpk_name}:{filename}")))?
+            .clone();
+        archive.read_entry_decompressed_from_umd(&mut self.umd, &entry)
+    }
+
+    /// Reads the raw stored bytes of an entry from a mounted `CPK ` archive by filename.
+    pub fn read_cpk_file_raw(&mut self, cpk_name: &str, filename: &str) -> Result<Vec<u8>> {
+        let key = Self::resolve_cpk_key(cpk_name);
+        let (_, archive) = self
+            .cpk_archives
+            .get(&key)
+            .ok_or_else(|| VfsError::NotFound(format!("CPK archive {cpk_name}")))?;
+        let entry = archive
+            .find(filename)
+            .ok_or_else(|| VfsError::NotFound(format!("{cpk_name}:{filename}")))?
+            .clone();
+        archive.read_entry_raw_from_umd(&mut self.umd, &entry)
+    }
+
+    /// Reads an entry from a mounted `CPK ` archive by numeric ID, transparently decompressing `CRILAYLA`.
+    pub fn read_cpk_file_by_id(&mut self, cpk_name: &str, id: u32) -> Result<Vec<u8>> {
+        let key = Self::resolve_cpk_key(cpk_name);
+        let (_, archive) = self
+            .cpk_archives
+            .get(&key)
+            .ok_or_else(|| VfsError::NotFound(format!("CPK archive {cpk_name}")))?;
+        let entry = archive
+            .find_by_id(id)
+            .ok_or_else(|| VfsError::NotFound(format!("{cpk_name}:id={id}")))?
+            .clone();
+        archive.read_entry_decompressed_from_umd(&mut self.umd, &entry)
     }
 
     /// Builder-style helper to push a loose-file override directory on top of the lookup stack.
@@ -636,5 +743,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&umd_dir);
         let _ = std::fs::remove_dir_all(&ov_low);
         let _ = std::fs::remove_dir_all(&ov_high);
+    }
+
+    #[test]
+    fn mounts_cpk_disc_and_reads_entries_by_name_and_id() {
+        let umd_dir = make_temp_dir("cpk_mount");
+        let usrdir = umd_dir.join("PSP_GAME/USRDIR");
+        std::fs::create_dir_all(&usrdir).unwrap();
+
+        let body = vec![0x5Au8; 320];
+        let packed = crate::cpk::encode_crilayla_literal(&body);
+        let script_cpk = crate::cpk::build_synthetic_cpk(
+            1,
+            2048,
+            &[("", "ANO00_CMD.DAT", 0, body.len() as u64, &packed)],
+        );
+        let graph_cpk = crate::cpk::build_synthetic_cpk(1, 2048, &[("", "BG01.PSP", 0, 4, b"PSP!")]);
+        let se_cpk = crate::cpk::build_synthetic_cpk(
+            3,
+            2048,
+            &[("", "se001.hca", 6, 4, b"HCA\0")],
+        );
+
+        std::fs::write(usrdir.join("SCRIPT.cpk"), &script_cpk).unwrap();
+        std::fs::write(usrdir.join("GRAPH.CPK"), &graph_cpk).unwrap();
+        std::fs::write(usrdir.join("SE.CPK"), &se_cpk).unwrap();
+
+        let mut vfs = MountedVfs::open(&umd_dir).unwrap();
+        assert_eq!(vfs.features().generation, EngineGeneration::CpkAno);
+        assert_eq!(vfs.cpk_archives().len(), 3);
+        assert_eq!(vfs.cpk_entry_list("SCRIPT.cpk").unwrap().len(), 1);
+        assert_eq!(vfs.read_cpk_file("script.cpk", "ano00_cmd.dat").unwrap(), body);
+        assert_eq!(vfs.read_cpk_file_raw("SCRIPT.cpk", "ANO00_CMD.DAT").unwrap(), packed);
+        assert_eq!(vfs.read_cpk_file_by_id("SE.CPK", 6).unwrap(), b"HCA\0");
+        assert_eq!(vfs.read_cpk_file("GRAPH", "BG01.PSP").unwrap(), b"PSP!");
+
+        let _ = std::fs::remove_dir_all(&umd_dir);
     }
 }

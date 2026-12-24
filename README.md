@@ -1,6 +1,6 @@
 # OpenGuyzware
 
-**OpenGuyzware** is an open-source, clean-room cross-platform native reimplementation of the **Guyzware** visual novel & adventure game engine—originally used across PlayStation Portable (PSP), PS3, and PS Vita titles including *Oreimo Portable*, *Oreimo Portable ga Tsuzuku Wake ga Nai*, *Toradora! Portable!*, *Suzumiya Haruhi no Yakusoku*, *Suzumiya Haruhi no Tsuisou*, *Haganai Portable*, and more.
+**OpenGuyzware** is an open-source, clean-room cross-platform native reimplementation of the **Guyzware** visual novel & adventure game engine—originally used across PlayStation Portable (PSP), PS3, and PS Vita titles including *Suzumiya Haruhi no Yakusoku*, *Toradora! Portable!*, *Ookami Kakushi*, *Oreimo Portable*, *Suzumiya Haruhi no Tsuisou*, *Haganai Portable*, *Oreimo Portable ga Tsuzuku Wake ga Nai*, *Anohana*, *Toaru Majutsu to Kagaku no Ensemble*, and *Hentai Ouji to Warawanai Neko.* (*Henneko*).
 
 Target platforms: **Windows**, **macOS** (Apple Silicon & Intel), **Linux** (including Steam Deck), and **Android** (`arm64-v8a` Vulkan/GLES + AAudio + `GameActivity` + native `MediaCodec` `.pmf` cutscenes).
 
@@ -12,10 +12,11 @@ Target platforms: **Windows**, **macOS** (Apple Silicon & Intel), **Linux** (inc
 
 - **Native behavioral reimplementation** (like ScummVM / OpenMW / DevilutionX), not a 100% byte-matching MIPS decompilation.
 - **Zero-CLI Game Library Launcher**: Launch `ogw-desktop` with no arguments (or use Android SAF pickers) to scan/add `.iso` images or extracted UMD folders, display real PSP `ICON0.PNG` / `PIC1.PNG` cover art and `PARAM.SFO` titles, automatically pair multi-disc titles under one logical card, and persist per-game mod/translation folders and custom fonts in `library.json`.
-- **Multi-version engine support** via clean `GameProfile` abstractions covering the evolution from Gen 1.0 (*Haruhi no Yakusoku*, 2007) through Gen 2.x (*Oreimo*, *Haganai*, *Anohana*, *Toaru*, *Henneko*, 2011–2013) and future Gen 3.0 PS3/Vita releases.
-- **Dual clean-room portrait runtimes**:
-  - **Live2D 1.x** (`.moc` / `.mtn` / `hit*.txt`) for Gen 2.0 / 2.1+ titles.
-  - **MotionPortrait v1/v2 & Guyzware 3D Union Rigs** (`ITOM` v1 `.mpb` + grayscale `.tga` depth maps, Gen 1.1 `MP_*.dat` / `.fmdl` v1 / `.fgeo2` / `.fskl` / `.fmot` / `.aim`, and Gen 2.0b `.funi` 3D Union bundles with `FMDL` v2 / `FSKL` / `FMOT` / `GIM`) for Gen 1.0, Gen 1.1, and Gen 2.0b titles.
+- **Multi-version engine support** via clean `GameProfile` abstractions covering all 11 verified PSP discs across **10 engine variants**: Gen 1.0 (*Haruhi no Yakusoku*, 2007), Gen 1.1 (*Toradora!*, 2009), Gen 1.1b (*Ookami Kakushi*, 2009), Gen 2.0 (*Oreimo*, 2011), Gen 2.0b (*Haruhi no Tsuisou*, 2011), Gen 2.0c (*Haganai*, 2012), Gen 2.1 (*Oreimo Tsuzuku* D1/D2, 2012), Gen 2.2 (*Henneko*, 2013), plus CPK-era titles *Anohana* (`CpkAno`, 2012) and *Toaru Ensemble* (`CpkSsb`, 2013), and future Gen 3.0 PS3/Vita releases.
+- **Clean-room portrait & 3D runtimes**:
+  - **Live2D 1.x** (`.moc` / `.mtn` / `hit*.txt` + `.lbd` bundles, `OP 1500` & `OP 1080`) for Gen 2.0 / 2.0c / 2.1 / 2.2 / `CpkSsb` titles.
+  - **MotionPortrait v1/v2, Guyzware 3D Union Rigs & Sony `.GMO` 3D** (`ITOM` v1 `.mpb` + grayscale `.tga` depth maps, Gen 1.1 `MP_*.dat` / `.fmdl` v1 / `.fgeo2` / `.fskl` / `.fmot` / `.aim`, Gen 2.0b `.funi` 3D Union bundles, and `CpkAno` Sony `OMG.00.1PSP` `.gmo` models/motions).
+  - **2D Layered Bust-Up & `.sup`/`.PSP` Sprites** (13-slot & 22-slot anonymous GPDA bust-up bundles in *Ookami Kakushi* & *Henneko*, `.sup` TLV sprites in *Toaru Ensemble*, swizzled `.PSP` textures in *Anohana*).
 - **Complete native VN experience & modding**: GPU scene transitions & post-filters (crossfade, horizontal/vertical wipe, iris/curtain mask, flash, camera shake, sepia/monochrome/tint color grading), `160×90` PNG save slot thumbnails with rich metadata (`play_time_secs`, `chapter_title`, `disc_id`, `dialogue_preview`), HiDPI crisp font rendering with hybrid **English word-boundary + CJK wrapping** & custom `.ttf`/`.otf` fonts, native **Title Screen**, interactive **Route Flowchart**, **Extras / Gallery Hub**, persistent **`settings.json`**, seamless Disc 1 ↔ Disc 2 switching with shared `system.json`, A/V-synced `.pmf` cutscene playback on both Desktop & Android, full touch/gamepad/mouse/keyboard controls, and **loose-file JSON fan-translation overrides** with `ogw-cli dump-translations` / `verify-translations`.
 
 ---
@@ -26,18 +27,21 @@ Target platforms: **Windows**, **macOS** (Apple Silicon & Intel), **Linux** (inc
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Gen 1.0** | 2007 | *Suzumiya Haruhi no Yakusoku* (`ULJS-00124`) | Loose UMD files (`data/`, `sound/`, `.pkg`, `BTD\0`, `OBJ\0`) + loose CRI `ADX`/`AHX` & voice `.dat` lip-sync wrappers | MotionPortrait v1 (`ITOM` `.mpb` + grayscale `.tga` depth maps + `.gim` layers, `S.O.S.`) | Playable + Library, Save Thumbnails, GPU FX, Title, Flowchart, CG/BGM/Movie Gallery, `S.O.S.` `.btd` topics/mood/tension & `map*.bin`, 640/640 `OBJ\0` scripts & 90/90 rigs verified |
 | **Gen 1.1** | 2009 | *Toradora! Portable!* (`ULJS-00186`) | `resource.dat` (GPDA) + CRI `AFS/ADX/AHX` | MotionPortrait 2.5D (`MP_*.dat`) & Animated 3D Rig (`.fmdl`/`.fgeo2`/`.fskl`/`.fmot`/`.aim`) | Playable + Library, Save Thumbnails, GPU FX, Title, Flowchart (`OP 900`–`902`), CG/BGM/Movie/3D Card Viewer/Voice/MP Clock, `OP 803` topics, map/inventory |
+| **Gen 1.1b** | 2009 | *Ookami Kakushi* (`ULJM-05413`) | `resource.dat` (GPDA, un-suffixed gzip `.gim`, inner `text.dat` trailing spaces) + CRI `AFS/ADX` & 44.1 kHz `AHX` | 2D Layered Bust-Up GPDA Bundles (855 × 13-slot bundles) | Playable + Library, Save Thumbnails, GPU FX, Title, Flowchart (`apmap.dat.gz` + 175 nodes), Actpedia (`OP 709`, 79 entries), CG (`albumlist.txt.gz`, 81) + BGM + `comment.afs` (7) + 4 PMFs, 176/176 `.obj` scripts & 9,496/9,496 GIMs verified |
 | **Gen 2.0** | 2011 | *Oreimo Portable* (`ULJS-00358`) | `INSDIR/RES.DAT` (GPDA, trailing spaces) + CRI `AWB/HCA` | Live2D 1.x (`.moc`/`.mtn`/`hit*.txt`, `O.I.S.`) | Playable + Library, Save Thumbnails, GPU FX, Title, Flowchart (`OP 1800`), CG (`AlbumList.txt`) + `comment.awb` + Movie Theater, Live2D `hit*.txt` O.I.S., `OP 1600`/`1700` UI |
 | **Gen 2.0b** | 2011 | *Suzumiya Haruhi no Tsuisou* (`ULJS-00371` / `NPJH-50401`, PSP/PS3) | `INSDIR/RES.DAT` (GPDA, trailing spaces, `saveicon.dat`) + CRI `CPK `-AWB/HCA | MotionPortrait 3D Union (`.funi` bundles: `FMDL` v2 / `FSKL` / `FMOT` / `GIM`, `S.O.S. II`) | Playable + Library, Save Thumbnails, GPU FX, Title, Timeline / Phase-Jump Flowchart (`pamphlet.dat`, `stamp.csv`, `OP 1100`/`1400`), CG (`AlbumList.txt`) + BGM + Movie Gallery, `S.O.S. II` (`OP 1700`–`1706`), Mikuru Hint Mail (`OP 1600`), 542/542 `.obj` scripts & 171/171 `.funi` rigs verified |
 | **Gen 2.0c** | 2012 | *Boku wa Tomodachi ga Sukunai Portable* (*Haganai*, `ULJS-00459`) | `INSDIR/RES.DAT` (GPDA, trailing spaces, un-suffixed gzip `.gim`, `font.dat`/`font_location.dat`, `vl_flg.txt`) + mixed CRI `CPK `+`AFS2`-AWB/HCA | Live2D 1.x (`.moc` v9 / `.mtn` / `hit*.txt`, `OP 1500` `sub=15/19/22/24` + RGB tint, Neighbor's Club `AAA`) | Playable + Library, Save Thumbnails, GPU FX, Title, `flowmap.dat` Route Flowchart (442 nodes / 552 edges, `OP 1800`), CG (`AlbumList.txt`) + `comment.awb` + Movie Theater, Neighbor's Club `AAA` (`OP 1007`–`1027`), Interactive Maps (`OP 1005`), Keyword Unlocks (`OP 1004`), `≪RUBY≫`, 674/674 `.obj` scripts & 57/57 `.moc` verified |
-| **Gen 2.1** | 2012 | *Oreimo Tsuzuku* (`NPJH-50568`/`50569`), *Anohana* | `INSDIR/RES.DAT` (extension-less GPDA, un-suffixed gzip) + CRI `AWB/HCA` | Live2D 1.x (Auto-Paired Multi-Disc) | Playable + Auto-Paired Library Card, Multi-Disc hot-swap & shared `system.json`, Save Thumbnails, GPU FX, Flowchart (`OP 1800` + `envpsp.dat`), CG + `comment.awb` + Movie Theater |
-| **Gen 2.2** | 2013 | *Toaru Ensemble*, *Henneko* | Late PSP GPDA + CRI `AWB/HCA` | Live2D 1.x | Planned |
+| **Gen 2.1** | 2012 | *Oreimo Tsuzuku* (`NPJH-50568`/`50569`) | `INSDIR/RES.DAT` (extension-less GPDA, nested `seekmap/res.map.gz`, un-suffixed gzip) + CRI `AFS2`-AWB/HCA | Live2D 1.x (Auto-Paired Multi-Disc) | Playable + Auto-Paired Library Card, Multi-Disc hot-swap & shared `system.json`, Save Thumbnails, GPU FX, Flowchart (`OP 1800` + `envpsp.dat`), CG + `comment.awb` + Movie Theater |
+| **CpkAno** | 2012 | *Anohana* (`ULJM-06115`, 5pb.) | CRI `CPK ` (`SCRIPT.cpk`, `GRAPH.CPK`, `SE.CPK` w/ `CRILAYLA`) + `ACB`/`AFS2` HCA `0x0103` + `FONT00.PGF` | Custom Swizzled `.PSP` Sprites (769) + Sony `OMG.00.1PSP` `.gmo` 3D (73) | Playable + Library, Save Thumbnails, GPU FX, Title, 534-node Flowchart, CG (131) + BGM (32) + 3 PMFs, Keyword/Diary (`dat_key*`, 95) & Map (`dat_map.dat`, 348), 534/534 `ANO*_CMD/MES` & 73/73 `.gmo` verified |
+| **CpkSsb** | 2013 | *Toaru Majutsu to Kagaku no Ensemble* (`NPJH-50700`) | CRI `CPK ` (`DATA.cpk`, `STRM.cpk`) + POSIX `.tar` + `TKM\0`/`TMK\0` + `AFS2` & HCA `0x0200`/`ADX` | `.sup` TLV Sprites (983) + `.lbd` Live2D v9 Bundles (10 `.moc`, 180 `.mtn`, 22 `.gim`) | Playable + Library, Save Thumbnails, GPU FX, Title, `MapData.dat` Timeline Flowchart (147 nodes), `albumData.bin` Gallery (97 CGs + 2 PMFs + 18 BGMs), `¶base《reading》` ruby, 220/220 `.ssb` & 1,521/1,521 GIMs verified |
+| **Gen 2.2** | 2013 | *Hentai Ouji to Warawanai Neko.* (*Henneko*, `ULJM-06305`) | `INSDIR/RES.DAT` (GPDA, trailing spaces, `Font.gf`, un-suffixed gzip `.gim`) + 100% `AFS2` HCA `0x0103`/`0x0200` | Hybrid 22-slot GPDA Sprites (181) + Live2D 1.x (`OP 1080`, 18 `.moc`, 78 `.mtn`, 26 `.gim`) | Playable + Library, Save Thumbnails, GPU FX, Title, 7-CSV Route Flowchart (254 nodes), `AlbumList.txt` CG (80) + BGM (93) + `comment.awb` (32) + 7 PMFs, Timed Choice (`OP 1006`), Manpu (`OP 1009`), Map Select (`OP 1003`), Daihinmin (`OP 1004`/`1005`), 322/322 `.obj` scripts & `Font.gf` verified |
 | **Gen 3.0** | 2013–2016 | *Oreimo Happy End* (PS3), *Oregairu* / *Saekano* (Vita) | `GPDA64BY` + HD / GXT | Live2D 1.x–2.x | Future (Phase 7+) |
 
 See [docs/engine-versions.md](docs/engine-versions.md) for the full version matrix and [docs/games/](docs/games/) for per-title technical dossiers.
 
 ---
 
-## Quick Start (Milestone 10 — Full Gen 2.0c Support: *Boku wa Tomodachi ga Sukunai Portable* / *Haganai Portable*)
+## Quick Start (Milestone 11 — Full 11-ROM PSP Support: *Ookami Kakushi*, *Anohana*, *Toaru Ensemble*, *Henneko* + All Gen 1.0–2.1 Titles)
 
 ### Prerequisites
 - Rust toolchain (`rustup` / `cargo`, stable 1.85+)
@@ -148,7 +152,8 @@ cargo run --release -p ogw-cli -- verify --deep /path/to/game.iso
   - [Sony PMF Cutscenes](docs/formats/pmf-video.md)
   - [Live2D 1.x (`.moc` / `.mtn`)](docs/formats/live2d-moc-mtn.md)
   - [MotionPortrait & 3D Rig (`.fmdl` / `.fgeo2` / `.fskl` / `.fmot`)](docs/formats/motionportrait-fmdl.md)
-  - [Environment Config & Text Tables (`envpsp.dat`, CSVs, Encodings)](docs/formats/envpsp-and-text.md)
+  - [CRI CPK Archives & Non-GPDA Formats (*Anohana* & *Toaru Ensemble*)](docs/formats/cpk-ano-ssb.md)
+  - [Environment Config & Text Tables (`envpsp.dat`, `Font.gf`, CSVs, Encodings)](docs/formats/envpsp-and-text.md)
 
 ---
 

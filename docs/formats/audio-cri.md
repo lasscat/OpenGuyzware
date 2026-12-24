@@ -73,3 +73,16 @@ Guyzware transitioned between two major generations of **CRI Middleware** audio 
   - Observed chunks: `fmt\0` (`44100 Hz` stereo for BGM/music, `44100 Hz` mono for SE/commentary, `22050 Hz` mono for voice), `dec\0` (`min_res = 1`, `max_res = 15`, `total_bands = 128`, `stereo_type = 0`), `ath\0` (`ath_type = 0`), optional `loop` (sample-accurate loop frames + pre/post padding), `ciph`, and `pad\0`.
   - **Encryption**: Verified **`ciph = 0` (unencrypted)** across 100% of verified streams in both Disc 1 and Disc 2 (and `ogw-audio` detects `ciph = 1` / `56` cleanly for future titles).
 - **Lip-Sync**: Computed dynamically from decoded PCM RMS amplitude envelopes (`DecodedAudio::rms_envelope`) in real time for Live2D mouth-open parameters.
+
+---
+
+## Gen 1.1b (*Ookami Kakushi*, Aug 2009) — CRI AFS + 44.1 kHz AHX
+- 5 `AFS\0` banks (`bgm.afs` 24, `bgm2.afs` 23, `se.afs` 194, `comment.afs` 7, `voice.afs` 9,159) + `first.dat/systemse.dat` (13 ADX) + 691 byte-identical preloaded SE copies in `script.dat`.
+- Unlike Gen 1.1 *Toradora!* (22.05 kHz AHX), `voice.afs` and `comment.afs` use **44.1 kHz mono AHX v6 (`enc = 0x11`, `flags = 0`)**. 100% unencrypted.
+
+## Gen 2.2 (*Henneko*, Oct 2013) — 100% `AFS2` v1 + HCA `0x0200`
+- All 5 `.awb` banks (`bgm` 38, `comment` 32, `music` 55, `se` 384 incl. 8×48 kHz, `voice` 15,391 = 15,900 tracks) + 15 `systemse.dat` + 1,307 `RES.DAT` `.hca` are **100% unencrypted (`ciph = 0`)** HCA `0x0103` / `0x0200` (`comp`).
+
+## CPK-Based Titles (*Anohana* `ULJM-06115` & *Toaru Ensemble* `NPJH-50700`)
+- **Anohana (Aug 2012)**: `BGM.acb`+`BGM.AWB` (`AFS2`, 32×2ch looped), `VOICE.acb`+`VOICE.AWB` (`AFS2`, 24,752×1ch), and `SE.CPK` (`CPK ` `CpkMode=3` `GTOC`, 223 uncompressed `.hca`). All 25,007 streams are unencrypted (`ciph = 0`) HCA `0x0103` @ 22.05 kHz.
+- **Toaru Ensemble (Feb 2013)**: `STRM.cpk` (7,559 unencrypted HCA `0x0200` 22.05 kHz 1ch + 18 BGM ADX v4 22.05 kHz 2ch + 203 SE ADX v4 16 kHz) + `DATA.cpk/systemSE.awb` (`AFS2` v1: 24 ADX v4 + 1 HCA `0x0200`).

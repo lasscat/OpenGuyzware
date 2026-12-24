@@ -1326,4 +1326,113 @@ mod tests {
         assert_eq!(inst.layer_flag(), 0);
         assert_eq!(inst.tint_rgb(), [1.0, 1.0, 1.0]);
     }
+
+    #[test]
+    fn evaluates_multi_texture_model_and_op1080_lifecycle() {
+        // Synthesize a 3-texture v9 .moc (mirroring Henneko `azusa_wedding.moc`,
+        // Toaru `kanzaki_model.lbd`, and `stl_model.lbd` where texture_count == 3).
+        let mut out = Vec::new();
+        out.extend_from_slice(crate::moc::MOC_MAGIC);
+        out.push(9);
+        let write_num = |buf: &mut Vec<u8>, val: usize| {
+            if val < 0x80 {
+                buf.push(val as u8);
+            } else {
+                buf.push(((val >> 7) as u8 & 0x7F) | 0x80);
+                buf.push((val as u8) & 0x7F);
+            }
+        };
+        let write_str = |buf: &mut Vec<u8>, cno: usize, s: &str| {
+            write_num(buf, cno);
+            write_num(buf, s.len());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        write_num(&mut out, 136); // ModelImpl
+        write_num(&mut out, 137); // ParamDefSet
+        write_num(&mut out, 15);
+        write_num(&mut out, 2);
+        for (pid, mn, mx, df) in [
+            ("PARAM_ANGLE_X", -30.0f32, 30.0f32, 0.0f32),
+            ("PARAM_MOUTH_FORM", -1.0f32, 1.0f32, 0.0f32),
+        ] {
+            write_num(&mut out, 131);
+            out.extend_from_slice(&mn.to_be_bytes());
+            out.extend_from_slice(&mx.to_be_bytes());
+            out.extend_from_slice(&df.to_be_bytes());
+            write_str(&mut out, 60, pid);
+        }
+        write_num(&mut out, 15); // parts
+        write_num(&mut out, 1);
+        write_num(&mut out, 133); // PartsData
+        out.push(0x40);
+        write_str(&mut out, 134, "PARTS_MULTI_TEX");
+        write_num(&mut out, 15); // base_list
+        write_num(&mut out, 0);
+        write_num(&mut out, 15); // draw_list: 3 drawables on texture_index 0, 1, 2
+        write_num(&mut out, 3);
+        for (i, tex_idx) in [0i32, 1, 2].into_iter().enumerate() {
+            write_num(&mut out, 70);
+            write_str(&mut out, 50, &format!("D_TEX_{tex_idx}"));
+            write_str(&mut out, 51, "DST_BASE");
+            write_num(&mut out, 66);
+            write_num(&mut out, 15);
+            write_num(&mut out, 0);
+            let order = 100 + (i as i32) * 10;
+            out.extend_from_slice(&order.to_be_bytes());
+            write_num(&mut out, 1);
+            out.extend_from_slice(&order.to_be_bytes());
+            write_num(&mut out, 1);
+            out.extend_from_slice(&1.0f32.to_be_bytes());
+            out.extend_from_slice(&tex_idx.to_be_bytes());
+            out.extend_from_slice(&3i32.to_be_bytes());
+            out.extend_from_slice(&1i32.to_be_bytes());
+            write_num(&mut out, 25);
+            write_num(&mut out, 3);
+            for idx in [0i32, 1, 2] {
+                out.extend_from_slice(&idx.to_be_bytes());
+            }
+            write_num(&mut out, 15);
+            write_num(&mut out, 1);
+            write_num(&mut out, 27);
+            write_num(&mut out, 6);
+            for v in [0.0f32, 0.0, 20.0, 0.0, 10.0, 20.0] {
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+            write_num(&mut out, 27);
+            write_num(&mut out, 6);
+            for v in [0.0f32, 0.0, 1.0, 0.0, 0.5, 1.0] {
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+            out.extend_from_slice(&0i32.to_be_bytes());
+        }
+        out.extend_from_slice(&600i32.to_be_bytes());
+        out.extend_from_slice(&700i32.to_be_bytes());
+        out.extend_from_slice(&crate::moc::MOC_EOF_SENTINEL.to_be_bytes());
+
+        let model = Arc::new(MocModel::parse(&out).unwrap());
+        assert_eq!(model.texture_count, 3);
+
+        let mut inst = Live2dModelInstance::new(model);
+        let idle = Arc::new(
+            MotionClip::parse(b"$fps=30\r\nPARAM_ANGLE_X=0,10,0\r\n").unwrap(),
+        );
+        let act = Arc::new(
+            MotionClip::parse(b"$fps=30\r\nPARAM_ANGLE_X=5,15,25\r\n").unwrap(),
+        );
+        inst.set_idle_motion(idle);
+        inst.set_expression(ExpressionPreset::from_id(3), 1.0); // Warai (sub=6)
+        inst.play_motion(act, false); // sub=4
+        inst.update(0.1);
+
+        let meshes = inst.evaluate_meshes();
+        assert_eq!(meshes.len(), 3);
+        let tex_ids: Vec<u32> = meshes.iter().map(|m| m.texture_index).collect();
+        assert_eq!(tex_ids, vec![0, 1, 2]);
+        assert!((inst.get_param("PARAM_MOUTH_FORM").unwrap() - 1.0).abs() < 1e-4);
+
+        inst.reset_state(); // sub=15
+        assert_eq!(inst.get_param("PARAM_MOUTH_FORM").unwrap(), 0.0);
+        assert!(inst.motion_player().idle_motion().is_none());
+        assert!(inst.motion_player().active_motion().is_none());
+    }
 }

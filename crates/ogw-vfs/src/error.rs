@@ -17,6 +17,21 @@ pub enum VfsError {
     #[error("invalid seekmap: {0}")]
     InvalidSeekmap(String),
 
+    #[error("invalid CRI CPK archive: {0}")]
+    InvalidCpk(String),
+
+    #[error("invalid CRILAYLA compressed stream: {0}")]
+    InvalidCrilayla(String),
+
+    #[error("invalid TAR archive: {0}")]
+    InvalidTar(String),
+
+    #[error("invalid TKM archive: {0}")]
+    InvalidTkm(String),
+
+    #[error("invalid Font.gf archive: {0}")]
+    InvalidFontGf(String),
+
     #[error("gzip decompression failed: {0}")]
     InvalidGzip(String),
 

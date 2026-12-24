@@ -6,28 +6,34 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 use ogw_audio::{
     decode_audio, decode_yakusoku_voice_dat, inspect_audio, is_yakusoku_voice_dat,
-    parse_yakusoku_voice_dat, AfsReader, AwbReader, VolEnvelope,
+    parse_yakusoku_voice_dat, AcbCueTable, AfsReader, AwbReader, VolEnvelope,
 };
 use ogw_engine::{
     extract_translation_template, generate_fingerprint, infer_live2d_textures_for_model,
-    lookup_known_game, mp_bundle_name_for_model_id, parse_haganai_flowmap_dat,
-    resolve_translation_dir, verify_script_translation, FlowchartGraph, GameLibrary, RuntimeBlock,
-    SaveManager, SceneAssetResolver, SceneRuntime, UiSfxKind, VfsScriptHost,
+    load_disc_text_tables, lookup_known_game, mp_bundle_name_for_model_id,
+    parse_haganai_flowmap_dat, resolve_translation_dir, verify_script_translation, FlowchartGraph,
+    GameLibrary, RuntimeBlock, SaveManager, SceneAssetResolver, SceneRuntime, UiSfxKind,
+    VfsScriptHost,
 };
-use ogw_gfx::{decode_gim, decode_png_rgba, decode_tga_grayscale, PkgSpriteSheet};
-use ogw_live2d::{HitMask, Live2dModelInstance, MocModel, MotionClip};
+use ogw_gfx::{
+    decode_gim, decode_png_rgba, decode_psp_tex, decode_tga_grayscale, BustUpBundle,
+    FontGfAtlasSet, PgfFontHeader, PkgSpriteSheet, SbdStrip, SupSprite, ToaruBitmapFont,
+};
+use ogw_live2d::{HitMask, LbdBundle, Live2dModelInstance, MocModel, MotionClip};
 use ogw_motionportrait::{
     AimScene, Fgeo2Geometry, FmdlModel, FmotClip, FsklSkeleton, FuniArchive, FuniEntryKind,
-    ItomFaceData, MotionPortraitInstance, MpEmotionTable, MpLayerList, RigManifest,
+    GmoFile, ItomFaceData, MotionPortraitInstance, MpEmotionTable, MpLayerList, RigManifest,
     UnionBindingTable,
 };
 use ogw_script::{
-    BtdTopicTable, HaganaiAlbumList, IrScript, ObjOperands, YakusokuMapTable, Zz1Table, Zz2Table,
-    Zz3Table,
+    Ano3dScript, AnoKeyTable, AnoMapTable, AnoMesTable, AnoScript, AnoUvTable, BtdTopicTable,
+    HaganaiAlbumList, IrScript, ObjOperands, SsbScript, TmkMapData, ToaruAlbumTable,
+    YakusokuMapTable, Zz1Table, Zz2Table, Zz3Table,
 };
 use ogw_vfs::{
-    detect_disc_features, is_gzip, load_seekmap_from_first_dat, GpdaArchive, MountedVfs,
-    MultiDiscMount, ParamSfo, UmdData, UmdSource,
+    detect_disc_features, is_gzip, load_seekmap_from_first_dat, CpkArchive, EngineGeneration,
+    FontGfArchive, GpdaArchive, MountedVfs, MultiDiscMount, ParamSfo, TarArchive, TkmArchive,
+    UmdData, UmdSource,
 };
 use ogw_video::PsmfDemuxer;
 
@@ -662,6 +668,12 @@ fn cmd_verify(path: PathBuf, deep: bool) -> Result<(), Box<dyn std::error::Error
     if features.is_loose_filesystem {
         return verify_loose_gen10_disc(&mut vfs, deep);
     }
+    if features.generation == EngineGeneration::CpkAno {
+        return verify_cpk_ano_disc(&mut vfs, deep);
+    }
+    if features.generation == EngineGeneration::CpkSsb {
+        return verify_cpk_ssb_disc(&mut vfs, deep);
+    }
 
     // 1. Verify first.dat GPDA + nested GPDAs
     let first_gpda = vfs.first_dat()?;
@@ -754,10 +766,40 @@ fn cmd_verify(path: PathBuf, deep: bool) -> Result<(), Box<dyn std::error::Error
         .collect();
     let mut res_gim_ok = 0usize;
     let mut gpda_sprite_bundles = 0usize;
+    let mut bustup_bundles = 0usize;
     for entry in &gim_entries {
         let raw = vfs.read_seekmap_entry(entry)?;
         let decompressed = ogw_vfs::maybe_gunzip(&raw)?;
-        if GpdaArchive::is_gpda(&decompressed) {
+        if BustUpBundle::is_bustup_bundle(&decompressed) {
+            let bundle = BustUpBundle::parse(&decompressed).map_err(|err| {
+                format!("failed to parse bust-up bundle {}: {err}", entry.path)
+            })?;
+            let base = bundle.decode_base().map_err(|err| {
+                format!("failed to decode bust-up base {}: {err}", entry.path)
+            })?;
+            if base.width == 0 || base.height == 0 {
+                return Err(format!("decoded 0x0 bust-up base: {}", entry.path).into());
+            }
+            res_gim_ok += 1;
+            for slot in bundle.non_empty_patch_slots() {
+                if let Some(patch) = bundle.decode_patch(slot).map_err(|err| {
+                    format!(
+                        "failed to decode bust-up patch {}[#{slot}]: {err}",
+                        entry.path
+                    )
+                })? {
+                    if patch.width == 0 || patch.height == 0 {
+                        return Err(format!(
+                            "decoded 0x0 bust-up patch: {}[#{slot}]",
+                            entry.path
+                        )
+                        .into());
+                    }
+                    res_gim_ok += 1;
+                }
+            }
+            bustup_bundles += 1;
+        } else if GpdaArchive::is_gpda(&decompressed) {
             let bundle = GpdaArchive::parse(&decompressed).map_err(|err| {
                 format!("failed to parse GPDA sprite bundle {}: {err}", entry.path)
             })?;
@@ -794,7 +836,7 @@ fn cmd_verify(path: PathBuf, deep: bool) -> Result<(), Box<dyn std::error::Error
         }
     }
     println!(
-        "  [OK] Streamed & decoded {res_gim_ok} archive GIM images across {} seekmap entries ({gpda_sprite_bundles} GPDA sprite bundles, CRC32 verified, 100% pass)",
+        "  [OK] Streamed & decoded {res_gim_ok} archive GIM images across {} seekmap entries ({gpda_sprite_bundles} GPDA sprite bundles, {bustup_bundles} bust-up bundles, CRC32 verified, 100% pass)",
         gim_entries.len()
     );
 
@@ -956,11 +998,517 @@ fn cmd_verify(path: PathBuf, deep: bool) -> Result<(), Box<dyn std::error::Error
         verify_motionportrait_on_vfs(&mut vfs)?;
     }
 
-    // 12. Deep: Verify Gen 2.0c (*Haganai Portable*) specific tables & atlases
-    if features.generation == ogw_vfs::EngineGeneration::Gen2_0c {
+    // 12. Deep: Verify generation-specific tables & font atlases
+    if features.generation == EngineGeneration::Gen1_1b {
+        verify_ookami_tables_on_vfs(&mut vfs)?;
+    }
+    if features.generation == EngineGeneration::Gen2_0c {
         verify_haganai_tables_on_vfs(&mut vfs, &map)?;
     }
+    if features.generation == EngineGeneration::Gen2_2 {
+        verify_henneko_tables_and_hca_on_vfs(&mut vfs, &map)?;
+    }
 
+    Ok(())
+}
+
+fn verify_ookami_tables_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error::Error>> {
+    let tables = load_disc_text_tables(vfs)?;
+    let ap_count = tables
+        .ookami_actpedia
+        .as_ref()
+        .ok_or("missing Ookami Actpedia ap.dat.gz")?
+        .entries
+        .len();
+    let apmap_count = tables
+        .ookami_actpedia_map
+        .as_ref()
+        .ok_or("missing Ookami apmap.dat.gz")?
+        .snapshots
+        .len();
+    let album_count = tables
+        .ookami_album_list
+        .as_ref()
+        .ok_or("missing Ookami albumlist.txt.gz")?
+        .slots
+        .len();
+    let layout_lines = tables
+        .ookami_actpedia_layout
+        .as_ref()
+        .map(|l| l.lines.len())
+        .unwrap_or(0);
+    let links_count = tables
+        .ookami_actpedia_links
+        .as_ref()
+        .map(|l| l.links.len())
+        .unwrap_or(0);
+    println!(
+        "  [OK] Gen 1.1b Actpedia & Gallery tables (ap={ap_count}, apmap={apmap_count}, layout_lines={layout_lines}, links={links_count}, album={album_count})"
+    );
+    Ok(())
+}
+
+fn verify_henneko_tables_and_hca_on_vfs(
+    vfs: &mut MountedVfs,
+    map: &ogw_vfs::Seekmap,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // a. USRDIR/Font.gf (5 swizzled glyph atlas pages + 2,292 glyphs)
+    let font_raw = vfs.umd_mut().read_file("PSP_GAME/USRDIR/Font.gf")?;
+    let font_arc = FontGfArchive::parse(&font_raw)?;
+    let atlas_set = FontGfAtlasSet::from_archive(&font_arc)?;
+    let atlas_count = font_arc.atlas_count();
+    let glyph_count = font_arc.glyphs().len();
+    for (i, atlas) in atlas_set.atlases.iter().enumerate() {
+        if atlas.width == 0 || atlas.height == 0 {
+            return Err(format!("0x0 Font.gf atlas #{i}").into());
+        }
+    }
+
+    // b. RES.DAT embedded .hca streams (headers + sample decode)
+    let hca_entries: Vec<_> = map
+        .leaf_entries()
+        .filter(|e| {
+            let low = e.name.to_ascii_lowercase();
+            low.ends_with(".hca") || low.ends_with(".hca.gz")
+        })
+        .cloned()
+        .collect();
+    let mut hca_sample_decodes = 0usize;
+    for (idx, entry) in hca_entries.iter().enumerate() {
+        let raw = vfs.read_seekmap_entry(entry)?;
+        let dec = ogw_vfs::maybe_gunzip(&raw)?;
+        let _info = inspect_audio(&dec).map_err(|e| format!("RES.DAT HCA {}: {e}", entry.path))?;
+        if idx < 4 {
+            let pcm = decode_audio(&dec)
+                .map_err(|e| format!("RES.DAT HCA decode {}: {e}", entry.path))?;
+            if pcm.samples.is_empty() {
+                return Err(format!("0 PCM samples in RES.DAT HCA {}", entry.path).into());
+            }
+            hca_sample_decodes += 1;
+        }
+    }
+
+    // c. Henneko text/CSV tables
+    let tables = load_disc_text_tables(vfs)?;
+    let names_count = tables
+        .henneko_names
+        .as_ref()
+        .ok_or("missing Henneko Name.csv")?
+        .entries
+        .len();
+    let flowchart_files = tables.henneko_flowcharts.len();
+    let flowchart_rows: usize = tables.henneko_flowcharts.iter().map(|f| f.rows.len()).sum();
+    let album_count = tables
+        .henneko_album_list
+        .as_ref()
+        .ok_or("missing Henneko AlbumList.txt")?
+        .entries
+        .len();
+    let nekogami_count = tables
+        .henneko_nekogami
+        .as_ref()
+        .ok_or("missing Henneko nekogami_data.csv")?
+        .wishes
+        .len();
+    let map_places = tables
+        .henneko_map_select
+        .as_ref()
+        .map(|m| m.places.len())
+        .unwrap_or(0);
+    let chara_faces = tables
+        .henneko_chara_faces
+        .as_ref()
+        .map(|c| c.entries.len())
+        .unwrap_or(0);
+
+    println!(
+        "  [OK] Gen 2.2 Font.gf ({atlas_count}/{} atlases decoded, {glyph_count} glyphs) + RES.DAT HCA ({}/{} headers, sample_decodes={hca_sample_decodes})",
+        atlas_set.atlases.len(),
+        hca_entries.len(),
+        hca_entries.len(),
+    );
+    println!(
+        "  [OK] Gen 2.2 tables (Name.csv={names_count}, flowcharts={flowchart_files} files/{flowchart_rows} rows, AlbumList={album_count}, nekogami={nekogami_count}, map_places={map_places}, chara_faces={chara_faces})"
+    );
+    Ok(())
+}
+
+fn verify_cpk_ano_disc(vfs: &mut MountedVfs, deep: bool) -> Result<(), Box<dyn std::error::Error>> {
+    // 1. Mount and verify SCRIPT.cpk, GRAPH.CPK, SE.CPK
+    let script_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/SCRIPT.cpk")?;
+    let script_cpk = CpkArchive::parse(&script_bytes)?;
+    let graph_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/GRAPH.CPK")?;
+    let graph_cpk = CpkArchive::parse(&graph_bytes)?;
+    let se_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/SE.CPK")?;
+    let se_cpk = CpkArchive::parse(&se_bytes)?;
+    println!(
+        "  [OK] CPK archives: SCRIPT.cpk={}, GRAPH.CPK={}, SE.CPK={}",
+        script_cpk.len(),
+        graph_cpk.len(),
+        se_cpk.len(),
+    );
+
+    // 2. Verify FONT00.PGF header
+    let pgf_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/FONT00.PGF")?;
+    let pgf = PgfFontHeader::parse(&pgf_bytes)?;
+    println!(
+        "  [OK] FONT00.PGF parsed ({} glyphs, font_name={:?}, font_style={:?})",
+        pgf.charmap_len, pgf.font_name, pgf.font_style,
+    );
+
+    if !deep {
+        return Ok(());
+    }
+
+    // 3. Graphics / 3D in GRAPH.CPK: 100% .PSP, .gim, and .gmo (incl. embedded GIMs)
+    let mut psp_ok = 0usize;
+    let mut gim_ok = 0usize;
+    let mut gmo_ok = 0usize;
+    let mut gmo_embedded_gims = 0usize;
+    for entry in graph_cpk.entries() {
+        let low = entry.file_name.to_ascii_lowercase();
+        let raw = graph_cpk.read_entry_decompressed(&graph_bytes, entry)?;
+        if low.ends_with(".psp") {
+            let tex = decode_psp_tex(&raw)
+                .map_err(|e| format!("GRAPH.CPK/{}: {e}", entry.file_name))?;
+            if tex.width == 0 || tex.height == 0 {
+                return Err(format!("0x0 .PSP texture: {}", entry.file_name).into());
+            }
+            psp_ok += 1;
+        } else if low.ends_with(".gim") {
+            let img =
+                decode_gim(&raw).map_err(|e| format!("GRAPH.CPK/{}: {e}", entry.file_name))?;
+            if img.width == 0 || img.height == 0 {
+                return Err(format!("0x0 .gim texture: {}", entry.file_name).into());
+            }
+            gim_ok += 1;
+        } else if low.ends_with(".gmo") {
+            let gmo = GmoFile::parse(&raw)
+                .map_err(|e| format!("GRAPH.CPK/{}: {e}", entry.file_name))?;
+            for (gname, gbytes) in gmo.embedded_gim_images() {
+                let img = decode_gim(gbytes)
+                    .map_err(|e| format!("GRAPH.CPK/{}/{gname}: {e}", entry.file_name))?;
+                if img.width == 0 || img.height == 0 {
+                    return Err(
+                        format!("0x0 embedded GIM in {}: {gname}", entry.file_name).into()
+                    );
+                }
+                gmo_embedded_gims += 1;
+            }
+            gmo_ok += 1;
+        }
+    }
+    println!(
+        "  [OK] GRAPH.CPK graphics/3D: {psp_ok} .PSP, {gim_ok} .gim, {gmo_ok} .gmo ({gmo_embedded_gims} embedded GIMs) — 100% pass"
+    );
+
+    // 4. Audio: BGM.acb+BGM.AWB, VOICE.acb+VOICE.AWB, SE.CPK headers + sample decodes
+    let mut sample_decodes = 0usize;
+    let bgm_acb_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/BGM.acb")?;
+    let bgm_acb = AcbCueTable::parse(&bgm_acb_bytes)?;
+    let bgm_reader = vfs.open_umd_reader("PSP_GAME/USRDIR/BGM.AWB")?;
+    let mut bgm_awb = AwbReader::open(bgm_reader)?;
+    for i in 0..bgm_awb.len() {
+        let prefix = bgm_awb.read_entry_prefix(i, 2048)?;
+        let _ = inspect_audio(&prefix).map_err(|e| format!("BGM.AWB[{i}]: {e}"))?;
+    }
+    if !bgm_awb.is_empty() {
+        let dec = decode_audio(&bgm_awb.read_entry(0)?)?;
+        if dec.samples.is_empty() {
+            return Err("0 PCM samples in BGM.AWB[0]".into());
+        }
+        sample_decodes += 1;
+    }
+
+    let voice_acb_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/VOICE.acb")?;
+    let voice_acb = AcbCueTable::parse(&voice_acb_bytes)?;
+    let voice_reader = vfs.open_umd_reader("PSP_GAME/USRDIR/VOICE.AWB")?;
+    let mut voice_awb = AwbReader::open(voice_reader)?;
+    for i in 0..voice_awb.len() {
+        let prefix = voice_awb.read_entry_prefix(i, 2048)?;
+        let _ = inspect_audio(&prefix).map_err(|e| format!("VOICE.AWB[{i}]: {e}"))?;
+    }
+    if !voice_awb.is_empty() {
+        let dec = decode_audio(&voice_awb.read_entry(0)?)?;
+        if dec.samples.is_empty() {
+            return Err("0 PCM samples in VOICE.AWB[0]".into());
+        }
+        sample_decodes += 1;
+    }
+
+    let mut se_ok = 0usize;
+    for (idx, entry) in se_cpk.entries().iter().enumerate() {
+        let raw = se_cpk.read_entry_decompressed(&se_bytes, entry)?;
+        let _ = inspect_audio(&raw).map_err(|e| format!("SE.CPK/{}: {e}", entry.file_name))?;
+        if idx == 0 {
+            let dec = decode_audio(&raw)?;
+            if dec.samples.is_empty() {
+                return Err(format!("0 PCM samples in SE.CPK/{}", entry.file_name).into());
+            }
+            sample_decodes += 1;
+        }
+        se_ok += 1;
+    }
+    println!(
+        "  [OK] Audio verified: BGM.acb({})/BGM.AWB({}), VOICE.acb({})/VOICE.AWB({}), SE.CPK({se_ok}) — sample_decodes={sample_decodes}, 100% pass",
+        bgm_acb.len(),
+        bgm_awb.len(),
+        voice_acb.len(),
+        voice_awb.len(),
+    );
+
+    // 5. Video: 3 PSMF0015 .pmf cutscenes
+    let pmf_files: Vec<String> = vfs
+        .umd()
+        .list_files()
+        .into_iter()
+        .filter(|f| f.path.to_ascii_lowercase().ends_with(".pmf"))
+        .map(|f| f.path)
+        .collect();
+    for p in &pmf_files {
+        let reader = vfs.open_umd_reader(p)?;
+        let mut demux = PsmfDemuxer::open(reader).map_err(|e| format!("PMF {p}: {e}"))?;
+        let hdr = demux.header().clone();
+        if hdr.video_width == 0 || hdr.video_height == 0 {
+            return Err(format!("0x0 PMF resolution in {p}").into());
+        }
+        let stats = demux
+            .scan_stats(Some(200))
+            .map_err(|e| format!("PMF demux {p}: {e}"))?;
+        if stats.video_packets == 0 || stats.audio_packets == 0 || stats.first_video_pts.is_none() {
+            return Err(format!("PMF {p} missing expected ES packets").into());
+        }
+    }
+    println!(
+        "  [OK] Verified & demuxed {}/{} PSMF (.pmf) cutscenes (100% pass)",
+        pmf_files.len(),
+        pmf_files.len(),
+    );
+
+    // 6. Scripts & tables
+    verify_cpk_ano_scripts_on_vfs(vfs)?;
+    Ok(())
+}
+
+fn verify_cpk_ssb_disc(vfs: &mut MountedVfs, deep: bool) -> Result<(), Box<dyn std::error::Error>> {
+    // 1. Mount and verify DATA.cpk and STRM.cpk
+    let data_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/DATA.cpk")?;
+    let data_cpk = CpkArchive::parse(&data_bytes)?;
+    let strm_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/STRM.cpk")?;
+    let strm_cpk = CpkArchive::parse(&strm_bytes)?;
+    println!(
+        "  [OK] CPK archives: DATA.cpk={}, STRM.cpk={}",
+        data_cpk.len(),
+        strm_cpk.len(),
+    );
+
+    if !deep {
+        return Ok(());
+    }
+
+    // 2. DATA.cpk containers, graphics, Live2D .lbd, tables, and systemSE.awb
+    let mut tar_count = 0usize;
+    let mut tar_gim_ok = 0usize;
+    let mut tar_png_ok = 0usize;
+    let mut tar_fnt_ok = 0usize;
+    let mut tkm_gim_ok = 0usize;
+    let mut map_entries = 0usize;
+    let mut album_entries = 0usize;
+    let mut sup_ok = 0usize;
+    let mut gim_ok = 0usize;
+    let mut sbd_ok = 0usize;
+    let mut lbd_ok = 0usize;
+    let mut lbd_mtn_ok = 0usize;
+    let mut lbd_gim_ok = 0usize;
+    let mut sys_se_count = 0usize;
+    let mut sample_decodes = 0usize;
+
+    for entry in data_cpk.entries() {
+        let low = entry.file_name.to_ascii_lowercase();
+        let raw = data_cpk.read_entry_decompressed(&data_bytes, entry)?;
+        if low.ends_with(".tar") {
+            let tar = TarArchive::parse(&raw)
+                .map_err(|e| format!("DATA.cpk/{}: {e}", entry.file_name))?;
+            for (ti, te) in tar.entries().iter().enumerate() {
+                let tlow = te.name.to_ascii_lowercase();
+                let tbytes = tar.entry_bytes(ti)?;
+                if tlow.ends_with(".gim") {
+                    let img = decode_gim(tbytes)
+                        .map_err(|e| format!("DATA.cpk/{}/{}: {e}", entry.file_name, te.name))?;
+                    if img.width == 0 || img.height == 0 {
+                        return Err(format!("0x0 TAR GIM {}/{}", entry.file_name, te.name).into());
+                    }
+                    tar_gim_ok += 1;
+                } else if tlow.ends_with(".png") {
+                    let img = decode_png_rgba(tbytes)
+                        .map_err(|e| format!("DATA.cpk/{}/{}: {e}", entry.file_name, te.name))?;
+                    if img.width == 0 || img.height == 0 {
+                        return Err(format!("0x0 TAR PNG {}/{}", entry.file_name, te.name).into());
+                    }
+                    tar_png_ok += 1;
+                } else if tlow.ends_with(".fnt") {
+                    let fnt = ToaruBitmapFont::parse(tbytes)
+                        .map_err(|e| format!("DATA.cpk/{}/{}: {e}", entry.file_name, te.name))?;
+                    if fnt.glyph_count == 0 {
+                        return Err(format!("0-glyph .fnt {}/{}", entry.file_name, te.name).into());
+                    }
+                    tar_fnt_ok += 1;
+                }
+            }
+            tar_count += 1;
+        } else if low == "map_parts.dat" {
+            let tkm = TkmArchive::parse(&raw)
+                .map_err(|e| format!("DATA.cpk/{}: {e}", entry.file_name))?;
+            for (ti, te) in tkm.entries().iter().enumerate() {
+                let tbytes = tkm.entry_bytes(ti)?;
+                let img = decode_gim(tbytes)
+                    .map_err(|e| format!("MAP_PARTS.dat/{}: {e}", te.name))?;
+                if img.width == 0 || img.height == 0 {
+                    return Err(format!("0x0 TKM GIM {}", te.name).into());
+                }
+                tkm_gim_ok += 1;
+            }
+        } else if low == "mapdata.dat" {
+            let map = TmkMapData::parse(&raw)
+                .map_err(|e| format!("DATA.cpk/{}: {e}", entry.file_name))?;
+            map_entries = map.entries.len();
+        } else if low == "albumdata.bin" {
+            let album = ToaruAlbumTable::parse(&raw)
+                .map_err(|e| format!("DATA.cpk/{}: {e}", entry.file_name))?;
+            album_entries = album.entries.len();
+        } else if low.ends_with(".sup") {
+            let sup = SupSprite::parse(&raw)
+                .map_err(|e| format!("DATA.cpk/{}: {e}", entry.file_name))?;
+            let img = sup
+                .decode_rgba()
+                .map_err(|e| format!("DATA.cpk/{} rgba: {e}", entry.file_name))?;
+            if img.width == 0 || img.height == 0 {
+                return Err(format!("0x0 .sup {}", entry.file_name).into());
+            }
+            sup_ok += 1;
+        } else if low.ends_with(".gim") {
+            let img = decode_gim(&raw).map_err(|e| format!("DATA.cpk/{}: {e}", entry.file_name))?;
+            if img.width == 0 || img.height == 0 {
+                return Err(format!("0x0 .gim {}", entry.file_name).into());
+            }
+            gim_ok += 1;
+        } else if low.ends_with(".sbd") {
+            let sbd = SbdStrip::parse(&raw)
+                .map_err(|e| format!("DATA.cpk/{}: {e}", entry.file_name))?;
+            let img = sbd
+                .decode_rgba()
+                .map_err(|e| format!("DATA.cpk/{} rgba: {e}", entry.file_name))?;
+            if img.width == 0 || img.height == 0 {
+                return Err(format!("0x0 .sbd {}", entry.file_name).into());
+            }
+            sbd_ok += 1;
+        } else if low.ends_with(".lbd") {
+            let lbd = LbdBundle::parse(&raw)
+                .map_err(|e| format!("DATA.cpk/{}: {e}", entry.file_name))?;
+            let moc = lbd
+                .parse_moc()
+                .map_err(|e| format!("DATA.cpk/{} moc: {e}", entry.file_name))?;
+            if moc.drawables.is_empty() {
+                return Err(format!("empty .moc in {}", entry.file_name).into());
+            }
+            let motions = lbd
+                .parse_motions()
+                .map_err(|e| format!("DATA.cpk/{} motions: {e}", entry.file_name))?;
+            lbd_mtn_ok += motions.len();
+            for (gi, gbytes) in lbd.gim_atlases().iter().enumerate() {
+                let img = decode_gim(gbytes)
+                    .map_err(|e| format!("DATA.cpk/{} gim#{gi}: {e}", entry.file_name))?;
+                if img.width == 0 || img.height == 0 {
+                    return Err(format!("0x0 .lbd GIM {}#{gi}", entry.file_name).into());
+                }
+                lbd_gim_ok += 1;
+            }
+            lbd_ok += 1;
+        } else if low == "systemse.awb" {
+            let mut awb = AwbReader::open(std::io::Cursor::new(&raw))?;
+            for i in 0..awb.len() {
+                let prefix = awb.read_entry_prefix(i, 2048)?;
+                let _ = inspect_audio(&prefix).map_err(|e| format!("systemSE.awb[{i}]: {e}"))?;
+            }
+            if !awb.is_empty() {
+                let dec = decode_audio(&awb.read_entry(0)?)?;
+                if dec.samples.is_empty() {
+                    return Err("0 PCM samples in systemSE.awb[0]".into());
+                }
+                sample_decodes += 1;
+            }
+            sys_se_count = awb.len();
+        }
+    }
+    println!(
+        "  [OK] DATA.cpk containers & tables: {tar_count} .tar (gim={tar_gim_ok}, png={tar_png_ok}, fnt={tar_fnt_ok}), MAP_PARTS.dat({tkm_gim_ok} .gim), MapData.dat({map_entries} entries), albumData.bin({album_entries} entries)"
+    );
+    println!(
+        "  [OK] DATA.cpk graphics & Live2D: {sup_ok} .sup, {gim_ok} .gim, {sbd_ok} .sbd, {lbd_ok} .lbd ({lbd_ok} .moc, {lbd_mtn_ok} .mtn, {lbd_gim_ok} .gim)"
+    );
+
+    // 3. STRM.cpk audio headers + sample decodes (ADX + HCA)
+    let mut strm_ok = 0usize;
+    let mut decoded_adx = false;
+    let mut decoded_hca = false;
+    for entry in strm_cpk.entries() {
+        let low = entry.file_name.to_ascii_lowercase();
+        if !(low.ends_with(".adx") || low.ends_with(".hca") || low.ends_with(".ahx")) {
+            continue;
+        }
+        let raw = strm_cpk.read_entry_decompressed(&strm_bytes, entry)?;
+        let _ = inspect_audio(&raw).map_err(|e| format!("STRM.cpk/{}: {e}", entry.file_name))?;
+        if !decoded_adx && low.ends_with(".adx") {
+            let dec = decode_audio(&raw)?;
+            if dec.samples.is_empty() {
+                return Err(format!("0 PCM samples in STRM.cpk/{}", entry.file_name).into());
+            }
+            decoded_adx = true;
+            sample_decodes += 1;
+        } else if !decoded_hca && low.ends_with(".hca") {
+            let dec = decode_audio(&raw)?;
+            if dec.samples.is_empty() {
+                return Err(format!("0 PCM samples in STRM.cpk/{}", entry.file_name).into());
+            }
+            decoded_hca = true;
+            sample_decodes += 1;
+        }
+        strm_ok += 1;
+    }
+    println!(
+        "  [OK] Audio verified: DATA.cpk/systemSE.awb({sys_se_count}), STRM.cpk({strm_ok} headers, adx_dec={decoded_adx}, hca_dec={decoded_hca}, sample_decodes={sample_decodes}, 100% pass)"
+    );
+
+    // 4. Video: 2 PSMF0015 .pmf cutscenes
+    let pmf_files: Vec<String> = vfs
+        .umd()
+        .list_files()
+        .into_iter()
+        .filter(|f| f.path.to_ascii_lowercase().ends_with(".pmf"))
+        .map(|f| f.path)
+        .collect();
+    for p in &pmf_files {
+        let reader = vfs.open_umd_reader(p)?;
+        let mut demux = PsmfDemuxer::open(reader).map_err(|e| format!("PMF {p}: {e}"))?;
+        let hdr = demux.header().clone();
+        if hdr.video_width == 0 || hdr.video_height == 0 {
+            return Err(format!("0x0 PMF resolution in {p}").into());
+        }
+        let stats = demux
+            .scan_stats(Some(200))
+            .map_err(|e| format!("PMF demux {p}: {e}"))?;
+        if stats.video_packets == 0 || stats.audio_packets == 0 || stats.first_video_pts.is_none() {
+            return Err(format!("PMF {p} missing expected ES packets").into());
+        }
+    }
+    println!(
+        "  [OK] Verified & demuxed {}/{} PSMF (.pmf) cutscenes (100% pass)",
+        pmf_files.len(),
+        pmf_files.len(),
+    );
+
+    // 5. Scripts: 220/220 .ssb + to_ir
+    verify_cpk_ssb_scripts_on_vfs(vfs)?;
     Ok(())
 }
 
@@ -1219,7 +1767,7 @@ fn cmd_disasm(
         })?
         .clone();
 
-    if host.generation() == ogw_vfs::EngineGeneration::Gen1_0 {
+    if host.generation() == EngineGeneration::Gen1_0 {
         let obj = host.parse_obj_v1(resolved.script_id)?;
         println!(
             "; Script #{} ({}) | path={}",
@@ -1231,6 +1779,24 @@ fn cmd_disasm(
                 .unwrap_or(&resolved.obj_entry.path),
         );
         print!("{}", obj.disassemble(limit));
+        return Ok(());
+    }
+    if matches!(
+        host.generation(),
+        EngineGeneration::CpkAno | EngineGeneration::CpkSsb
+    ) {
+        let ir = host.parse_ir(resolved.script_id)?;
+        println!(
+            "; Script #{} ({}) | gen={:?} | insns={}",
+            resolved.script_id,
+            resolved.stem,
+            host.generation(),
+            ir.instructions.len()
+        );
+        let max_n = limit.unwrap_or(ir.instructions.len());
+        for (i, insn) in ir.instructions.iter().take(max_n).enumerate() {
+            println!("  [{i:04}] {:?}", insn.op);
+        }
         return Ok(());
     }
 
@@ -1290,6 +1856,9 @@ fn cmd_verify_motionportrait(path: PathBuf) -> Result<(), Box<dyn std::error::Er
 }
 
 fn verify_motionportrait_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error::Error>> {
+    if vfs.features().generation == EngineGeneration::CpkAno {
+        return verify_anohana_gmo_on_vfs(vfs);
+    }
     if vfs.features().has_mpb_v1 {
         return verify_motionportrait_v1_on_vfs(vfs);
     }
@@ -2063,7 +2632,107 @@ fn validate_evaluated_render_meshes(
     Ok(())
 }
 
+fn verify_anohana_gmo_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error::Error>> {
+    let graph_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/GRAPH.CPK")?;
+    let graph_cpk = CpkArchive::parse(&graph_bytes)?;
+    let mut gmo_ok = 0usize;
+    let mut gmo_embedded_gims = 0usize;
+    for entry in graph_cpk.entries() {
+        if !entry.file_name.to_ascii_lowercase().ends_with(".gmo") {
+            continue;
+        }
+        let raw = graph_cpk.read_entry_decompressed(&graph_bytes, entry)?;
+        let gmo =
+            GmoFile::parse(&raw).map_err(|e| format!("GRAPH.CPK/{}: {e}", entry.file_name))?;
+        for (gname, gbytes) in gmo.embedded_gim_images() {
+            let img = decode_gim(gbytes)
+                .map_err(|e| format!("GRAPH.CPK/{}/{gname}: {e}", entry.file_name))?;
+            if img.width == 0 || img.height == 0 {
+                return Err(format!("0x0 embedded GIM in {}: {gname}", entry.file_name).into());
+            }
+            gmo_embedded_gims += 1;
+        }
+        gmo_ok += 1;
+    }
+
+    let script_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/SCRIPT.cpk")?;
+    let script_cpk = CpkArchive::parse(&script_bytes)?;
+    let mut choreo_ok = 0usize;
+    let mut choreo_lines = 0usize;
+    for entry in script_cpk.entries() {
+        let low = entry.file_name.to_ascii_lowercase();
+        if low.starts_with("3d_start_") || low.starts_with("ano3d_") {
+            let raw = script_cpk.read_entry_decompressed(&script_bytes, entry)?;
+            let parsed = Ano3dScript::parse(&raw)
+                .map_err(|e| format!("SCRIPT.cpk/{}: {e}", entry.file_name))?;
+            choreo_lines += parsed.voice_cues.len();
+            choreo_ok += 1;
+        }
+    }
+
+    println!(
+        "  [OK] CpkAno 3D .gmo models/motions: {gmo_ok} parsed ({gmo_embedded_gims} embedded GIMs decoded), {choreo_ok} 3d_start_*/ano3d_* choreography scripts ({choreo_lines} voice cues, 100% pass)"
+    );
+    Ok(())
+}
+
+fn verify_toaru_lbd_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error::Error>> {
+    let data_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/DATA.cpk")?;
+    let data_cpk = CpkArchive::parse(&data_bytes)?;
+    let mut lbd_ok = 0usize;
+    let mut mtn_ok = 0usize;
+    let mut gim_ok = 0usize;
+    let mut total_drawables = 0usize;
+    let mut total_meshes_eval = 0usize;
+    let mut versions = BTreeSet::new();
+    for entry in data_cpk.entries() {
+        if !entry.file_name.to_ascii_lowercase().ends_with(".lbd") {
+            continue;
+        }
+        let raw = data_cpk.read_entry_decompressed(&data_bytes, entry)?;
+        let lbd =
+            LbdBundle::parse(&raw).map_err(|e| format!("DATA.cpk/{}: {e}", entry.file_name))?;
+        let moc = Arc::new(
+            lbd.parse_moc()
+                .map_err(|e| format!("DATA.cpk/{} moc: {e}", entry.file_name))?,
+        );
+        versions.insert(moc.version);
+        total_drawables += moc.drawables.len();
+        let mut inst = Live2dModelInstance::new(Arc::clone(&moc));
+        let meshes = inst.evaluate_meshes();
+        if meshes.is_empty() {
+            return Err(format!("LBD {} evaluated 0 visible meshes", entry.file_name).into());
+        }
+        total_meshes_eval += meshes.len();
+        let motions = lbd
+            .parse_motions()
+            .map_err(|e| format!("DATA.cpk/{} motions: {e}", entry.file_name))?;
+        for clip in motions {
+            inst.play_motion(Arc::new(clip), false);
+            inst.update(0.1);
+            let _ = inst.evaluate_meshes();
+            mtn_ok += 1;
+        }
+        for (gi, gbytes) in lbd.gim_atlases().iter().enumerate() {
+            let img = decode_gim(gbytes)
+                .map_err(|e| format!("DATA.cpk/{} gim#{gi}: {e}", entry.file_name))?;
+            if img.width == 0 || img.height == 0 {
+                return Err(format!("0x0 LBD GIM {}#{gi}", entry.file_name).into());
+            }
+            gim_ok += 1;
+        }
+        lbd_ok += 1;
+    }
+    println!(
+        "  [OK] CpkSsb Live2D .lbd bundles: {lbd_ok} bundles ({lbd_ok} .moc [versions={versions:?}, drawables={total_drawables}, eval_meshes={total_meshes_eval}], {mtn_ok} .mtn, {gim_ok} .gim, 100% pass)"
+    );
+    Ok(())
+}
+
 fn verify_live2d_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error::Error>> {
+    if vfs.features().generation == EngineGeneration::CpkSsb {
+        return verify_toaru_lbd_on_vfs(vfs);
+    }
     let map = vfs.seekmap().ok_or("disc has no seekmap")?.clone();
 
     let moc_entries: Vec<_> = map
@@ -2259,7 +2928,7 @@ fn verify_live2d_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error::
         }
     }
 
-    // 5. Cross-verify 100% of OP 1500 subcmd 2/4/16 script asset bindings across all scripts
+    // 5. Cross-verify 100% of OP 1500 / OP 1080 subcmd 2/4/16 script asset bindings across all scripts
     let mut host = VfsScriptHost::open(vfs)?;
     let n_scripts = host.resolved_scripts().len();
     let mut op1500_loads = 0usize;
@@ -2269,7 +2938,7 @@ fn verify_live2d_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error::
         let obj = host.parse_obj(sid)?;
         for insn in &obj.instructions {
             if let (
-                1500,
+                1500 | 1080,
                 ObjOperands::Live2dCommand {
                     subcmd,
                     slot,
@@ -2353,7 +3022,7 @@ fn verify_live2d_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error::
         mtn_entries.len().saturating_sub(global_mtn_count),
     );
     println!(
-        "  [OK] Live2D textures & hit masks: {}/{} .gim atlases decoded, {}/{} hit*.txt parsed (active_cells={hit_active_cells}), OP 1500 script bindings verified (loads={op1500_loads}, motions={op1500_motions}, errors=0)",
+        "  [OK] Live2D textures & hit masks: {}/{} .gim atlases decoded, {}/{} hit*.txt parsed (active_cells={hit_active_cells}), OP 1500/1080 script bindings verified (loads={op1500_loads}, motions={op1500_motions}, errors=0)",
         tex_entries.len(),
         tex_entries.len(),
         hit_entries.len(),
@@ -2366,6 +3035,12 @@ fn verify_live2d_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error::
 fn verify_scripts_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error::Error>> {
     if vfs.features().is_loose_filesystem {
         return verify_gen10_scripts_on_vfs(vfs);
+    }
+    if vfs.features().generation == EngineGeneration::CpkAno {
+        return verify_cpk_ano_scripts_on_vfs(vfs);
+    }
+    if vfs.features().generation == EngineGeneration::CpkSsb {
+        return verify_cpk_ssb_scripts_on_vfs(vfs);
     }
     let mut host = VfsScriptHost::open(vfs)?;
     let script_count = host.resolved_scripts().len();
@@ -2455,15 +3130,30 @@ fn verify_scripts_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error:
     let mut total_ruby = 0usize;
     let mut total_vp_files = 0usize;
     let mut total_vp_entries = 0usize;
+    let mut total_footers_ok = 0usize;
     let mut unique_opcodes = BTreeSet::new();
     let mut observed_zz2_positions: Vec<(u32, u32)> = Vec::new();
     let mut observed_zz3: Vec<(u32, u32)> = Vec::new();
+    let gen = host.generation();
 
     for sid in 0..script_count {
         let stem = host.resolved_scripts()[sid].stem.clone();
         let obj = host
             .parse_obj(sid)
             .map_err(|e| format!("failed to parse script #{sid} ({stem}): {e}"))?;
+
+        if gen == EngineGeneration::Gen2_2 {
+            if obj.source_lines.len() != obj.instructions.len() || obj.source_filename.is_none() {
+                return Err(format!(
+                    "missing or invalid Gen 2.2 footer in #{sid} ({stem}): lines={}, insns={}, filename={:?}",
+                    obj.source_lines.len(),
+                    obj.instructions.len(),
+                    obj.source_filename
+                )
+                .into());
+            }
+            total_footers_ok += 1;
+        }
 
         let expected_cnt = zz1.entries[sid] as usize;
         if obj.instructions.len() != expected_cnt {
@@ -2485,6 +3175,37 @@ fn verify_scripts_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error:
                         total_ruby += 1;
                     }
                     observed_zz3.push((sid as u32, insn.index as u32));
+                }
+                (101, ObjOperands::ChoiceMenu { options, .. })
+                    if matches!(gen, EngineGeneration::Gen1_1b | EngineGeneration::Gen2_2) =>
+                {
+                    observed_zz2_positions.push((sid as u32, insn.index as u32));
+                    for opt in options {
+                        if (opt.target_insn as usize) >= n {
+                            return Err(format!(
+                                "OOB OP 101 jump target {} >= {n} in #{sid} ({stem})[{}]",
+                                opt.target_insn, insn.index
+                            )
+                            .into());
+                        }
+                    }
+                }
+                (1006, ObjOperands::TimedChoice { options, .. })
+                    if gen == EngineGeneration::Gen2_2 =>
+                {
+                    observed_zz2_positions.push((sid as u32, insn.index as u32));
+                    for (tgt, _, _) in options {
+                        if (*tgt as usize) >= n {
+                            return Err(format!(
+                                "OOB OP 1006 jump target {tgt} >= {n} in #{sid} ({stem})[{}]",
+                                insn.index
+                            )
+                            .into());
+                        }
+                    }
+                }
+                (1008, _) if gen == EngineGeneration::Gen2_2 => {
+                    observed_zz2_positions.push((sid as u32, insn.index as u32));
                 }
                 (103, ObjOperands::ChoiceMenu { options, .. }) => {
                     observed_zz2_positions.push((sid as u32, insn.index as u32));
@@ -2613,8 +3334,9 @@ fn verify_scripts_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error:
     }
 
     println!(
-        "  [OK] Parsed & lowered {script_count}/{script_count} .obj.gz scripts ({total_insns} insns, {} unique opcodes, 0 unknown, 0 errors)",
-        unique_opcodes.len()
+        "  [OK] Parsed & lowered {script_count}/{script_count} .obj.gz scripts ({total_insns} insns, {} unique opcodes, {} footers, 0 unknown, 0 errors)",
+        unique_opcodes.len(),
+        total_footers_ok,
     );
     println!(
         "  [OK] Cross-referenced zz1 ({script_count}), zz2 ({} choices), zz3 ({total_dialogues} dialogues, {total_ruby} with ruby) — 100% exact",
@@ -2747,6 +3469,128 @@ fn verify_gen10_scripts_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::
         smoke.final_yield
     );
 
+    Ok(())
+}
+
+fn verify_cpk_ano_scripts_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error::Error>> {
+    let script_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/SCRIPT.cpk")?;
+    let script_cpk = CpkArchive::parse(&script_bytes)?;
+
+    let mut cmd_entries: Vec<(String, usize)> = Vec::new();
+    let mut choreo_ok = 0usize;
+    let mut choreo_cmds = 0usize;
+    for (idx, entry) in script_cpk.entries().iter().enumerate() {
+        let up = entry.file_name.to_ascii_uppercase();
+        if let Some(stem) = up.strip_suffix("_CMD.DAT") {
+            cmd_entries.push((stem.to_string(), idx));
+        } else if up.starts_with("3D_START_") || up.starts_with("ANO3D_") {
+            let raw = script_cpk.read_entry_decompressed(&script_bytes, entry)?;
+            let parsed = Ano3dScript::parse(&raw)
+                .map_err(|e| format!("SCRIPT.cpk/{}: {e}", entry.file_name))?;
+            choreo_cmds += parsed.voice_cues.len();
+            choreo_ok += 1;
+        }
+    }
+    cmd_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let lookup_map: std::collections::HashMap<String, usize> = cmd_entries
+        .iter()
+        .enumerate()
+        .map(|(sid, (stem, _))| (stem.clone(), sid))
+        .collect();
+
+    let mut total_insns = 0usize;
+    let mut total_messages = 0usize;
+    let mut total_ir = 0usize;
+    for (sid, (stem, cmd_idx)) in cmd_entries.iter().enumerate() {
+        let cmd_entry = &script_cpk.entries()[*cmd_idx];
+        let cmd_raw = script_cpk.read_entry_decompressed(&script_bytes, cmd_entry)?;
+        let ano = AnoScript::parse(&cmd_raw)
+            .map_err(|e| format!("SCRIPT.cpk/{}: {e}", cmd_entry.file_name))?;
+        let mes_name = format!("{stem}_MES.DAT");
+        let mes = if let Some(mes_entry) = script_cpk.find(&mes_name) {
+            let mes_raw = script_cpk.read_entry_decompressed(&script_bytes, mes_entry)?;
+            AnoMesTable::parse(&mes_raw)
+                .map_err(|e| format!("SCRIPT.cpk/{}: {e}", mes_entry.file_name))?
+        } else {
+            AnoMesTable {
+                messages: Vec::new(),
+            }
+        };
+        total_insns += ano.instructions.len();
+        total_messages += mes.messages.len();
+        let ir = ano.to_ir(&mes, sid, stem, &|target: &str| {
+            lookup_map.get(&target.to_ascii_uppercase()).copied()
+        });
+        total_ir += ir.instructions.len();
+    }
+
+    // Verify AnoKeyTable, AnoMapTable, AnoUvTable
+    let mut key_count = 0usize;
+    let mut map_pins = 0usize;
+    let mut uv_entries = 0usize;
+    if let (Some(k_entry), Some(kn_entry), Some(kd_entry), Some(kf_entry)) = (
+        script_cpk.find("ANO00_00_00_00_KEY.DAT"),
+        script_cpk.find("dat_key.dat"),
+        script_cpk.find("dat_key_doc.dat"),
+        script_cpk.find("dat_key_flag.dat"),
+    ) {
+        let k_raw = script_cpk.read_entry_decompressed(&script_bytes, k_entry)?;
+        let kn_raw = script_cpk.read_entry_decompressed(&script_bytes, kn_entry)?;
+        let kd_raw = script_cpk.read_entry_decompressed(&script_bytes, kd_entry)?;
+        let kf_raw = script_cpk.read_entry_decompressed(&script_bytes, kf_entry)?;
+        let kt = AnoKeyTable::from_parts(&k_raw, &kn_raw, &kd_raw, &kf_raw)?;
+        key_count = kt.keys.len();
+    }
+    if let Some(m_entry) = script_cpk.find("dat_map.dat") {
+        let m_raw = script_cpk.read_entry_decompressed(&script_bytes, m_entry)?;
+        map_pins = AnoMapTable::parse(&m_raw)?.pins.len();
+    }
+    if let Some(u_entry) = script_cpk.find("dat_uv.dat") {
+        let u_raw = script_cpk.read_entry_decompressed(&script_bytes, u_entry)?;
+        uv_entries = AnoUvTable::parse(&u_raw)?.entries.len();
+    }
+
+    println!(
+        "  [OK] CpkAno scripts: {}/{} ANO*_CMD/MES parsed & lowered ({total_insns} insns, {total_messages} msgs, {total_ir} IR ops), {choreo_ok} 3d_start_*/ano3d_* ({choreo_cmds} voice cues)",
+        cmd_entries.len(),
+        cmd_entries.len(),
+    );
+    println!(
+        "  [OK] CpkAno tables: AnoKeyTable({key_count} keys), AnoMapTable({map_pins} pins), AnoUvTable({uv_entries} rects)"
+    );
+    Ok(())
+}
+
+fn verify_cpk_ssb_scripts_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error::Error>> {
+    let data_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/DATA.cpk")?;
+    let data_cpk = CpkArchive::parse(&data_bytes)?;
+    let mut ssb_count = 0usize;
+    let mut total_insns = 0usize;
+    let mut total_dialogues = 0usize;
+    for (sid, entry) in data_cpk.entries().iter().enumerate() {
+        if !entry.file_name.to_ascii_lowercase().ends_with(".ssb") {
+            continue;
+        }
+        let stem = entry
+            .file_name
+            .strip_suffix(".ssb")
+            .or_else(|| entry.file_name.strip_suffix(".SSB"))
+            .unwrap_or(&entry.file_name);
+        let raw = data_cpk.read_entry_decompressed(&data_bytes, entry)?;
+        let ssb =
+            SsbScript::parse(&raw).map_err(|e| format!("DATA.cpk/{}: {e}", entry.file_name))?;
+        let ir = ssb.to_ir(sid, stem);
+        total_insns += ir.instructions.len();
+        total_dialogues += ir
+            .instructions
+            .iter()
+            .filter(|ins| matches!(ins.op, ogw_script::IrOp::ShowDialogue { .. }))
+            .count();
+        ssb_count += 1;
+    }
+    println!(
+        "  [OK] CpkSsb scripts: {ssb_count}/{ssb_count} .ssb parsed & lowered ({total_insns} IR ops, {total_dialogues} dialogues, 100% pass)"
+    );
     Ok(())
 }
 

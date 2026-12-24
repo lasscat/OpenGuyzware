@@ -3,17 +3,21 @@ use std::sync::Arc;
 
 use ogw_audio::{
     decode_audio, decode_yakusoku_voice_dat, inspect_audio, is_yakusoku_voice_dat,
-    parse_yakusoku_voice_dat, AfsReader, AudioInfo, AwbReader, DecodedAudio, VolEnvelope,
+    parse_yakusoku_voice_dat, AcbCueTable, AfsReader, AudioInfo, AwbReader, DecodedAudio,
+    VolEnvelope,
 };
-use ogw_gfx::{decode_gim, DecodedGim, GIM_MAGIC};
-use ogw_live2d::{HitMask, MocModel, MotionClip};
+use ogw_gfx::{
+    decode_gim, decode_psp_tex, BustUpBundle, DecodedGim, GimPixelFormat, SbdStrip, SupSprite,
+    GIM_MAGIC,
+};
+use ogw_live2d::{HitMask, LbdBundle, MocModel, MotionClip};
 use ogw_motionportrait::{
     AimScene, Fgeo2Geometry, FmdlModel, FmotClip, FsklSkeleton, FuniArchive, FuniEntryKind,
-    ItomFaceData, MotionPortraitInstance, MpBundleAssets, MpChangeList, MpEmotionTable,
+    GmoFile, ItomFaceData, MotionPortraitInstance, MpBundleAssets, MpChangeList, MpEmotionTable,
     MpExpressionPreset, RigManifest, RigPart, ZmapDepthGrid,
 };
 use ogw_script::{BtdTopicTable, LayerSlot, SeList, YakusokuMapTable};
-use ogw_vfs::{maybe_gunzip, EngineGeneration, GpdaArchive, MountedVfs, SeekmapEntry};
+use ogw_vfs::{maybe_gunzip, CpkArchive, EngineGeneration, GpdaArchive, MountedVfs, SeekmapEntry, TarArchive};
 
 use crate::fingerprint::{EngineError, Result};
 
@@ -1845,6 +1849,19 @@ impl SceneAssetResolver {
                 LayerSlot::EffectOverlay => &["image_main", "image_event"],
                 LayerSlot::Auxiliary(_) => &["image_main", "image_event", "image_bg"],
             }
+        } else if self.generation == EngineGeneration::Gen2_2 {
+            // Verified empirically on ULJM-06305 (*Henneko*): `script_bg`, `script_event`, `script_eye_catch`, `script_free`.
+            match layer {
+                LayerSlot::Background | LayerSlot::BackgroundOverlay | LayerSlot::BackgroundSub => {
+                    &["script_bg", "image_bg"]
+                }
+                LayerSlot::EventCg | LayerSlot::EventCgDiff => &["script_event", "image_event"],
+                LayerSlot::CutIn | LayerSlot::CutInAlt => {
+                    &["script_eye_catch", "script_free", "script_event"]
+                }
+                LayerSlot::EffectOverlay => &["main_image", "system_image", "script_free"],
+                LayerSlot::Auxiliary(_) => &["main_image", "script_free", "script_bg"],
+            }
         } else {
             match layer {
                 LayerSlot::Background | LayerSlot::BackgroundOverlay | LayerSlot::BackgroundSub => {
@@ -1930,6 +1947,7 @@ impl SceneAssetResolver {
         let Some(entry) = self
             .containers
             .get("image_charactor")
+            .or_else(|| self.containers.get("script_charactor"))
             .and_then(|v| v.get(idx))
             .cloned()
         else {
@@ -1943,6 +1961,259 @@ impl SceneAssetResolver {
         };
         self.gim_cache.insert(key, asset.clone());
         Ok(Some(asset))
+    }
+
+    /// Parses a 13-slot (*Ookami Kakushi*) or 22-slot (*Henneko*) nameless-GPDA bust-up sprite bundle.
+    pub fn resolve_bustup_bundle(
+        &mut self,
+        vfs: &mut MountedVfs,
+        slot: u16,
+    ) -> Result<Option<BustUpBundle>> {
+        let idx = usize::from(slot);
+        let Some(entry) = self
+            .containers
+            .get("image_charactor")
+            .or_else(|| self.containers.get("script_charactor"))
+            .and_then(|v| v.get(idx))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let raw = vfs.read_seekmap_entry(&entry)?;
+        if BustUpBundle::is_bustup_bundle(&raw) {
+            let bundle = BustUpBundle::parse(&raw)?;
+            Ok(Some(bundle))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Resolves and decodes a `.PSP` or `.gim` texture by filename from *Anohana* `GRAPH.CPK`.
+    pub fn resolve_ano_psp_tex(
+        &mut self,
+        vfs: &mut MountedVfs,
+        name: &str,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        let cache_key = format!("ano_graph/{}", clean.to_ascii_lowercase());
+        if let Some(cached) = self.loose_gim_cache.get(&cache_key) {
+            return Ok(Some(cached.clone()));
+        }
+        if !vfs.umd().exists("PSP_GAME/USRDIR/GRAPH.CPK") {
+            return Ok(None);
+        }
+        let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/GRAPH.CPK")?;
+        let cpk = CpkArchive::parse(&cpk_bytes)?;
+        let Some(entry) = cpk.find(clean) else {
+            return Ok(None);
+        };
+        let raw = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
+        let gim = if entry.file_name.to_ascii_lowercase().ends_with(".psp") {
+            let psp = decode_psp_tex(&raw)?;
+            DecodedGim {
+                width: psp.width,
+                height: psp.height,
+                rgba: psp.rgba,
+                pixel_format: GimPixelFormat::Rgba8888,
+                swizzled: true,
+                file_info: Some(entry.file_name.clone()),
+            }
+        } else {
+            decode_gim(&raw)?
+        };
+        let asset = ResolvedGimAsset {
+            path: format!("GRAPH.CPK/{}", entry.file_name),
+            layers: Arc::new(vec![gim]),
+        };
+        self.loose_gim_cache.insert(cache_key, asset.clone());
+        Ok(Some(asset))
+    }
+
+    /// Loads a Sony `OMG.00.1PSP` `.gmo` 3D model/motion file from *Anohana* `GRAPH.CPK`.
+    pub fn load_ano_gmo(&mut self, vfs: &mut MountedVfs, name: &str) -> Result<Option<GmoFile>> {
+        if !vfs.umd().exists("PSP_GAME/USRDIR/GRAPH.CPK") {
+            return Ok(None);
+        }
+        let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/GRAPH.CPK")?;
+        let cpk = CpkArchive::parse(&cpk_bytes)?;
+        let Some(entry) = cpk.find(name.trim()) else {
+            return Ok(None);
+        };
+        let raw = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
+        let gmo = GmoFile::parse(&raw)
+            .map_err(|e| EngineError::Runtime(format!("GMO parse error for {name}: {e}")))?;
+        Ok(Some(gmo))
+    }
+
+    /// Decodes an *Anohana* BGM track by cue name via `BGM.acb` + `BGM.AWB`.
+    pub fn decode_ano_bgm(
+        &mut self,
+        vfs: &mut MountedVfs,
+        cue_name: &str,
+    ) -> Result<Option<ResolvedAudioTrack>> {
+        decode_acb_awb_cue(
+            vfs,
+            "PSP_GAME/USRDIR/BGM.acb",
+            "PSP_GAME/USRDIR/BGM.AWB",
+            cue_name,
+        )
+    }
+
+    /// Decodes an *Anohana* voice clip by cue name via `VOICE.acb` + `VOICE.AWB`.
+    pub fn decode_ano_voice(
+        &mut self,
+        vfs: &mut MountedVfs,
+        cue_name: &str,
+    ) -> Result<Option<ResolvedAudioTrack>> {
+        decode_acb_awb_cue(
+            vfs,
+            "PSP_GAME/USRDIR/VOICE.acb",
+            "PSP_GAME/USRDIR/VOICE.AWB",
+            cue_name,
+        )
+    }
+
+    /// Decodes an *Anohana* SE track by ID (`0..=222`) from `SE.CPK`.
+    pub fn decode_ano_se(
+        &mut self,
+        vfs: &mut MountedVfs,
+        se_id: u32,
+    ) -> Result<Option<ResolvedAudioTrack>> {
+        if !vfs.umd().exists("PSP_GAME/USRDIR/SE.CPK") {
+            return Ok(None);
+        }
+        let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/SE.CPK")?;
+        let cpk = CpkArchive::parse(&cpk_bytes)?;
+        let Some(entry) = cpk.find_by_id(se_id).or_else(|| cpk.entries().get(se_id as usize)) else {
+            return Ok(None);
+        };
+        let raw = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
+        let decoded = decode_audio(&raw)?;
+        Ok(Some(ResolvedAudioTrack {
+            bank_path: "PSP_GAME/USRDIR/SE.CPK".to_string(),
+            track_label: entry.file_name.clone(),
+            decoded,
+        }))
+    }
+
+    /// Resolves and decodes a `.gim`, `.sup` stand-up sprite, or `.sbd` strip from *Toaru* `DATA.cpk`.
+    pub fn resolve_toaru_gim(
+        &mut self,
+        vfs: &mut MountedVfs,
+        name: &str,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        let cache_key = format!("toaru_data/{}", clean.to_ascii_lowercase());
+        if let Some(cached) = self.loose_gim_cache.get(&cache_key) {
+            return Ok(Some(cached.clone()));
+        }
+        if !vfs.umd().exists("PSP_GAME/USRDIR/DATA.cpk") {
+            return Ok(None);
+        }
+        let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/DATA.cpk")?;
+        let cpk = CpkArchive::parse(&cpk_bytes)?;
+        let Some(entry) = cpk.find(clean) else {
+            return Ok(None);
+        };
+        let raw = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
+        let low = entry.file_name.to_ascii_lowercase();
+        let gim = if low.ends_with(".sup") {
+            let sup = SupSprite::parse(&raw)?;
+            sup.decode_rgba()?
+        } else if low.ends_with(".sbd") {
+            let sbd = SbdStrip::parse(&raw)?;
+            sbd.decode_rgba()?
+        } else {
+            decode_gim(&raw)?
+        };
+        let asset = ResolvedGimAsset {
+            path: format!("DATA.cpk/{}", entry.file_name),
+            layers: Arc::new(vec![gim]),
+        };
+        self.loose_gim_cache.insert(cache_key, asset.clone());
+        Ok(Some(asset))
+    }
+
+    /// Parses a `.lbd` Live2D 1.x bundle (`.moc` + `.mtn` + `.gim` atlases) from *Toaru* `DATA.cpk`.
+    pub fn resolve_toaru_lbd(
+        &mut self,
+        vfs: &mut MountedVfs,
+        name: &str,
+    ) -> Result<Option<LbdBundle>> {
+        if !vfs.umd().exists("PSP_GAME/USRDIR/DATA.cpk") {
+            return Ok(None);
+        }
+        let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/DATA.cpk")?;
+        let cpk = CpkArchive::parse(&cpk_bytes)?;
+        let Some(entry) = cpk.find(name.trim()) else {
+            return Ok(None);
+        };
+        let raw = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
+        let lbd = LbdBundle::parse(&raw)
+            .map_err(|e| EngineError::Runtime(format!("LBD parse error for {name}: {e}")))?;
+        Ok(Some(lbd))
+    }
+
+    /// Decodes a BGM/SE `.adx` or voice `.hca` stream by filename from *Toaru* `STRM.cpk`.
+    pub fn decode_toaru_stream_audio(
+        &mut self,
+        vfs: &mut MountedVfs,
+        name: &str,
+    ) -> Result<Option<ResolvedAudioTrack>> {
+        if !vfs.umd().exists("PSP_GAME/USRDIR/STRM.cpk") {
+            return Ok(None);
+        }
+        let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/STRM.cpk")?;
+        let cpk = CpkArchive::parse(&cpk_bytes)?;
+        let clean = name.trim();
+        let entry = cpk
+            .find(clean)
+            .or_else(|| cpk.find(&format!("{clean}.adx")))
+            .or_else(|| cpk.find(&format!("{clean}.hca")));
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        let raw = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
+        let decoded = decode_audio(&raw)?;
+        Ok(Some(ResolvedAudioTrack {
+            bank_path: "PSP_GAME/USRDIR/STRM.cpk".to_string(),
+            track_label: entry.file_name.clone(),
+            decoded,
+        }))
+    }
+
+    /// Decodes a UI/system sound effect from *Toaru* `DATA.cpk/systemSE.awb` (`AFS2` v1).
+    pub fn decode_toaru_system_se(
+        &mut self,
+        vfs: &mut MountedVfs,
+        id: usize,
+    ) -> Result<Option<ResolvedAudioTrack>> {
+        if !vfs.umd().exists("PSP_GAME/USRDIR/DATA.cpk") {
+            return Ok(None);
+        }
+        let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/DATA.cpk")?;
+        let cpk = CpkArchive::parse(&cpk_bytes)?;
+        let Some(entry) = cpk.find("systemSE.awb") else {
+            return Ok(None);
+        };
+        let awb_bytes = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
+        let mut awb = AwbReader::open(std::io::Cursor::new(&awb_bytes))?;
+        let Some(idx) = resolve_awb_index(&awb, id) else {
+            return Ok(None);
+        };
+        let raw = awb.read_entry(idx)?;
+        let decoded = decode_audio(&raw)?;
+        Ok(Some(ResolvedAudioTrack {
+            bank_path: "DATA.cpk/systemSE.awb".to_string(),
+            track_label: format!("systemSE_{:02}", awb.entries()[idx].cue_id),
+            decoded,
+        }))
     }
 
     /// Decodes (and caches) a Tsukkomi cut-in texture from `image_tukkomi`.
@@ -2044,6 +2315,42 @@ impl SceneAssetResolver {
                     return Ok(Some(asset));
                 }
             }
+        }
+
+        // `CpkAno` (*Anohana*): check `GRAPH.CPK` for `TITLE*.PSP` / `BG*.PSP`.
+        if self.generation == EngineGeneration::CpkAno {
+            for cand in ["TITLE_BG.PSP", "TITLE.PSP", "BG000_00_00.PSP"] {
+                if let Ok(Some(asset)) = self.resolve_ano_psp_tex(vfs, cand) {
+                    return Ok(Some(asset));
+                }
+            }
+            return Ok(None);
+        }
+
+        // `CpkSsb` (*Toaru Ensemble*): check `DATA.cpk/TITLE_RESOURCE.TAR` for `title_bg.gim`.
+        if self.generation == EngineGeneration::CpkSsb {
+            if vfs.umd().exists("PSP_GAME/USRDIR/DATA.cpk") {
+                if let Ok(cpk_bytes) = vfs.umd_mut().read_file("PSP_GAME/USRDIR/DATA.cpk") {
+                    if let Ok(cpk) = CpkArchive::parse(&cpk_bytes) {
+                        if let Some(te) = cpk.find("TITLE_RESOURCE.TAR") {
+                            if let Ok(tar_bytes) = cpk.read_entry_decompressed(&cpk_bytes, te) {
+                                if let Ok(tar) = TarArchive::parse(&tar_bytes) {
+                                    if let Ok(gim_bytes) = tar.read_entry("title_bg.gim") {
+                                        if let Ok(gim) = decode_gim(gim_bytes) {
+                                            return Ok(Some(ResolvedGimAsset {
+                                                path: "DATA.cpk/TITLE_RESOURCE.TAR/title_bg.gim"
+                                                    .to_string(),
+                                                layers: Arc::new(vec![gim]),
+                                            }));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(None);
         }
 
         let preferred_names = [
@@ -2382,10 +2689,13 @@ impl SceneAssetResolver {
 
     fn pick_bgm_bank(&self, channel: u8) -> Option<&AudioBankRef> {
         if channel == 1 {
-            // Verified empirically on Gen 2.0c (*Haganai Portable*, ULJS-00459):
-            // OP 602 carries track IDs 49..=199 matching `se.awb` (221 entries / `selist.txt.gz`),
-            // NOT `music.awb` (21 entries).
-            if self.generation == EngineGeneration::Gen2_0c {
+            // Verified empirically on Gen 1.1b (*Ookami Kakushi*, ULJM-05413) and
+            // Gen 2.0c (*Haganai Portable*, ULJS-00459): OP 602 carries track IDs
+            // exceeding `bgm2.afs`/`music.awb` and matching `se.afs`/`se.awb` looping SE.
+            if matches!(
+                self.generation,
+                EngineGeneration::Gen1_1b | EngineGeneration::Gen2_0c
+            ) {
                 return self.se_bank.as_ref().or(self.bgm_bank_secondary.as_ref());
             }
             self.bgm_bank_secondary
@@ -2436,9 +2746,48 @@ impl SceneAssetResolver {
     }
 }
 
-/// Decodes either a standalone GIM (raw or gzipped) or a GPDA-wrapped multi-layer GIM sprite bundle.
+fn decode_acb_awb_cue(
+    vfs: &mut MountedVfs,
+    acb_path: &str,
+    awb_path: &str,
+    cue_name: &str,
+) -> Result<Option<ResolvedAudioTrack>> {
+    if !vfs.umd().exists(acb_path) || !vfs.umd().exists(awb_path) {
+        return Ok(None);
+    }
+    let acb_bytes = vfs.umd_mut().read_file(acb_path)?;
+    let acb = AcbCueTable::parse(&acb_bytes)?;
+    let Some(awb_id) = acb.awb_id_for_name(cue_name.trim()) else {
+        return Ok(None);
+    };
+    let reader = vfs.open_umd_reader(awb_path)?;
+    let mut awb = AwbReader::open(reader)?;
+    let Some(entry_idx) = resolve_awb_index(&awb, awb_id as usize) else {
+        return Ok(None);
+    };
+    let raw = awb.read_entry(entry_idx)?;
+    let decoded = decode_audio(&raw)?;
+    Ok(Some(ResolvedAudioTrack {
+        bank_path: awb_path.to_string(),
+        track_label: cue_name.trim().to_string(),
+        decoded,
+    }))
+}
+
+/// Decodes either a standalone GIM (raw or gzipped), a 13/22-slot nameless-GPDA bust-up bundle,
+/// or a GPDA-wrapped multi-layer GIM sprite bundle.
 pub fn decode_gim_or_bundle(label: &str, raw: &[u8]) -> Result<Vec<DecodedGim>> {
     let dec = maybe_gunzip(raw)?;
+    if BustUpBundle::is_bustup_bundle(&dec) {
+        let bundle = BustUpBundle::parse(&dec)?;
+        let mut layers = vec![bundle.decode_base()?];
+        for slot in bundle.non_empty_patch_slots() {
+            if let Some(patch) = bundle.decode_patch(slot)? {
+                layers.push(patch);
+            }
+        }
+        return Ok(layers);
+    }
     if GpdaArchive::is_gpda(&dec) {
         let bundle = GpdaArchive::parse(&dec)?;
         let mut layers = Vec::new();

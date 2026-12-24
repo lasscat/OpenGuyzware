@@ -1,3 +1,4 @@
+pub mod acb;
 pub mod adx;
 pub mod afs;
 pub mod ahx;
@@ -7,6 +8,7 @@ pub mod hca;
 mod hca_tables;
 pub mod pcm;
 
+pub use acb::{build_synthetic_acb, AcbCue, AcbCueTable};
 pub use adx::{build_synthetic_adx, decode_adx, is_adx, parse_adx_header, AdxHeader};
 pub use afs::{build_synthetic_afs, AfsEntry, AfsReader};
 pub use ahx::{

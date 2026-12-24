@@ -76,6 +76,9 @@ pub struct GameFingerprint {
     pub first_dat: Option<FirstDatSummary>,
     pub seekmap: Option<SeekmapSummary>,
     pub zz_tables: Option<ZzSummary>,
+    /// Number of `.cpk` archives under `PSP_GAME/USRDIR/` (used by `CpkAno` and `CpkSsb`).
+    #[serde(default)]
+    pub cpk_count: usize,
     /// SHA-256 computed strictly over structural metadata (UMD file paths + byte sizes).
     pub structure_sha256: String,
 }
@@ -185,6 +188,14 @@ pub fn generate_fingerprint(umd: &mut UmdSource) -> Result<GameFingerprint> {
         }
     }
 
+    let cpk_count = files
+        .iter()
+        .filter(|f| {
+            let low = f.path.to_ascii_lowercase();
+            low.starts_with("psp_game/usrdir/") && low.ends_with(".cpk")
+        })
+        .count();
+
     Ok(GameFingerprint {
         schema_version: 1,
         disc_id,
@@ -197,6 +208,7 @@ pub fn generate_fingerprint(umd: &mut UmdSource) -> Result<GameFingerprint> {
         first_dat: first_dat_summary,
         seekmap: seekmap_summary,
         zz_tables,
+        cpk_count,
         structure_sha256,
     })
 }

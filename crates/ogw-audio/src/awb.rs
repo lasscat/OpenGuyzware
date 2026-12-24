@@ -306,11 +306,11 @@ impl<R: Read + Seek> AwbReader<R> {
     }
 }
 
-// === Minimal Clean-Room CRI `@UTF` Binary Table Parser (for Gen 2.0 CPK AWB) ===
+// === Minimal Clean-Room CRI `@UTF` Binary Table Parser (for Gen 2.0 CPK AWB & ACB) ===
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
-enum UtfValue {
+pub(crate) enum UtfValue {
     U8(u8),
     I8(i8),
     U16(u16),
@@ -325,9 +325,9 @@ enum UtfValue {
     Null,
 }
 
-type UtfRow = std::collections::BTreeMap<String, UtfValue>;
+pub(crate) type UtfRow = std::collections::BTreeMap<String, UtfValue>;
 
-fn utf_get_u64(row: &UtfRow, key: &str) -> Option<u64> {
+pub(crate) fn utf_get_u64(row: &UtfRow, key: &str) -> Option<u64> {
     match row.get(key)? {
         UtfValue::U8(v) => Some(u64::from(*v)),
         UtfValue::U16(v) => Some(u64::from(*v)),
@@ -337,6 +337,20 @@ fn utf_get_u64(row: &UtfRow, key: &str) -> Option<u64> {
         UtfValue::I16(v) if *v >= 0 => Some(*v as u64),
         UtfValue::I32(v) if *v >= 0 => Some(*v as u64),
         UtfValue::I64(v) if *v >= 0 => Some(*v as u64),
+        _ => None,
+    }
+}
+
+pub(crate) fn utf_get_str<'a>(row: &'a UtfRow, key: &str) -> Option<&'a str> {
+    match row.get(key)? {
+        UtfValue::Str(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+pub(crate) fn utf_get_data<'a>(row: &'a UtfRow, key: &str) -> Option<&'a [u8]> {
+    match row.get(key)? {
+        UtfValue::Data(d) => Some(d.as_slice()),
         _ => None,
     }
 }
@@ -365,7 +379,7 @@ fn decrypt_utf_if_needed(raw: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
     }
 }
 
-fn parse_utf_table(raw: &[u8]) -> Result<Vec<UtfRow>> {
+pub(crate) fn parse_utf_table(raw: &[u8]) -> Result<Vec<UtfRow>> {
     let buf = decrypt_utf_if_needed(raw)?;
     let table_size = u32::from_be_bytes(buf[4..8].try_into().unwrap()) as usize;
     if 8 + table_size > buf.len() || table_size < 24 {

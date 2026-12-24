@@ -11,6 +11,8 @@ pub enum Live2dError {
     InvalidMotion(String),
     #[error("invalid hit mask / metadata file: {0}")]
     InvalidHitFile(String),
+    #[error("invalid .lbd Live2D bundle: {0}")]
+    InvalidLbd(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

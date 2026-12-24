@@ -3981,6 +3981,17 @@ impl VnPlayerCore {
                     state.sos2_state.hour,
                     state.sos2_state.minute,
                 ))
+            } else if let Some(ref tag) = state.toaru.current_day_hour_tag {
+                Some(format!("Toaru • {tag}"))
+            } else if !state.anohana.unlocked_keywords.is_empty() {
+                Some(format!(
+                    "Anohana • Keywords: {}",
+                    state.anohana.unlocked_keywords.len()
+                ))
+            } else if let Some(match_id) = state.henneko.daihinmin_match_id {
+                Some(format!("Daihinmin • Match #{match_id}"))
+            } else if let Some(manpu_id) = state.henneko.manpu_id {
+                Some(format!("Manpu #{manpu_id}"))
             } else {
                 None
             };

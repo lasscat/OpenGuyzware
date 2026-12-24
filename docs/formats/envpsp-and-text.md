@@ -72,3 +72,14 @@ Note: In Gen 2.1 (*Oreimo Tsuzuku*), entries drop the `.gz` filename extension (
 ### Gen 2.0c Bitmap Font Table (`USRDIR/font.dat` + `first.dat/font_location.dat`)
 - **`USRDIR/font.dat`** (`477,184` B GPDA): 6 gzipped `512×512` `INDEX4` swizzled glyph atlases (`01.gim.gz`..`06.gim.gz`, `131,312` B each).
 - **`first.dat/font_location.dat`** (`29,704` B raw): `3,713` × 8-byte `(u16 utf16_code, u16 x, u16 y, u16 page)` records (`page 0..4`: 625 cells each, `page 5`: 588 cells).
+
+### Gen 2.2 Font Container (`USRDIR/Font.gf` — *Henneko*, `ULJM-06305`)
+- Replaces `font.dat` + `font_location.dat` with a single `884,504`-byte `FONT`-magic container:
+  - Header: `b"FONT"`, `total_size: u32le`, `section_count: u32le (6)`, `reserved: u32le (0)`, followed by `6 × (offset: u32le, size: u32le)`.
+  - Sections `0..4`: 5 uncompressed `512×512` `INDEX4` swizzled `MIG.00.1PSP` glyph atlases (`172,304` B each).
+  - Section `5`: `2,292 × 10`-byte sorted unique records `(u16 utf16_code, u16 page, u16 x, u16 y, u8 width [10/20], u8 height [20])`.
+- `first.dat/text.dat/` holds 16 un-suffixed gzip Shift-JIS tables (`scriptname.txt` 322, `selist.txt` 384, `Name.csv` 89, `chara_face.txt` 181, `CharaLinqData.txt`, `ManpMap.csv` 100, `flowchart_data_c00..c06.csv` 254 rows, `voice_list_dst.txt`), with `AlbumList.txt` (80 entries) in `cginfo.dat` / `omake.dat`.
+
+### Gen 1.1b Tables (*Ookami Kakushi*, `ULJM-05413`)
+- `USRDIR/1flist.dir` lists 5 AFS banks (no `3flist.dir`).
+- `first.dat/text.dat/` (10 inner trailing-space `.gz` files): `utf8.txt.gz`, `utf16.txt.gz` (397 strings), `scriptname.txt.gz` (176), `selist.txt.gz` (194), `albumlist.txt.gz` (81 slots), `loadscriptimage.csv.gz` (**6 columns**, `col[5]` matches `OP 708` 28/28), plus Actpedia tables (`ap.dat.gz` 79-entry Shift-JIS GPDA, `apmap.dat.gz` 11-entry flowchart GPDA, `actpedia.txt.gz`, `actpedialinklist.txt.gz`).

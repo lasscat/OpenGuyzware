@@ -297,6 +297,26 @@ pub trait VmHost {
     fn on_tomo_rank_check(&mut self) -> Option<i32> {
         None
     }
+    /// Gen 1.1b `OP 709`: Ookami Kakushi Actpedia entry unlock/update.
+    fn on_actpedia_unlock(&mut self, _ap_id: u32, _update_level: u32, _message: &str) {}
+    /// Gen 2.2 `OP 1009`: Henneko Manpu anime emoticon overlay (`0..18`).
+    fn on_manpu(&mut self, _manpu_id: i32, _slot: i32, _ox: i32, _oy: i32, _flag: i32) {}
+    /// Gen 2.2 `OP 1004/1005`: Henneko Daihinmin minigame launch/return.
+    fn on_daihinmin(&mut self, _opcode: u16, _match_id: i32, _next_script_id: Option<i32>) {}
+    /// String-named speaker override (*Anohana* `0x00F8`).
+    fn on_speaker_name(&mut self, _name: &str) {}
+    /// String-named voice cue (*Anohana* `0x00FB` / *Toaru* `.hca`).
+    fn on_play_voice_by_name(&mut self, _name: &str) {}
+    /// String-named BGM cue (*Anohana* `0x00FD` / *Toaru* `SYS 13`).
+    fn on_play_bgm_by_name(&mut self, _name: &str, _fade_ms: u32) {}
+    /// String-named SE cue (*Toaru* `SYS 19`).
+    fn on_play_se_by_name(&mut self, _name: &str) {}
+    /// String-named BG/CG load (*Anohana* `0x00EC` / *Toaru* `SYS 17`).
+    fn on_load_bg_by_name(&mut self, _name: &str, _sub: u16) {}
+    /// String-named sprite load (*Anohana* `0x00FE` / *Toaru* `.sup`/`.lbd`).
+    fn on_load_sprite_by_name(&mut self, _slot: u16, _name: &str) {}
+    /// *Anohana* `0x00DD` keyword unlock record.
+    fn on_keyword_unlock_raw(&mut self, _raw: &[u8]) {}
     fn on_game_command(&mut self, _opcode: u16, _mnemonic: &str, _operands: &ObjOperands) {}
 }
 
@@ -1109,6 +1129,180 @@ impl ScriptVm {
                 self.state.pc = cur_pc + 1;
                 Ok(VmYield::Continue)
             }
+            IrOp::ActpediaUnlock {
+                ap_id,
+                update_level,
+                message,
+            } => {
+                host.on_actpedia_unlock(ap_id, update_level, &message);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::LayerGroup { .. } => {
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::Gen22IfGuard {
+                expr,
+                then_target,
+                else_target,
+                end_target,
+            } => {
+                let cond = crate::obj::eval_gen22_expr(&expr, &self.state);
+                self.state.pc = if cond {
+                    then_target
+                } else {
+                    else_target.unwrap_or(end_target)
+                };
+                Ok(VmYield::Continue)
+            }
+            IrOp::MapSelectChoice { entries } => {
+                let options: Vec<ChoiceOption> = entries
+                    .iter()
+                    .map(|&(script_id, place_id, _icon)| ChoiceOption {
+                        target_insn: script_id.max(0) as u32,
+                        text: format!("place:{place_id}"),
+                        condition: None,
+                    })
+                    .collect();
+                self.state.pending_branch = Some(PendingBranch::Choice {
+                    script_id: cur_script_id,
+                    insn_index: insn.source_index,
+                    global_choice_id: None,
+                    options: options.clone(),
+                    cancel_option: None,
+                    is_debug_menu: false,
+                });
+                Ok(VmYield::Choice {
+                    script_id: cur_script_id,
+                    insn_index: insn.source_index,
+                    global_choice_id: None,
+                    options,
+                    cancel_option: None,
+                    is_debug_menu: false,
+                })
+            }
+            IrOp::DaihinminLaunch { match_id } => {
+                host.on_daihinmin(1004, match_id, None);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::DaihinminReturn {
+                next_script_id,
+                match_id,
+            } => {
+                host.on_daihinmin(1005, match_id, Some(next_script_id));
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::TimedChoice { options, .. } => {
+                let global_choice_id = self
+                    .zz2_index
+                    .get(&(cur_script_id as u32, insn.source_index as u32))
+                    .copied();
+                self.state.pending_branch = Some(PendingBranch::Choice {
+                    script_id: cur_script_id,
+                    insn_index: insn.source_index,
+                    global_choice_id,
+                    options: options.clone(),
+                    cancel_option: None,
+                    is_debug_menu: false,
+                });
+                Ok(VmYield::Choice {
+                    script_id: cur_script_id,
+                    insn_index: insn.source_index,
+                    global_choice_id,
+                    options,
+                    cancel_option: None,
+                    is_debug_menu: false,
+                })
+            }
+            IrOp::Live2dInteractive { opcode, words } => {
+                host.on_game_command(
+                    opcode,
+                    if opcode == 1007 {
+                        "LIVE2D_INTERACTIVE"
+                    } else {
+                        "LIVE2D_BRANCH"
+                    },
+                    &ObjOperands::FixedI32(words),
+                );
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::Manpu {
+                manpu_id,
+                slot,
+                ox,
+                oy,
+                flag,
+            } => {
+                host.on_manpu(manpu_id, slot, ox, oy, flag);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::SetSpeakerName { name } => {
+                host.on_speaker_name(&name);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::PlayVoiceByName { name } => {
+                host.on_play_voice_by_name(&name);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::PlayBgmByName { name, fade_ms } => {
+                host.on_play_bgm_by_name(&name, fade_ms);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::PlaySeByName { name } => {
+                host.on_play_se_by_name(&name);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::LoadBgByName { name, sub } => {
+                host.on_load_bg_by_name(&name, sub);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::LoadSpriteByName { slot, name } => {
+                host.on_load_sprite_by_name(slot, &name);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::AnoKeywordUnlock { raw } => {
+                host.on_keyword_unlock_raw(&raw);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::AnoMapBranch { targets, .. } => {
+                let options: Vec<ChoiceOption> = targets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &t)| ChoiceOption {
+                        target_insn: t,
+                        text: format!("target:{i}"),
+                        condition: None,
+                    })
+                    .collect();
+                self.state.pending_branch = Some(PendingBranch::Choice {
+                    script_id: cur_script_id,
+                    insn_index: insn.source_index,
+                    global_choice_id: None,
+                    options: options.clone(),
+                    cancel_option: None,
+                    is_debug_menu: false,
+                });
+                Ok(VmYield::Choice {
+                    script_id: cur_script_id,
+                    insn_index: insn.source_index,
+                    global_choice_id: None,
+                    options,
+                    cancel_option: None,
+                    is_debug_menu: false,
+                })
+            }
             IrOp::ScreenFade {
                 color_idx,
                 alpha_from,
@@ -1597,5 +1791,138 @@ mod tests {
         let y_end = vm2.run_until_yield(&mut host, 50).unwrap();
         assert_eq!(y_end, VmYield::Halted);
         assert_eq!(host.keywords, vec![9, 7]);
+    }
+
+    #[test]
+    fn executes_gen11b_actpedia_and_gen22_guard_timed_choice_manpu_daihinmin() {
+        struct M11Host {
+            scripts: HashMap<usize, IrScript>,
+            actpedia: Vec<(u32, u32, String)>,
+            manpu: Vec<(i32, i32)>,
+            daihinmin: Vec<(u16, i32, Option<i32>)>,
+        }
+        impl VmHost for M11Host {
+            fn load_script(&mut self, script_id: usize) -> Result<IrScript> {
+                self.scripts
+                    .get(&script_id)
+                    .cloned()
+                    .ok_or_else(|| ScriptError::VmError(format!("missing {script_id}")))
+            }
+            fn on_actpedia_unlock(&mut self, ap_id: u32, update_level: u32, message: &str) {
+                self.actpedia.push((ap_id, update_level, message.to_string()));
+            }
+            fn on_manpu(&mut self, manpu_id: i32, slot: i32, _ox: i32, _oy: i32, _flag: i32) {
+                self.manpu.push((manpu_id, slot));
+            }
+            fn on_daihinmin(&mut self, opcode: u16, match_id: i32, next_script_id: Option<i32>) {
+                self.daihinmin.push((opcode, match_id, next_script_id));
+            }
+        }
+
+        let ir = IrScript {
+            script_id: Some(0),
+            name: Some("M11".into()),
+            generation: EngineGeneration::Gen2_2,
+            compile_timestamp: String::new(),
+            instructions: vec![
+                crate::ir::IrInstruction {
+                    source_index: 0,
+                    opcode: 709,
+                    op: IrOp::ActpediaUnlock {
+                        ap_id: 1,
+                        update_level: 3,
+                        message: "AP1".into(),
+                    },
+                },
+                crate::ir::IrInstruction {
+                    source_index: 1,
+                    opcode: 0,
+                    op: IrOp::SetVar {
+                        scope: VarScope::Local,
+                        var_id: 310,
+                        op: AssignOp::Set,
+                        rhs_scope: None,
+                        value: 1,
+                    },
+                },
+                crate::ir::IrInstruction {
+                    source_index: 2,
+                    opcode: 1,
+                    op: IrOp::Gen22IfGuard {
+                        expr: "?L310==1".into(),
+                        then_target: 3,
+                        else_target: None,
+                        end_target: 6,
+                    },
+                },
+                crate::ir::IrInstruction {
+                    source_index: 3,
+                    opcode: 1009,
+                    op: IrOp::Manpu {
+                        manpu_id: 4,
+                        slot: 2,
+                        ox: 10,
+                        oy: -5,
+                        flag: 1,
+                    },
+                },
+                crate::ir::IrInstruction {
+                    source_index: 4,
+                    opcode: 1004,
+                    op: IrOp::DaihinminLaunch { match_id: 8 },
+                },
+                crate::ir::IrInstruction {
+                    source_index: 5,
+                    opcode: 1006,
+                    op: IrOp::TimedChoice {
+                        default_flag: -1,
+                        timeout_ms: 6000,
+                        options: vec![
+                            ChoiceOption {
+                                target_insn: 7,
+                                text: "Timeout".into(),
+                                condition: None,
+                            },
+                            ChoiceOption {
+                                target_insn: 6,
+                                text: "Pick".into(),
+                                condition: None,
+                            },
+                        ],
+                    },
+                },
+                crate::ir::IrInstruction {
+                    source_index: 6,
+                    opcode: 1005,
+                    op: IrOp::DaihinminReturn {
+                        next_script_id: 276,
+                        match_id: 8,
+                    },
+                },
+                crate::ir::IrInstruction {
+                    source_index: 7,
+                    opcode: 705,
+                    op: IrOp::Return,
+                },
+            ],
+        };
+        let mut host = M11Host {
+            scripts: HashMap::from([(0, ir)]),
+            actpedia: Vec::new(),
+            manpu: Vec::new(),
+            daihinmin: Vec::new(),
+        };
+        let mut vm = ScriptVm::new(None, None);
+        vm.start_script(&mut host, 0).unwrap();
+        let y = vm.run_until_yield(&mut host, 50).unwrap();
+        assert!(matches!(y, VmYield::Choice { ref options, .. } if options.len() == 2));
+        vm.choose(1).unwrap();
+        assert_eq!(vm.run_until_yield(&mut host, 50).unwrap(), VmYield::Halted);
+        assert_eq!(host.actpedia, vec![(1, 3, "AP1".into())]);
+        assert_eq!(host.manpu, vec![(4, 2)]);
+        assert_eq!(
+            host.daihinmin,
+            vec![(1004, 8, None), (1005, 8, Some(276))]
+        );
     }
 }

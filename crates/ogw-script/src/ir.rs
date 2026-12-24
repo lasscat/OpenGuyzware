@@ -259,6 +259,92 @@ pub enum IrOp {
     },
     /// Gen 2.0c `OP 1901` Tomo-chan Zannen-do rank check (writes host score into `L[997]`).
     TomoRankCheck,
+    /// Gen 1.1b `OP 709` Ookami Kakushi Actpedia entry unlock/update.
+    ActpediaUnlock {
+        ap_id: u32,
+        update_level: u32,
+        message: String,
+    },
+    /// Gen 1.1b `OP 222` / `OP 224` paired layer setup group bracket.
+    LayerGroup {
+        begin: bool,
+        group_id: i32,
+    },
+    /// Gen 2.2 `OP 1` Henneko UTF-16LE boolean expression guard with branch targets.
+    Gen22IfGuard {
+        expr: String,
+        then_target: usize,
+        else_target: Option<usize>,
+        end_target: usize,
+    },
+    /// Gen 2.2 `OP 1003` Henneko map select `(script_id, place_id, char_icon_id)` triples.
+    MapSelectChoice {
+        entries: Vec<(i32, i32, i32)>,
+    },
+    /// Gen 2.2 `OP 1004` Henneko Daihinmin minigame launch.
+    DaihinminLaunch {
+        match_id: i32,
+    },
+    /// Gen 2.2 `OP 1005` Henneko Daihinmin minigame return.
+    DaihinminReturn {
+        next_script_id: i32,
+        match_id: i32,
+    },
+    /// Gen 2.2 `OP 1006` Henneko 6s timed choice prompt.
+    TimedChoice {
+        default_flag: i32,
+        timeout_ms: u32,
+        options: Vec<ChoiceOption>,
+    },
+    /// Gen 2.2 `OP 1007` / `OP 1008` Live2D interactive scene / branch.
+    Live2dInteractive {
+        opcode: u16,
+        words: Vec<i32>,
+    },
+    /// Gen 2.2 `OP 1009` Henneko Manpu anime emoticon overlay (`0..18`).
+    Manpu {
+        manpu_id: i32,
+        slot: i32,
+        ox: i32,
+        oy: i32,
+        flag: i32,
+    },
+    /// String-named speaker override (*Anohana* `0x00F8`).
+    SetSpeakerName {
+        name: String,
+    },
+    /// String-named voice cue (*Anohana* `0x00FB` / *Toaru* `.hca`).
+    PlayVoiceByName {
+        name: String,
+    },
+    /// String-named BGM cue (*Anohana* `0x00FD` / *Toaru* `SYS 13`).
+    PlayBgmByName {
+        name: String,
+        fade_ms: u32,
+    },
+    /// String-named SE cue (*Toaru* `SYS 19`).
+    PlaySeByName {
+        name: String,
+    },
+    /// String-named BG/CG load (*Anohana* `0x00EC` / *Toaru* `SYS 17`).
+    LoadBgByName {
+        name: String,
+        sub: u16,
+    },
+    /// String-named sprite load (*Anohana* `0x00FE` / *Toaru* `.sup`/`.lbd`).
+    LoadSpriteByName {
+        slot: u16,
+        name: String,
+    },
+    /// *Anohana* `0x00DD` keyword / "Kyou no Omoide" unlock record.
+    AnoKeywordUnlock {
+        raw: Vec<u8>,
+    },
+    /// *Anohana* `0x00F1` multi-way keyword/map branch.
+    AnoMapBranch {
+        count: u16,
+        targets: Vec<u32>,
+    },
     ScreenFade {
         color_idx: i32,
         alpha_from: i32,
@@ -378,6 +464,24 @@ fn lower_instruction(insn: &ObjInstruction, generation: EngineGeneration) -> IrO
             rhs_scope: *rhs_scope,
             value: *value,
         },
+        (
+            1,
+            ObjOperands::Gen22IfGuard {
+                expr,
+                then_target,
+                else_target,
+                end_target,
+            },
+        ) => IrOp::Gen22IfGuard {
+            expr: expr.clone(),
+            then_target: *then_target as usize,
+            else_target: if *else_target >= 0 {
+                Some(*else_target as usize)
+            } else {
+                None
+            },
+            end_target: *end_target as usize,
+        },
         (1, ObjOperands::CondGuard { clauses }) => IrOp::CondGuard {
             clauses: clauses.clone(),
         },
@@ -398,7 +502,7 @@ fn lower_instruction(insn: &ObjInstruction, generation: EngineGeneration) -> IrO
             is_notice: insn.opcode == 104,
         },
         (
-            103 | 105 | 107,
+            101 | 103 | 105 | 107,
             ObjOperands::ChoiceMenu {
                 options,
                 cancel_option,
@@ -408,6 +512,7 @@ fn lower_instruction(insn: &ObjInstruction, generation: EngineGeneration) -> IrO
             cancel_option: cancel_option.clone(),
             is_debug_menu: insn.opcode == 105,
         },
+        (102, _) => IrOp::Wait { duration_ms: 0 },
         (106, _) => IrOp::ClearMessage,
         (200 | 201, ObjOperands::FixedI32(v)) => IrOp::Wait {
             duration_ms: first_u32(v, 0),
@@ -448,7 +553,15 @@ fn lower_instruction(insn: &ObjInstruction, generation: EngineGeneration) -> IrO
             duration_ms: first_u32(v, 0),
         },
         (302, ObjOperands::SingleString { text, .. }) => IrOp::ShowBanner { text: text.clone() },
-        (400..=408, ObjOperands::FixedI32(v)) => IrOp::CameraEffect {
+        (222, ObjOperands::FixedI32(v)) => IrOp::LayerGroup {
+            begin: true,
+            group_id: v.first().copied().unwrap_or(0),
+        },
+        (224, ObjOperands::FixedI32(v)) => IrOp::LayerGroup {
+            begin: false,
+            group_id: v.first().copied().unwrap_or(0),
+        },
+        (400..=408 | 450, ObjOperands::FixedI32(v)) => IrOp::CameraEffect {
             opcode: insn.opcode,
             mnemonic: insn.mnemonic.clone(),
             words: v.iter().map(|&x| x as u32).collect(),
@@ -458,6 +571,127 @@ fn lower_instruction(insn: &ObjInstruction, generation: EngineGeneration) -> IrO
             mnemonic: insn.mnemonic.clone(),
             words: words.clone(),
         },
+        (512, ObjOperands::PortraitTint { r, g, b }) => IrOp::Portrait(PortraitOp::Tint {
+            r: *r,
+            g: *g,
+            b: *b,
+        }),
+        (513, ObjOperands::PortraitParam { slot, .. }) => {
+            IrOp::Portrait(PortraitOp::Hide { slot: *slot })
+        }
+        (515, ObjOperands::FixedI32(v)) => IrOp::Portrait(PortraitOp::Pose {
+            slot: v.get(1).copied().unwrap_or(0).max(0) as u16,
+            pose_id: v.get(2).copied().unwrap_or(0).max(0) as u32,
+        }),
+        (516, ObjOperands::FixedI16(v)) => IrOp::GameCommand {
+            opcode: insn.opcode,
+            mnemonic: insn.mnemonic.clone(),
+            operands: ObjOperands::FixedI16(v.clone()),
+        },
+        (
+            709,
+            ObjOperands::ActpediaUnlock {
+                ap_id,
+                update_level,
+                message,
+            },
+        ) => IrOp::ActpediaUnlock {
+            ap_id: *ap_id,
+            update_level: *update_level,
+            message: message.clone(),
+        },
+        (714, ObjOperands::FixedI32(v)) => IrOp::CameraEffect {
+            opcode: insn.opcode,
+            mnemonic: insn.mnemonic.clone(),
+            words: v.iter().map(|&x| x as u32).collect(),
+        },
+        // --- Gen 2.0c (Haganai Portable) ---
+        (226, ObjOperands::FixedI32(v)) => IrOp::DualBgEffect {
+            mode_a: v.first().copied().unwrap_or(0),
+            mode_b: v.get(1).copied().unwrap_or(0),
+            mode_c: v.get(2).copied().unwrap_or(0),
+            id_a: v.get(3).copied().unwrap_or(-1),
+            id_b: v.get(4).copied().unwrap_or(-1),
+        },
+        (227, ObjOperands::FixedI32(v)) => IrOp::BgPreload {
+            bg_id_a: v.first().copied().unwrap_or(-1),
+            bg_id_b: v.get(1).copied().unwrap_or(-1),
+        },
+        (229, ObjOperands::FixedI32(v)) => IrOp::LayerFx229 {
+            mode: v.first().copied().unwrap_or(0),
+            duration_ms: first_u32(v, 1),
+        },
+        (1003, ObjOperands::MapSelectChoice { entries }) => IrOp::MapSelectChoice {
+            entries: entries.clone(),
+        },
+        (1004, ObjOperands::FixedI32(v)) if matches!(generation, EngineGeneration::Gen2_2) => {
+            IrOp::DaihinminLaunch {
+                match_id: v.first().copied().unwrap_or(0),
+            }
+        }
+        (1005, ObjOperands::FixedI32(v)) if matches!(generation, EngineGeneration::Gen2_2) => {
+            IrOp::DaihinminReturn {
+                next_script_id: v.first().copied().unwrap_or(0),
+                match_id: v.get(4).copied().unwrap_or(0),
+            }
+        }
+        (
+            1006,
+            ObjOperands::TimedChoice {
+                default_flag,
+                timeout_ms,
+                options,
+            },
+        ) => IrOp::TimedChoice {
+            default_flag: *default_flag,
+            timeout_ms: *timeout_ms,
+            options: options
+                .iter()
+                .map(|(target_insn, _, text)| ChoiceOption {
+                    target_insn: *target_insn,
+                    text: text.clone(),
+                    condition: None,
+                })
+                .collect(),
+        },
+        (1007 | 1008, ObjOperands::FixedI32(v))
+            if matches!(generation, EngineGeneration::Gen2_2) =>
+        {
+            IrOp::Live2dInteractive {
+                opcode: insn.opcode,
+                words: v.clone(),
+            }
+        }
+        (
+            1009,
+            ObjOperands::Manpu {
+                manpu_id,
+                slot,
+                ox,
+                oy,
+                flag,
+            },
+        ) => IrOp::Manpu {
+            manpu_id: *manpu_id,
+            slot: *slot,
+            ox: *ox,
+            oy: *oy,
+            flag: *flag,
+        },
+        (
+            1080 | 1500,
+            ObjOperands::Live2dCommand {
+                subcmd,
+                slot,
+                args_u32,
+                args_f32,
+            },
+        ) => IrOp::Portrait(PortraitOp::Live2d {
+            subcmd: *subcmd,
+            slot: *slot,
+            args_u32: args_u32.clone(),
+            args_f32: args_f32.clone(),
+        }),
         (
             500,
             ObjOperands::PortraitShow {
@@ -619,36 +853,6 @@ fn lower_instruction(insn: &ObjInstruction, generation: EngineGeneration) -> IrO
             target_miss: *target_miss as usize,
             timeout_ms: *timeout_ms,
             rect: *rect,
-        },
-        (
-            1500,
-            ObjOperands::Live2dCommand {
-                subcmd,
-                slot,
-                args_u32,
-                args_f32,
-            },
-        ) => IrOp::Portrait(PortraitOp::Live2d {
-            subcmd: *subcmd,
-            slot: *slot,
-            args_u32: args_u32.clone(),
-            args_f32: args_f32.clone(),
-        }),
-        // --- Gen 2.0c (Haganai Portable) ---
-        (226, ObjOperands::FixedI32(v)) => IrOp::DualBgEffect {
-            mode_a: v.first().copied().unwrap_or(0),
-            mode_b: v.get(1).copied().unwrap_or(0),
-            mode_c: v.get(2).copied().unwrap_or(0),
-            id_a: v.get(3).copied().unwrap_or(-1),
-            id_b: v.get(4).copied().unwrap_or(-1),
-        },
-        (227, ObjOperands::FixedI32(v)) => IrOp::BgPreload {
-            bg_id_a: v.first().copied().unwrap_or(-1),
-            bg_id_b: v.get(1).copied().unwrap_or(-1),
-        },
-        (229, ObjOperands::FixedI32(v)) => IrOp::LayerFx229 {
-            mode: v.first().copied().unwrap_or(0),
-            duration_ms: first_u32(v, 1),
         },
         (1004, ObjOperands::FixedI32(v)) if is_gen20c => IrOp::KeywordUnlock {
             keyword_id: first_u32(v, 0),
