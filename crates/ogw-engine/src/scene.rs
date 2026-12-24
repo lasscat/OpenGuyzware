@@ -1815,7 +1815,7 @@ impl SceneHost {
                         .portraits
                         .entry(slot)
                         .or_insert_with(|| StaticSpritePortrait::new(slot));
-                    entry.set_asset(asset.path, asset.layers);
+                    entry.set_asset_with_layout(asset.path, asset.layers, asset.layout);
                 }
                 Ok(None) => {
                     self.missing(
@@ -6344,7 +6344,7 @@ impl SceneRuntime {
                 format_args!("Portrait/BustUp slot {}", saved_p.slot),
                 result,
             ) {
-                p.set_asset(asset.path, asset.layers);
+                p.set_asset_with_layout(asset.path, asset.layers, asset.layout);
             }
             self.host.state.portraits.insert(saved_p.slot, p);
         }
@@ -6425,6 +6425,7 @@ impl SceneRuntime {
                           src_w: u32,
                           src_h: u32,
                           src_rgba: &[u8],
+                          src_uv: [f32; 4],
                           dest_virtual: [f32; 4],
                           tint: [f32; 4]| {
             if src_w == 0 || src_h == 0 || tint[3] <= 0.005 {
@@ -6446,11 +6447,13 @@ impl SceneRuntime {
             for py in dy0..dy1 {
                 let vy = (py as f32 + 0.5) / sy_scale;
                 let v = ((vy - dest_virtual[1]) / dest_virtual[3]).clamp(0.0, 0.9999);
-                let src_y = (v * src_h as f32) as usize;
+                let sv = src_uv[1] + v * (src_uv[3] - src_uv[1]);
+                let src_y = ((sv * src_h as f32) as usize).min(src_h as usize - 1);
                 for px in dx0..dx1 {
                     let vx = (px as f32 + 0.5) / sx_scale;
                     let u = ((vx - dest_virtual[0]) / dest_virtual[2]).clamp(0.0, 0.9999);
-                    let src_x = (u * src_w as f32) as usize;
+                    let su = src_uv[0] + u * (src_uv[2] - src_uv[0]);
+                    let src_x = ((su * src_w as f32) as usize).min(src_w as usize - 1);
                     let soff = (src_y * src_w as usize + src_x) * 4;
                     if soff + 3 >= src_rgba.len() {
                         continue;
@@ -6491,6 +6494,7 @@ impl SceneRuntime {
                             img.width,
                             img.height,
                             &img.rgba,
+                            [0.0, 0.0, 1.0, 1.0],
                             [x, y, w, h],
                             [1.0, 1.0, 1.0, layer.alpha],
                         );
@@ -6506,15 +6510,15 @@ impl SceneRuntime {
                 continue;
             }
             if let Some(ref layers) = portrait.layers {
-                for lidx in portrait.active_layer_indices() {
-                    if let Some(img) = layers.get(lidx) {
-                        let rect = portrait.dest_rect_virtual(img.width, img.height);
+                for part in portrait.render_parts() {
+                    if let Some(img) = layers.get(part.layer_index) {
                         blit_layer(
                             &mut fb,
                             img.width,
                             img.height,
                             &img.rgba,
-                            rect,
+                            part.src_uv,
+                            part.dest_rect,
                             [tint[0], tint[1], tint[2], portrait.alpha],
                         );
                     }
@@ -6540,6 +6544,7 @@ impl SceneRuntime {
                             img.width,
                             img.height,
                             &img.rgba,
+                            [0.0, 0.0, 1.0, 1.0],
                             [x, y, w, h],
                             [1.0, 1.0, 1.0, layer.alpha],
                         );

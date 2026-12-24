@@ -13,14 +13,53 @@ use serde::{Deserialize, Serialize};
 
 use crate::profile::{PortraitActor, PSP_VIRTUAL_HEIGHT, PSP_VIRTUAL_WIDTH};
 
+/// Per-expression layer indices for the three eye/blink frames (open, half, closed)
+/// and the three mouth lip-sync frames (closed, half, open).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExpressionFrameLayers {
+    pub face: [usize; 3],
+    pub mouth: [usize; 3],
+}
+
+/// Parsed placement metadata for a Gen 1.1 GPDA layered character sprite bundle
+/// (`image_charactor/*.gim`, e.g. *Toradora! Portable!* `TA_A1`): base body GIM plus
+/// expression-indexed pre-cropped face/blink + mouth frame layers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpriteSheetLayout {
+    /// Logical portrait canvas size in native sprite pixels (e.g. `[264.0, 512.0]`).
+    pub canvas_size: [f32; 2],
+    /// Base body destination rect inside the logical canvas `[x, y, w, h]`.
+    pub base_rect: [f32; 4],
+    /// Face/blink frame destination rect inside the logical canvas.
+    pub face_rect: [f32; 4],
+    /// Mouth frame destination rect inside the logical canvas.
+    pub mouth_rect: [f32; 4],
+    /// `OP 504` expression id -> pre-cropped frame layers.
+    pub expression_layers: BTreeMap<u32, ExpressionFrameLayers>,
+    /// Fallback expression id when the requested expression id is absent.
+    pub default_expression: u32,
+}
+
+/// Single 2D sprite layer to draw for a `StaticSpritePortrait`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PortraitRenderPart {
+    pub layer_index: usize,
+    /// Normalized top-down source UV rect `[u0, v0, u1, v1]`.
+    pub src_uv: [f32; 4],
+    /// Destination rect `[x, y, w, h]` in virtual `480×272` space.
+    pub dest_rect: [f32; 4],
+}
+
 /// Static-sprite `PortraitActor` implementation backed by `image_charactor/*.gim` GPDA bundles
-/// (used in Milestone 3 ahead of Milestone 4 Live2D 1.x and Milestone 5 MotionPortrait).
+/// (Toradora layered expression sheets, Gen 1.0 loose bust sprites, and fallback 2D sprites).
 #[derive(Debug, Clone)]
 pub struct StaticSpritePortrait {
     pub slot: u16,
     pub asset_path: Option<String>,
-    /// Decoded GIM layers from `image_charactor[slot]` (layer 0 = base body; layers 1.. = expressions/overlays).
+    /// Decoded GIM layers from `image_charactor[slot]` (layer 0 = base body; layers 1.. = expression sheets).
     pub layers: Option<Arc<Vec<DecodedGim>>>,
+    /// Optional layered-sheet placement metadata (Toradora GPDA character bundles).
+    pub layout: Option<Arc<SpriteSheetLayout>>,
     /// Virtual PSP X position (anchor center X in `480×272` space).
     pub x: f32,
     /// Virtual PSP Y position (top/anchor Y in `480×272` space).
@@ -49,6 +88,12 @@ pub struct StaticSpritePortrait {
     alpha_elapsed: f32,
     alpha_duration: f32,
     hide_on_fade_complete: bool,
+
+    // Subtle automatic eye-blink cycle for layered expression sheets.
+    elapsed_secs: f32,
+    blink_next_secs: f32,
+    blink_active: bool,
+    blink_elapsed: f32,
 }
 
 /// Compact serializable portrait snapshot for save-game persistence.
@@ -70,6 +115,7 @@ impl StaticSpritePortrait {
             slot,
             asset_path: None,
             layers: None,
+            layout: None,
             x: PSP_VIRTUAL_WIDTH as f32 * 0.5,
             y: 0.0,
             scale: 1.0,
@@ -89,6 +135,10 @@ impl StaticSpritePortrait {
             alpha_elapsed: 0.0,
             alpha_duration: 0.0,
             hide_on_fade_complete: false,
+            elapsed_secs: 0.0,
+            blink_next_secs: 2.6,
+            blink_active: false,
+            blink_elapsed: 0.0,
         }
     }
 
@@ -96,6 +146,19 @@ impl StaticSpritePortrait {
     pub fn set_asset(&mut self, path: String, layers: Arc<Vec<DecodedGim>>) {
         self.asset_path = Some(path);
         self.layers = Some(layers);
+        self.layout = None;
+    }
+
+    /// Attaches decoded `image_charactor` GIM layer data plus optional layered-sheet metadata.
+    pub fn set_asset_with_layout(
+        &mut self,
+        path: String,
+        layers: Arc<Vec<DecodedGim>>,
+        layout: Option<Arc<SpriteSheetLayout>>,
+    ) {
+        self.asset_path = Some(path);
+        self.layers = Some(layers);
+        self.layout = layout;
     }
 
     /// Starts a show/fade transition (`OP 500`).
@@ -205,6 +268,114 @@ impl StaticSpritePortrait {
         [left, top, w, h]
     }
 
+    /// Selects the face/blink row (0 = open, 1 = half-closed, 2 = closed) for layered sheets.
+    fn current_face_row(&self) -> usize {
+        if self.blink_active {
+            let t = (self.blink_elapsed / 0.16).clamp(0.0, 1.0);
+            if t < 0.28 || t > 0.72 {
+                1
+            } else {
+                2
+            }
+        } else {
+            0
+        }
+    }
+
+    /// Builds the ordered list of sub-rect sprite draws for this portrait.
+    ///
+    /// Gen 1.1 layered `image_charactor` bundles (Toradora) compose the cropped base body,
+    /// the selected expression sheet's eye/blink frame aligned onto `face_rect`, and its
+    /// lip-sync mouth frame aligned onto `mouth_rect`. Legacy single-image layers keep the
+    /// previous full-image stacking behavior.
+    pub fn render_parts(&self) -> Vec<PortraitRenderPart> {
+        let Some(ref layers) = self.layers else {
+            return Vec::new();
+        };
+        if layers.is_empty() {
+            return Vec::new();
+        }
+        let Some(ref layout) = self.layout else {
+            return self
+                .active_layer_indices()
+                .into_iter()
+                .filter_map(|layer_index| {
+                    let img = layers.get(layer_index)?;
+                    Some(PortraitRenderPart {
+                        layer_index,
+                        src_uv: [0.0, 0.0, 1.0, 1.0],
+                        dest_rect: self.dest_rect_virtual(img.width, img.height),
+                    })
+                })
+                .collect();
+        };
+
+        let [cw, ch] = layout.canvas_size;
+        if !(cw > 1.0 && ch > 1.0 && self.scale > 0.0) {
+            return Vec::new();
+        }
+        let scale = self.scale;
+        let origin_x = self.x - cw * scale * 0.5;
+        let origin_y = self.y;
+        let map_rect = |r: [f32; 4]| -> [f32; 4] {
+            [
+                origin_x + r[0] * scale,
+                origin_y + r[1] * scale,
+                r[2] * scale,
+                r[3] * scale,
+            ]
+        };
+
+        let mut parts = Vec::with_capacity(3);
+        // Layer 0 is the base body pre-cropped to `base_rect`; every face/mouth frame is
+        // pre-cropped to its own uniquely sized texture as well. Sampling full `0..1` UVs
+        // with ClampToEdge avoids bilinear bleed from neighboring atlas frames/transparency,
+        // which otherwise shows up as seam lines/cutouts at the patch boundaries.
+        if layers.first().is_some() {
+            parts.push(PortraitRenderPart {
+                layer_index: 0,
+                src_uv: [0.0, 0.0, 1.0, 1.0],
+                dest_rect: map_rect(layout.base_rect),
+            });
+        }
+
+        let expr_frames = layout
+            .expression_layers
+            .get(&self.expression_id)
+            .or_else(|| layout.expression_layers.get(&layout.default_expression))
+            .or_else(|| layout.expression_layers.values().next());
+        if let Some(frames) = expr_frames {
+            let face_row = self.current_face_row();
+            let mouth_row = if self.mouth_open >= 0.60 {
+                2
+            } else if self.mouth_open >= 0.20 {
+                1
+            } else {
+                0
+            };
+            if let Some(&face_layer) = frames.face.get(face_row) {
+                if face_layer < layers.len() {
+                    parts.push(PortraitRenderPart {
+                        layer_index: face_layer,
+                        src_uv: [0.0, 0.0, 1.0, 1.0],
+                        dest_rect: map_rect(layout.face_rect),
+                    });
+                }
+            }
+            if let Some(&mouth_layer) = frames.mouth.get(mouth_row) {
+                if mouth_layer < layers.len() {
+                    parts.push(PortraitRenderPart {
+                        layer_index: mouth_layer,
+                        src_uv: [0.0, 0.0, 1.0, 1.0],
+                        dest_rect: map_rect(layout.mouth_rect),
+                    });
+                }
+            }
+        }
+
+        parts
+    }
+
     pub fn to_saved(&self) -> SavedPortraitState {
         SavedPortraitState {
             slot: self.slot,
@@ -234,6 +405,21 @@ impl StaticSpritePortrait {
 impl PortraitActor for StaticSpritePortrait {
     fn update(&mut self, dt_seconds: f32) {
         let dt = dt_seconds.max(0.0);
+        self.elapsed_secs += dt;
+        if self.blink_active {
+            self.blink_elapsed += dt;
+            if self.blink_elapsed >= 0.16 {
+                self.blink_active = false;
+                self.blink_elapsed = 0.0;
+                let h = ((self.elapsed_secs * 13.73).sin() * 43758.547)
+                    .fract()
+                    .abs();
+                self.blink_next_secs = self.elapsed_secs + 2.4 + h * 2.8;
+            }
+        } else if self.elapsed_secs >= self.blink_next_secs {
+            self.blink_active = true;
+            self.blink_elapsed = 0.0;
+        }
 
         if self.move_duration > 0.0 {
             self.move_elapsed += dt;
@@ -1022,6 +1208,77 @@ impl PortraitActor for MotionPortraitActor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composes_layered_character_sheets_into_aligned_base_face_and_mouth_parts() {
+        let mut p = StaticSpritePortrait::new(99);
+        let dummy = |w: u32, h: u32| DecodedGim {
+            width: w,
+            height: h,
+            rgba: vec![0; (w * h * 4) as usize],
+            pixel_format: ogw_gfx::GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        // Base cropped to 264x512; expression 4 has pre-cropped face/mouth frame layers.
+        let layers = Arc::new(vec![
+            dummy(264, 512),
+            dummy(88, 56),
+            dummy(28, 24),
+        ]);
+        let mut expression_layers = BTreeMap::new();
+        expression_layers.insert(
+            0,
+            ExpressionFrameLayers {
+                face: [0; 3],
+                mouth: [0; 3],
+            },
+        );
+        expression_layers.insert(
+            4,
+            ExpressionFrameLayers {
+                face: [1; 3],
+                mouth: [2; 3],
+            },
+        );
+        let layout = Arc::new(SpriteSheetLayout {
+            canvas_size: [264.0, 512.0],
+            base_rect: [0.0, 0.0, 264.0, 512.0],
+            face_rect: [87.0, 155.0, 88.0, 56.0],
+            mouth_rect: [117.0, 197.0, 28.0, 24.0],
+            expression_layers,
+            default_expression: 0,
+        });
+        p.set_asset_with_layout("TA_A1".into(), layers, Some(layout));
+        p.set_position(240.0, -7.0);
+        p.set_scale_pct(75);
+        p.set_expression("4");
+        p.set_mouth_open(0.8);
+
+        let parts = p.render_parts();
+        assert_eq!(parts.len(), 3);
+        // Base cropped to 264x512 and centered at x=240 with top at y=-7.
+        assert_eq!(parts[0].layer_index, 0);
+        assert_eq!(parts[0].src_uv, [0.0, 0.0, 1.0, 1.0]);
+        assert!((parts[0].dest_rect[0] - 141.0).abs() < 1e-4);
+        assert!((parts[0].dest_rect[1] + 7.0).abs() < 1e-4);
+        assert!((parts[0].dest_rect[2] - 198.0).abs() < 1e-4);
+        assert!((parts[0].dest_rect[3] - 384.0).abs() < 1e-4);
+        // Expression 4 face frame aligned onto face_rect with full 0..1 UVs.
+        assert_eq!(parts[1].layer_index, 1);
+        assert_eq!(parts[1].src_uv, [0.0, 0.0, 1.0, 1.0]);
+        assert!((parts[1].dest_rect[0] - 206.25).abs() < 1e-4);
+        assert!((parts[1].dest_rect[1] - 109.25).abs() < 1e-4);
+        assert!((parts[1].dest_rect[2] - 66.0).abs() < 1e-4);
+        assert!((parts[1].dest_rect[3] - 42.0).abs() < 1e-4);
+        // Open mouth selects row 2's pre-cropped mouth frame layer.
+        assert_eq!(parts[2].layer_index, 2);
+        assert_eq!(parts[2].src_uv, [0.0, 0.0, 1.0, 1.0]);
+        assert!((parts[2].dest_rect[0] - 228.75).abs() < 1e-4);
+        assert!((parts[2].dest_rect[1] - 140.75).abs() < 1e-4);
+        assert!((parts[2].dest_rect[2] - 21.0).abs() < 1e-4);
+        assert!((parts[2].dest_rect[3] - 18.0).abs() < 1e-4);
+    }
 
     #[test]
     fn interpolates_portrait_fade_move_and_lip_sync() {

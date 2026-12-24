@@ -20,6 +20,7 @@ use ogw_script::{BtdTopicTable, LayerSlot, SeList, YakusokuMapTable};
 use ogw_vfs::{maybe_gunzip, CpkArchive, EngineGeneration, GpdaArchive, MountedVfs, SeekmapEntry, TarArchive};
 
 use crate::fingerprint::{EngineError, Result};
+use crate::portrait::{ExpressionFrameLayers, SpriteSheetLayout};
 
 /// Indexed Gen 1.0 (*Suzumiya Haruhi no Yakusoku*) MotionPortrait v1 rig under
 /// `data/mp_<char>/<variant>/` paired with its `Common_*/` grayscale TGA depth maps and eye layers.
@@ -96,6 +97,14 @@ pub struct ResolvedGimAsset {
     pub layers: Arc<Vec<DecodedGim>>,
 }
 
+/// Decoded character portrait bundle, including optional layered expression-sheet metadata.
+#[derive(Debug, Clone)]
+pub struct ResolvedPortraitAsset {
+    pub path: String,
+    pub layers: Arc<Vec<DecodedGim>>,
+    pub layout: Option<Arc<SpriteSheetLayout>>,
+}
+
 /// Decoded audio track metadata (header-only, without decoding full PCM).
 #[derive(Debug, Clone)]
 pub struct ResolvedAudioHeader {
@@ -163,6 +172,7 @@ pub struct SceneAssetResolver {
     se_bank: Option<AudioBankRef>,
     voice_bank: Option<AudioBankRef>,
     gim_cache: HashMap<AssetCacheKey, ResolvedGimAsset>,
+    portrait_bundle_cache: HashMap<usize, ResolvedPortraitAsset>,
     loose_gim_cache: HashMap<String, ResolvedGimAsset>,
     ui_cache: HashMap<String, Arc<DecodedGim>>,
     live2d_model_cache: HashMap<usize, (String, Arc<MocModel>)>,
@@ -623,6 +633,7 @@ impl SceneAssetResolver {
             se_bank,
             voice_bank,
             gim_cache: HashMap::new(),
+            portrait_bundle_cache: HashMap::new(),
             loose_gim_cache: HashMap::new(),
             ui_cache: HashMap::new(),
             live2d_model_cache: HashMap::new(),
@@ -1935,13 +1946,9 @@ impl SceneAssetResolver {
         &mut self,
         vfs: &mut MountedVfs,
         slot: u16,
-    ) -> Result<Option<ResolvedGimAsset>> {
+    ) -> Result<Option<ResolvedPortraitAsset>> {
         let idx = usize::from(slot);
-        let key = AssetCacheKey {
-            container: "image_charactor".to_string(),
-            index: idx,
-        };
-        if let Some(cached) = self.gim_cache.get(&key) {
+        if let Some(cached) = self.portrait_bundle_cache.get(&idx) {
             return Ok(Some(cached.clone()));
         }
         let Some(entry) = self
@@ -1954,12 +1961,13 @@ impl SceneAssetResolver {
             return Ok(None);
         };
         let raw = vfs.read_seekmap_entry(&entry)?;
-        let layers = decode_gim_or_bundle(&entry.path, &raw)?;
-        let asset = ResolvedGimAsset {
+        let (layers, layout) = decode_gim_bundle_with_layout(&entry.path, &raw)?;
+        let asset = ResolvedPortraitAsset {
             path: entry.path,
             layers: Arc::new(layers),
+            layout,
         };
-        self.gim_cache.insert(key, asset.clone());
+        self.portrait_bundle_cache.insert(idx, asset.clone());
         Ok(Some(asset))
     }
 
@@ -2777,7 +2785,187 @@ fn decode_acb_awb_cue(
 /// Decodes either a standalone GIM (raw or gzipped), a 13/22-slot nameless-GPDA bust-up bundle,
 /// or a GPDA-wrapped multi-layer GIM sprite bundle.
 pub fn decode_gim_or_bundle(label: &str, raw: &[u8]) -> Result<Vec<DecodedGim>> {
+    Ok(decode_gim_bundle_with_layout(label, raw)?.0)
+}
+
+/// Parses `x,y,w,h` comma-separated lines from a layered character-sprite metadata entry.
+fn parse_rect_list(text: &str) -> Vec<[f32; 4]> {
+    text.lines()
+        .filter_map(|line| {
+            let vals: Vec<f32> = line
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| s.parse::<f32>().ok())
+                .collect();
+            if vals.len() >= 4 && vals[0].is_finite() && vals[1].is_finite()
+                && vals[2].is_finite() && vals[3].is_finite()
+                && vals[2] > 0.0 && vals[3] > 0.0
+            {
+                Some([vals[0], vals[1], vals[2], vals[3]])
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn crop_gim(src: &DecodedGim, x: u32, y: u32, w: u32, h: u32) -> DecodedGim {
+    let w = w.max(1);
+    let h = h.max(1);
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    for row in 0..h {
+        let sy = y + row;
+        if sy >= src.height {
+            break;
+        }
+        for col in 0..w {
+            let sx = x + col;
+            if sx >= src.width {
+                break;
+            }
+            let si = ((sy as usize) * (src.width as usize) + (sx as usize)) * 4;
+            let di = ((row as usize) * (w as usize) + (col as usize)) * 4;
+            rgba[di..di + 4].copy_from_slice(&src.rgba[si..si + 4]);
+        }
+    }
+    DecodedGim {
+        width: w,
+        height: h,
+        rgba,
+        pixel_format: src.pixel_format,
+        swizzled: src.swizzled,
+        file_info: src.file_info.clone(),
+    }
+}
+
+/// Attempts to parse a Gen 1.1 Toradora-style layered character GPDA sprite bundle:
+/// entry 0 = base placement rect, entry 1 = face + mouth frame rects, entry 2 = base body GIM,
+/// entries `3 + k` = expression `k` face/blink/mouth atlas GIMs (some may be empty padding slots).
+/// Each base/frame is pre-cropped into its own texture so sub-rect sampling never bleeds
+/// adjacent atlas frames or transparent padding into visible sprite seams.
+fn try_decode_layered_character_sprite(
+    bundle: &GpdaArchive<'_>,
+) -> Result<Option<(Vec<DecodedGim>, SpriteSheetLayout)>> {
+    if bundle.entries().len() < 4 {
+        return Ok(None);
+    }
+    let meta0 = match std::str::from_utf8(bundle.entry_bytes(0)?) {
+        Ok(s) => s,
+        Err(_) => return Ok(None),
+    };
+    let meta1 = match std::str::from_utf8(bundle.entry_bytes(1)?) {
+        Ok(s) => s,
+        Err(_) => return Ok(None),
+    };
+    let base_rects = parse_rect_list(meta0);
+    let frame_rects = parse_rect_list(meta1);
+    if base_rects.is_empty() || frame_rects.len() < 2 {
+        return Ok(None);
+    }
+    let base_rect = base_rects[0];
+    let face_rect = frame_rects[0];
+    let mouth_rect = frame_rects[1];
+    let base_w = base_rect[2].round().max(1.0) as u32;
+    let base_h = base_rect[3].round().max(1.0) as u32;
+    let face_w = face_rect[2].round().max(1.0) as u32;
+    let face_h = face_rect[3].round().max(1.0) as u32;
+    let mouth_w = mouth_rect[2].round().max(1.0) as u32;
+    let mouth_h = mouth_rect[3].round().max(1.0) as u32;
+
+    let base_raw = bundle.entry_bytes(2)?;
+    if base_raw.is_empty() {
+        return Ok(None);
+    }
+    let base_dec = maybe_gunzip(base_raw)?;
+    if base_dec.len() < GIM_MAGIC.len() || &base_dec[0..GIM_MAGIC.len()] != GIM_MAGIC {
+        return Ok(None);
+    }
+    let base_gim = decode_gim(&base_dec)?;
+    if base_gim.width < base_w || base_gim.height < base_h {
+        return Ok(None);
+    }
+    let cropped_base = crop_gim(
+        &base_gim,
+        base_rect[0].round().max(0.0) as u32,
+        base_rect[1].round().max(0.0) as u32,
+        base_w,
+        base_h,
+    );
+    let mut layers = vec![cropped_base];
+    let mut expression_layers = BTreeMap::new();
+    let min_sheet_w = face_w.max(mouth_w);
+    let min_sheet_h = face_h * 3 + mouth_h * 3;
+    for entry_idx in 3..bundle.entries().len() {
+        let raw = bundle.entry_bytes(entry_idx)?;
+        if raw.is_empty() {
+            continue;
+        }
+        let sub_dec = maybe_gunzip(raw)?;
+        if sub_dec.len() < GIM_MAGIC.len() || &sub_dec[0..GIM_MAGIC.len()] != GIM_MAGIC {
+            continue;
+        }
+        let Ok(sheet) = decode_gim(&sub_dec) else {
+            continue;
+        };
+        if sheet.width < min_sheet_w || sheet.height < min_sheet_h {
+            continue;
+        }
+        let mut face = [0usize; 3];
+        for (row, slot) in face.iter_mut().enumerate() {
+            let frame = crop_gim(&sheet, 0, row as u32 * face_h, face_w, face_h);
+            *slot = layers.len();
+            layers.push(frame);
+        }
+        let mut mouth = [0usize; 3];
+        for (row, slot) in mouth.iter_mut().enumerate() {
+            let frame = crop_gim(
+                &sheet,
+                0,
+                face_h * 3 + row as u32 * mouth_h,
+                mouth_w,
+                mouth_h,
+            );
+            *slot = layers.len();
+            layers.push(frame);
+        }
+        expression_layers.insert(
+            (entry_idx - 3) as u32,
+            ExpressionFrameLayers { face, mouth },
+        );
+    }
+    if expression_layers.is_empty() {
+        return Ok(None);
+    }
+    let default_expression = if expression_layers.contains_key(&0) {
+        0
+    } else {
+        expression_layers.keys().next().copied().unwrap_or(0)
+    };
+    let layout = SpriteSheetLayout {
+        canvas_size: [base_rect[2], base_rect[3]],
+        base_rect,
+        face_rect,
+        mouth_rect,
+        expression_layers,
+        default_expression,
+    };
+    Ok(Some((layers, layout)))
+}
+
+/// Decodes a GIM / sprite bundle and returns optional layered character-sheet layout metadata
+/// (`image_charactor/*.gim` GPDA bundles with base + face/mouth expression atlas sheets).
+pub fn decode_gim_bundle_with_layout(
+    label: &str,
+    raw: &[u8],
+) -> Result<(Vec<DecodedGim>, Option<Arc<SpriteSheetLayout>>)> {
     let dec = maybe_gunzip(raw)?;
+    if GpdaArchive::is_gpda(&dec) {
+        let bundle = GpdaArchive::parse(&dec)?;
+        if let Some((layers, layout)) = try_decode_layered_character_sprite(&bundle)? {
+            return Ok((layers, Some(Arc::new(layout))));
+        }
+    }
     if BustUpBundle::is_bustup_bundle(&dec) {
         let bundle = BustUpBundle::parse(&dec)?;
         let mut layers = vec![bundle.decode_base()?];
@@ -2786,13 +2974,16 @@ pub fn decode_gim_or_bundle(label: &str, raw: &[u8]) -> Result<Vec<DecodedGim>> 
                 layers.push(patch);
             }
         }
-        return Ok(layers);
+        return Ok((layers, None));
     }
     if GpdaArchive::is_gpda(&dec) {
         let bundle = GpdaArchive::parse(&dec)?;
         let mut layers = Vec::new();
         for idx in 0..bundle.entries().len() {
             let sub_raw = bundle.entry_bytes(idx)?;
+            if sub_raw.is_empty() {
+                continue;
+            }
             let sub_dec = maybe_gunzip(sub_raw)?;
             if sub_dec.len() >= GIM_MAGIC.len() && &sub_dec[0..GIM_MAGIC.len()] == GIM_MAGIC {
                 layers.push(decode_gim(&sub_dec)?);
@@ -2803,9 +2994,9 @@ pub fn decode_gim_or_bundle(label: &str, raw: &[u8]) -> Result<Vec<DecodedGim>> 
                 "GPDA sprite bundle {label} contains 0 GIM layers"
             )));
         }
-        Ok(layers)
+        Ok((layers, None))
     } else {
-        Ok(vec![decode_gim(&dec)?])
+        Ok((vec![decode_gim(&dec)?], None))
     }
 }
 

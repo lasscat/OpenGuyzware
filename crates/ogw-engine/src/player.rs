@@ -4099,20 +4099,22 @@ impl VnPlayerCore {
                         portrait.mouth_open,
                     ));
                 }
-                if let (Some(ref path), Some(ref layers)) = (&portrait.asset_path, &portrait.layers)
-                {
-                    for layer_idx in portrait.active_layer_indices() {
-                        if let Some(img) = layers.get(layer_idx) {
-                            let key = format!("{path}#{layer_idx}");
-                            compositor.ensure_texture(
-                                device, queue, &key, img.width, img.height, &img.rgba,
-                            );
-                            let rect = portrait.dest_rect_virtual(img.width, img.height);
-                            commands.push(DrawCommand::Quad(QuadCommand::textured_world(
-                                key,
-                                rect,
-                                [tint[0], tint[1], tint[2], portrait.alpha],
-                            )));
+                if let Some(ref path) = portrait.asset_path {
+                    if let Some(ref layers) = portrait.layers {
+                        for part in portrait.render_parts() {
+                            if let Some(img) = layers.get(part.layer_index) {
+                                let key = format!("{path}#{}", part.layer_index);
+                                compositor.ensure_texture(
+                                    device, queue, &key, img.width, img.height, &img.rgba,
+                                );
+                                let mut quad = QuadCommand::textured_world(
+                                    key,
+                                    part.dest_rect,
+                                    [tint[0], tint[1], tint[2], portrait.alpha],
+                                );
+                                quad.uv = part.src_uv;
+                                commands.push(DrawCommand::Quad(quad));
+                            }
                         }
                     }
                 }
