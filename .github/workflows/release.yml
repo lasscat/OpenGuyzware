@@ -60,7 +60,7 @@ jobs:
           mkdir -p "${STAGE}"
           cp "target/${{ matrix.target }}/release/ogw-cli" "${STAGE}/"
           cp "target/${{ matrix.target }}/release/ogw-desktop" "${STAGE}/"
-          cp README.md LICENSE-MIT LICENSE-APACHE LEGAL.md "${STAGE}/"
+          cp README.md LICENSE LEGAL.md "${STAGE}/"
           tar -C dist -czf "dist/${{ matrix.artifact }}.tar.gz" "${{ matrix.artifact }}"
       - name: Package Windows release archive
         if: matrix.archive == 'zip'
@@ -70,7 +70,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\ogw-cli.exe" $stage
           Copy-Item "target\${{ matrix.target }}\release\ogw-desktop.exe" $stage
-          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE, LEGAL.md $stage
+          Copy-Item README.md, LICENSE, LEGAL.md $stage
           Compress-Archive -Path $stage -DestinationPath "dist\${{ matrix.artifact }}.zip" -Force
       - uses: actions/upload-artifact@v4
         with:

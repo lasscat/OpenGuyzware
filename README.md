@@ -206,9 +206,4 @@ cargo run --release -p ogw-cli -- verify --deep /path/to/game.iso
 
 ## License
 
-Dual-licensed under either:
-
-- **MIT License** ([LICENSE-MIT](LICENSE-MIT))
-- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
-
-at your option.
+Licensed under the **GNU General Public License v3.0** (`GPL-3.0-only`). See [LICENSE](LICENSE) for full details.
