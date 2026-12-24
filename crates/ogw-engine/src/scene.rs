@@ -46,6 +46,17 @@ use crate::translation::{
 
 const MAX_BACKLOG_ENTRIES: usize = 200;
 
+/// Source UV rect for a full-screen image layer texture. Toradora/Ookami 512×272 GIMs
+/// store left-aligned 480×272 artwork followed by 32 px of padding (white/black); sampling
+/// the left `480/512` of the texture avoids squishing the art and showing a white edge strip.
+pub(crate) fn layer_source_uv(img: &DecodedGim) -> [f32; 4] {
+    if img.width == 512 && img.height == 272 {
+        [0.0, 0.0, PSP_VIRTUAL_WIDTH as f32 / img.width as f32, 1.0]
+    } else {
+        [0.0, 0.0, 1.0, 1.0]
+    }
+}
+
 /// Active visual layer state (`Background`, `BackgroundOverlay`, `EventCg`, `CutIn`, `EffectOverlay`, etc.).
 #[derive(Debug, Clone)]
 pub struct VisualLayerState {
@@ -6494,7 +6505,7 @@ impl SceneRuntime {
                             img.width,
                             img.height,
                             &img.rgba,
-                            [0.0, 0.0, 1.0, 1.0],
+                            layer_source_uv(img),
                             [x, y, w, h],
                             [1.0, 1.0, 1.0, layer.alpha],
                         );
@@ -6544,7 +6555,7 @@ impl SceneRuntime {
                             img.width,
                             img.height,
                             &img.rgba,
-                            [0.0, 0.0, 1.0, 1.0],
+                            layer_source_uv(img),
                             [x, y, w, h],
                             [1.0, 1.0, 1.0, layer.alpha],
                         );

@@ -1873,6 +1873,24 @@ impl SceneAssetResolver {
                 LayerSlot::EffectOverlay => &["main_image", "system_image", "script_free"],
                 LayerSlot::Auxiliary(_) => &["main_image", "script_free", "script_bg"],
             }
+        } else if matches!(
+            self.generation,
+            EngineGeneration::Gen1_1 | EngineGeneration::Gen1_1b
+        ) {
+            // Toradora / Ookami Kakushi: no `image_cutin`/`image_ornament` containers.
+            // `OP 214` (`EFFECT_IMG_SET`, e.g. img=0 = birdcage cover `BG017E`) and
+            // `OP 215` (`BG_EXTRA_TD`, e.g. CG090A/EF06..EF17) index `image_event.dat`.
+            match layer {
+                LayerSlot::Background | LayerSlot::BackgroundOverlay | LayerSlot::BackgroundSub => {
+                    &["image_bg"]
+                }
+                LayerSlot::EventCg
+                | LayerSlot::EventCgDiff
+                | LayerSlot::CutIn
+                | LayerSlot::CutInAlt
+                | LayerSlot::EffectOverlay
+                | LayerSlot::Auxiliary(_) => &["image_event"],
+            }
         } else {
             match layer {
                 LayerSlot::Background | LayerSlot::BackgroundOverlay | LayerSlot::BackgroundSub => {

@@ -37,7 +37,7 @@ use crate::save::{
     format_play_time, OreimoDocumentKind, SaveManager, SystemSave, SAVE_THUMB_HEIGHT,
     SAVE_THUMB_WIDTH,
 };
-use crate::scene::{AudioCue, RuntimeBlock, SceneRuntime};
+use crate::scene::{layer_source_uv, AudioCue, RuntimeBlock, SceneRuntime};
 use crate::settings::UserSettings;
 
 /// Platform-agnostic multi-channel VN audio output backend implemented by
@@ -3948,11 +3948,13 @@ impl VnPlayerCore {
                                     let h = VIRTUAL_HEIGHT * layer.scale;
                                     let x = (VIRTUAL_WIDTH - w) * 0.5;
                                     let y = (VIRTUAL_HEIGHT - h) * 0.5;
-                                    commands.push(DrawCommand::Quad(QuadCommand::textured_world(
+                                    let mut quad = QuadCommand::textured_world(
                                         key,
                                         [x, y, w, h],
                                         [1.0, 1.0, 1.0, layer.alpha],
-                                    )));
+                                    );
+                                    quad.uv = layer_source_uv(img);
+                                    commands.push(DrawCommand::Quad(quad));
                                 }
                             }
                         }
@@ -4144,11 +4146,13 @@ impl VnPlayerCore {
                             let h = VIRTUAL_HEIGHT * layer.scale;
                             let x = (VIRTUAL_WIDTH - w) * 0.5;
                             let y = (VIRTUAL_HEIGHT - h) * 0.5;
-                            commands.push(DrawCommand::Quad(QuadCommand::textured_world(
+                            let mut quad = QuadCommand::textured_world(
                                 key,
                                 [x, y, w, h],
                                 [1.0, 1.0, 1.0, layer.alpha],
-                            )));
+                            );
+                            quad.uv = layer_source_uv(img);
+                            commands.push(DrawCommand::Quad(quad));
                         }
                     }
                 }
