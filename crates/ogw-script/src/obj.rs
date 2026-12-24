@@ -1984,7 +1984,9 @@ mod tests {
         p1005_g11.extend_from_slice(&2i32.to_le_bytes());
         let b11 = build_synthetic_obj("2009/03/23", &[(1005, &p1005_g11)]);
         let s11 = ObjScript::parse(&b11, EngineGeneration::Gen1_1).unwrap();
-        assert!(matches!(s11.instructions[0].operands, ObjOperands::FixedI32(ref v) if v[0] == 1 && v[1] == 2));
+        assert!(
+            matches!(s11.instructions[0].operands, ObjOperands::FixedI32(ref v) if v[0] == 1 && v[1] == 2)
+        );
 
         // Gen 2.0c OP 1005 decodes HaganaiMapSelect
         let mut p1005_g20c = encode_utf16_str("12");
@@ -2045,7 +2047,9 @@ mod tests {
                 value: 704,
             }
         );
-        assert!(s20c.disassemble(None).contains("sub=24 slot=-1 rgb=(200,220,255)"));
+        assert!(s20c
+            .disassemble(None)
+            .contains("sub=24 slot=-1 rgb=(200,220,255)"));
     }
 
     #[test]
@@ -2054,10 +2058,7 @@ mod tests {
             .into_iter()
             .flat_map(i32::to_le_bytes)
             .collect();
-        let p_227: Vec<u8> = [14i32, 15]
-            .into_iter()
-            .flat_map(i32::to_le_bytes)
-            .collect();
+        let p_227: Vec<u8> = [14i32, 15].into_iter().flat_map(i32::to_le_bytes).collect();
         let p_229: Vec<u8> = [245i32, 400, 0, 0, 0, 0]
             .into_iter()
             .flat_map(i32::to_le_bytes)
@@ -2076,7 +2077,9 @@ mod tests {
         let mut p_1012 = Vec::new();
         p_1012.extend_from_slice(&13996u32.to_le_bytes());
         p_1012.extend_from_slice(&3i32.to_le_bytes());
-        p_1012.extend_from_slice(&encode_utf16_str("≪RUBY≫隣人部≪RT COLOR=#FFFFFF≫りんじんぶ≪/RUBY≫"));
+        p_1012.extend_from_slice(&encode_utf16_str(
+            "≪RUBY≫隣人部≪RT COLOR=#FFFFFF≫りんじんぶ≪/RUBY≫",
+        ));
         p_1012.extend_from_slice(&2u32.to_le_bytes()); // bubble_count
         p_1012.extend_from_slice(&340u32.to_le_bytes()); // pos_x
         p_1012.extend_from_slice(&200u32.to_le_bytes()); // pos_y
@@ -2350,7 +2353,10 @@ mod tests {
 
         let script = ObjScript::parse(&blob, EngineGeneration::Gen2_2).unwrap();
         assert_eq!(script.source_lines.len(), records.len());
-        assert_eq!(script.source_filename.as_deref(), Some("A_K00_prologue.txt"));
+        assert_eq!(
+            script.source_filename.as_deref(),
+            Some("A_K00_prologue.txt")
+        );
         assert!(matches!(
             script.instructions[2].operands,
             ObjOperands::Dialogue {

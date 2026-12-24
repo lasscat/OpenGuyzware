@@ -686,13 +686,14 @@ impl VlFlagTable {
                 Some(b) => b,
                 None => continue,
             };
-            let (is_global, num_str) = if let Some(s) = body.strip_prefix('G').or_else(|| body.strip_prefix('g')) {
-                (true, s)
-            } else if let Some(s) = body.strip_prefix('L').or_else(|| body.strip_prefix('l')) {
-                (false, s)
-            } else {
-                continue;
-            };
+            let (is_global, num_str) =
+                if let Some(s) = body.strip_prefix('G').or_else(|| body.strip_prefix('g')) {
+                    (true, s)
+                } else if let Some(s) = body.strip_prefix('L').or_else(|| body.strip_prefix('l')) {
+                    (false, s)
+                } else {
+                    continue;
+                };
             if let Ok(var_id) = num_str.parse::<u32>() {
                 entries.push(VlFlagEntry {
                     name,
@@ -810,13 +811,14 @@ impl HaganaiMapCsv {
                             reason: format!("line {}: SET_PLACE requires >=19 columns", idx + 1),
                         });
                     }
-                    let scale = cols[13]
-                        .trim()
-                        .parse::<f32>()
-                        .map_err(|_| ScriptError::InvalidTable {
-                            table: "map*.csv",
-                            reason: format!("line {}: invalid float {:?}", idx + 1, cols[13]),
-                        })?;
+                    let scale =
+                        cols[13]
+                            .trim()
+                            .parse::<f32>()
+                            .map_err(|_| ScriptError::InvalidTable {
+                                table: "map*.csv",
+                                reason: format!("line {}: invalid float {:?}", idx + 1, cols[13]),
+                            })?;
                     places.push(HaganaiMapPlace {
                         enabled,
                         map_name: cols[2].trim().to_string(),
@@ -848,12 +850,10 @@ impl HaganaiMapCsv {
                         }
                     }
                 }
-                "SET_BG" => {
-                    if enabled {
-                        let name = cols[2].trim();
-                        if !name.is_empty() {
-                            bgs.push(name.to_string());
-                        }
+                "SET_BG" if enabled => {
+                    let name = cols[2].trim();
+                    if !name.is_empty() {
+                        bgs.push(name.to_string());
                     }
                 }
                 _ => {}
@@ -1312,11 +1312,7 @@ impl HennekoAlbumList {
             if title.is_empty() {
                 continue;
             }
-            let group = cols[1]
-                .trim()
-                .trim_matches('"')
-                .parse::<u32>()
-                .unwrap_or(0);
+            let group = cols[1].trim().trim_matches('"').parse::<u32>().unwrap_or(0);
             let parse_paren_id = |s: &str| -> Option<usize> {
                 let t = s.trim().trim_matches(|c| c == '(' || c == ')' || c == '"');
                 if t.is_empty() {

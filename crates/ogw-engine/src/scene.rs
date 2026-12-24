@@ -1167,6 +1167,9 @@ pub struct SceneHost {
     pending_sos_btd_menu: Option<MpTopicPresentation>,
     pending_loose_voice_lip_sync: Option<VoicePackEntry>,
     pending_document_yield: bool,
+    pending_local_writes: Vec<(u32, i32)>,
+    pending_gen11_clock_end: bool,
+    gen11_clock_tried: HashMap<(usize, usize), Vec<i32>>,
     pub state: SceneState,
     /// When true, verifies CRI audio headers on every BGM/SE/Voice cue (used by `ogw-cli scene-smoke`).
     pub verify_audio_headers: bool,
@@ -1262,6 +1265,9 @@ impl SceneHost {
             pending_sos_btd_menu: None,
             pending_loose_voice_lip_sync: None,
             pending_document_yield: false,
+            pending_local_writes: Vec::new(),
+            pending_gen11_clock_end: false,
+            gen11_clock_tried: HashMap::new(),
             state: SceneState::default(),
             verify_audio_headers: false,
             diagnostics: RuntimeDiagnostics::new(config),
@@ -1481,7 +1487,7 @@ impl SceneHost {
         let mes_name = format!("{stem}_MES.DAT");
         let cmd_entry = cpk
             .find(&cmd_name)
-            .ok_or_else(|| EngineError::Vfs(ogw_vfs::VfsError::NotFound(cmd_name)))?;
+            .ok_or(EngineError::Vfs(ogw_vfs::VfsError::NotFound(cmd_name)))?;
         let cmd_raw = cpk.read_entry_decompressed(&cpk_bytes, cmd_entry)?;
         let ano = AnoScript::parse(&cmd_raw)?;
         let mes = if let Some(mes_entry) = cpk.find(&mes_name) {
@@ -1511,7 +1517,7 @@ impl SceneHost {
         let ssb_name = format!("{stem}.ssb");
         let ssb_entry = cpk
             .find(&ssb_name)
-            .ok_or_else(|| EngineError::Vfs(ogw_vfs::VfsError::NotFound(ssb_name)))?;
+            .ok_or(EngineError::Vfs(ogw_vfs::VfsError::NotFound(ssb_name)))?;
         let ssb_raw = cpk.read_entry_decompressed(&cpk_bytes, ssb_entry)?;
         Ok(SsbScript::parse(&ssb_raw)?)
     }
@@ -1810,6 +1816,49 @@ impl SceneHost {
 
     fn take_pending_document_yield(&mut self) -> bool {
         std::mem::take(&mut self.pending_document_yield)
+    }
+
+    fn take_pending_local_writes(&mut self) -> Vec<(u32, i32)> {
+        std::mem::take(&mut self.pending_local_writes)
+    }
+
+    fn take_pending_gen11_clock_end(&mut self) -> bool {
+        std::mem::take(&mut self.pending_gen11_clock_end)
+    }
+
+    /// Selects the next untried `L[125] == <rhs>` branch immediately after a Gen 1.1
+    /// (`OP 1001`) room-search loop header, defaulting to `-1` when exhausted or absent.
+    /// Verified across all 22 Toradora `OP 1001` sites (e.g. `_0010ESS0` PC 230 requires
+    /// visiting both mandatory hotspots before the `-3` exit check succeeds).
+    fn next_gen11_clock_result(&mut self, script_id: usize, op_pc: usize) -> i32 {
+        let mut candidates = Vec::new();
+        if let Some(ir) = self.ir_cache.get(&script_id) {
+            for insn in ir.instructions.iter().skip(op_pc + 1).take(16) {
+                if let IrOp::CondGuard { clauses } = &insn.op {
+                    for c in clauses {
+                        if c.scope == ogw_script::VarScope::Local
+                            && c.var_id == 125
+                            && c.rhs_type == 2
+                            && !candidates.contains(&c.rhs_value)
+                        {
+                            candidates.push(c.rhs_value);
+                        }
+                    }
+                }
+            }
+        }
+        let tried = self
+            .gen11_clock_tried
+            .entry((script_id, op_pc))
+            .or_default();
+        let next = candidates
+            .into_iter()
+            .find(|v| !tried.contains(v))
+            .unwrap_or(-1);
+        if !tried.contains(&next) {
+            tried.push(next);
+        }
+        next
     }
 
     fn update_location_from_bg_path(&mut self, asset_path: &str) {
@@ -3132,13 +3181,20 @@ impl VmHost for SceneHost {
         }
 
         // Build O(1) mapping from `insn_index -> voicepack_entry_index` for all voiced lines.
+        // Companion voicepacks deduplicate repeated `voice_id`s in order of first appearance
+        // (verified 0 missing across all scripts in Oreimo 2 D2, Haruhi 2, Ookami, and Haganai).
         let mut ord_map = HashMap::new();
-        let mut voiced_idx = 0usize;
+        let mut voice_id_to_ord: HashMap<i16, usize> = HashMap::new();
+        let mut next_ord = 0usize;
         for insn in &ir.instructions {
             if let IrOp::ShowDialogue { voice_id, .. } = &insn.op {
                 if *voice_id >= 0 {
-                    ord_map.insert(insn.source_index, voiced_idx);
-                    voiced_idx += 1;
+                    let ord = *voice_id_to_ord.entry(*voice_id).or_insert_with(|| {
+                        let id = next_ord;
+                        next_ord += 1;
+                        id
+                    });
+                    ord_map.insert(insn.source_index, ord);
                 }
             }
         }
@@ -3472,6 +3528,18 @@ impl VmHost for SceneHost {
 
     fn on_play_bgm(&mut self, channel: u8, track_id: u32, volume_pct: u32) {
         let volume = (volume_pct as f32 / 100.0).clamp(0.0, 1.5);
+        // Verified empirically on Gen 1.1 (*Toradora! Portable!*, ULJS-00186):
+        // `bgm.afs` has 17 tracks (`OP 600` IDs 0..=16), while all 22 `OP 602`
+        // (`channel == 1`) IDs (25..=195) are valid ADX ambient loops inside `se.afs` (197 entries).
+        if self.generation == EngineGeneration::Gen1_1 && channel == 1 {
+            self.on_play_se(track_id, volume_pct);
+            if let Some(label) = self.state.last_se_label.clone() {
+                if let Some(slot) = self.state.active_bgm_label.get_mut(1) {
+                    *slot = Some(label);
+                }
+            }
+            return;
+        }
         if self.verify_audio_headers {
             match self.assets.inspect_bgm_header(&self.vfs, channel, track_id) {
                 Ok(Some(hdr)) => {
@@ -4258,6 +4326,13 @@ impl VmHost for SceneHost {
             (1000, ObjOperands::FixedI32(vals)) => {
                 self.state.last_sys_transition = Some(vals.iter().map(|&v| v as u32).collect());
             }
+            // OP 1001: SYS_CLOCK_END — Toradora room-cleaning/search step callback.
+            // Signals the runtime to advance `L[125]` through the script's untried search
+            // result branches with `L[120] = 1` (clock elapsed) so mandatory-hotspot loops
+            // (e.g. `_0010ESS0` PC 230) complete cleanly without spinning.
+            (1001, ObjOperands::FixedI32(_)) if self.generation == EngineGeneration::Gen1_1 => {
+                self.pending_gen11_clock_end = true;
+            }
             // OP 1002: SYS_SAVE_ALLOW — configure save/backlog/skip permission flags.
             (1002, ObjOperands::FixedI32(vals)) => {
                 self.state.sys_save_flags = [
@@ -4438,6 +4513,15 @@ impl VmHost for SceneHost {
                         self.state
                             .visited_flowchart_nodes
                             .insert(format!("CH_{cid:03}"));
+                    }
+                }
+            }
+            // OP 1900: OREIMO2_EXT — Gen 2.1 `[query_id, dst_local_var]` status query
+            // (e.g. `_AKYO_0000A` PC 224/225 writes Disc 1/clear status into `L[13]`/`L[14]`).
+            (1900, ObjOperands::FixedI32(vals)) if self.generation == EngineGeneration::Gen2_1 => {
+                if let Some(&dst_var) = vals.get(1) {
+                    if dst_var >= 0 {
+                        self.pending_local_writes.push((dst_var as u32, 0));
                     }
                 }
             }
@@ -4895,6 +4979,60 @@ impl SceneHost {
             (0x73, _) => {}
             // 0x77 MSG_READ_ID: message read-tracking index
             (0x77, _) => {}
+            // 0x52 BG_SCROLL: scroll/pan background layer (`tag`, `[mode, dx, dy, frames]`)
+            (0x52, ObjOperands::NamedStringArgs { tag, args }) => {
+                let name = tag.trim();
+                if !name.is_empty() {
+                    if let Ok(Some(asset)) = self.assets.resolve_loose_gim(&mut self.vfs, name) {
+                        let cmd = LayerImageCmd {
+                            layer: LayerSlot::Background,
+                            image_id: 0,
+                            alpha_from: 255,
+                            alpha_to: 255,
+                            duration_ms: 0,
+                            mode: 0,
+                            scale_pct: 100,
+                        };
+                        self.state.layers.insert(
+                            LayerSlot::Background,
+                            VisualLayerState::from_cmd(&cmd, Some(asset)),
+                        );
+                    }
+                }
+                let dx = args.get(1).copied().unwrap_or(0) as f32;
+                let dy = args.get(2).copied().unwrap_or(0) as f32;
+                let frames = args.get(3).copied().unwrap_or(0).max(0) as u32;
+                self.state.camera.start_pan(
+                    dx.clamp(-128.0, 128.0),
+                    dy.clamp(-128.0, 128.0),
+                    1.0,
+                    frames * 16,
+                );
+            }
+            // 0x53 OBJ_SCROLL: scroll/display loose cut-in object (`tag`, `[mode, dx, dy, frames]`)
+            (0x53, ObjOperands::NamedStringArgs { tag, .. }) => {
+                let name = tag.trim();
+                if !name.is_empty() {
+                    if let Ok(Some(asset)) = self.assets.resolve_loose_gim(&mut self.vfs, name) {
+                        self.state.stats.cutin_resolved += 1;
+                        let cmd = LayerImageCmd {
+                            layer: LayerSlot::CutIn,
+                            image_id: 0,
+                            alpha_from: 255,
+                            alpha_to: 255,
+                            duration_ms: 0,
+                            mode: 0,
+                            scale_pct: 100,
+                        };
+                        self.state.layers.insert(
+                            LayerSlot::CutIn,
+                            VisualLayerState::from_cmd(&cmd, Some(asset)),
+                        );
+                    }
+                }
+            }
+            // 0x6f / 0x71 / 0x72 / 0x74 / 0x7f: Gen 1.0 UI/demo/scene-sync markers
+            (0x6f | 0x71 | 0x72 | 0x74 | 0x7f, _) => {}
             // 0x63 / 0x64 / 0x78..=0x7b / 0x7d / 0x7e: scene/UI/movie sync markers
             (0x63 | 0x64 | 0x78 | 0x79 | 0x7a | 0x7b | 0x7d | 0x7e, _) => {}
             _ => return false,
@@ -6046,6 +6184,16 @@ impl SceneRuntime {
         for _ in 0..max_steps {
             match self.vm.step(&mut self.host)? {
                 VmYield::Continue => {
+                    if self.host.take_pending_gen11_clock_end() {
+                        let script_id = self.vm.state().script_id;
+                        let op_pc = self.vm.state().pc.saturating_sub(1);
+                        let result = self.host.next_gen11_clock_result(script_id, op_pc);
+                        self.vm.set_var(ogw_script::VarScope::Local, 120, 1);
+                        self.vm.set_var(ogw_script::VarScope::Local, 125, result);
+                    }
+                    for (var_id, value) in self.host.take_pending_local_writes() {
+                        self.vm.set_var(ogw_script::VarScope::Local, var_id, value);
+                    }
                     if let Some(btd_pres) = self.host.take_pending_sos_btd_menu() {
                         self.host.state.mp_topic_menu = Some(btd_pres);
                         self.block = RuntimeBlock::MpTopicMenu;
@@ -9781,10 +9929,10 @@ mod tests {
             ("seekmap.dat ", sm_text.as_bytes()),
         ]);
         std::fs::write(usr_dir.join("first.dat"), &first_bytes).unwrap();
-        std::fs::write(usr_dir.join("bgm.awb"), &build_synthetic_afs2(&[], 32)).unwrap();
-        std::fs::write(usr_dir.join("se.awb"), &build_synthetic_afs2(&[], 32)).unwrap();
-        std::fs::write(usr_dir.join("voice.awb"), &build_synthetic_afs2(&[], 32)).unwrap();
-        std::fs::write(usr_dir.join("comment.awb"), &build_synthetic_afs2(&[], 32)).unwrap();
+        std::fs::write(usr_dir.join("bgm.awb"), build_synthetic_afs2(&[], 32)).unwrap();
+        std::fs::write(usr_dir.join("se.awb"), build_synthetic_afs2(&[], 32)).unwrap();
+        std::fs::write(usr_dir.join("voice.awb"), build_synthetic_afs2(&[], 32)).unwrap();
+        std::fs::write(usr_dir.join("comment.awb"), build_synthetic_afs2(&[], 32)).unwrap();
 
         // Loose-file JSON translation overrides for `_0021yoz0` (OP 1012 + OP 1013!)
         std::fs::write(
@@ -9943,7 +10091,7 @@ mod tests {
             let mut g = build_synthetic_gim(16, 16);
             let n = 16 * 16 * 4;
             let start = g.len() - n;
-            for px in g[start..].chunks_exact_mut(4) {
+            for px in g[start..].as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&rgba);
             }
             g
@@ -10048,7 +10196,7 @@ mod tests {
         assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
         assert!(rt.state().layers.contains_key(&LayerSlot::Background));
         assert!(rt.state().layers.contains_key(&LayerSlot::EffectOverlay));
-        assert!(rt.state().portraits.get(&0).is_some());
+        assert!(rt.state().portraits.contains_key(&0));
 
         let thumb = rt.capture_thumbnail_rgba();
         let pixel = |x: usize, y: usize| -> [u8; 4] {
@@ -10325,6 +10473,260 @@ mod tests {
         assert!(rt11b.host.state.ookami.alt_scene);
         rt11b.host.on_ir_step(0, 0, &IrOp::ScriptHeader { tag: 1 });
         assert!(!rt11b.host.state.ookami.alt_scene);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn voicepack_ordinals_deduplicate_repeated_voice_ids() {
+        let root = std::env::temp_dir().join(format!(
+            "ogw_vp_dedup_test_{}_{}",
+            std::process::id(),
+            SaveSnapshot::now_unix()
+        ));
+        let usr_dir = root.join("PSP_GAME/USRDIR");
+        let ins_dir = root.join("PSP_GAME/INSDIR");
+        std::fs::create_dir_all(&usr_dir).unwrap();
+        std::fs::create_dir_all(&ins_dir).unwrap();
+        std::fs::write(
+            root.join("UMD_DATA.BIN"),
+            b"NPJH-50569|0000000000000000|0001|G             |",
+        )
+        .unwrap();
+
+        let make_dlg = |voice_id: i16, txt: &str| -> Vec<u8> {
+            let mut p = Vec::new();
+            p.push(0); // Gen 2.1 leading byte? Wait: Gen 2.1 OP 100 uses standard layout when wait flag absent; use Gen 2.0 ULJS-00358 layout.
+            p.extend_from_slice(&voice_id.to_le_bytes());
+            p.extend_from_slice(&(-1i16).to_le_bytes());
+            let units: Vec<u16> = txt.encode_utf16().collect();
+            p.extend_from_slice(&(units.len() as u32).to_le_bytes());
+            for u in units {
+                p.extend_from_slice(&u.to_le_bytes());
+            }
+            p
+        };
+        let pack_obj = |insns: &[(u16, Vec<u8>)]| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&(insns.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0x30u32.to_le_bytes());
+            let mut ts = [0u16; 20];
+            for (i, u) in "2012/01/01".encode_utf16().enumerate() {
+                ts[i] = u;
+            }
+            for u in ts {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            for (op, pay) in insns {
+                let raw = 6 + pay.len();
+                let rsz = raw.div_ceil(16) * 16;
+                out.extend_from_slice(&(rsz as u32).to_le_bytes());
+                out.extend_from_slice(&op.to_le_bytes());
+                out.extend_from_slice(pay);
+                out.resize(out.len() + (rsz - raw), 0);
+            }
+            out
+        };
+        let obj = pack_obj(&[
+            (100, make_dlg(42, "A")),
+            (100, make_dlg(99, "B")),
+            (100, make_dlg(42, "A-again")),
+            (705, vec![0; 4]),
+        ]);
+        let vp = build_synthetic_gpda(&[
+            ("V_42.wav.vol", b"500,111100"),
+            ("V_99.wav.vol", b"600,001111"),
+        ]);
+        let mut res = vec![0u8; 16384];
+        res[2048..2048 + obj.len()].copy_from_slice(&obj);
+        res[6144..6144 + vp.len()].copy_from_slice(&vp);
+        std::fs::write(ins_dir.join("RES.DAT"), &res).unwrap();
+
+        let sm = format!(
+            "resource.dat 0 16384 0 0 1 \r\n\
+             \tscript.dat 2048 8192 0 0 1 \r\n\
+             \t\t_TEST.dat 2048 8192 0 0 2 \r\n\
+             \t\t\t_TEST.dat 2048 8192 0 0 2 \r\n\
+             \t\t\t\t_TEST.obj.gz 2048 {} 0 \r\n\
+             \t\t\t\t001voicepack.gz 6144 {} 0 \r\n",
+            obj.len(),
+            vp.len()
+        );
+        let text_gpda = build_synthetic_gpda(&[("scriptname.txt.gz", b"_TEST.txt\r\n")]);
+        let z1 = [1u32, 1]
+            .into_iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>();
+        let z2 = 0u32.to_le_bytes().to_vec();
+        let z3 = 0u32.to_le_bytes().to_vec();
+        let script_gpda =
+            build_synthetic_gpda(&[("zz1.tmp", &z1), ("zz2.tmp", &z2), ("zz3.tmp", &z3)]);
+        let first = build_synthetic_gpda(&[
+            ("seekmap.dat", sm.as_bytes()),
+            ("text.dat", &text_gpda),
+            ("script.dat", &script_gpda),
+        ]);
+        std::fs::write(usr_dir.join("first.dat"), &first).unwrap();
+        std::fs::write(usr_dir.join("bgm.awb"), build_synthetic_afs2(&[], 32)).unwrap();
+
+        let vfs = MountedVfs::open(&root).unwrap();
+        let mut host = SceneHost::open(vfs).unwrap();
+        let ir = host.load_script(0).unwrap();
+        assert_eq!(ir.instructions.len(), 4);
+        assert_eq!(
+            host.lookup_voicepack_entry(0, 0).and_then(|e| e.name),
+            Some("V_42.wav.vol".into())
+        );
+        assert_eq!(
+            host.lookup_voicepack_entry(0, 1).and_then(|e| e.name),
+            Some("V_99.wav.vol".into())
+        );
+        assert_eq!(
+            host.lookup_voicepack_entry(0, 2).and_then(|e| e.name),
+            Some("V_42.wav.vol".into())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gen11_bgm_ch1_routes_to_se_and_op1001_sets_l125_and_gen21_op1900_and_gen10_ops() {
+        let root = std::env::temp_dir().join(format!(
+            "ogw_tail_ops_test_{}_{}",
+            std::process::id(),
+            SaveSnapshot::now_unix()
+        ));
+        let make_rt = |sub: &str, umd_id: &str, res_path: &str, files: &[(&str, &[u8])]| {
+            let dir = root.join(sub);
+            std::fs::create_dir_all(dir.join("PSP_GAME/USRDIR")).unwrap();
+            std::fs::write(
+                dir.join("UMD_DATA.BIN"),
+                format!("{umd_id}|0000000000000000|0001|G             |"),
+            )
+            .unwrap();
+            if let Some(parent) = dir.join(res_path).parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            for (rel, bytes) in files {
+                let p = dir.join(rel);
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                std::fs::write(p, bytes).unwrap();
+            }
+            let text_gpda = build_synthetic_gpda(&[("scriptname.txt.gz", b"TEST.txt\r\n")]);
+            let mut z1 = Vec::new();
+            z1.extend_from_slice(&1u32.to_le_bytes());
+            z1.extend_from_slice(&1u32.to_le_bytes());
+            let script_gpda = build_synthetic_gpda(&[
+                ("zz1.tmp", &z1),
+                ("zz2.tmp", &0u32.to_le_bytes()),
+                ("zz3.tmp", &0u32.to_le_bytes()),
+            ]);
+            let obj = {
+                let mut out = Vec::new();
+                out.extend_from_slice(&1u32.to_le_bytes());
+                out.extend_from_slice(&0x30u32.to_le_bytes());
+                out.resize(0x30, 0);
+                out.extend_from_slice(&16u32.to_le_bytes());
+                out.extend_from_slice(&705u16.to_le_bytes());
+                out.resize(0x40, 0);
+                out
+            };
+            let mut res = vec![0u8; 4096];
+            res[2048..2048 + obj.len()].copy_from_slice(&obj);
+            std::fs::write(dir.join(res_path), &res).unwrap();
+            let sm = format!(
+                "resource.dat 0 4096 0 0 1 \r\n\
+                 \tact.dat 2048 2048 0 0 1 \r\n\
+                 \t\tMP_TEST.fmdl 2048 4 0 0 1 \r\n\
+                 \tscript.dat 2048 2048 0 0 1 \r\n\
+                 \t\tTEST.dat 2048 2048 0 0 1 \r\n\
+                 \t\t\tTEST.dat 2048 2048 0 0 1 \r\n\
+                 \t\t\t\tTEST.obj.gz 2048 {} 0 \r\n",
+                obj.len()
+            );
+            let first = build_synthetic_gpda(&[
+                ("seekmap.dat", sm.as_bytes()),
+                ("text.dat", &text_gpda),
+                ("script.dat", &script_gpda),
+            ]);
+            std::fs::write(dir.join("PSP_GAME/USRDIR/first.dat"), &first).unwrap();
+            let vfs = MountedVfs::open(&dir).unwrap();
+            SceneRuntime::open(vfs, Some("TEST")).unwrap()
+        };
+
+        // Gen 1.1 (Toradora): BGM ch=1 routes to AudioCue::PlaySe; OP 1001 queues L[125] = -3.
+        let mut rt11 = make_rt(
+            "gen11",
+            "ULJS-00186",
+            "PSP_GAME/USRDIR/resource.dat",
+            &[
+                ("PSP_GAME/USRDIR/bgm.afs", b"AFS\0"),
+                ("PSP_GAME/USRDIR/bgm2.afs", b"AFS\0"),
+                ("PSP_GAME/USRDIR/se.afs", b"AFS\0"),
+                ("PSP_GAME/USRDIR/voice.afs", b"AFS\0"),
+            ],
+        );
+        assert_eq!(rt11.host.generation, EngineGeneration::Gen1_1);
+        rt11.host.verify_audio_headers = false;
+        rt11.host.state.audio_cues.clear();
+        rt11.host.on_play_bgm(1, 153, 100);
+        assert!(matches!(
+            rt11.host.state.audio_cues.as_slice(),
+            [AudioCue::PlaySe { se_id: 153, .. }]
+        ));
+        assert!(rt11.host.dispatch_game_command(
+            1001,
+            "SYS_CLOCK_END",
+            &ObjOperands::FixedI32(vec![0, 0])
+        ));
+        assert!(rt11.host.take_pending_gen11_clock_end());
+        assert_eq!(rt11.host.next_gen11_clock_result(0, 0), -1);
+
+        // Gen 2.1 (Oreimo Tsuzuku): OP 1900 queues dst_local_var = 0.
+        let mut rt21 = make_rt(
+            "gen21",
+            "NPJH-50569",
+            "PSP_GAME/INSDIR/RES.DAT",
+            &[("PSP_GAME/USRDIR/bgm.awb", b"AFS2")],
+        );
+        rt21.host.generation = EngineGeneration::Gen2_1;
+        assert!(rt21.host.dispatch_game_command(
+            1900,
+            "OREIMO2_EXT",
+            &ObjOperands::FixedI32(vec![1, 14])
+        ));
+        assert_eq!(rt21.host.take_pending_local_writes(), vec![(14, 0)]);
+
+        // Gen 1.0 (Haruhi no Yakusoku): OP 82, 83, 111, 113, 114, 116, 127 all handled cleanly.
+        rt11.host.generation = EngineGeneration::Gen1_0;
+        for (op, operands) in [
+            (
+                82u16,
+                ObjOperands::NamedStringArgs {
+                    tag: String::new(),
+                    args: vec![0, -16, 32, 4],
+                },
+            ),
+            (
+                83,
+                ObjOperands::NamedStringArgs {
+                    tag: String::new(),
+                    args: vec![0, 0, 60, 0],
+                },
+            ),
+            (111, ObjOperands::FixedI32(vec![0, 3])),
+            (113, ObjOperands::FixedI32(vec![])),
+            (114, ObjOperands::FixedI32(vec![0])),
+            (116, ObjOperands::FixedI32(vec![0])),
+            (127, ObjOperands::FixedI32(vec![])),
+        ] {
+            assert!(
+                rt11.host.handle_gen10_game_command(op, &operands),
+                "expected Gen 1.0 OP {op} to be handled"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

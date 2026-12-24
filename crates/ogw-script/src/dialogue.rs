@@ -271,8 +271,7 @@ fn parse_toaru_ruby(s: &str) -> Option<(String, String, usize)> {
     if reading.is_empty() || reading.contains(':') || reading.contains('：') {
         return None;
     }
-    let consumed =
-        MARKER.len() + open_rel + '《'.len_utf8() + close_rel + '》'.len_utf8();
+    let consumed = MARKER.len() + open_rel + '《'.len_utf8() + close_rel + '》'.len_utf8();
     Some((base.to_string(), reading.to_string(), consumed))
 }
 

@@ -46,7 +46,7 @@ fn decode_cstr_sjis_aligned(buf: &[u8], start: usize, str_off: usize) -> Result<
     if p < buf.len() {
         p += 1; // consume NUL
     }
-    if (p - start) % 2 != 0 {
+    if !(p - start).is_multiple_of(2) {
         p += 1;
     }
     while p + 2 <= buf.len() && buf[p] == 0 && buf[p + 1] == 0 {
@@ -236,7 +236,7 @@ impl AnoScript {
                         8,
                     )
                 }
-                (0x01 | 0x02 | 0x03, 0xFC) => {
+                (0x01..=0x03, 0xFC) => {
                     ensure_len(data, pos, 8)?;
                     (
                         AnoOp::PlaySe {
@@ -797,7 +797,7 @@ impl AnoMesTable {
     pub const LINE_SIZE: usize = 48;
 
     pub fn parse(data: &[u8]) -> Result<Self> {
-        if data.len() % Self::RECORD_SIZE != 0 {
+        if !data.len().is_multiple_of(Self::RECORD_SIZE) {
             return Err(ScriptError::InvalidTable {
                 table: "ANO*_MES.DAT",
                 reason: format!(
@@ -905,14 +905,16 @@ pub struct AnoKeyTable {
 
 impl AnoKeyTable {
     pub fn parse_key_dat(data: &[u8]) -> Result<Vec<String>> {
-        if data.len() % 48 != 0 {
+        if !data.len().is_multiple_of(48) {
             return Err(ScriptError::InvalidTable {
                 table: "KEY.DAT",
                 reason: format!("size {} is not a multiple of 48", data.len()),
             });
         }
         Ok(data
-            .chunks_exact(48)
+            .as_chunks::<48>()
+            .0
+            .iter()
             .map(|c| {
                 let end = c.iter().position(|&b| b == 0).unwrap_or(48);
                 decode_shift_jis(&c[..end])
@@ -934,7 +936,7 @@ impl AnoKeyTable {
     }
 
     pub fn parse_flag_map(data: &[u8]) -> Result<Vec<u16>> {
-        if data.len() % 2 != 0 {
+        if !data.len().is_multiple_of(2) {
             return Err(ScriptError::InvalidTable {
                 table: "dat_key_flag.dat",
                 reason: format!("odd byte length {}", data.len()),
@@ -1047,7 +1049,7 @@ impl AnoUvTable {
     pub const RECORD_SIZE: usize = 28;
 
     pub fn parse(data: &[u8]) -> Result<Self> {
-        if data.len() % Self::RECORD_SIZE != 0 {
+        if !data.len().is_multiple_of(Self::RECORD_SIZE) {
             return Err(ScriptError::InvalidTable {
                 table: "dat_uv.dat",
                 reason: format!(
@@ -1058,7 +1060,7 @@ impl AnoUvTable {
             });
         }
         let mut entries = Vec::with_capacity(data.len() / Self::RECORD_SIZE);
-        for chunk in data.chunks_exact(Self::RECORD_SIZE) {
+        for chunk in data.as_chunks::<{ Self::RECORD_SIZE }>().0 {
             entries.push(AnoUvEntry {
                 tex_id: read_u16(chunk, 0),
                 mouth_rect: [

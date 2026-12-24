@@ -75,7 +75,7 @@ pub struct SsbScript {
 impl SsbScript {
     /// Parses a `.ssb` stack-VM script cleanly (verified 220/220 in `DATA.cpk`, 0 errors).
     pub fn parse(raw: &[u8]) -> Result<Self> {
-        if raw.len() < 16 || raw.len() % 4 != 0 {
+        if raw.len() < 16 || !raw.len().is_multiple_of(4) {
             return Err(ScriptError::InvalidObj(format!(
                 "invalid .ssb size {} (must be >=16 and 4-byte aligned)",
                 raw.len()

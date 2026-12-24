@@ -123,6 +123,10 @@ pub struct VmState {
     /// Gen 2.0c `OP 1800` most recently entered flowmap node ID (`0..441`).
     #[serde(default)]
     pub flowmap_node: Option<u32>,
+    /// Active `(call_depth, then_target, else_target, end_target)` guards for Gen 2.2
+    /// `OP 1` (`Gen22IfGuard`), which omits an explicit jump at the end of `then` blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gen22_if_ends: Vec<(usize, usize, usize, usize)>,
     pub halted: bool,
     pub steps_executed: u64,
 }
@@ -511,6 +515,7 @@ impl ScriptVm {
         self.state.pc = 0;
         self.state.pending_branch = None;
         self.state.pending_aaa_options.clear();
+        self.state.gen22_if_ends.clear();
         self.state.halted = false;
         self.current_script = Some(script);
         Ok(())
@@ -953,6 +958,27 @@ impl ScriptVm {
             .as_ref()
             .ok_or_else(|| ScriptError::VmError("no script loaded; call start_script()".into()))?;
 
+        // Unwind any Gen 2.2 `if/else` guards whose `then` block fell straight into `else_target`.
+        loop {
+            let redirect =
+                self.state
+                    .gen22_if_ends
+                    .last()
+                    .copied()
+                    .and_then(|(depth, _, else_t, end_t)| {
+                        if depth == self.state.call_stack.len() && self.state.pc == else_t {
+                            Some(end_t)
+                        } else {
+                            None
+                        }
+                    });
+            let Some(end_t) = redirect else {
+                break;
+            };
+            self.state.gen22_if_ends.pop();
+            self.state.pc = end_t;
+        }
+
         if self.state.pc >= script.instructions.len() {
             if let Some(frame) = self.state.call_stack.pop() {
                 let caller = host.load_script(frame.script_id)?;
@@ -1038,6 +1064,14 @@ impl ScriptVm {
                 Ok(VmYield::Continue)
             }
             IrOp::Jump { target_insn } => {
+                let depth = self.state.call_stack.len();
+                while let Some(&(d, then_t, else_t, _)) = self.state.gen22_if_ends.last() {
+                    if d == depth && (target_insn >= else_t || target_insn < then_t) {
+                        self.state.gen22_if_ends.pop();
+                    } else {
+                        break;
+                    }
+                }
                 self.state.pc = target_insn;
                 Ok(VmYield::Continue)
             }
@@ -1051,6 +1085,8 @@ impl ScriptVm {
             }
             IrOp::RetLocal => {
                 if let Some(frame) = self.state.call_stack.pop() {
+                    let depth = self.state.call_stack.len();
+                    self.state.gen22_if_ends.retain(|&(d, _, _, _)| d <= depth);
                     if frame.script_id != cur_script_id {
                         let caller = host.load_script(frame.script_id)?;
                         self.state.script_id = frame.script_id;
@@ -1067,6 +1103,7 @@ impl ScriptVm {
                 let next_script = host.load_script(target_script_id)?;
                 self.state.script_id = target_script_id;
                 self.state.pc = 0;
+                self.state.gen22_if_ends.clear();
                 self.current_script = Some(next_script);
                 Ok(VmYield::Continue)
             }
@@ -1076,6 +1113,7 @@ impl ScriptVm {
                     self.state.script_id = target_script_id;
                     self.state.pc = 0;
                     self.state.call_stack.clear();
+                    self.state.gen22_if_ends.clear();
                     self.current_script = Some(next_script);
                     Ok(VmYield::Continue)
                 } else {
@@ -1436,6 +1474,15 @@ impl ScriptVm {
             } => {
                 let cond = crate::obj::eval_gen22_expr(&expr, &self.state);
                 self.state.pc = if cond {
+                    if let Some(else_t) = else_target {
+                        if else_t > then_target && end_target > else_t {
+                            let frame =
+                                (self.state.call_stack.len(), then_target, else_t, end_target);
+                            if self.state.gen22_if_ends.last().copied() != Some(frame) {
+                                self.state.gen22_if_ends.push(frame);
+                            }
+                        }
+                    }
                     then_target
                 } else {
                     else_target.unwrap_or(end_target)
@@ -2374,5 +2421,140 @@ mod tests {
         assert_eq!(host.layer_groups, vec![(true, 26), (false, 26)]);
         assert_eq!(host.game_cmds, vec![1007, 1008]);
         assert!(host.unhandled.is_empty());
+    }
+
+    #[test]
+    fn gen22_if_guard_skips_else_block_when_then_falls_through() {
+        struct IfHost(IrScript);
+        impl VmHost for IfHost {
+            fn load_script(&mut self, _script_id: usize) -> Result<IrScript> {
+                Ok(self.0.clone())
+            }
+        }
+        let script = IrScript {
+            script_id: Some(0),
+            name: Some("GEN22_IF_TEST".into()),
+            generation: EngineGeneration::Gen2_2,
+            compile_timestamp: String::new(),
+            instructions: vec![
+                // 0: if (?L400 < 2) { L400 += 1; } else { L400 = 99; }
+                crate::ir::IrInstruction {
+                    source_index: 0,
+                    opcode: 1,
+                    op: IrOp::Gen22IfGuard {
+                        expr: "?L400<2".into(),
+                        then_target: 1,
+                        else_target: Some(2),
+                        end_target: 3,
+                    },
+                },
+                crate::ir::IrInstruction {
+                    source_index: 1,
+                    opcode: 0,
+                    op: IrOp::SetVar {
+                        scope: VarScope::Local,
+                        var_id: 400,
+                        op: AssignOp::Add,
+                        rhs_scope: None,
+                        value: 1,
+                    },
+                },
+                crate::ir::IrInstruction {
+                    source_index: 2,
+                    opcode: 0,
+                    op: IrOp::SetVar {
+                        scope: VarScope::Local,
+                        var_id: 400,
+                        op: AssignOp::Set,
+                        rhs_scope: None,
+                        value: 99,
+                    },
+                },
+                crate::ir::IrInstruction {
+                    source_index: 3,
+                    opcode: 705,
+                    op: IrOp::Return,
+                },
+            ],
+        };
+        let mut host = IfHost(script);
+        let mut vm = ScriptVm::new(None, None);
+        vm.start_script(&mut host, 0).unwrap();
+        assert_eq!(vm.run_until_yield(&mut host, 20).unwrap(), VmYield::Halted);
+        assert_eq!(vm.get_var(VarScope::Local, 400), 1);
+        assert!(vm.state().gen22_if_ends.is_empty());
+
+        // When condition is false, the else branch executes normally.
+        vm.start_script(&mut host, 0).unwrap();
+        vm.set_var(VarScope::Local, 400, 2);
+        assert_eq!(vm.run_until_yield(&mut host, 20).unwrap(), VmYield::Halted);
+        assert_eq!(vm.get_var(VarScope::Local, 400), 99);
+    }
+
+    #[test]
+    fn gen22_if_guard_explicit_jump_out_clears_guard_frame() {
+        struct IfHost(IrScript);
+        impl VmHost for IfHost {
+            fn load_script(&mut self, _script_id: usize) -> Result<IrScript> {
+                Ok(self.0.clone())
+            }
+        }
+        let script = IrScript {
+            script_id: Some(0),
+            name: Some("GEN22_IF_JUMP_TEST".into()),
+            generation: EngineGeneration::Gen2_2,
+            compile_timestamp: String::new(),
+            instructions: vec![
+                // 0: if (?L1 == 0) { L1 = 1; jump 4; } else { L1 = 50; }
+                crate::ir::IrInstruction {
+                    source_index: 0,
+                    opcode: 1,
+                    op: IrOp::Gen22IfGuard {
+                        expr: "?L1==0".into(),
+                        then_target: 1,
+                        else_target: Some(3),
+                        end_target: 4,
+                    },
+                },
+                crate::ir::IrInstruction {
+                    source_index: 1,
+                    opcode: 0,
+                    op: IrOp::SetVar {
+                        scope: VarScope::Local,
+                        var_id: 1,
+                        op: AssignOp::Set,
+                        rhs_scope: None,
+                        value: 1,
+                    },
+                },
+                crate::ir::IrInstruction {
+                    source_index: 2,
+                    opcode: 702,
+                    op: IrOp::Jump { target_insn: 4 },
+                },
+                crate::ir::IrInstruction {
+                    source_index: 3,
+                    opcode: 0,
+                    op: IrOp::SetVar {
+                        scope: VarScope::Local,
+                        var_id: 1,
+                        op: AssignOp::Set,
+                        rhs_scope: None,
+                        value: 50,
+                    },
+                },
+                crate::ir::IrInstruction {
+                    source_index: 4,
+                    opcode: 705,
+                    op: IrOp::Return,
+                },
+            ],
+        };
+        let mut host = IfHost(script);
+        let mut vm = ScriptVm::new(None, None);
+        vm.start_script(&mut host, 0).unwrap();
+        assert_eq!(vm.run_until_yield(&mut host, 20).unwrap(), VmYield::Halted);
+        assert_eq!(vm.get_var(VarScope::Local, 1), 1);
+        assert!(vm.state().gen22_if_ends.is_empty());
     }
 }

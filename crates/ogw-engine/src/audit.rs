@@ -800,7 +800,7 @@ fn crawl_script_with_branches<T: AuditTarget>(
         let mut last_pos: Option<(usize, usize, &'static str)> = None;
         let mut stuck_streak = 0usize;
         let mut visit_counts: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-        let mut debug_menu_tried: BTreeMap<(usize, usize), BTreeSet<usize>> = BTreeMap::new();
+        let mut choice_tried: BTreeMap<(usize, usize), BTreeSet<usize>> = BTreeMap::new();
 
         for step_idx in 0..max_steps {
             if let Some(action) = forced_first.take() {
@@ -899,6 +899,16 @@ fn crawl_script_with_branches<T: AuditTarget>(
             *visits += 1;
 
             if stuck_streak >= config.stuck_threshold.max(3) {
+                let cur_stem = target
+                    .runtime()
+                    .host()
+                    .resolved_scripts()
+                    .get(pos.0)
+                    .map(|r| r.stem.as_str())
+                    .unwrap_or("");
+                if is_dev_test_loop_script(target.runtime().host().generation(), cur_stem) {
+                    break;
+                }
                 if let Some(k) = accumulator.record_synthetic(
                     AuditSeverity::Error,
                     DiagnosticCategory::Vm,
@@ -916,6 +926,18 @@ fn crawl_script_with_branches<T: AuditTarget>(
                 break;
             }
             if *visits >= config.stuck_threshold.max(4) * 3 {
+                let cur_stem = target
+                    .runtime()
+                    .host()
+                    .resolved_scripts()
+                    .get(pos.0)
+                    .map(|r| r.stem.as_str())
+                    .unwrap_or("");
+                if is_dev_test_loop_script(target.runtime().host().generation(), cur_stem)
+                    || is_debug_menu_script(cur_stem)
+                {
+                    break;
+                }
                 if let Some(k) = accumulator.record_synthetic(
                     AuditSeverity::Warn,
                     DiagnosticCategory::Vm,
@@ -952,7 +974,13 @@ fn crawl_script_with_branches<T: AuditTarget>(
                 }
                 RuntimeBlock::Choice => {
                     let rt = target.runtime_mut();
-                    let (enabled, is_debug_menu): (Vec<usize>, bool) = rt
+                    let cur_stem = rt
+                        .host()
+                        .resolved_scripts()
+                        .get(pos.0)
+                        .map(|r| r.stem.as_str())
+                        .unwrap_or("");
+                    let (enabled, choice_is_debug): (Vec<usize>, bool) = rt
                         .state()
                         .choice
                         .as_ref()
@@ -967,15 +995,27 @@ fn crawl_script_with_branches<T: AuditTarget>(
                             (opts, c.is_debug_menu)
                         })
                         .unwrap_or_default();
+                    let is_debug_menu = choice_is_debug || is_debug_menu_script(cur_stem);
+                    let tried = choice_tried.entry((pos.0, pos.1)).or_default();
                     let primary = if is_debug_menu {
-                        // Developer jump/test menus (OP 105) intentionally loop options back to
-                        // the menu header; step through untried entries instead of stalling.
-                        let tried = debug_menu_tried.entry((pos.0, pos.1)).or_default();
+                        // Developer jump/test menus (OP 105 or entry jump scripts) intentionally
+                        // loop options back to the menu header; step through untried entries.
                         let Some(&next) = enabled.iter().find(|idx| !tried.contains(idx)) else {
                             break;
                         };
                         tried.insert(next);
                         next
+                    } else if stuck_streak == 1 {
+                        // Only advance to untried options when the previous choice actually ran
+                        // intervening dialogue/steps and cycled back (e.g. a VN gag-choice loop).
+                        // Immediate zero-yield self-loops keep repeating option 0 so `stuck_loop`
+                        // still fires.
+                        if let Some(&next) = enabled.iter().find(|idx| !tried.contains(idx)) {
+                            tried.insert(next);
+                            next
+                        } else {
+                            enabled.first().copied().unwrap_or(0)
+                        }
                     } else {
                         enabled.first().copied().unwrap_or(0)
                     };
@@ -985,11 +1025,7 @@ fn crawl_script_with_branches<T: AuditTarget>(
                     {
                         let snap = rt.save_snapshot();
                         for &alt in enabled.iter().filter(|&&idx| {
-                            idx != primary
-                                && (!is_debug_menu
-                                    || !debug_menu_tried
-                                        .get(&(pos.0, pos.1))
-                                        .is_some_and(|s| s.contains(&idx)))
+                            idx != primary && (!is_debug_menu || !tried.contains(&idx))
                         }) {
                             if branches_scheduled >= max_branches {
                                 break;
@@ -1242,11 +1278,62 @@ fn drain_new_journal_events(
     while *cursor < journal.len() {
         let ev = &journal[*cursor];
         *cursor += 1;
+        if should_suppress_stub_event(rt, ev) {
+            continue;
+        }
         if let Some(key) = accumulator.record_event(ev, choice_path, &trace_lines) {
             new_keys.push(key);
         }
     }
     new_keys
+}
+
+/// Returns `true` for known developer entry/jump menu scripts whose choice menus
+/// intentionally cycle back to the menu header instead of exiting gameplay.
+pub fn is_debug_menu_script(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "AASTARTPOINT" | "STARTPOINT" | "A00_00AA0")
+        || upper.starts_with("ZZ_")
+}
+
+/// Returns `true` for developer test scripts that intentionally loop forever
+/// (e.g. Gen 2.2 `ZZ_*` variable/fade/skip test loops).
+pub fn is_dev_test_loop_script(generation: ogw_vfs::EngineGeneration, stem: &str) -> bool {
+    generation == ogw_vfs::EngineGeneration::Gen2_2 && stem.to_ascii_uppercase().starts_with("ZZ_")
+}
+
+/// Returns `true` when `ev` is a `missing_asset` emitted inside a verified non-playable
+/// dev/demo/cut-stub script whose placeholder assets do not exist on retail media.
+fn should_suppress_stub_event(rt: &SceneRuntime, ev: &DiagnosticEvent) -> bool {
+    if ev.code != "missing_asset" {
+        return false;
+    }
+    let stem = ev.script_stem.as_str();
+    let upper = stem.to_ascii_uppercase();
+    match rt.host().generation() {
+        // Verified on ULJS-00124: `s_maptest`/`s_talktest` have 0 refs on disc and reference
+        // nonexistent `*_kari.gim`; `s_tgs_*` are Tokyo Game Show demo scripts referencing
+        // missing `tgs_scr3_*` BTDs (only referenced by `map_tgs2.bin`).
+        ogw_vfs::EngineGeneration::Gen1_0 => {
+            matches!(upper.as_str(), "S_MAPTEST" | "S_TALKTEST") || upper.starts_with("S_TGS_")
+        }
+        // Verified on NPJH-50700: 8 `.ssb` scripts absent from `MapData.dat` (and not `*_FLG`)
+        // reference placeholder assets (`BG_STREET_D.gim`, `BGM_normal.adx`, `V_M106P_AL_*.hca`)
+        // that do not exist anywhere in `DATA.cpk` or `STRM.cpk`.
+        ogw_vfs::EngineGeneration::CpkSsb => {
+            if upper.ends_with("_FLG") {
+                return false;
+            }
+            let Some(ref map) = rt.host().tables().toaru_map_data else {
+                return false;
+            };
+            !map.entries.iter().any(|e| {
+                let s = e.ssb_name.trim_end_matches(".ssb").trim_end_matches(".SSB");
+                s.eq_ignore_ascii_case(stem)
+            })
+        }
+        _ => false,
+    }
 }
 
 fn record_scene_error(
@@ -2625,6 +2712,202 @@ mod tests {
         };
         assert!(run_script("DBG").iter().all(|f| f.code != "stuck_loop"));
         assert!(run_script("PLAY").iter().any(|f| f.code == "stuck_loop"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn debug_menu_and_dev_test_loop_classifiers_stay_scoped() {
+        assert!(is_debug_menu_script("AASTARTPOINT"));
+        assert!(is_debug_menu_script("StartPoint"));
+        assert!(is_debug_menu_script("A00_00AA0"));
+        assert!(is_debug_menu_script("ZZ_0003"));
+        assert!(!is_debug_menu_script("_0021min9"));
+        assert!(!is_debug_menu_script("s_a057ess0"));
+
+        assert!(is_dev_test_loop_script(
+            ogw_vfs::EngineGeneration::Gen2_2,
+            "ZZ_0005"
+        ));
+        assert!(!is_dev_test_loop_script(
+            ogw_vfs::EngineGeneration::Gen2_2,
+            "A_K01_01"
+        ));
+        assert!(!is_dev_test_loop_script(
+            ogw_vfs::EngineGeneration::Gen1_1,
+            "ZZ_0005"
+        ));
+    }
+
+    #[test]
+    fn gag_choice_loop_tries_next_enabled_option_to_escape() {
+        let unique = format!(
+            "ogw_audit_gag_choice_test_{}_{}",
+            std::process::id(),
+            SaveSnapshot::now_unix()
+        );
+        let root = std::env::temp_dir().join(&unique);
+        std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+        std::fs::create_dir_all(root.join("PSP_GAME/INSDIR")).unwrap();
+        std::fs::write(
+            root.join("UMD_DATA.BIN"),
+            b"ULJS-00358|0000000000000000|0001|G             |",
+        )
+        .unwrap();
+        let make_choice = |target0: u32, target1: u32| -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(&2u32.to_le_bytes());
+            for (t, label) in [(target0, "Loop"), (target1, "Proceed")] {
+                p.extend_from_slice(&t.to_le_bytes());
+                let units: Vec<u16> = label.encode_utf16().collect();
+                p.extend_from_slice(&(units.len() as u32).to_le_bytes());
+                for u in units {
+                    p.extend_from_slice(&u.to_le_bytes());
+                }
+                p.extend_from_slice(&0u32.to_le_bytes());
+            }
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p
+        };
+        let pack_obj = |insns: &[(u16, &[u8])]| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&(insns.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0x30u32.to_le_bytes());
+            out.resize(0x30, 0);
+            for (op, pay) in insns {
+                let raw = 6 + pay.len();
+                let rsz = raw.div_ceil(16) * 16;
+                out.extend_from_slice(&(rsz as u32).to_le_bytes());
+                out.extend_from_slice(&op.to_le_bytes());
+                out.extend_from_slice(pay);
+                out.resize(out.len() + (rsz - raw), 0);
+            }
+            out
+        };
+        let build_gpda = |entries: &[(&str, &[u8])]| -> Vec<u8> {
+            let mut names = Vec::new();
+            let mut offs = Vec::new();
+            for (name, _) in entries {
+                offs.push(names.len());
+                names.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                names.extend_from_slice(name.as_bytes());
+            }
+            let tbl_sz = 16 + entries.len() * 16;
+            let name_base = tbl_sz;
+            let mut data_off = (name_base + names.len()).div_ceil(2048) * 2048;
+            let mut data_offs = Vec::new();
+            for (_, b) in entries {
+                data_offs.push(data_off);
+                data_off += b.len().div_ceil(2048) * 2048;
+            }
+            let mut out = vec![0u8; data_off.max(2048)];
+            let out_len = out.len() as u32;
+            out[..4].copy_from_slice(b"GPDA");
+            out[4..8].copy_from_slice(&out_len.to_le_bytes());
+            out[12..16].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+            for (i, (_, b)) in entries.iter().enumerate() {
+                let e = 16 + i * 16;
+                out[e..e + 4].copy_from_slice(&(data_offs[i] as u32).to_le_bytes());
+                out[e + 8..e + 12].copy_from_slice(&(b.len() as u32).to_le_bytes());
+                out[e + 12..e + 16].copy_from_slice(&((name_base + offs[i]) as u32).to_le_bytes());
+                out[data_offs[i]..data_offs[i] + b.len()].copy_from_slice(b);
+            }
+            out[name_base..name_base + names.len()].copy_from_slice(&names);
+            out
+        };
+        // Option 0 shows gag dialogue then jumps back to PC 0; option 1 halts cleanly at PC 3.
+        let make_dlg = |txt: &str| -> Vec<u8> {
+            let mut p = Vec::new();
+            p.push(0); // Gen 2.0 leading wait flag
+            p.extend_from_slice(&(-1i16).to_le_bytes());
+            p.extend_from_slice(&(-1i16).to_le_bytes());
+            let units: Vec<u16> = txt.encode_utf16().collect();
+            p.extend_from_slice(&(units.len() as u32).to_le_bytes());
+            for u in units {
+                p.extend_from_slice(&u.to_le_bytes());
+            }
+            p
+        };
+        let gag_dlg = make_dlg("Nope!");
+        let choice_pay = make_choice(1, 3);
+        let jump_pay = 0u32.to_le_bytes();
+        let obj = pack_obj(&[
+            (103, &choice_pay),
+            (100, &gag_dlg),
+            (702, &jump_pay),
+            (705, &[0; 4]),
+        ]);
+        let empty_vp = build_gpda(&[]);
+        let mut res = vec![0u8; 16384];
+        res[2048..2048 + obj.len()].copy_from_slice(&obj);
+        res[6144..6144 + empty_vp.len()].copy_from_slice(&empty_vp);
+        std::fs::write(root.join("PSP_GAME/INSDIR/RES.DAT"), &res).unwrap();
+        std::fs::write(root.join("PSP_GAME/USRDIR/bgm.awb"), b"CPK ").unwrap();
+        let sm = format!(
+            "resource.dat 0 16384 0 0 1 \r\n\
+             \tscript.dat 2048 8192 0 0 1 \r\n\
+             \t\tGAG.dat 2048 8192 0 0 2 \r\n\
+             \t\t\tGAG.dat 2048 8192 0 0 2 \r\n\
+             \t\t\t\tGAG.obj.gz 2048 {} 0 \r\n\
+             \t\t\t\tGAG.dat.gz 6144 {} 0 \r\n",
+            obj.len(),
+            empty_vp.len()
+        );
+        let text_gpda = build_gpda(&[("scriptname.txt.gz", b"GAG.txt\r\n")]);
+        let z1 = [1u32, 1]
+            .into_iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>();
+        let script_gpda = build_gpda(&[
+            ("zz1.tmp", &z1),
+            ("zz2.tmp", &0u32.to_le_bytes()),
+            ("zz3.tmp", &0u32.to_le_bytes()),
+        ]);
+        let first = build_gpda(&[
+            ("seekmap.dat", sm.as_bytes()),
+            ("text.dat", &text_gpda),
+            ("script.dat", &script_gpda),
+        ]);
+        std::fs::write(root.join("PSP_GAME/USRDIR/first.dat"), &first).unwrap();
+
+        let vfs = MountedVfs::open(&root).unwrap();
+        let mut rt = SceneRuntime::open(vfs, Some("GAG")).unwrap();
+        struct Wrap<'a>(&'a mut SceneRuntime);
+        impl AuditTarget for Wrap<'_> {
+            fn runtime(&self) -> &SceneRuntime {
+                self.0
+            }
+            fn runtime_mut(&mut self) -> &mut SceneRuntime {
+                self.0
+            }
+            fn capture_png(&mut self) -> Option<Vec<u8>> {
+                None
+            }
+        }
+        let mut acc = FindingAccumulator::new("ULJS-00358", None, "Gen2_0");
+        let mut audio = NullAudioBackend::default();
+        let mut cursor = 0usize;
+        let mut checked = false;
+        let mut ok = true;
+        let cfg = AuditConfig {
+            steps_per_script: 40,
+            stuck_threshold: 5,
+            branch_choices: false,
+            ..Default::default()
+        };
+        crawl_script_with_branches(
+            &mut Wrap(&mut rt),
+            &cfg,
+            &mut audio,
+            &mut cursor,
+            &mut acc,
+            &mut checked,
+            &mut ok,
+            None,
+        );
+        let findings = acc.into_findings(&cfg);
+        assert!(findings.iter().all(|f| f.code != "infinite_cycle"));
+        assert_eq!(*rt.block(), RuntimeBlock::Halted);
 
         let _ = std::fs::remove_dir_all(&root);
     }

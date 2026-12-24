@@ -19,9 +19,9 @@ pub use dialogue::{strip_toaru_wait_markers, DialogueLine, TextSegment};
 pub use error::{Result, ScriptError};
 pub use ir::{IrInstruction, IrOp, IrScript, LayerSlot, PortraitOp};
 pub use obj::{
-    build_synthetic_obj, eval_gen22_expr, AssignOp, ChoiceOption, CompareOp, CondClause,
-    ObjHeader, ObjInstruction, ObjOperands, ObjScript, OisChoiceOption, Sos2TopicGroup,
-    Sos2TopicOption, TopicMenuOption, VarScope,
+    build_synthetic_obj, eval_gen22_expr, AssignOp, ChoiceOption, CompareOp, CondClause, ObjHeader,
+    ObjInstruction, ObjOperands, ObjScript, OisChoiceOption, Sos2TopicGroup, Sos2TopicOption,
+    TopicMenuOption, VarScope,
 };
 pub use obj_v1::{
     yakusoku_speaker_name, BtdTopicChoice, BtdTopicGroup, BtdTopicTable, ObjV1Instruction,
@@ -36,9 +36,8 @@ pub use text::{
     decode_shift_jis, decode_utf16le, decode_utf8, CharaNameEntry, CharaNameTable, EnvPspConfig,
     FlistDir, HaganaiAlbumEntry, HaganaiAlbumList, HaganaiMapCsv, HaganaiMapDef, HaganaiMapPlace,
     HaganaiMapSettings, HennekoAlbumEntry, HennekoAlbumList, HennekoCharaFaceEntry,
-    HennekoCharaFaceTable,
-    HennekoCharaLinq, HennekoFlowchartCsv, HennekoManpuMap, HennekoManpuRow, HennekoMapPlace,
-    HennekoMapSelectCsv, HennekoNameEntry, HennekoNameTable, HennekoNekogamiCsv,
+    HennekoCharaFaceTable, HennekoCharaLinq, HennekoFlowchartCsv, HennekoManpuMap, HennekoManpuRow,
+    HennekoMapPlace, HennekoMapSelectCsv, HennekoNameEntry, HennekoNameTable, HennekoNekogamiCsv,
     HennekoNekogamiWish, ItemListEntry, ItemListTable, LoadScriptImageEntry, LoadScriptImageTable,
     MultiDiscSaveMetadata, OokamiActpedia, OokamiActpediaLayout, OokamiActpediaLinks,
     OokamiActpediaMap, OokamiAlbumList, PlaceNameEntry, PlaceNameTable, SaveMetadata, ScriptList,

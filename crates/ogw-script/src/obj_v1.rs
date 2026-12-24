@@ -435,7 +435,11 @@ impl ObjV1Script {
                             offset: start,
                         });
                     }
-                    if op == 0x56 { "FADE_IN" } else { "FADE_OUT" }
+                    if op == 0x56 {
+                        "FADE_IN"
+                    } else {
+                        "FADE_OUT"
+                    }
                 }
                 0x59 => {
                     let s = read_sub(&mut pos)?;
@@ -687,10 +691,7 @@ impl ObjV1Script {
         );
         let max = limit.unwrap_or(self.instructions.len());
         for insn in self.instructions.iter().take(max) {
-            let sub = insn
-                .subcmd
-                .map(|s| format!(" sub={s}"))
-                .unwrap_or_default();
+            let sub = insn.subcmd.map(|s| format!(" sub={s}")).unwrap_or_default();
             let tgt = insn
                 .target_index
                 .map(|t| format!(" -> @{t}"))
@@ -998,7 +999,10 @@ impl BtdTopicTable {
         let mut goff = 12usize;
         while goff + 244 <= data.len() {
             let cat_bytes = &data[goff + 212..goff + 236];
-            let cat_end = cat_bytes.iter().position(|&b| b == 0).unwrap_or(cat_bytes.len());
+            let cat_end = cat_bytes
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(cat_bytes.len());
             let category = decode_shift_jis(&cat_bytes[..cat_end]);
             let mut group_flags = [0u8; 8];
             group_flags.copy_from_slice(&data[goff + 236..goff + 244]);
@@ -1007,7 +1011,10 @@ impl BtdTopicTable {
             for c in 0..3 {
                 let coff = goff + c * 72;
                 let txt_slice = &data[coff..coff + 48];
-                let txt_end = txt_slice.iter().position(|&b| b == 0).unwrap_or(txt_slice.len());
+                let txt_end = txt_slice
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(txt_slice.len());
                 let text = decode_shift_jis(&txt_slice[..txt_end]);
                 let flags = u16::from_le_bytes([data[coff + 48], data[coff + 49]]);
                 let mood_weights = [
@@ -1018,7 +1025,10 @@ impl BtdTopicTable {
                 ];
                 let tgt_len = if c < 2 { 18 } else { 14 };
                 let tgt_slice = &data[coff + 54..coff + 54 + tgt_len];
-                let tgt_end = tgt_slice.iter().position(|&b| b == 0).unwrap_or(tgt_slice.len());
+                let tgt_end = tgt_slice
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(tgt_slice.len());
                 let target_script = String::from_utf8_lossy(&tgt_slice[..tgt_end]).into_owned();
                 if !text.is_empty() || !target_script.is_empty() {
                     choices.push(BtdTopicChoice {
@@ -1148,7 +1158,9 @@ mod tests {
         assert_eq!(parsed.groups[0].category, "Cat");
         assert_eq!(parsed.groups[0].choices[0].target_script, "s_har0101.dat");
 
-        let map = YakusokuMapTable::parse(b"\x04\x00\x0e\x00s_0012nag0.dat\x06\x00\x0e\x00s_0012tur0.dat");
+        let map = YakusokuMapTable::parse(
+            b"\x04\x00\x0e\x00s_0012nag0.dat\x06\x00\x0e\x00s_0012tur0.dat",
+        );
         assert_eq!(map.events.len(), 2);
         assert_eq!(map.events[0].script_name, "s_0012nag0.dat");
         assert_eq!(map.events[1].script_name, "s_0012tur0.dat");

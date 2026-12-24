@@ -2,6 +2,7 @@
 name = "ogw-script"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Script index tables (zz1/zz2/zz3), envpsp.dat/text config parsers, .obj bytecode disassembler, unified IR, and headless VM for OpenGuyzware."
 
