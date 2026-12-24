@@ -173,6 +173,8 @@ pub enum ColorFilterKind {
     Monochrome = 2,
     /// Configurable RGB mood tint (evening amber, twilight blue, crimson tension, dream violet).
     Tint = 3,
+    /// Desaturated warm-grey flashback memory tone (Oreimo Tsuzuku `EVENT_CG` prologue/memory scenes).
+    Flashback = 4,
 }
 
 /// Complete GPU transition & post-effect state passed to [`SceneCompositor`].
@@ -675,7 +677,7 @@ fn fs_post(in: PostVertexOut) -> @location(0) vec4<f32> {
 
     var rgb = mix(prev.rgb, curr.rgb, clamp(mask, 0.0, 1.0));
 
-    // GPU color-grading filters (Sepia, Monochrome, Mood Tint)
+    // GPU color-grading filters (Sepia, Monochrome, Mood Tint, Flashback)
     let fkind = u32(u_post.filter_params.x + 0.5);
     let fstr = clamp(u_post.filter_params.y, 0.0, 1.0);
     if (fkind == 1u && fstr > 0.001) {
@@ -691,6 +693,10 @@ fn fs_post(in: PostVertexOut) -> @location(0) vec4<f32> {
     } else if (fkind == 3u && fstr > 0.001) {
         let tinted = rgb * u_post.tint_and_shake.rgb;
         rgb = mix(rgb, clamp(tinted, vec3<f32>(0.0), vec3<f32>(1.0)), fstr);
+    } else if (fkind == 4u && fstr > 0.001) {
+        let lum = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let flashback = vec3<f32>(lum, lum * 0.90, lum * 0.75);
+        rgb = mix(rgb, clamp(flashback, vec3<f32>(0.0), vec3<f32>(1.0)), fstr);
     }
 
     // Optional vignette (for blur / flashback atmosphere)

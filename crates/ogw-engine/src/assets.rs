@@ -1873,6 +1873,25 @@ impl SceneAssetResolver {
                 LayerSlot::EffectOverlay => &["main_image", "system_image", "script_free"],
                 LayerSlot::Auxiliary(_) => &["main_image", "script_free", "script_bg"],
             }
+        } else if self.generation == EngineGeneration::Gen2_1 {
+            // Verified empirically on NPJH-50568/50569 (*Oreimo Tsuzuku*, all 569 scripts):
+            // OP 204/205/206/208/209 (`BG_SET`/`BG_OVERLAY_SET`/`BG_SUB_SET`/`EVENT_CG_SET`/
+            // `EVENT_CG_DIFF`) index `image_bg` (75 entries) — `EVENT_CG_*` carries the sepia
+            // flashback/memory backgrounds used by the prologue and memoir scenes.
+            // OP 212/213 (`CUTIN_SET`/`CUTIN_ALT_SET`) index `image_event` (211 full-screen CGs),
+            // not `image_cutin` (69 cut-in ornaments unused by story scripts).
+            match layer {
+                LayerSlot::Background
+                | LayerSlot::BackgroundOverlay
+                | LayerSlot::BackgroundSub
+                | LayerSlot::EventCg
+                | LayerSlot::EventCgDiff => &["image_bg"],
+                LayerSlot::CutIn | LayerSlot::CutInAlt => &["image_event"],
+                LayerSlot::EffectOverlay => &["image_ornament", "image_main"],
+                LayerSlot::Auxiliary(_) => {
+                    &["image_ornament", "image_main", "image_event", "image_bg"]
+                }
+            }
         } else if matches!(
             self.generation,
             EngineGeneration::Gen1_1 | EngineGeneration::Gen1_1b
@@ -1915,6 +1934,49 @@ impl SceneAssetResolver {
         None
     }
 
+    fn load_indexed_gim(
+        &mut self,
+        vfs: &mut MountedVfs,
+        container: &str,
+        index: usize,
+        entry: &SeekmapEntry,
+    ) -> Result<ResolvedGimAsset> {
+        let key = AssetCacheKey {
+            container: container.to_string(),
+            index,
+        };
+        if let Some(cached) = self.gim_cache.get(&key) {
+            return Ok(cached.clone());
+        }
+        let raw = vfs.read_seekmap_entry(entry)?;
+        let layers = decode_gim_or_bundle(&entry.path, &raw)?;
+        let asset = ResolvedGimAsset {
+            path: entry.path.clone(),
+            layers: Arc::new(layers),
+        };
+        self.gim_cache.insert(key, asset.clone());
+        Ok(asset)
+    }
+
+    /// Resolves a full-screen event CG from `image_event` by 0-based index, independent of
+    /// generation-specific gameplay layer remapping (used by CG gallery full-screen viewer).
+    pub fn resolve_image_event_gim(
+        &mut self,
+        vfs: &mut MountedVfs,
+        image_id: i32,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        if image_id < 0 {
+            return Ok(None);
+        }
+        let idx = image_id as usize;
+        let Some(entry) = self.containers.get("image_event").and_then(|c| c.get(idx)).cloned()
+        else {
+            return Ok(None);
+        };
+        self.load_indexed_gim(vfs, "image_event", idx, &entry)
+            .map(Some)
+    }
+
     /// Decodes (and caches) the GIM texture(s) for a visual layer command (`OP 204..220`).
     pub fn resolve_layer_gim(
         &mut self,
@@ -1926,20 +1988,8 @@ impl SceneAssetResolver {
             return Ok(None);
         }
         if let Some((container, entry)) = self.locate_layer_entry(layer, image_id) {
-            let key = AssetCacheKey {
-                container,
-                index: image_id as usize,
-            };
-            if let Some(cached) = self.gim_cache.get(&key) {
-                return Ok(Some(cached.clone()));
-            }
-            let raw = vfs.read_seekmap_entry(&entry)?;
-            let layers = decode_gim_or_bundle(&entry.path, &raw)?;
-            let asset = ResolvedGimAsset {
-                path: entry.path,
-                layers: Arc::new(layers),
-            };
-            self.gim_cache.insert(key, asset.clone());
+            let idx = image_id as usize;
+            let asset = self.load_indexed_gim(vfs, &container, idx, &entry)?;
             return Ok(Some(asset));
         }
 

@@ -13,6 +13,9 @@
 - **Multi-Disc Structure**:
   - **Disc 1 (`NPJH-50568`)**: Revised edition of *Oreimo Portable* routes (`RES.DAT` = 203,726,848 bytes, `first.dat` = 1,742,848 bytes, 300 scripts, 13 `.moc`, 689 `.mtn`). `envpsp.dat` header flags `(is_disc1=1, is_disc2=0)`.
   - **Disc 2 (`NPJH-50569`)**: Sequel routes (`RES.DAT` = 205,637,632 bytes, `first.dat` = 2,058,240 bytes, 269 scripts, 24 `.moc`, 381 `.mtn`). `envpsp.dat` header flags `(is_disc1=0, is_disc2=1)`.
+- **Gen 2.1 Visual Layer Indexing Quirk (Both Discs)**:
+  - `OP 204/205/206` (`BG_SET`/`BG_OVERLAY_SET`/`BG_SUB_SET`) and `OP 208/209` (`EVENT_CG_SET`/`EVENT_CG_DIFF`) index `image_bg` (75 entries). `EVENT_CG_*` drives the sepia/greyed flashback backgrounds used in the prologue recap and memoir scenes, applying a desaturated warm-tone post-filter to the scene (UI stays unfiltered).
+  - `OP 212/213` (`CUTIN_SET`/`CUTIN_ALT_SET`) index `image_event` (211 full-screen event CGs) directly; `image_cutin` holds 69 cut-in ornament strips unused by story scripts.
 - **Gen 2.1 Format Changes (Both Discs)**:
   - Dropped `.dat` suffix on GPDA container names (`image_bg`, `live2d`, `script`, etc., 13 top-level containers).
   - `first.dat/seekmap` is now a nested GPDA wrapping `res.map.gz` (root named `res.dat`).
