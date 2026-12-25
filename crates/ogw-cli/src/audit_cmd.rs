@@ -2,19 +2,25 @@
 //! GPU screenshot capture, local triage report writer, and deduplicated GitHub
 //! issue creation via the `gh` CLI.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use clap::Args;
 use ogw_engine::{
-    discover_game_sources, extract_bug_key_from_issue_body, format_batch_markdown,
-    format_finding_issue_body_with_image, plan_issue_sync, run_game_audit_player, AuditBatchReport,
-    AuditConfig, AuditSeverity, BugFinding, DiagnosticConfig, DiagnosticSeverity, ExistingIssue,
-    FindingConfidence, IssueSyncDecision, IssueSyncOptions, VnPlayerCore,
+    classify_confidence, compute_bug_key, discover_game_sources, extract_bug_key_from_issue_body,
+    filter_findings_by_decisions, filter_report_by_decisions, format_batch_markdown,
+    format_finding_issue_body_with_image, format_fix_queue_markdown, plan_issue_sync,
+    render_review_dashboard_html, run_game_audit_player, sanitize_for_issue, screenshot_filename,
+    AuditBatchReport, AuditConfig, AuditSeverity, BugFinding, DiagnosticCategory, DiagnosticConfig,
+    DiagnosticSeverity, ExistingIssue, FindingConfidence, FindingLocation, IssueSyncDecision,
+    IssueSyncOptions, ReviewDashboardInput, RuntimeBlock, TriageDecisionSet, VnPlayerCore,
 };
-use ogw_gfx::SceneCompositor;
+use ogw_gfx::{
+    analyze_rendered_frame, lint_ui_layout, FrameQaContext, SceneCompositor, VisualQaFlag,
+    VisualQaSeverity,
+};
 use ogw_vfs::MultiDiscMount;
 use serde::Deserialize;
 
@@ -58,6 +64,15 @@ pub struct AuditArgs {
     /// Skip capturing scene screenshots for flagged issues
     #[arg(long)]
     pub no_screenshots: bool,
+    /// Run pixel-level frame QA and UI layout linting on captured frames
+    #[arg(long)]
+    pub pixel_qa: bool,
+    /// Write an offline single-file review.html dashboard and fix-queue.md into --out-dir
+    #[arg(long)]
+    pub review_html: bool,
+    /// Suppress findings marked approved_false_positive in the given triage-decisions.json
+    #[arg(long)]
+    pub ignore_decisions: Option<PathBuf>,
     /// Create deduplicated GitHub issues for flagged bugs via `gh` CLI
     #[arg(long)]
     pub file_issues: bool,
@@ -72,6 +87,12 @@ pub struct FileIssuesArgs {
     /// Skip uploading and embedding screenshots even if present next to the report
     #[arg(long)]
     pub no_screenshots: bool,
+    /// Load triage-decisions.json and suppress findings marked approved_false_positive
+    #[arg(long)]
+    pub decisions: Option<PathBuf>,
+    /// Retain ONLY findings marked confirmed_fix (requires --decisions)
+    #[arg(long)]
+    pub confirmed_only: bool,
     #[command(flatten)]
     pub gh: GitHubSyncArgs,
 }
@@ -190,7 +211,10 @@ impl HeadlessFrameCapturer {
         player.refresh_gpu_thumbnail(&self.device, &self.queue, &self.compositor);
     }
 
-    pub(crate) fn capture_png(&mut self, player: &mut VnPlayerCore) -> Option<Vec<u8>> {
+    pub(crate) fn capture_rgba(
+        &mut self,
+        player: &mut VnPlayerCore,
+    ) -> Option<(u32, u32, Vec<u8>)> {
         let view = self
             .target
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -240,7 +264,186 @@ impl HeadlessFrameCapturer {
         }
         drop(mapped);
         self.staging.unmap();
-        ogw_gfx::encode_png_rgba(self.width, self.height, &rgba).ok()
+        Some((self.width, self.height, rgba))
+    }
+
+    pub(crate) fn capture_png(&mut self, player: &mut VnPlayerCore) -> Option<Vec<u8>> {
+        let (width, height, rgba) = self.capture_rgba(player)?;
+        ogw_gfx::encode_png_rgba(width, height, &rgba).ok()
+    }
+}
+
+fn frame_qa_context_from_player(player: &VnPlayerCore) -> FrameQaContext {
+    let state = player.runtime.state();
+    let (visible_layers, visible_portraits, visible_3d_actors) = player.current_scene_counts();
+    let has_visible_dialogue = state.dialogue.as_ref().is_some_and(|d| d.total_chars > 0)
+        && !player.runtime.ui_hidden
+        && state.window_open
+        && state.window_alpha > 0.05;
+    let has_visible_bg = visible_layers > 0
+        || state
+            .gen3
+            .stage_bundle
+            .as_ref()
+            .is_some_and(|b| !b.parts.is_empty())
+        || state
+            .gen3
+            .chat_bg_slot
+            .as_ref()
+            .is_some_and(|p| p.visible && p.alpha > 0.01);
+    let has_visible_actors = visible_portraits > 0 || visible_3d_actors > 0;
+    let expects_visible_content = has_visible_dialogue || has_visible_bg || has_visible_actors;
+    FrameQaContext {
+        expects_visible_content,
+        has_visible_dialogue,
+        has_visible_bg,
+        has_visible_actors,
+        fade_alpha: state.screen_overlay.alpha,
+        active_viewport_px: None,
+    }
+}
+
+fn run_pixel_qa_on_frame(
+    player: &VnPlayerCore,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Vec<VisualQaFlag> {
+    let ctx = frame_qa_context_from_player(player);
+    let mut flags = analyze_rendered_frame(width, height, rgba, &ctx);
+    let mut active_hits = Vec::new();
+    if matches!(
+        player.runtime.block(),
+        RuntimeBlock::Choice | RuntimeBlock::OisChoice | RuntimeBlock::AaaChoice
+    ) {
+        active_hits.extend_from_slice(&player.choice_hit_rects);
+    }
+    if player.runtime.backlog_open {
+        active_hits.extend_from_slice(&player.backlog_hit_rects);
+    }
+    flags.extend(lint_ui_layout(&[], &active_hits));
+    flags
+}
+
+fn record_pixel_qa_flags(
+    player: &VnPlayerCore,
+    flags: Vec<VisualQaFlag>,
+    png_bytes: &[u8],
+    config: &AuditConfig,
+    screenshot_dir: Option<&Path>,
+    buckets: &mut BTreeMap<String, BugFinding>,
+) {
+    if flags.is_empty() {
+        return;
+    }
+    let vm = player.runtime.vm().state();
+    let host = player.runtime.host();
+    let disc_id = host.disc_id().to_string();
+    let generation = format!("{:?}", host.generation());
+    let game_title = player
+        .runtime
+        .disc_slots()
+        .get(player.runtime.active_disc_index())
+        .and_then(|s| s.title.clone())
+        .or_else(|| ogw_engine::lookup_known_game(&disc_id).map(|g| g.title.to_string()));
+    let script_id = vm.script_id;
+    let script_stem = host
+        .resolved_scripts()
+        .get(script_id)
+        .map(|r| r.stem.clone())
+        .unwrap_or_else(|| format!("script_{script_id}"));
+    let loc = FindingLocation {
+        script_id,
+        script_stem: script_stem.clone(),
+        pc: vm.pc,
+        choice_path: Vec::new(),
+    };
+
+    for flag in flags {
+        let severity = match flag.severity {
+            VisualQaSeverity::Error => AuditSeverity::Error,
+            VisualQaSeverity::Warn => AuditSeverity::Warn,
+            VisualQaSeverity::Info => AuditSeverity::Info,
+        };
+        if severity < config.min_severity {
+            continue;
+        }
+        if !config.include_codes.is_empty()
+            && !config
+                .include_codes
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&flag.code))
+        {
+            continue;
+        }
+        if config
+            .exclude_codes
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&flag.code))
+        {
+            continue;
+        }
+        let category = if flag.code.starts_with("pixel_") {
+            DiagnosticCategory::Render
+        } else {
+            DiagnosticCategory::Asset
+        };
+        let sanitized = sanitize_for_issue(&flag.message);
+        let signature = sanitize_for_issue(&flag.code);
+        let bug_key = compute_bug_key(&disc_id, category, &flag.code, &signature);
+
+        if let Some(existing) = buckets.get_mut(&bug_key) {
+            existing.occurrences += 1;
+            if severity > existing.severity {
+                existing.severity = severity;
+            }
+            if !existing.affected_scripts.contains(&script_stem) {
+                existing.affected_scripts.push(script_stem.clone());
+            }
+            if existing.samples.len() < 5 && !existing.samples.contains(&loc) {
+                existing.samples.push(loc.clone());
+            }
+            if existing.sample_messages.len() < 5 && !existing.sample_messages.contains(&sanitized)
+            {
+                existing.sample_messages.push(sanitized);
+            }
+            continue;
+        }
+
+        let screenshot_path = screenshot_dir.and_then(|dir| {
+            std::fs::create_dir_all(dir).ok()?;
+            let fname = screenshot_filename(&disc_id, &bug_key);
+            std::fs::write(dir.join(&fname), png_bytes).ok()?;
+            Some(format!("screenshots/{fname}"))
+        });
+
+        let repro_command = format!(
+            "cargo run --release -p ogw-cli -- diagnose <path-to-iso> --script {script_stem} --steps 200 --trace-vm"
+        );
+        buckets.insert(
+            bug_key.clone(),
+            BugFinding {
+                bug_key,
+                disc_id: disc_id.clone(),
+                game_title: game_title.clone(),
+                generation: generation.clone(),
+                severity,
+                confidence: classify_confidence(severity, &flag.code),
+                category,
+                code: flag.code.clone(),
+                title: format!("[PixelQA][{disc_id}] {}", flag.code),
+                summary: sanitized.clone(),
+                normalized_signature: signature,
+                occurrences: 1,
+                affected_scripts: vec![script_stem.clone()],
+                samples: vec![loc.clone()],
+                sample_messages: vec![sanitized],
+                sample_trace: player.clean_vm_trace_tail(8),
+                screenshot_path,
+                screenshot_url: None,
+                repro_command,
+            },
+        );
     }
 }
 
@@ -272,8 +475,12 @@ pub fn cmd_audit(args: AuditArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     std::fs::create_dir_all(&args.out_dir)?;
     let screenshot_dir = (!args.no_screenshots).then(|| args.out_dir.join("screenshots"));
+    let loaded_decisions = match &args.ignore_decisions {
+        Some(path) => Some(TriageDecisionSet::load_from_path(path)?),
+        None => None,
+    };
 
-    let mut capturer = if screenshot_dir.is_some() {
+    let mut capturer = if screenshot_dir.is_some() || args.pixel_qa {
         let cap = HeadlessFrameCapturer::try_new();
         if cap.is_none() {
             eprintln!("note: headless GPU adapter unavailable; falling back to software thumbnails for screenshots.");
@@ -352,8 +559,24 @@ pub fn cmd_audit(args: AuditArgs) -> Result<(), Box<dyn std::error::Error>> {
             cap.compositor.clear_texture_cache();
         }
 
-        let report = if let Some(ref mut cap) = capturer {
-            let mut cb = |p: &mut VnPlayerCore| cap.capture_png(p);
+        let mut pixel_qa_buckets: BTreeMap<String, BugFinding> = BTreeMap::new();
+        let mut pixel_qa_frames_checked = 0usize;
+        let mut report = if let Some(ref mut cap) = capturer {
+            let pixel_qa = args.pixel_qa;
+            let cfg_ref = &config;
+            let sdir_ref = screenshot_dir.as_deref();
+            let qa_buckets_ref = &mut pixel_qa_buckets;
+            let frames_checked_ref = &mut pixel_qa_frames_checked;
+            let mut cb = |p: &mut VnPlayerCore| {
+                let (w, h, rgba) = cap.capture_rgba(p)?;
+                let png = ogw_gfx::encode_png_rgba(w, h, &rgba).ok()?;
+                if pixel_qa {
+                    *frames_checked_ref += 1;
+                    let flags = run_pixel_qa_on_frame(p, w, h, &rgba);
+                    record_pixel_qa_flags(p, flags, &png, cfg_ref, sdir_ref, qa_buckets_ref);
+                }
+                Some(png)
+            };
             run_game_audit_player(
                 &mut player,
                 &config,
@@ -370,6 +593,43 @@ pub fn cmd_audit(args: AuditArgs) -> Result<(), Box<dyn std::error::Error>> {
                 None,
             )
         };
+
+        // If --pixel-qa was requested and zero audit screenshots fired, inspect one live frame.
+        if args.pixel_qa && pixel_qa_frames_checked == 0 {
+            if let Some(ref mut cap) = capturer {
+                if let Some((w, h, rgba)) = cap.capture_rgba(&mut player) {
+                    if let Ok(png) = ogw_gfx::encode_png_rgba(w, h, &rgba) {
+                        let flags = run_pixel_qa_on_frame(&player, w, h, &rgba);
+                        record_pixel_qa_flags(
+                            &player,
+                            flags,
+                            &png,
+                            &config,
+                            screenshot_dir.as_deref(),
+                            &mut pixel_qa_buckets,
+                        );
+                    }
+                }
+            }
+        }
+        if !pixel_qa_buckets.is_empty() {
+            let mut existing_keys: BTreeSet<String> =
+                report.findings.iter().map(|f| f.bug_key.clone()).collect();
+            for mut finding in pixel_qa_buckets.into_values() {
+                finding.affected_scripts.sort();
+                if existing_keys.insert(finding.bug_key.clone()) {
+                    report.findings.push(finding);
+                }
+            }
+            report.findings.sort_by(|a, b| {
+                b.severity
+                    .cmp(&a.severity)
+                    .then_with(|| b.confidence.cmp(&a.confidence))
+                    .then_with(|| b.occurrences.cmp(&a.occurrences))
+                    .then_with(|| a.code.cmp(&b.code))
+                    .then_with(|| a.bug_key.cmp(&b.bug_key))
+            });
+        }
 
         let errs = report
             .findings
@@ -401,19 +661,52 @@ pub fn cmd_audit(args: AuditArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let _ = std::fs::remove_dir_all(&tmp_save_root);
 
-    let batch =
+    let raw_batch =
         AuditBatchReport::from_games(config, games, discovered.skipped_archives, load_errors);
+    let batch = match loaded_decisions.as_ref() {
+        Some(decisions) => filter_report_by_decisions(&raw_batch, decisions, false),
+        None => raw_batch,
+    };
 
     let json_path = args.out_dir.join("audit-report.json");
     let md_path = args.out_dir.join("audit-report.md");
     std::fs::write(&json_path, serde_json::to_vec_pretty(&batch)?)?;
     std::fs::write(&md_path, format_batch_markdown(&batch))?;
 
+    let mut review_html_path = None;
+    let mut fix_queue_path = None;
+    if args.review_html {
+        let default_decisions = TriageDecisionSet::default();
+        let active_decisions = loaded_decisions.as_ref().unwrap_or(&default_decisions);
+        let input = ReviewDashboardInput {
+            audit_report: Some(&batch),
+            pixel_qa_findings: &[],
+            human_flags: &[],
+            diff_report: None,
+            decisions: active_decisions,
+            title: "OpenGuyzware Audit Review",
+            audit_image_prefix: "",
+            diff_image_prefix: "",
+        };
+        let html_p = args.out_dir.join("review.html");
+        let queue_p = args.out_dir.join("fix-queue.md");
+        std::fs::write(&html_p, render_review_dashboard_html(&input))?;
+        std::fs::write(&queue_p, format_fix_queue_markdown(&input))?;
+        review_html_path = Some(html_p);
+        fix_queue_path = Some(queue_p);
+    }
+
     println!();
     print_console_triage(&batch);
     println!("Local triage report written to:");
     println!("  JSON     : {}", json_path.display());
     println!("  Markdown : {}", md_path.display());
+    if let Some(ref html_p) = review_html_path {
+        println!("  HTML     : {}", html_p.display());
+    }
+    if let Some(ref queue_p) = fix_queue_path {
+        println!("  Queue    : {}", queue_p.display());
+    }
     if let Some(ref sdir) = screenshot_dir {
         if sdir.is_dir() {
             println!("  Pictures : {}", sdir.display());
@@ -436,6 +729,9 @@ pub fn cmd_audit(args: AuditArgs) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 pub fn cmd_file_issues(args: FileIssuesArgs) -> Result<(), Box<dyn std::error::Error>> {
+    if args.confirmed_only && args.decisions.is_none() {
+        return Err("--confirmed-only requires --decisions <triage-decisions.json>".into());
+    }
     let raw = std::fs::read_to_string(&args.report)?;
     let batch: AuditBatchReport = serde_json::from_str(&raw)?;
     let base_dir = args
@@ -443,7 +739,22 @@ pub fn cmd_file_issues(args: FileIssuesArgs) -> Result<(), Box<dyn std::error::E
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let findings: Vec<BugFinding> = batch.all_findings().cloned().collect();
+    let mut findings: Vec<BugFinding> = batch.all_findings().cloned().collect();
+    if let Some(ref decisions_path) = args.decisions {
+        let decisions = TriageDecisionSet::load_from_path(decisions_path)?;
+        let before = findings.len();
+        findings = filter_findings_by_decisions(&findings, &decisions, args.confirmed_only);
+        println!(
+            "Applied triage decisions from {}: kept {}/{before} finding(s){}",
+            decisions_path.display(),
+            findings.len(),
+            if args.confirmed_only {
+                " (confirmed_fix only)"
+            } else {
+                ""
+            }
+        );
+    }
     if findings.is_empty() {
         println!("No findings in {}. Nothing to file.", args.report.display());
         return Ok(());
@@ -897,6 +1208,10 @@ mod tests {
             "--all-scripts",
             "--steps",
             "100",
+            "--pixel-qa",
+            "--review-html",
+            "--ignore-decisions",
+            "triage.json",
             "--file-issues",
             "--dry-run",
             "--max-issues",
@@ -909,6 +1224,12 @@ mod tests {
             crate::Commands::Audit(args) => {
                 assert!(args.all_scripts);
                 assert_eq!(args.steps, 100);
+                assert!(args.pixel_qa);
+                assert!(args.review_html);
+                assert_eq!(
+                    args.ignore_decisions.as_deref(),
+                    Some(std::path::Path::new("triage.json"))
+                );
                 assert!(args.file_issues);
                 assert!(args.gh.dry_run);
                 assert_eq!(args.gh.max_issues, 5);
@@ -924,6 +1245,9 @@ mod tests {
             "--dry-run",
             "--include-low-confidence",
             "--no-screenshots",
+            "--decisions",
+            "triage-decisions.json",
+            "--confirmed-only",
         ])
         .unwrap();
         match cli2.command {
@@ -931,8 +1255,33 @@ mod tests {
                 assert!(args.gh.dry_run);
                 assert!(args.gh.include_low_confidence);
                 assert!(args.no_screenshots);
+                assert_eq!(
+                    args.decisions.as_deref(),
+                    Some(std::path::Path::new("triage-decisions.json"))
+                );
+                assert!(args.confirmed_only);
             }
             _ => panic!("expected FileIssues subcommand"),
         }
+
+        // --confirmed-only without --decisions must return a clear error.
+        let err = super::cmd_file_issues(super::FileIssuesArgs {
+            report: std::path::PathBuf::from("nonexistent.json"),
+            no_screenshots: false,
+            decisions: None,
+            confirmed_only: true,
+            gh: super::GitHubSyncArgs {
+                dry_run: true,
+                repo: None,
+                max_issues: 5,
+                issue_min_severity: "warn".to_string(),
+                include_low_confidence: false,
+                refile_closed: false,
+                labels: Vec::new(),
+                screenshot_release_tag: "audit-screenshots".to_string(),
+            },
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("--decisions"));
     }
 }

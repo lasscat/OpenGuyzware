@@ -291,7 +291,13 @@ impl DesktopApp {
             KeyCode::F9 => {
                 vn.quick_load(&mut self.audio);
             }
+            KeyCode::F10 if self.modifiers.shift_key() => {
+                vn.handle_action(PlayerAction::ToggleVisualDebugBounds, &mut self.audio);
+            }
             KeyCode::F10 => vn.handle_action(PlayerAction::ToggleDebugOverlay, &mut self.audio),
+            KeyCode::F11 if self.modifiers.shift_key() => {
+                vn.open_human_flag_modal();
+            }
             KeyCode::F11 => vn.handle_action(PlayerAction::DumpDiagnosticSnapshot, &mut self.audio),
             KeyCode::F12 => {
                 self.toggle_fullscreen();

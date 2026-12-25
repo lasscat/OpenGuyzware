@@ -1,7 +1,10 @@
 use std::time::Instant;
 
 use egui::{Color32, RichText};
-use ogw_engine::{PlayerAction, PlayerOverlayMode, RuntimeBlock};
+use ogw_engine::{
+    write_human_flag_bundle, HumanFlagCategory, HumanFlagSeverity, PlayerAction, PlayerOverlayMode,
+    RuntimeBlock,
+};
 
 use crate::app::{AppMode, DesktopApp};
 use crate::diagnostics;
@@ -94,6 +97,7 @@ impl DesktopApp {
         let mut req_toggle_fullscreen = false;
         let mut req_jump_script: Option<usize> = None;
         let mut req_switch_disc = false;
+        let mut req_toggle_bounds = false;
         let mut req_overlay_action: Option<PlayerAction> = None;
 
         let ui_hidden = self.vn.as_ref().is_some_and(|v| {
@@ -281,6 +285,24 @@ impl DesktopApp {
                         .clicked()
                     {
                         vn.chapter_picker_open = !vn.chapter_picker_open;
+                    }
+                    if ui
+                        .selectable_label(vn.core.visual_debug_bounds_visible, "Bounds")
+                        .on_hover_text("Toggle Visual Debug Wireframes (Shift+F10)")
+                        .clicked()
+                    {
+                        req_toggle_bounds = true;
+                    }
+                    if ui
+                        .selectable_label(vn.human_flag_modal.open, "Flag Bug")
+                        .on_hover_text("Flag a visual/layout bug with clean + annotated PNGs (Shift+F11)")
+                        .clicked()
+                    {
+                        if vn.human_flag_modal.open {
+                            vn.human_flag_modal.open = false;
+                        } else {
+                            vn.open_human_flag_modal();
+                        }
                     }
                     if ui
                         .button("Explorer")
@@ -488,6 +510,82 @@ impl DesktopApp {
                 }
             }
 
+            // Non-blocking Human Bug Flagger modal (`Shift+F11`)
+            if vn.human_flag_modal.open {
+                let mut open = vn.human_flag_modal.open;
+                let disc_id = vn.core.runtime.host().disc_id().to_string();
+                let vm = vn.core.runtime.vm().state();
+                let script_stem = vn
+                    .core
+                    .runtime
+                    .host()
+                    .resolved_scripts()
+                    .get(vm.script_id)
+                    .map(|r| r.stem.as_str())
+                    .unwrap_or("?");
+                let ctx_line = format!("{disc_id} • {script_stem} @ {}", vm.pc);
+                if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    open = false;
+                }
+                egui::Window::new("Flag Bug (Shift+F11)")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .default_width(360.0)
+                    .show(ctx, |ui| {
+                        ui.label(RichText::new(ctx_line).weak().size(11.5));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Category").strong());
+                        ui.horizontal_wrapped(|ui| {
+                            for cat in HumanFlagCategory::ALL {
+                                if ui
+                                    .selectable_label(vn.human_flag_modal.category == cat, cat.label())
+                                    .clicked()
+                                {
+                                    vn.human_flag_modal.category = cat;
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Severity").strong());
+                        ui.horizontal(|ui| {
+                            for sev in HumanFlagSeverity::ALL {
+                                if ui
+                                    .selectable_label(vn.human_flag_modal.severity == sev, sev.label())
+                                    .clicked()
+                                {
+                                    vn.human_flag_modal.severity = sev;
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Note").strong());
+                        let note_resp = ui.add(
+                            egui::TextEdit::multiline(&mut vn.human_flag_modal.note)
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Describe the visual or layout issue (no dialogue or local paths)..."),
+                        );
+                        if vn.human_flag_modal.focus_note {
+                            note_resp.request_focus();
+                            vn.human_flag_modal.focus_note = false;
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Submit Flag").clicked() {
+                                vn.human_flag_modal.submit_requested = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                vn.human_flag_modal.submit_requested = false;
+                                vn.human_flag_modal.open = false;
+                            }
+                        });
+                    });
+                if vn.human_flag_modal.submit_requested || !open {
+                    vn.human_flag_modal.open = false;
+                }
+            }
+
             // Optional Chapter / Script Selector modal
             if vn.chapter_picker_open {
                 let mut open = vn.chapter_picker_open;
@@ -552,10 +650,131 @@ impl DesktopApp {
             .vn
             .as_mut()
             .is_some_and(|vn| vn.core.take_diagnostic_dump_request());
+        let flag_submit = self
+            .vn
+            .as_mut()
+            .is_some_and(|vn| std::mem::take(&mut vn.human_flag_modal.submit_requested));
         let snap_photo = self
             .vn
             .as_ref()
             .is_some_and(|vn| vn.core.has_pending_free_photo_snap());
+
+        // Capture paired HUD-free clean.png + annotated.png BEFORE the normal swapchain frame.
+        // Submit clean first so glyph-atlas uploads for annotated tags cannot overwrite clean glyphs.
+        if flag_submit {
+            if let Some(ref mut vn) = self.vn {
+                let capture_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("ogw-human-flag-capture"),
+                    size: output_frame.texture.size(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: gpu.config.format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let capture_view = capture_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let prev_bounds = vn.core.visual_debug_bounds_visible;
+                let prev_debug = vn.core.debug_overlay_visible;
+                let prev_vp = vn.core.last_viewport;
+
+                vn.core.visual_debug_bounds_visible = false;
+                vn.core.debug_overlay_visible = false;
+                let mut clean_enc =
+                    gpu.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("ogw-human-flag-clean-encoder"),
+                        });
+                vn.render_scene(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut clean_enc,
+                    &capture_view,
+                    &mut gpu.compositor,
+                    gpu.config.width,
+                    gpu.config.height,
+                    0.0,
+                    &self.audio,
+                );
+                let clean_rb = diagnostics::Readback::record_texture(
+                    &gpu.device,
+                    &mut clean_enc,
+                    &capture_tex,
+                );
+                gpu.queue.submit(Some(clean_enc.finish()));
+                let clean_png = clean_rb.png(&gpu.device);
+
+                vn.core.visual_debug_bounds_visible = true;
+                vn.core.debug_overlay_visible = false;
+                let mut ann_enc =
+                    gpu.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("ogw-human-flag-annotated-encoder"),
+                        });
+                vn.render_scene(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut ann_enc,
+                    &capture_view,
+                    &mut gpu.compositor,
+                    gpu.config.width,
+                    gpu.config.height,
+                    0.0,
+                    &self.audio,
+                );
+                let ann_rb =
+                    diagnostics::Readback::record_texture(&gpu.device, &mut ann_enc, &capture_tex);
+                gpu.queue.submit(Some(ann_enc.finish()));
+                let ann_png = ann_rb.png(&gpu.device);
+                let qa_flag_codes = vn.core.last_visual_qa_flag_codes().to_vec();
+
+                vn.core.visual_debug_bounds_visible = prev_bounds;
+                vn.core.debug_overlay_visible = prev_debug;
+                vn.core.last_viewport = prev_vp;
+
+                match (clean_png, ann_png) {
+                    (Ok(clean_bytes), Ok(ann_bytes)) => {
+                        let flag = vn.core.build_human_bug_flag(
+                            vn.human_flag_modal.category,
+                            vn.human_flag_modal.severity,
+                            &vn.human_flag_modal.note,
+                            qa_flag_codes,
+                        );
+                        let base_dir = std::path::PathBuf::from("diagnostics").join("human-flags");
+                        match write_human_flag_bundle(&base_dir, &flag, &clean_bytes, &ann_bytes) {
+                            Ok(bundle_path) => {
+                                let folder = bundle_path
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| bundle_path.display().to_string());
+                                vn.human_flag_modal.note.clear();
+                                let msg = format!("Flagged {} -> {folder}", flag.bug_key);
+                                eprintln!("{msg}");
+                                vn.set_diagnostic_toast(msg);
+                            }
+                            Err(err) => {
+                                let msg = format!("Failed to save bug flag bundle: {err}");
+                                eprintln!("{msg}");
+                                vn.set_diagnostic_toast(msg);
+                            }
+                        }
+                    }
+                    (clean_res, ann_res) => {
+                        let err = clean_res
+                            .err()
+                            .or_else(|| ann_res.err())
+                            .map(|e| e.to_string())
+                            .unwrap_or_else(|| "unknown readback error".to_string());
+                        let msg = format!("Bug flag screenshot capture failed: {err}");
+                        eprintln!("{msg}");
+                        vn.set_diagnostic_toast(msg);
+                    }
+                }
+            }
+        }
+
         let offscreen = if dump || snap_photo {
             diagnostics::capture_target(&gpu.device, &output_frame.texture)
         } else {
@@ -720,6 +939,9 @@ impl DesktopApp {
             }
             if req_switch_disc {
                 vn.switch_next_disc(&mut self.audio);
+            }
+            if req_toggle_bounds {
+                vn.handle_action(PlayerAction::ToggleVisualDebugBounds, &mut self.audio);
             }
             if let Some(act) = req_overlay_action {
                 vn.stop_movie(&mut self.audio);

@@ -4,6 +4,7 @@
 mod crawler;
 mod github;
 mod report;
+mod review;
 mod rules;
 #[cfg(test)]
 mod tests;
@@ -24,6 +25,13 @@ pub use github::{
 pub use report::{
     extract_bug_key_from_issue_body, format_batch_markdown, format_finding_issue_body,
     format_finding_issue_body_with_image, sanitize_for_issue,
+};
+pub use review::{
+    compute_frame_diff_bug_key, compute_relative_path, compute_relative_prefix,
+    filter_findings_by_decisions, filter_report_by_decisions, format_fix_queue_markdown,
+    infer_disc_id_from_filename, load_human_flags_from_dir, render_review_dashboard_html,
+    FrameDiffBatchReport, FrameDiffEntry, LoadedHumanFlag, ReviewDashboardInput, ReviewStatus,
+    TriageDecision, TriageDecisionSet,
 };
 pub use rules::{
     classify_confidence, compute_bug_key, is_debug_menu_script, is_dev_test_loop_script,

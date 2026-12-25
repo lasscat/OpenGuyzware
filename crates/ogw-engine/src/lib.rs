@@ -24,14 +24,17 @@ pub use assets::{
     ResolvedGimAsset, SceneAssetResolver, UiSfxKind,
 };
 pub use audit::{
-    classify_confidence, compute_bug_key, discover_game_sources, extract_bug_key_from_issue_body,
-    finding_supports_screenshot, format_batch_markdown, format_finding_issue_body,
-    format_finding_issue_body_with_image, normalize_finding_signature, plan_issue_sync,
-    run_game_audit, run_game_audit_from_path, run_game_audit_player, sanitize_for_issue,
-    screenshot_filename, AuditBatchReport, AuditConfig, AuditSeverity, BugFinding,
-    DiscoveredGameSources, ExistingIssue, FindingConfidence, FindingLocation, GameAuditReport,
-    IssueSyncDecision, IssueSyncOptions, PlannedIssueAction, BUG_KEY_MARKER_PREFIX,
-    BUG_KEY_MARKER_SUFFIX,
+    classify_confidence, compute_bug_key, compute_frame_diff_bug_key, compute_relative_path,
+    compute_relative_prefix, discover_game_sources, extract_bug_key_from_issue_body,
+    filter_findings_by_decisions, filter_report_by_decisions, finding_supports_screenshot,
+    format_batch_markdown, format_finding_issue_body, format_finding_issue_body_with_image,
+    format_fix_queue_markdown, infer_disc_id_from_filename, load_human_flags_from_dir,
+    normalize_finding_signature, plan_issue_sync, render_review_dashboard_html, run_game_audit,
+    run_game_audit_from_path, run_game_audit_player, sanitize_for_issue, screenshot_filename,
+    AuditBatchReport, AuditConfig, AuditSeverity, BugFinding, DiscoveredGameSources, ExistingIssue,
+    FindingConfidence, FindingLocation, FrameDiffBatchReport, FrameDiffEntry, GameAuditReport,
+    IssueSyncDecision, IssueSyncOptions, LoadedHumanFlag, PlannedIssueAction, ReviewDashboardInput,
+    ReviewStatus, TriageDecision, TriageDecisionSet, BUG_KEY_MARKER_PREFIX, BUG_KEY_MARKER_SUFFIX,
 };
 pub use diagnostics::{
     DiagnosticCategory, DiagnosticConfig, DiagnosticCounters, DiagnosticEvent, DiagnosticReport,
@@ -56,9 +59,10 @@ pub use gen3_catalog::{
     Gen3SnsRouteCatalog, Gen3StageCatalogEntry,
 };
 pub use player::{
-    dispatch_audio_cues, AudioOutputBackend, GalleryTab, NullAudioBackend, PendingConfirmAction,
-    PlayerAction, PlayerOverlayMode, TitleMenuItem, ToradoraExtraTab, VnPlayerCore,
-    SAVE_SLOT_COUNT, SAVE_TOTAL_ROWS,
+    compute_human_flag_bug_key, dispatch_audio_cues, write_human_flag_bundle, AudioOutputBackend,
+    GalleryTab, HumanBugFlag, HumanFlagCategory, HumanFlagSeverity, NullAudioBackend,
+    PendingConfirmAction, PlayerAction, PlayerOverlayMode, TitleMenuItem, ToradoraExtraTab,
+    VnPlayerCore, SAVE_SLOT_COUNT, SAVE_TOTAL_ROWS,
 };
 pub use portrait::{
     ComposedPortraitSprite, ExpressionFrameLayers, Live2dPortraitActor, MotionPortraitActor,

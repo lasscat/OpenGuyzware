@@ -1302,3 +1302,90 @@ fn gen3_sns_avatar_mapping_sheet_crop_and_post_filters() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn visual_debug_bounds_toggle_and_human_flag_bundle_roundtrip() {
+    let base = std::env::temp_dir().join(format!(
+        "ogw_human_flag_test_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let disc = base.join("disc");
+    build_m7_synthetic_disc(&disc);
+    let mount = MultiDiscMount::open_discs(&[disc], &[], false).unwrap();
+    let mut core = VnPlayerCore::open(mount, None, Some(&base.join("saves")), false).unwrap();
+    let mut audio = NullAudioBackend::default();
+    core.runtime.update(0.016).unwrap();
+
+    // 1. ToggleVisualDebugBounds flips flag and sets toast notification.
+    assert!(!core.visual_debug_bounds_visible);
+    core.handle_action(PlayerAction::ToggleVisualDebugBounds, &mut audio);
+    assert!(core.visual_debug_bounds_visible);
+    core.handle_action(PlayerAction::ToggleVisualDebugBounds, &mut audio);
+    assert!(!core.visual_debug_bounds_visible);
+
+    // 2. Deterministic bug_key & clean-room note/trace sanitization.
+    let raw_note =
+        "Portrait clipped near /Users/alice/roms/secret.iso\nline2 C:\\Users\\bob\\g.iso";
+    let flag_a = core.build_human_bug_flag(
+        HumanFlagCategory::PortraitAlignment,
+        HumanFlagSeverity::High,
+        raw_note,
+        vec!["hit_oob".into(), "hit_oob".into()],
+    );
+    let flag_b = core.build_human_bug_flag(
+        HumanFlagCategory::PortraitAlignment,
+        HumanFlagSeverity::High,
+        "different note",
+        vec![],
+    );
+    let flag_c = core.build_human_bug_flag(
+        HumanFlagCategory::UiOverlap,
+        HumanFlagSeverity::High,
+        "different category",
+        vec![],
+    );
+    assert_eq!(flag_a.bug_key.len(), 16);
+    assert_eq!(flag_a.bug_key, flag_b.bug_key);
+    assert_ne!(flag_a.bug_key, flag_c.bug_key);
+    assert!(!flag_a.note.contains("/Users/alice"));
+    assert!(!flag_a.note.contains("C:\\Users\\bob"));
+    assert!(!flag_a.note.contains('\n'));
+    assert!(flag_a.note.contains("<local-path>"));
+    assert_eq!(flag_a.qa_flag_codes, vec!["hit_oob".to_string()]);
+    assert_eq!(flag_a.clean_screenshot, "clean.png");
+    assert_eq!(flag_a.annotated_screenshot, "annotated.png");
+    // Ensure clean-room VM trace tail never contains raw dialogue strings from the synthetic disc.
+    assert!(flag_a
+        .vm_trace_tail
+        .iter()
+        .all(|line| !line.contains("最初のセリフ")));
+    assert!(flag_a.repro_command.contains("--script AKYO_0000A"));
+
+    // 3. Bundle writes clean.png, annotated.png, and roundtrip flag.json.
+    let clean_bytes = b"clean-png-bytes";
+    let annotated_bytes = b"annotated-png-bytes";
+    let bundle_dir = write_human_flag_bundle(
+        &base.join("human-flags"),
+        &flag_a,
+        clean_bytes,
+        annotated_bytes,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(bundle_dir.join("clean.png")).unwrap(),
+        clean_bytes
+    );
+    assert_eq!(
+        std::fs::read(bundle_dir.join("annotated.png")).unwrap(),
+        annotated_bytes
+    );
+    let parsed: HumanBugFlag =
+        serde_json::from_slice(&std::fs::read(bundle_dir.join("flag.json")).unwrap()).unwrap();
+    assert_eq!(parsed, flag_a);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

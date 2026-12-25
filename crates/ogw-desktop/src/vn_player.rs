@@ -1,13 +1,39 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use ogw_engine::{PlayerAction, PlayerOverlayMode, RuntimeBlock, VnPlayerCore};
+use ogw_engine::{
+    HumanFlagCategory, HumanFlagSeverity, PlayerAction, PlayerOverlayMode, RuntimeBlock,
+    VnPlayerCore,
+};
 use ogw_gfx::SceneCompositor;
 use ogw_vfs::MultiDiscMount;
 
 use crate::audio_player::AudioPlayer;
 use crate::diagnostics::DiagnosticArgs;
 use crate::pmf_player::{PmfPollState, PmfVideoPlayer, PMF_VIDEO_TEXTURE_KEY};
+
+/// Non-blocking state for the in-play Human Bug Flagger modal (`Shift+F11`).
+pub struct HumanFlagModalState {
+    pub open: bool,
+    pub category: HumanFlagCategory,
+    pub severity: HumanFlagSeverity,
+    pub note: String,
+    pub submit_requested: bool,
+    pub focus_note: bool,
+}
+
+impl Default for HumanFlagModalState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            category: HumanFlagCategory::PortraitAlignment,
+            severity: HumanFlagSeverity::Medium,
+            note: String::new(),
+            submit_requested: false,
+            focus_note: false,
+        }
+    }
+}
 
 /// Desktop playable Visual Novel session wrapping the shared [`VnPlayerCore`]
 /// (zero duplication with `ogw-android`) plus the optional desktop [`PmfVideoPlayer`]
@@ -18,6 +44,7 @@ pub struct VnSession {
     pub last_tick: Instant,
     pub chapter_picker_open: bool,
     pub chapter_filter: String,
+    pub human_flag_modal: HumanFlagModalState,
     diagnostic_toast: Option<(Instant, String)>,
 }
 
@@ -62,6 +89,7 @@ impl VnSession {
             last_tick: Instant::now(),
             chapter_picker_open: false,
             chapter_filter: String::new(),
+            human_flag_modal: HumanFlagModalState::default(),
             diagnostic_toast: None,
         })
     }
@@ -109,6 +137,19 @@ impl VnSession {
                     });
             }
         }
+    }
+
+    pub fn open_human_flag_modal(&mut self) {
+        if !self.human_flag_modal.open {
+            self.human_flag_modal.note.clear();
+            self.human_flag_modal.submit_requested = false;
+        }
+        self.human_flag_modal.open = true;
+        self.human_flag_modal.focus_note = true;
+    }
+
+    pub fn set_diagnostic_toast(&mut self, message: String) {
+        self.diagnostic_toast = Some((Instant::now(), message));
     }
 
     pub fn notify(&mut self, msg: impl Into<String>) {

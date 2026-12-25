@@ -6,6 +6,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+**Milestone 20**: Visual QA & human-in-the-loop review pipeline — live visual debug bounds (`Shift+F10`), one-click in-play bug flagger (`Shift+F11`), pixel-level frame QA & golden-frame diffing (`ogw-gfx::frame_qa`, `ogw-cli diff-frames`, `audit --pixel-qa`), offline human review dashboard & triage pipeline (`ogw-engine::audit::review`, `ogw-cli review`, `file-issues --decisions --confirmed-only`), and `ogw-gfx` core modularization (`compositor/` and `phyre_mesh/`).
+
+### Added
+- **Visual Debugging Overlays (`ogw-gfx::vn_ui`, `ogw-desktop`)**:
+  - Added `push_visual_debug_bounds_ui`, toggled via `Shift+F10`, the top HUD `Bounds` button, or `PlayerAction::ToggleVisualDebugBounds`, rendering color-coded virtual `480×272` wireframes: green safe-area & dialogue-box guides, amber active 2D/Live2D/MotionPortrait/3D actor bounds, cyan interactive `UiHitRect`s/`TouchHudHitRect`s, and red live `VisualQaFlag` geometry violations.
+- **One-Click In-Play Human Bug Flagger (`ogw-engine::player::human_flag`, `ogw-desktop`)**:
+  - Added `HumanBugFlag` and `write_human_flag_bundle`, triggered via `Shift+F11` or the top HUD `Flag Bug` button.
+  - Non-blocking modal captures defect category (`Portrait Alignment`, `Text/Ruby Clipping`, `Missing Layer/BG`, `3D Rig/Shading`, `UI Overlap`, `Audio/LipSync`, `Other`), severity (`Low`/`Medium`/`High`), and note, writing clean-room paired bundles (`clean.png`, `annotated.png`, `flag.json`) to `diagnostics/human-flags/<disc_id>_<script>_pc<pc>_<timestamp>/`.
+- **Pixel-Level Frame QA & Golden-Frame Baseline Diffing (`ogw-gfx::frame_qa`, `ogw-cli`)**:
+  - Added `analyze_rendered_frame` (solid/black/blank frames outside deep fades, asymmetric padded-edge black-bar bleed such as uncropped `512×512` textures, hot-magenta/corrupt or flat-clipping artifacts) and `lint_ui_layout` (virtual `480×272` out-of-bounds UI quads & hit-rects, unexpected hit-rect overlaps excluding intentional delete-in-card pairs, degenerate zero-area targets).
+  - Added `ogw-cli diff-frames <baseline_dir> <candidate_dir> --out-dir <dir> [--threshold 0.005] [--tolerance 4]` computing RMSE, max channel delta, mean abs delta, and `changed_ratio`, emitting red-highlight diff PNGs, side-by-side `[Baseline | Candidate | Diff]` strips, `diff-report.json`, and `review.html`, exiting non-zero on threshold breach or dimension mismatch.
+  - Extended `ogw-cli audit` with `--pixel-qa`, `--review-html`, and `--ignore-decisions <triage-decisions.json>`.
+- **Offline Human Review Dashboard & Triage Pipeline (`ogw-engine::audit::review`, `ogw-cli`)**:
+  - Added `TriageDecisionSet`, single-file 100% offline `review.html` generation (zero external CDN requests), and clean-room `fix-queue.md` export.
+  - Added `ogw-cli review --audit <audit-report.json> [--human-flags diagnostics/human-flags] [--diffs <diff-report.json>] [--decisions <triage-decisions.json>] --out-dir <dir>` unifying audit findings, pixel-QA flags, visual diffs, and human flags with filters, Clean/Annotated/Diff toggles, reviewer notes, keyboard hotkeys (`F`/`A`/`D`/`J`/`K`/`Space`), and one-click exports.
+  - Extended `ogw-cli file-issues` with `--decisions <triage-decisions.json>` and `--confirmed-only` to suppress `approved_false_positive` entries and optionally file only `confirmed_fix` issues.
+- **Documentation**: added [docs/visual-qa-workflow.md](docs/visual-qa-workflow.md) and synced `docs/architecture.md`, `README.md`, `CHANGELOG.md`, and `AGENTS.md`.
+
+### Changed
+- **`ogw-gfx` core modularization**:
+  - Split compositor into `crates/ogw-gfx/src/compositor/{mod.rs,shaders.rs,pipelines.rs,draw.rs,post_effects.rs,tests.rs}`.
+  - Split PhyreEngine mesh module into `crates/ogw-gfx/src/phyre_mesh/{mod.rs,decode.rs,skinning.rs,shading.rs,synthetic.rs,tests.rs}`.
+
+---
+
 **Milestones 18–19**: Gen 3.0 Free Photo Studio v2, real SNS avatars & filter pills, 3D cel/half-Lambert shading, Android multi-touch & `.USM` parity, ending movie overlays, modularized crate layouts, visual QA targets, and Asset Leak Guard hardening.
 
 ### Added

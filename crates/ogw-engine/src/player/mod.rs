@@ -22,6 +22,7 @@ use crate::settings::UserSettings;
 
 mod gallery_ui;
 mod gen3_extras;
+mod human_flag;
 mod input;
 mod overlays;
 mod render;
@@ -30,12 +31,17 @@ mod session;
 #[cfg(test)]
 mod tests;
 
+pub use human_flag::{
+    compute_human_flag_bug_key, write_human_flag_bundle, HumanBugFlag, HumanFlagCategory,
+    HumanFlagSeverity,
+};
 pub use session::{dispatch_audio_cues, AudioOutputBackend, NullAudioBackend};
 
 /// Platform-independent player action shared across keyboard, gamepad, and mobile touch gestures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayerAction {
     ToggleDebugOverlay,
+    ToggleVisualDebugBounds,
     DumpDiagnosticSnapshot,
     Advance,
     CancelOrHideUi,
@@ -277,6 +283,8 @@ impl Default for GalleryUiState {
 /// and multi-channel audio cue dispatching with zero platform duplication.
 pub struct VnPlayerCore {
     pub debug_overlay_visible: bool,
+    pub visual_debug_bounds_visible: bool,
+    last_visual_qa_flag_codes: Vec<String>,
     diagnostic_dump_requested: bool,
     frame_ms: f32,
     pub runtime: SceneRuntime,
@@ -388,6 +396,8 @@ impl VnPlayerCore {
 
         let mut core = Self {
             debug_overlay_visible: false,
+            visual_debug_bounds_visible: false,
+            last_visual_qa_flag_codes: Vec::new(),
             diagnostic_dump_requested: false,
             frame_ms: 0.0,
             runtime,

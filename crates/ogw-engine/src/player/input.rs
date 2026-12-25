@@ -23,6 +23,15 @@ impl VnPlayerCore {
                 self.debug_overlay_visible = !self.debug_overlay_visible;
                 return;
             }
+            PlayerAction::ToggleVisualDebugBounds => {
+                self.visual_debug_bounds_visible = !self.visual_debug_bounds_visible;
+                self.notify(if self.visual_debug_bounds_visible {
+                    "Visual Debug Bounds: ON"
+                } else {
+                    "Visual Debug Bounds: OFF"
+                });
+                return;
+            }
             PlayerAction::DumpDiagnosticSnapshot => {
                 self.diagnostic_dump_requested = true;
                 return;
@@ -186,6 +195,7 @@ impl VnPlayerCore {
                 self.open_save_slot_overlay(PlayerOverlayMode::InGame);
             }
             PlayerAction::ToggleDebugOverlay
+            | PlayerAction::ToggleVisualDebugBounds
             | PlayerAction::DumpDiagnosticSnapshot
             | PlayerAction::OpenTitleMenu
             | PlayerAction::OpenFlowchart

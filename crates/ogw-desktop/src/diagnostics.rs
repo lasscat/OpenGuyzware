@@ -85,6 +85,14 @@ impl Readback {
                 &surface.create_view(&Default::default()),
             );
         }
+        Self::record_texture(device, encoder, source)
+    }
+
+    pub fn record_texture(
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::Texture,
+    ) -> Self {
         // Convert high bit depth swap chain formats before copying to the CPU.
         let converted;
         let source = if rgba_or_bgra(source.format()) {
@@ -93,7 +101,7 @@ impl Readback {
             let format = TextureFormat::Rgba8UnormSrgb;
             converted = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("ogw-snapshot-rgba"),
-                size: surface.size(),
+                size: source.size(),
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,

@@ -1846,6 +1846,228 @@ pub fn push_mobile_touch_hud_ui_with_inset(
     hits
 }
 
+/// Labeled bounding box in virtual `480×272` coordinates for the visual debug wireframe overlay.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisualDebugBox {
+    pub label: String,
+    pub rect: [f32; 4],
+}
+
+/// Snapshot of live interactive hit-rects, actor bounding boxes, and UI QA geometry violations
+/// rendered by [`push_visual_debug_bounds_ui`] when `Shift+F10` is toggled on.
+pub struct VisualDebugBoundsView<'a> {
+    pub ui_hit_rects: &'a [UiHitRect],
+    pub touch_hud_hits: &'a [TouchHudHitRect],
+    pub actor_bounds: &'a [VisualDebugBox],
+    pub qa_flags: &'a [crate::frame_qa::VisualQaFlag],
+    pub show_dialogue_guides: bool,
+}
+
+fn touch_hud_button_label(button: TouchHudButton) -> &'static str {
+    match button {
+        TouchHudButton::Menu => "Menu",
+        TouchHudButton::Auto => "Auto",
+        TouchHudButton::SkipRead => "Skip",
+        TouchHudButton::Backlog => "Log",
+        TouchHudButton::QuickSave => "QS",
+        TouchHudButton::QuickLoad => "QL",
+        TouchHudButton::HideUi => "Hide",
+        TouchHudButton::SwitchDisc => "Disc",
+    }
+}
+
+fn clamp_debug_rect(rect: [f32; 4], margin: f32) -> Option<[f32; 4]> {
+    let [x, y, w, h] = rect;
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0
+    {
+        return None;
+    }
+    let m = margin.max(0.25);
+    let max_x = (VIRTUAL_WIDTH - m).max(m);
+    let max_y = (VIRTUAL_HEIGHT - m).max(m);
+    let x0 = x.clamp(m, max_x);
+    let y0 = y.clamp(m, max_y);
+    let x1 = (x + w).clamp(m, max_x);
+    let y1 = (y + h).clamp(m, max_y);
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some([x0, y0, x1 - x0, y1 - y0])
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_debug_tag(
+    out: &mut Vec<QuadCommand>,
+    atlas: &mut GlyphAtlas,
+    text: &str,
+    anchor_x: f32,
+    anchor_y: f32,
+    align_right: bool,
+    accent: [f32; 4],
+    viewport_scale: f32,
+) {
+    let font_size = 5.8;
+    let max_text_w = 176.0;
+    let fitted = atlas.truncate_plain_text(text, max_text_w, font_size, viewport_scale);
+    if fitted.is_empty() {
+        return;
+    }
+    let tw = atlas.measure_plain_width(&fitted, font_size, viewport_scale);
+    let pill_w = (tw + 5.0).min(VIRTUAL_WIDTH - 4.0);
+    let pill_h = 8.4;
+    let raw_x = if align_right {
+        anchor_x - pill_w
+    } else {
+        anchor_x
+    };
+    let tx = if raw_x.is_finite() {
+        raw_x.clamp(1.5, (VIRTUAL_WIDTH - pill_w - 1.5).max(1.5))
+    } else {
+        1.5
+    };
+    let ty = if anchor_y.is_finite() {
+        anchor_y.clamp(1.5, (VIRTUAL_HEIGHT - pill_h - 1.5).max(1.5))
+    } else {
+        1.5
+    };
+    out.push(QuadCommand::solid_hud(
+        [tx, ty, pill_w, pill_h],
+        [0.02, 0.04, 0.08, 0.84],
+    ));
+    push_border_frame(
+        out,
+        [tx, ty, pill_w, pill_h],
+        0.4,
+        [accent[0], accent[1], accent[2], accent[3] * 0.85],
+    );
+    atlas.push_plain_text(
+        out,
+        &fitted,
+        tx + 2.5,
+        ty + 1.0,
+        font_size,
+        viewport_scale,
+        accent,
+        false,
+    );
+}
+
+/// Draws color-coded debug wireframes and compact coordinate tags in virtual `480×272` space.
+pub fn push_visual_debug_bounds_ui(
+    out: &mut Vec<QuadCommand>,
+    atlas: &mut GlyphAtlas,
+    view: &VisualDebugBoundsView<'_>,
+    viewport_scale: f32,
+) {
+    const GREEN: [f32; 4] = [0.25, 0.92, 0.45, 0.85];
+    const GREEN_INNER: [f32; 4] = [0.25, 0.92, 0.45, 0.55];
+    const AMBER: [f32; 4] = [1.0, 0.72, 0.18, 0.92];
+    const CYAN: [f32; 4] = [0.18, 0.88, 1.0, 0.92];
+    const RED: [f32; 4] = [1.0, 0.22, 0.24, 0.98];
+    const RED_FILL: [f32; 4] = [1.0, 0.22, 0.24, 0.16];
+
+    // 1. Green: virtual 480×272 safe-area border, title-safe margin, and dialogue guides.
+    push_border_frame(out, [1.0, 1.0, 478.0, 270.0], 0.75, GREEN);
+    push_border_frame(out, [12.0, 12.0, 456.0, 248.0], 0.5, GREEN_INNER);
+    if view.show_dialogue_guides {
+        push_border_frame(out, [12.0, 188.0, 456.0, 76.0], 0.65, GREEN);
+        push_border_frame(out, [16.0, 170.0, 130.0, 16.0], 0.55, GREEN);
+    }
+
+    // 2. Amber: active 2D portrait / Live2D / MotionPortrait / 3D actor bounding boxes.
+    for actor in view.actor_bounds {
+        let [x, y, w, h] = actor.rect;
+        if let Some(clamped) = clamp_debug_rect(actor.rect, 0.75) {
+            push_border_frame(out, clamped, 0.75, AMBER);
+        }
+        let tag_y = if y >= 11.0 { y - 9.0 } else { y + 1.5 };
+        let tag = format!("{} {:.0},{:.0} {:.0}×{:.0}", actor.label, x, y, w, h);
+        push_debug_tag(out, atlas, &tag, x, tag_y, false, AMBER, viewport_scale);
+    }
+
+    // 3. Cyan: interactive UI hit-rects and mobile touch HUD button rects.
+    for hit in view.ui_hit_rects {
+        let [x, y, _, _] = hit.rect;
+        if let Some(clamped) = clamp_debug_rect(hit.rect, 0.75) {
+            push_border_frame(out, clamped, 0.75, CYAN);
+        }
+        let tag_y = if y >= 11.0 { y - 9.0 } else { y + 1.5 };
+        let tag = format!("#{} {:.0},{:.0}", hit.index, x, y);
+        push_debug_tag(out, atlas, &tag, x, tag_y, false, CYAN, viewport_scale);
+    }
+    for hud in view.touch_hud_hits {
+        let [x, y, _, h] = hud.rect;
+        if let Some(clamped) = clamp_debug_rect(hud.rect, 0.75) {
+            push_border_frame(out, clamped, 0.75, CYAN);
+        }
+        let tag_y = if y >= 11.0 { y - 9.0 } else { y + h + 1.5 };
+        let tag = format!("HUD:{}", touch_hud_button_label(hud.button));
+        push_debug_tag(out, atlas, &tag, x, tag_y, false, CYAN, viewport_scale);
+    }
+
+    // 4. Red: active UI layout QA violations with thicker border and faint fill tint.
+    for flag in view.qa_flags {
+        let Some(rect) = flag.rect else {
+            continue;
+        };
+        if let Some(clamped) = clamp_debug_rect(rect, 1.25) {
+            out.push(QuadCommand::solid_hud(clamped, RED_FILL));
+            push_border_frame(out, clamped, 1.25, RED);
+            let tag_y = if clamped[1] >= 12.0 {
+                clamped[1] - 9.5
+            } else {
+                clamped[1] + 2.0
+            };
+            push_debug_tag(
+                out,
+                atlas,
+                &flag.code,
+                clamped[0],
+                tag_y,
+                false,
+                RED,
+                viewport_scale,
+            );
+        } else {
+            push_debug_tag(
+                out,
+                atlas,
+                &flag.code,
+                rect[0],
+                rect[1],
+                false,
+                RED,
+                viewport_scale,
+            );
+        }
+    }
+
+    // 5. Top-left legend chip + optional top-right QA summary pill.
+    let total_hits = view.ui_hit_rects.len() + view.touch_hud_hits.len();
+    let legend = format!(
+        "DEBUG BOUNDS  HIT:{}  ACT:{}  QA:{}",
+        total_hits,
+        view.actor_bounds.len(),
+        view.qa_flags.len()
+    );
+    push_debug_tag(out, atlas, &legend, 3.0, 3.0, false, GREEN, viewport_scale);
+
+    if !view.qa_flags.is_empty() {
+        let summary = format!("QA: {} flags", view.qa_flags.len());
+        push_debug_tag(
+            out,
+            atlas,
+            &summary,
+            VIRTUAL_WIDTH - 3.0,
+            3.0,
+            true,
+            RED,
+            viewport_scale,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2209,5 +2431,122 @@ mod tests {
             .unwrap();
         assert!(o_glyph.rect[0] >= 8.0 && o_glyph.rect[0] < 80.0);
         assert!((o_glyph.rect[1] - 28.5).abs() < 1.5);
+    }
+
+    #[test]
+    fn visual_debug_bounds_emits_color_coded_wireframes_clamped_to_canvas() {
+        use crate::frame_qa::{VisualQaFlag, VisualQaKind, VisualQaSeverity};
+
+        let mut atlas = GlyphAtlas::new(JapaneseFont::fallback());
+        let actors = vec![
+            VisualDebugBox {
+                label: "L2D#0".into(),
+                rect: [120.0, 40.0, 140.0, 180.0],
+            },
+            // Intentionally extends outside 480×272 to verify clamping keeps quads on-canvas.
+            VisualDebugBox {
+                label: "P#1".into(),
+                rect: [420.0, -10.0, 90.0, 120.0],
+            },
+        ];
+        let ui_hits = vec![UiHitRect {
+            index: 2,
+            rect: [82.0, 70.0, 316.0, 25.0],
+        }];
+        let touch_hits = vec![TouchHudHitRect {
+            button: TouchHudButton::Auto,
+            rect: [60.0, 4.0, 44.0, 16.0],
+        }];
+        let qa_flags = vec![VisualQaFlag {
+            kind: VisualQaKind::HitRectOutOfBounds,
+            severity: VisualQaSeverity::Error,
+            code: "hit_oob".into(),
+            message: "out of bounds".into(),
+            rect: Some([440.0, 110.0, 60.0, 24.0]),
+            metric: Some(20.0),
+        }];
+
+        let mut with_guides = Vec::new();
+        push_visual_debug_bounds_ui(
+            &mut with_guides,
+            &mut atlas,
+            &VisualDebugBoundsView {
+                ui_hit_rects: &ui_hits,
+                touch_hud_hits: &touch_hits,
+                actor_bounds: &actors,
+                qa_flags: &qa_flags,
+                show_dialogue_guides: true,
+            },
+            2.0,
+        );
+
+        let mut without_guides = Vec::new();
+        push_visual_debug_bounds_ui(
+            &mut without_guides,
+            &mut atlas,
+            &VisualDebugBoundsView {
+                ui_hit_rects: &[],
+                touch_hud_hits: &[],
+                actor_bounds: &[],
+                qa_flags: &[],
+                show_dialogue_guides: false,
+            },
+            1.0,
+        );
+
+        // Minimal safe-area + legend only (2 border frames = 8 quads + legend tag).
+        assert!(with_guides.len() > without_guides.len() + 20);
+        // Dialogue guides add 8 border quads (box + nameplate).
+        let mut guides_only = Vec::new();
+        push_visual_debug_bounds_ui(
+            &mut guides_only,
+            &mut atlas,
+            &VisualDebugBoundsView {
+                ui_hit_rects: &[],
+                touch_hud_hits: &[],
+                actor_bounds: &[],
+                qa_flags: &[],
+                show_dialogue_guides: true,
+            },
+            1.0,
+        );
+        assert_eq!(guides_only.len(), without_guides.len() + 8);
+
+        let has_color = |quads: &[QuadCommand], target: [f32; 4]| {
+            quads.iter().any(|q| {
+                (0..4).all(|i| (q.color[i] - target[i]).abs() < 0.01)
+                    && matches!(q.texture, TextureRef::SolidWhite)
+            })
+        };
+        assert!(has_color(&with_guides, [0.25, 0.92, 0.45, 0.85]));
+        assert!(has_color(&with_guides, [1.0, 0.72, 0.18, 0.92]));
+        assert!(has_color(&with_guides, [0.18, 0.88, 1.0, 0.92]));
+        assert!(has_color(&with_guides, [1.0, 0.22, 0.24, 0.98]));
+        assert!(has_color(&with_guides, [1.0, 0.22, 0.24, 0.16]));
+        assert!(!has_color(&without_guides, [1.0, 0.22, 0.24, 0.98]));
+        assert!(with_guides
+            .iter()
+            .any(|q| matches!(q.texture, TextureRef::GlyphAtlas)));
+
+        for q in with_guides.iter().chain(without_guides.iter()) {
+            let [x, y, w, h] = q.rect;
+            assert!(!q.apply_camera);
+            assert!(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite());
+            assert!(w > 0.0 && h > 0.0);
+            assert!(
+                x >= -0.01
+                    && y >= -0.01
+                    && x + w <= VIRTUAL_WIDTH + 0.01
+                    && y + h <= VIRTUAL_HEIGHT + 0.01,
+                "debug quad escaped 480×272: {:?}",
+                q.rect
+            );
+            assert!(q
+                .uv
+                .into_iter()
+                .chain(q.color)
+                .all(|v| (0.0..=1.0).contains(&v)));
+            assert!(q.uv[0] < q.uv[2] && q.uv[1] < q.uv[3]);
+        }
     }
 }

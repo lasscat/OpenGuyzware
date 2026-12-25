@@ -107,8 +107,8 @@ cargo run --release -p ogw-desktop -- /path/to/game.iso
 | `F4` / `F7` | `Menu` | Open **Title / Main Menu** / **Settings (`settings.json`)** |
 | `F5` / `F9` / `F6` | `Select` / `L2` / `Start` | **Quick Save** (with post-effect `160×90` PNG thumbnail) / **Quick Load** / **Save & Load Slots** thumbnail grid |
 | `F8` | `R2` / `RT` | **Switch Disc** (Disc 1 ↔ Disc 2 hot-swap preserving shared `system.json`) |
-| `F10` | — | Toggle the live debug inspector with VM history, layers, actors, audio and recent issues |
-| `F11` | — | Save a JSON report and a matching PNG of the displayed frame. A banner shows the destination. |
+| `F10` / `Shift+F10` | — | Toggle the live debug inspector / toggle live visual debug bounds (`480×272` wireframes & QA flags) |
+| `F11` / `Shift+F11` | — | Save a diagnostic JSON + PNG snapshot / open the in-play **Flag Bug** modal (`clean.png`, `annotated.png`, `flag.json`) |
 | `Alt+Enter` / `F12` | — | Toggle **Fullscreen** window mode |
 | `F2` / `F3` / `F1` | — | Jump to **Script #1** / **Chapter Select** / toggle **Asset Explorer** |
 
@@ -159,10 +159,21 @@ cargo run --release -p ogw-cli -- audit /path/to/game.iso --file-issues --dry-ru
 # Create deduplicated GitHub issues via `gh` CLI (with embedded screenshots uploaded to the `audit-screenshots` prerelease)
 cargo run --release -p ogw-cli -- audit /path/to/game.iso --file-issues --max-issues 10
 
-# Or inspect the local report first and file GitHub issues afterward without re-crawling
-cargo run --release -p ogw-cli -- file-issues diagnostics/audit/audit-report.json --dry-run
+# Audit with pixel-level frame QA, UI geometry linting, and single-file offline review.html
+cargo run --release -p ogw-cli -- audit /path/to/game.iso --pixel-qa --review-html --out-dir diagnostics/audit
+
+# Compare candidate captures against a golden baseline (writes diff-report.json, strips, and review.html)
+cargo run --release -p ogw-cli -- diff-frames diagnostics/baseline/capture diagnostics/candidate/capture --out-dir diagnostics/diff --threshold 0.005 --tolerance 4
+
+# Build a unified offline review dashboard (audit + human flags + visual diffs)
+cargo run --release -p ogw-cli -- review --audit diagnostics/audit/audit-report.json --human-flags diagnostics/human-flags --diffs diagnostics/diff/diff-report.json --out-dir diagnostics/review
+
+# Or inspect the local report first and file confirmed-only deduplicated GitHub issues afterward
+cargo run --release -p ogw-cli -- file-issues diagnostics/audit/audit-report.json --decisions diagnostics/review/triage-decisions.json --confirmed-only --dry-run
 cargo run --release -p ogw-cli -- file-issues diagnostics/audit/audit-report.json
 ```
+
+See [docs/visual-qa-workflow.md](docs/visual-qa-workflow.md) for the full end-to-end visual QA and offline human review workflow (including hotkeys, `Shift+F10`/`Shift+F11`, and `fix-queue.md`).
 
 Each finding receives a deterministic `bug_key` embedded as `<!-- ogw-bug-key: ... -->` inside created GitHub issues so re-running `audit --file-issues` skips bugs that already have an issue. Low-confidence heuristic warnings (such as `blank_dialogue`) are recorded in the local report and skipped on GitHub unless `--include-low-confidence` is passed. Pass `--no-screenshots` to skip image capture/uploads, or `--screenshot-release-tag <tag>` to customize the GitHub prerelease used to host issue images.
 
@@ -207,6 +218,7 @@ cargo run --release -p ogw-cli -- verify --deep /path/to/game.iso
 ## Documentation Map
 
 - [Architecture Overview](docs/architecture.md)
+- [Visual QA & Human Review Workflow](docs/visual-qa-workflow.md)
 - [Modding & Fan-Translation Guide](docs/modding.md)
 - [Engine Version Taxonomy & Quirks](docs/engine-versions.md)
 - [Building for Windows, macOS, Linux & Android](docs/building.md)

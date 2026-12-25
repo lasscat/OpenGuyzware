@@ -3,6 +3,7 @@ mod capture_cmd;
 mod diagnose_cmd;
 mod inspect_cmd;
 mod library_cmd;
+mod review_cmd;
 mod translation_cmd;
 mod verify_assets_cmd;
 mod verify_cmd;
@@ -144,6 +145,10 @@ enum Commands {
     CaptureFrames(capture_cmd::CaptureFramesArgs),
     /// File deduplicated GitHub issues (with optional screenshots) from a saved `ogw-cli audit` JSON report
     FileIssues(audit_cmd::FileIssuesArgs),
+    /// Compare baseline and candidate PNG directories, emit diff overlays, diff-report.json, and review.html
+    DiffFrames(review_cmd::DiffFramesArgs),
+    /// Combine audit findings, visual diffs, and human flags into an offline review.html dashboard and fix-queue.md
+    Review(review_cmd::ReviewArgs),
     /// Mount a multi-disc title (e.g. Oreimo Tsuzuku Disc 1 + Disc 2) and verify cross-disc hot-switching & shared system.json persistence
     MultiDiscSmoke {
         /// Path to Disc 1 .iso or extracted UMD directory
@@ -239,7 +244,7 @@ pub(crate) fn check_log(rt: &SceneRuntime) -> Result<(), Box<dyn std::error::Err
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::FAILURE
@@ -247,48 +252,68 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     match cli.command {
-        Commands::Info { path } => cmd_info(path),
-        Commands::Seekmap { path, tree, limit } => cmd_seekmap(path, tree, limit),
+        Commands::Info { path } => cmd_info(path).map(|()| ExitCode::SUCCESS),
+        Commands::Seekmap { path, tree, limit } => {
+            cmd_seekmap(path, tree, limit).map(|()| ExitCode::SUCCESS)
+        }
         Commands::GpdaList {
             path,
             first_dat,
             recursive,
-        } => cmd_gpda_list(path, first_dat, recursive),
-        Commands::Fingerprint { path } => cmd_fingerprint(path),
-        Commands::GimToPng { input, output } => cmd_gim_to_png(input, output),
+        } => cmd_gpda_list(path, first_dat, recursive).map(|()| ExitCode::SUCCESS),
+        Commands::Fingerprint { path } => cmd_fingerprint(path).map(|()| ExitCode::SUCCESS),
+        Commands::GimToPng { input, output } => {
+            cmd_gim_to_png(input, output).map(|()| ExitCode::SUCCESS)
+        }
         Commands::AudioToWav {
             input,
             output,
             bank,
             index,
-        } => cmd_audio_to_wav(input, output, bank, index),
-        Commands::PmfInfo { path, file, full } => cmd_pmf_info(path, file, full),
+        } => cmd_audio_to_wav(input, output, bank, index).map(|()| ExitCode::SUCCESS),
+        Commands::PmfInfo { path, file, full } => {
+            cmd_pmf_info(path, file, full).map(|()| ExitCode::SUCCESS)
+        }
         Commands::Disasm {
             path,
             script,
             limit,
-        } => cmd_disasm(path, script, limit),
-        Commands::VerifyScripts { path } => cmd_verify_scripts(path),
-        Commands::VerifyLive2d { path } => cmd_verify_live2d(path),
-        Commands::VerifyMotionportrait { path } => cmd_verify_motionportrait(path),
-        Commands::SceneSmoke(scene) => cmd_scene_smoke(scene),
-        Commands::Diagnose { scene, json_out } => cmd_diagnose(scene, json_out),
-        Commands::Audit(audit) => audit_cmd::cmd_audit(audit),
-        Commands::CaptureFrames(capture) => capture_cmd::cmd_capture_frames(capture),
-        Commands::FileIssues(file_issues) => audit_cmd::cmd_file_issues(file_issues),
+        } => cmd_disasm(path, script, limit).map(|()| ExitCode::SUCCESS),
+        Commands::VerifyScripts { path } => cmd_verify_scripts(path).map(|()| ExitCode::SUCCESS),
+        Commands::VerifyLive2d { path } => cmd_verify_live2d(path).map(|()| ExitCode::SUCCESS),
+        Commands::VerifyMotionportrait { path } => {
+            cmd_verify_motionportrait(path).map(|()| ExitCode::SUCCESS)
+        }
+        Commands::SceneSmoke(scene) => cmd_scene_smoke(scene).map(|()| ExitCode::SUCCESS),
+        Commands::Diagnose { scene, json_out } => {
+            cmd_diagnose(scene, json_out).map(|()| ExitCode::SUCCESS)
+        }
+        Commands::Audit(audit) => audit_cmd::cmd_audit(audit).map(|()| ExitCode::SUCCESS),
+        Commands::CaptureFrames(capture) => {
+            capture_cmd::cmd_capture_frames(capture).map(|()| ExitCode::SUCCESS)
+        }
+        Commands::FileIssues(file_issues) => {
+            audit_cmd::cmd_file_issues(file_issues).map(|()| ExitCode::SUCCESS)
+        }
+        Commands::DiffFrames(diff_frames) => review_cmd::cmd_diff_frames(diff_frames),
+        Commands::Review(review) => review_cmd::cmd_review(review).map(|()| ExitCode::SUCCESS),
         Commands::MultiDiscSmoke {
             disc1,
             disc2,
             steps,
-        } => cmd_multi_disc_smoke(disc1, disc2, steps),
-        Commands::DumpTranslations { path, out_dir } => cmd_dump_translations(path, out_dir),
-        Commands::VerifyTranslations { path, trans_dir } => {
-            cmd_verify_translations(path, trans_dir)
+        } => cmd_multi_disc_smoke(disc1, disc2, steps).map(|()| ExitCode::SUCCESS),
+        Commands::DumpTranslations { path, out_dir } => {
+            cmd_dump_translations(path, out_dir).map(|()| ExitCode::SUCCESS)
         }
-        Commands::ScanLibrary { dir, out_dir } => cmd_scan_library(dir, out_dir),
-        Commands::Verify { path, deep } => cmd_verify(path, deep),
+        Commands::VerifyTranslations { path, trans_dir } => {
+            cmd_verify_translations(path, trans_dir).map(|()| ExitCode::SUCCESS)
+        }
+        Commands::ScanLibrary { dir, out_dir } => {
+            cmd_scan_library(dir, out_dir).map(|()| ExitCode::SUCCESS)
+        }
+        Commands::Verify { path, deep } => cmd_verify(path, deep).map(|()| ExitCode::SUCCESS),
     }
 }
 

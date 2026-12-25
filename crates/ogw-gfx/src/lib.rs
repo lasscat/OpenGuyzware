@@ -1,6 +1,7 @@
 pub mod bitmap_font;
 pub mod bustup;
 pub mod compositor;
+pub mod frame_qa;
 pub mod gim;
 pub mod hub_ui;
 pub mod image_io;
@@ -25,6 +26,11 @@ pub use compositor::{
     DrawCommand, Mesh3dCommand, MeshCommand, MeshTransform, PostEffectState, PostEffectUniforms,
     QuadCommand, SceneCompositor, TextureRef, TransitionKind, ViewportRect, VIRTUAL_HEIGHT,
     VIRTUAL_WIDTH,
+};
+pub use frame_qa::{
+    analyze_rendered_frame, diff_rgba_frames, lint_ui_layout, render_diff_overlay_rgba,
+    render_side_by_side_diff_rgba, FrameDiffMetrics, FrameDiffOptions, FrameQaContext,
+    VisualQaFlag, VisualQaKind, VisualQaSeverity,
 };
 pub use gim::{decode_gim, DecodedGim, GfxError, GimPixelFormat, Result, GIM_MAGIC};
 pub use hub_ui::{
@@ -89,9 +95,9 @@ pub use vn_ui::{
     push_dialogue_box_ui_with_options, push_mobile_touch_hud_ui,
     push_mobile_touch_hud_ui_with_inset, push_movie_handoff_ui, push_mp_topic_menu_ui,
     push_ois_choice_ui, push_ois_hit_indicator_ui, push_oreimo_document_ui, push_panel_box,
-    push_toradora_hud_ui, push_tsukkomi_hud, BacklogEntryView, BacklogLineView, ChoiceButtonView,
-    DebugDiagnosticView, DebugInspectorView, DialogueBoxView, InventoryItemView,
-    MobileTouchHudView, MpTopicItemView, MpTopicMenuView, MpTopicOptionView, OisChoiceButtonView,
-    OreimoDocumentView, ToradoraHudView, TouchHudButton, TouchHudHitRect, TownMapPinView,
-    TsukkomiHudView, UiHitRect,
+    push_toradora_hud_ui, push_tsukkomi_hud, push_visual_debug_bounds_ui, BacklogEntryView,
+    BacklogLineView, ChoiceButtonView, DebugDiagnosticView, DebugInspectorView, DialogueBoxView,
+    InventoryItemView, MobileTouchHudView, MpTopicItemView, MpTopicMenuView, MpTopicOptionView,
+    OisChoiceButtonView, OreimoDocumentView, ToradoraHudView, TouchHudButton, TouchHudHitRect,
+    TownMapPinView, TsukkomiHudView, UiHitRect, VisualDebugBoundsView, VisualDebugBox,
 };

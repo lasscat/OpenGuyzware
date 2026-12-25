@@ -1,17 +1,18 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ogw_gfx::{
-    compose_phyre_scene_commands, mat4_from_offset_yaw_scale, mat4_mul,
+    compose_phyre_scene_commands, lint_ui_layout, mat4_from_offset_yaw_scale, mat4_mul,
     push_backlog_overlay_interactive, push_banner_ui, push_banner_ui_at, push_choice_menu_ui,
     push_confirm_dialog_ui, push_dialogue_box_ui_with_options, push_mobile_touch_hud_ui_with_inset,
     push_movie_handoff_ui, push_mp_topic_menu_ui, push_ois_choice_ui, push_ois_hit_indicator_ui,
     push_oreimo_document_ui, push_panel_box, push_toradora_hud_ui, push_tsukkomi_hud,
-    BacklogEntryView, BlendMode, CameraTransform, ChoiceButtonView, ConfirmDialogView,
-    DialogueBoxView, DrawCommand, InventoryItemView, MeshCommand, MobileTouchHudView,
-    MpTopicItemView, MpTopicMenuView, MpTopicOptionView, OisChoiceButtonView, OreimoDocumentView,
-    PhyreRenderOptions, PhyreScenePart, PhyreSubmesh, QuadCommand, SceneCompositor,
-    TextRenderOptions, TextureRef, ToradoraHudView, TownMapPinView, TsukkomiHudView, ViewportRect,
-    VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
+    push_visual_debug_bounds_ui, BacklogEntryView, BlendMode, CameraTransform, ChoiceButtonView,
+    ConfirmDialogView, DialogueBoxView, DrawCommand, InventoryItemView, MeshCommand,
+    MobileTouchHudView, MpTopicItemView, MpTopicMenuView, MpTopicOptionView, OisChoiceButtonView,
+    OreimoDocumentView, PhyreRenderOptions, PhyreScenePart, PhyreSubmesh, QuadCommand,
+    SceneCompositor, TextRenderOptions, TextureRef, ToradoraHudView, TownMapPinView,
+    TsukkomiHudView, ViewportRect, VisualDebugBoundsView, VisualDebugBox, VIRTUAL_HEIGHT,
+    VIRTUAL_WIDTH,
 };
 use ogw_live2d::BlendMode as Live2dBlendMode;
 use ogw_motionportrait::FGEO2_SOLID_TEXTURE_KEY;
@@ -87,6 +88,7 @@ impl VnPlayerCore {
 
         let mut commands: Vec<DrawCommand> = Vec::with_capacity(512);
         let mut ui_quads: Vec<QuadCommand> = Vec::with_capacity(256);
+        let mut actor_bounds: Vec<VisualDebugBox> = Vec::new();
         self.choice_hit_rects.clear();
         self.backlog_hit_rects.clear();
         self.hud_hit_rects.clear();
@@ -122,6 +124,7 @@ impl VnPlayerCore {
                     compositor,
                     &mut commands,
                     &mut ui_quads,
+                    &mut actor_bounds,
                     vp.scale,
                 );
             }
@@ -191,6 +194,30 @@ impl VnPlayerCore {
                     cancel_label: "Cancel",
                     selected_confirm,
                     destructive: pending.is_destructive(),
+                },
+                vp.scale,
+            );
+        }
+
+        if self.visual_debug_bounds_visible {
+            let mut all_ui_hits =
+                Vec::with_capacity(self.choice_hit_rects.len() + self.backlog_hit_rects.len());
+            all_ui_hits.extend_from_slice(&self.choice_hit_rects);
+            all_ui_hits.extend_from_slice(&self.backlog_hit_rects);
+            // Lint live UI geometry BEFORE pushing the wireframe overlay so debug quads do not lint themselves.
+            let qa_flags = lint_ui_layout(&ui_quads, &all_ui_hits);
+            self.last_visual_qa_flag_codes = qa_flags.iter().map(|f| f.code.clone()).collect();
+            let show_dialogue_guides =
+                self.overlay_mode == PlayerOverlayMode::InGame && !self.runtime.ui_hidden;
+            push_visual_debug_bounds_ui(
+                &mut ui_quads,
+                &mut self.glyph_atlas,
+                &VisualDebugBoundsView {
+                    ui_hit_rects: &all_ui_hits,
+                    touch_hud_hits: &self.hud_hit_rects,
+                    actor_bounds: &actor_bounds,
+                    qa_flags: &qa_flags,
+                    show_dialogue_guides,
                 },
                 vp.scale,
             );
@@ -367,11 +394,23 @@ impl VnPlayerCore {
         compositor: &mut SceneCompositor,
         commands: &mut Vec<DrawCommand>,
         ui_quads: &mut Vec<QuadCommand>,
+        actor_bounds: &mut Vec<VisualDebugBox>,
         vp_scale: f32,
     ) {
         // Count the submitted meshes during the normal draw pass. Re-evaluating a rig
         // for the inspector would add work and could change its animation state.
         let mut actor_rows = Vec::new();
+        let collect_bounds = self.visual_debug_bounds_visible;
+        let debug_camera = if collect_bounds {
+            let cam = &self.runtime.state().camera;
+            CameraTransform {
+                offset_x: cam.offset_x,
+                offset_y: cam.offset_y,
+                zoom: cam.zoom,
+            }
+        } else {
+            CameraTransform::default()
+        };
         // 0. Live PMF video frame (when external video decoder bridge is active)
         if let Some(ref video_key) = self.active_video_frame_key {
             commands.push(DrawCommand::Quad(QuadCommand::textured_hud(
@@ -448,6 +487,12 @@ impl VnPlayerCore {
                                     let mut rect = ch_panel.rect_virtual();
                                     if rect[1] + rect[3] > dlg_top + 2.0 {
                                         rect[1] = (dlg_top + 2.0 - rect[3]).max(6.0);
+                                    }
+                                    if collect_bounds {
+                                        actor_bounds.push(VisualDebugBox {
+                                            label: "ChatSP".into(),
+                                            rect: transform_world_rect(rect, debug_camera),
+                                        });
                                     }
                                     commands.push(DrawCommand::Quad(QuadCommand::textured_world(
                                         key,
@@ -539,6 +584,14 @@ impl VnPlayerCore {
                     )));
                 }
                 let mesh_count = actor_cmds.len();
+                if collect_bounds {
+                    if let Some(rect) = bounds_from_draw_commands(&actor_cmds, debug_camera) {
+                        actor_bounds.push(VisualDebugBox {
+                            label: format!("L2D#{}", actor.slot),
+                            rect,
+                        });
+                    }
+                }
                 if use_alpha_group {
                     commands.push(DrawCommand::AlphaGroup {
                         commands: actor_cmds,
@@ -616,6 +669,14 @@ impl VnPlayerCore {
                         }
                         mp_cmds.push(DrawCommand::Mesh(mc));
                     }
+                    if collect_bounds {
+                        if let Some(rect) = bounds_from_draw_commands(&mp_cmds, debug_camera) {
+                            actor_bounds.push(VisualDebugBox {
+                                label: format!("MP#{}", actor.model_id),
+                                rect,
+                            });
+                        }
+                    }
                     if use_alpha_group {
                         commands.push(DrawCommand::AlphaGroup {
                             commands: mp_cmds,
@@ -686,6 +747,7 @@ impl VnPlayerCore {
                     // Upload character + accessory textures and evaluate hierarchical FK rigs.
                     let mut total_rig_parts = 0usize;
                     let mut total_tex = 0usize;
+                    let mut actor_part_ranges: Vec<(String, usize, usize)> = Vec::new();
                     for actor in gen3_state.actors.values() {
                         if !actor.visible {
                             continue;
@@ -696,6 +758,7 @@ impl VnPlayerCore {
                         if bundle.parts.is_empty() {
                             continue;
                         }
+                        let part_start = part_specs.len();
                         for (key, img) in &bundle.textures {
                             compositor.ensure_texture(
                                 device, queue, key, img.width, img.height, &img.rgba,
@@ -763,6 +826,13 @@ impl VnPlayerCore {
                                 part_specs.push((&*part.mesh, None, acc_opts, resolver_idx));
                             }
                         }
+                        if collect_bounds {
+                            actor_part_ranges.push((
+                                format!("3D:{}", actor.name),
+                                part_start,
+                                part_specs.len(),
+                            ));
+                        }
                     }
 
                     let scene_parts: Vec<PhyreScenePart<'_>> = part_specs
@@ -774,6 +844,15 @@ impl VnPlayerCore {
                             resolve_texture: resolver_fns[*r_idx].as_ref(),
                         })
                         .collect();
+                    if collect_bounds {
+                        for (label, start, end) in actor_part_ranges {
+                            let sub_cmds =
+                                compose_phyre_scene_commands(&scene_parts[start..end], &gen3_cam);
+                            if let Some(rect) = bounds_from_draw_commands(&sub_cmds, debug_camera) {
+                                actor_bounds.push(VisualDebugBox { label, rect });
+                            }
+                        }
+                    }
                     let phyre_cmds = compose_phyre_scene_commands(&scene_parts, &gen3_cam);
                     let total_cmds = phyre_cmds.len();
                     commands.extend(phyre_cmds);
@@ -845,6 +924,12 @@ impl VnPlayerCore {
                         self.portrait_gpu_keys
                             .insert(portrait.slot, (path.to_string(), composed.key_suffix));
                     }
+                    if collect_bounds {
+                        actor_bounds.push(VisualDebugBox {
+                            label: format!("P#{}", portrait.slot),
+                            rect: transform_world_rect(composed.dest_rect, debug_camera),
+                        });
+                    }
                     let mut quad = QuadCommand::textured_world(
                         gpu_key,
                         composed.dest_rect,
@@ -854,12 +939,23 @@ impl VnPlayerCore {
                     commands.push(DrawCommand::Quad(quad));
                 } else if let Some(ref path) = portrait.asset_path {
                     if let Some(ref layers) = portrait.layers {
+                        let mut part_min_x = f32::INFINITY;
+                        let mut part_min_y = f32::INFINITY;
+                        let mut part_max_x = f32::NEG_INFINITY;
+                        let mut part_max_y = f32::NEG_INFINITY;
                         for part in portrait.render_parts() {
                             if let Some(img) = layers.get(part.layer_index) {
                                 let key = format!("{path}#{}", part.layer_index);
                                 compositor.ensure_texture(
                                     device, queue, &key, img.width, img.height, &img.rgba,
                                 );
+                                if collect_bounds {
+                                    let [x, y, w, h] = part.dest_rect;
+                                    part_min_x = part_min_x.min(x);
+                                    part_min_y = part_min_y.min(y);
+                                    part_max_x = part_max_x.max(x + w);
+                                    part_max_y = part_max_y.max(y + h);
+                                }
                                 let mut quad = QuadCommand::textured_world(
                                     key,
                                     part.dest_rect,
@@ -868,6 +964,25 @@ impl VnPlayerCore {
                                 quad.uv = part.src_uv;
                                 commands.push(DrawCommand::Quad(quad));
                             }
+                        }
+                        if collect_bounds
+                            && part_min_x.is_finite()
+                            && part_min_y.is_finite()
+                            && part_max_x >= part_min_x
+                            && part_max_y >= part_min_y
+                        {
+                            actor_bounds.push(VisualDebugBox {
+                                label: format!("P#{}", portrait.slot),
+                                rect: transform_world_rect(
+                                    [
+                                        part_min_x,
+                                        part_min_y,
+                                        part_max_x - part_min_x,
+                                        part_max_y - part_min_y,
+                                    ],
+                                    debug_camera,
+                                ),
+                            });
                         }
                     }
                 }
@@ -1424,6 +1539,64 @@ impl VnPlayerCore {
                 );
             }
         }
+    }
+}
+
+fn transform_world_rect(rect: [f32; 4], camera: CameraTransform) -> [f32; 4] {
+    let p0 = camera.apply_point([rect[0], rect[1]]);
+    let p1 = camera.apply_point([rect[0] + rect[2], rect[1] + rect[3]]);
+    [p0[0], p0[1], p1[0] - p0[0], p1[1] - p0[1]]
+}
+
+fn bounds_from_draw_commands(cmds: &[DrawCommand], camera: CameraTransform) -> Option<[f32; 4]> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut include_pt = |pt: [f32; 2], apply_camera: bool| {
+        let p = if apply_camera {
+            camera.apply_point(pt)
+        } else {
+            pt
+        };
+        if p[0].is_finite() && p[1].is_finite() {
+            min_x = min_x.min(p[0]);
+            min_y = min_y.min(p[1]);
+            max_x = max_x.max(p[0]);
+            max_y = max_y.max(p[1]);
+        }
+    };
+    fn visit(cmd: &DrawCommand, include_pt: &mut impl FnMut([f32; 2], bool)) {
+        match cmd {
+            DrawCommand::Quad(q) => {
+                let [x, y, w, h] = q.rect;
+                include_pt([x, y], q.apply_camera);
+                include_pt([x + w, y + h], q.apply_camera);
+            }
+            DrawCommand::Mesh(m) => {
+                for &p in &m.positions {
+                    include_pt(p, m.apply_camera);
+                }
+            }
+            DrawCommand::Mesh3d(m) => {
+                for &p in &m.positions {
+                    include_pt(p, m.apply_camera);
+                }
+            }
+            DrawCommand::AlphaGroup { commands, .. } => {
+                for c in commands {
+                    visit(c, include_pt);
+                }
+            }
+        }
+    }
+    for cmd in cmds {
+        visit(cmd, &mut include_pt);
+    }
+    if min_x.is_finite() && min_y.is_finite() && max_x >= min_x && max_y >= min_y {
+        Some([min_x, min_y, max_x - min_x, max_y - min_y])
+    } else {
+        None
     }
 }
 
