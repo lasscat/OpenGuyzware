@@ -9,13 +9,16 @@ OpenGuyzware pairs deterministic automated pixel-QA and golden-frame diffing wit
 ## End-to-End Pipeline
 
 ```text
-1. capture-frames   ──►  Baseline & candidate 960×544 GPU PNGs
-2. audit --pixel-qa ──►  audit-report.json + pixel/UI QA flags + screenshots
-3. diff-frames      ──►  diff-report.json + red-highlight diffs + side-by-side strips
-4. ogw-desktop      ──►  Shift+F10 bounds overlay + Shift+F11 human flag bundles
-5. ogw-cli review   ──►  Single-file offline review.html dashboard
-6. Triage & Filing  ──►  triage-decisions.json + fix-queue.md + confirmed-only file-issues
+1. capture-frames       ──►  Baseline & candidate 960×544 GPU PNGs (+ optional --contact-sheet)
+2. audit --pixel-qa     ──►  audit-report.json + pixel/UI QA flags + screenshots
+3. diff-frames          ──►  diff-report.json + red-highlight diffs + side-by-side strips
+4. ogw-desktop          ──►  Shift+F10 bounds overlay + Shift+F11 human flag bundles
+5. ogw-cli review       ──►  Single-file offline review.html (triage & wipe slider)
+6. Fix & verify-fix     ──►  Replay (script, pc, choice_path), Before/After diff & 3-up strips
+7. Sign Off & Filing    ──►  verified_fixed / confirmed_fix in triage-decisions.json + file-issues
 ```
+
+The closed loop from discovery to verified closure is: **Flag / Audit → Triage (`review.html`) → Fix → `ogw-cli verify-fix` → Sign Off Fixed (`verified_fixed`)**.
 
 ---
 
@@ -41,6 +44,22 @@ cargo run --release -p ogw-cli -- capture-frames "roms/<game>.iso" \
 ```
 
 Save one clean reference directory (for example `diagnostics/baseline/capture`) before making rendering or layout changes so you can compare candidate builds in Step 3.
+
+### Contact Sheet Sweeps (`--contact-sheet`)
+
+Pass `--contact-sheet` to stitch captured script or overlay PNGs into a single `<DISC_ID>_CONTACT_SHEET.png` grid (backed by `ogw-gfx::frame_qa::compose_contact_sheet_rgba` and `ContactSheetTile`) so you can scan dozens of scenes or overlays at a glance:
+
+```bash
+cargo run --release -p ogw-cli -- capture-frames "roms/<game>.iso" \
+  --ui-screens --touch-hud \
+  --contact-sheet \
+  --contact-sheet-cols 4 \
+  --contact-sheet-tile-width 320 \
+  --contact-sheet-tile-height 180 \
+  --out-dir diagnostics/<run>/capture
+```
+
+Each tile is bilinearly scaled onto a dark slate background with subtle borders and a built-in 5×7 ASCII label header strip. Defaults: `--contact-sheet-cols 4`, `--contact-sheet-tile-width 320`, `--contact-sheet-tile-height 180`.
 
 ---
 
@@ -149,13 +168,14 @@ Press **`Shift+F11`** (or click the top HUD **`Flag Bug`** button) to open a non
 
 ## Step 5 — Offline Human Review Dashboard (`ogw-cli review` & `review.html`)
 
-Combine automated audit findings, pixel-QA flags, golden-frame visual diffs, and live human bug flags into one unified review queue:
+Combine automated audit findings, pixel-QA flags, golden-frame visual diffs, live human bug flags, and fix-verification runs into one unified review queue:
 
 ```bash
 cargo run --release -p ogw-cli -- review \
   --audit diagnostics/audit/audit-report.json \
   --human-flags diagnostics/human-flags \
   --diffs diagnostics/diff/diff-report.json \
+  --verify-fix diagnostics/verify-fix/verify-fix-report.json \
   --decisions diagnostics/review/triage-decisions.json \
   --out-dir diagnostics/review
 ```
@@ -165,7 +185,12 @@ Open `diagnostics/review/review.html` directly in any browser. It is a **100% of
 ### Controls & Keyboard Hotkeys
 
 - **Filters**: filter items by **Status**, **Severity**, **Disc ID**, **Category**, and **Visual Diff Only**.
-- **Image Views**: switch between **Clean**, **Annotated**, and **Diff** images (when present) and record reviewer notes per item.
+- **Interactive Before / After Wipe Slider**: on both `verify-fix` and `visual_diff` cards, drag the wipe comparator (via the range slider or direct pointer drag across the image) to scrub seamlessly between the Before and After frames.
+- **Image Views**: switch between **3-Up Strip** (`[Before | After | Diff]`), **Before**, **After**, and **Diff** views (plus Clean / Annotated on human flag cards), and record reviewer notes per item.
+- **Final Human Sign-Off**:
+  - **Sign Off Fixed** → sets status to `verified_fixed`
+  - **Reopen** → returns status to `confirmed_fix`
+  Both verdicts persist in `triage-decisions.json` and are honored by `file-issues` and `fix-queue.md`.
 - **Keyboard Hotkeys**:
 
 | Key | Action |
@@ -174,29 +199,74 @@ Open `diagnostics/review/review.html` directly in any browser. It is a **100% of
 | `A` | Mark **Approve / False Positive** (`approved_false_positive`) |
 | `D` | Mark **Defer** (`deferred`) |
 | `J` / `K` | Move to **Next / Previous** item |
-| `Space` | Toggle **Clean / Annotated / Diff** image |
+| `Space` | Cycle view modes (**3-Up Strip / Before / After / Diff**) |
 
 - **Export Buttons**:
-  - **Export `triage-decisions.json`** — saves reviewer verdicts (`confirmed_fix`, `approved_false_positive`, `deferred`) and notes keyed by deterministic `bug_key`.
-  - **Copy `fix-queue.md`** — copies a clean-room prioritized Markdown checklist of confirmed bugs ready for implementation tracking.
+  - **Export `triage-decisions.json`** — saves reviewer verdicts (`confirmed_fix`, `verified_fixed`, `approved_false_positive`, `deferred`) and notes keyed by deterministic `bug_key`.
+  - **Copy `fix-queue.md`** — copies a clean-room prioritized Markdown checklist of confirmed bugs ready for implementation tracking (excluding items already signed off as `verified_fixed`).
 
 ---
 
-## Step 6 — Fix Queue & Confirmed-Only GitHub Issue Filing
+## Step 6 — Automated Before/After Fix Verification (`ogw-cli verify-fix`)
 
-Use the exported `triage-decisions.json` to drive both local remediation and clean GitHub issue tracking:
+After implementing a fix, deterministically replay the exact `(script_stem, pc, choice_path)` state captured in human `flag.json` bundles and/or `confirmed_fix` entries in `triage-decisions.json`:
 
-1. **Prioritize local fixes**: review the generated `fix-queue.md` checklist (ordered by severity/disc/category) and re-run `ogw-cli diagnose` or `ogw-cli capture-frames` as you fix each item.
-2. **Preview confirmed-only GitHub issues**:
+```bash
+cargo run --release -p ogw-cli -- verify-fix "roms/<game>.iso" \
+  --flags diagnostics/human-flags \
+  --audit diagnostics/audit/audit-report.json \
+  --decisions diagnostics/review/triage-decisions.json \
+  --out-dir diagnostics/verify-fix \
+  --steps 200 \
+  --threshold 0.005 \
+  --tolerance 4 \
+  --min-visual-change 0.001 \
+  --width 960 \
+  --height 544
+```
+
+Pass `--no-pixel-qa` to skip `analyze_rendered_frame` during replay if you only want runtime diagnostics and image diffs.
+
+### How Verification Works (`ogw-engine::audit::verify_fix`)
+
+- Loads targets with `load_verification_targets` from `flag.json` bundles and/or `confirmed_fix` entries in `triage-decisions.json` (matched against `audit-report.json`).
+- Replays each target's `(script_stem, pc, choice_path)` headlessly via `replay_target_state` and `verify_fix_target`.
+- Re-runs runtime diagnostics and pixel-QA (`analyze_rendered_frame`), captures the post-fix frame, computes Before/After diff metrics, and classifies each result via `classify_fix_verification_status`:
+  - **`Fixed`** — defect no longer triggers and visual change meets expectations.
+  - **`StillFailing`** — the original defect or matching pixel-QA failure still reproduces.
+  - **`ChangedNeedsHumanSignOff`** — output changed or cleared ambiguity in a way that requires visual review with the wipe slider.
+- Emits 3-up `[Before | After | Diff]` RGBA8 comparison strips with 2 px dark-cyan divider borders (`ogw-gfx::frame_qa::compose_before_after_strip_rgba`).
+
+Outputs written to `--out-dir`:
+- `frames/before/*.png` — original pre-fix reference frames
+- `frames/after/*.png` — newly captured post-fix frames
+- `diffs/*_diff.png` — red-highlight changed-pixel diff images
+- `diffs/*_strip.png` — 3-up `[Before | After | Diff]` comparison strips
+- `verify-fix-report.json` — structured `VerifyFixBatchReport` with per-target `FixVerificationRecord` entries
+- `review.html` — standalone offline dashboard with the interactive Before/After wipe slider
+
+**Exit status**: exits **non-zero** whenever any target reports `StillFailing`.
+
+To inspect verification results alongside existing audit findings, diffs, and human flags, merge them into your main dashboard with `ogw-cli review --verify-fix diagnostics/verify-fix/verify-fix-report.json`.
+
+---
+
+## Step 7 — Final Sign-Off & Confirmed-Only GitHub Issue Filing
+
+Use the exported `triage-decisions.json` to close verified fixes and drive clean GitHub issue tracking:
+
+1. **Sign off verified fixes**: open `diagnostics/verify-fix/review.html` (or the unified `diagnostics/review/review.html`), scrub the Before/After wipe slider on each `Fixed` or `ChangedNeedsHumanSignOff` card, and click **Sign Off Fixed** (`verified_fixed`) — or **Reopen** (`confirmed_fix`) if anything still looks wrong. Export the updated `triage-decisions.json`.
+2. **Prioritize remaining local fixes**: review the generated `fix-queue.md` checklist (ordered by severity/disc/category; `verified_fixed` items are omitted) and re-run `ogw-cli diagnose` or `ogw-cli verify-fix` as you fix each item.
+3. **Preview confirmed-only GitHub issues**:
    ```bash
    cargo run --release -p ogw-cli -- file-issues diagnostics/audit/audit-report.json \
      --decisions diagnostics/review/triage-decisions.json \
      --confirmed-only \
      --dry-run
    ```
-   - Entries marked `approved_false_positive` in `triage-decisions.json` are always suppressed.
-   - Passing `--confirmed-only` limits filing strictly to items explicitly marked `confirmed_fix` during human review.
+   - Entries marked `approved_false_positive` or `verified_fixed` in `triage-decisions.json` are suppressed.
+   - Passing `--confirmed-only` limits filing strictly to items marked `confirmed_fix` during human review.
    - Omit `--dry-run` only after reviewing the sanitized issue preview (remember: never include raw copyrighted dialogue strings or local filesystem paths).
-3. **Verify the fix**:
-   - Re-run `ogw-cli audit --pixel-qa --ignore-decisions diagnostics/review/triage-decisions.json` and `ogw-cli diff-frames` against your baseline to confirm the `bug_key` is resolved and no unintended visual regressions were introduced.
+4. **Confirm no regressions**:
+   - Re-run `ogw-cli audit --pixel-qa --ignore-decisions diagnostics/review/triage-decisions.json` and `ogw-cli diff-frames` against your baseline to verify no unintended visual regressions were introduced.
    - Keep all generated artifacts strictly inside `diagnostics/` (gitignored).

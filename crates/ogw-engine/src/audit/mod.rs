@@ -8,6 +8,7 @@ mod review;
 mod rules;
 #[cfg(test)]
 mod tests;
+mod verify_fix;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -30,12 +31,18 @@ pub use review::{
     compute_frame_diff_bug_key, compute_relative_path, compute_relative_prefix,
     filter_findings_by_decisions, filter_report_by_decisions, format_fix_queue_markdown,
     infer_disc_id_from_filename, load_human_flags_from_dir, render_review_dashboard_html,
+    render_review_dashboard_with_verify_fix_html, render_verify_fix_dashboard_html,
     FrameDiffBatchReport, FrameDiffEntry, LoadedHumanFlag, ReviewDashboardInput, ReviewStatus,
     TriageDecision, TriageDecisionSet,
 };
 pub use rules::{
     classify_confidence, compute_bug_key, is_debug_menu_script, is_dev_test_loop_script,
     normalize_finding_signature,
+};
+pub use verify_fix::{
+    classify_fix_verification_status, load_verification_targets, replay_target_state,
+    verify_fix_target, FixVerificationArtifacts, FixVerificationConfig, FixVerificationRecord,
+    FixVerificationStatus, FixVerificationTarget, RgbaFrameCapturer, VerifyFixBatchReport,
 };
 
 /// Marker prefix embedded as an HTML comment inside generated GitHub issue bodies

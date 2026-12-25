@@ -6,6 +6,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+**Milestone 21**: Closed-loop Before/After fix verification (`ogw-engine::audit::verify_fix`, `ogw-cli verify-fix`), contact-sheet & 3-up strip compositors (`ogw-gfx::frame_qa`, `capture-frames --contact-sheet`), interactive Before/After wipe slider & final human sign-off (`verified_fixed` / `confirmed_fix`) in `review.html`, and `ogw-gfx` / `ogw-engine` module splits (`vn_ui/`, `flowchart/`, `player/gen3_extras/`).
+
+### Added
+- **3-Up Strip & Contact Sheet Compositors (`ogw-gfx::frame_qa`)**:
+  - Added `compose_before_after_strip_rgba(before, after, diff, width, height)` emitting `[Before | After | Diff]` RGBA8 strips with 2 px dark-cyan divider borders.
+  - Added `compose_contact_sheet_rgba(tiles, cols, tile_w, tile_h)` and `ContactSheetTile` grid compositor with dark slate background, subtle borders, bilinear tile scaling, and built-in 5×7 ASCII label header strips.
+- **Deterministic Fix Verification Engine (`ogw-engine::audit::verify_fix`, `ogw-cli/src/verify_fix_cmd.rs`)**:
+  - Added `FixVerificationTarget`, `FixVerificationConfig`, `FixVerificationRecord`, `FixVerificationStatus::{Fixed, StillFailing, ChangedNeedsHumanSignOff}`, `VerifyFixBatchReport`, `replay_target_state`, `verify_fix_target`, `load_verification_targets`, and `classify_fix_verification_status`.
+  - Added `ogw-cli verify-fix <rom_path> [--flags <dir>] [--audit <json>] [--decisions <json>] [--out-dir <dir>] [--steps 200] [--threshold 0.005] [--tolerance 4] [--min-visual-change 0.001] [--width 960] [--height 544] [--no-pixel-qa]` replaying `(script_stem, pc, choice_path)` from `flag.json` bundles and/or `confirmed_fix` triage entries, re-running runtime diagnostics and `analyze_rendered_frame` pixel-QA, emitting `frames/before/*.png`, `frames/after/*.png`, `diffs/*_diff.png`, `diffs/*_strip.png`, `verify-fix-report.json`, and offline `review.html`, and exiting non-zero on any `StillFailing` target.
+- **Contact Sheet Sweeps & Unified Review Merge (`ogw-cli`)**:
+  - Extended `ogw-cli capture-frames` with `--contact-sheet`, `--contact-sheet-cols` (default `4`), `--contact-sheet-tile-width` (default `320`), and `--contact-sheet-tile-height` (default `180`), writing `<DISC_ID>_CONTACT_SHEET.png`.
+  - Extended `ogw-cli review` with `--verify-fix <verify-fix-report.json>` to merge verification records into the unified offline `review.html` dashboard.
+- **Interactive Before/After Wipe Slider & Final Sign-Off (`review.html`)**:
+  - Added an interactive Before/After wipe comparator (range slider + pointer drag) on `verify-fix` and `visual_diff` cards alongside `3-Up Strip`, `Before`, `After`, and `Diff` view toggles (`Space` cycles modes).
+  - Added `Sign Off Fixed` (`verified_fixed`) and `Reopen` (`confirmed_fix`) controls persisted in `triage-decisions.json` and honored by `file-issues` and `fix-queue.md`.
+
+### Changed
+- **`ogw-gfx` & `ogw-engine` modularization**:
+  - Split `vn_ui.rs` into `crates/ogw-gfx/src/vn_ui/{mod.rs,dialogue.rs,overlays.rs,debug.rs,tests.rs}` with preserved `pub use` re-exports.
+  - Split `flowchart.rs` into `crates/ogw-engine/src/flowchart/{mod.rs,extract.rs,layout.rs,tests.rs}` with preserved `pub use` re-exports.
+  - Split `player/gen3_extras.rs` into `crates/ogw-engine/src/player/gen3_extras/{mod.rs,free_photo.rs,sns.rs,render.rs}` with preserved visibility and behavior.
+- **Documentation**: updated [docs/visual-qa-workflow.md](docs/visual-qa-workflow.md), [docs/architecture.md](docs/architecture.md), `README.md`, and `CHANGELOG.md` for Milestone 21.
+
+---
+
 **Milestone 20**: Visual QA & human-in-the-loop review pipeline — live visual debug bounds (`Shift+F10`), one-click in-play bug flagger (`Shift+F11`), pixel-level frame QA & golden-frame diffing (`ogw-gfx::frame_qa`, `ogw-cli diff-frames`, `audit --pixel-qa`), offline human review dashboard & triage pipeline (`ogw-engine::audit::review`, `ogw-cli review`, `file-issues --decisions --confirmed-only`), and `ogw-gfx` core modularization (`compositor/` and `phyre_mesh/`).
 
 ### Added

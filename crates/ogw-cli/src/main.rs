@@ -7,6 +7,7 @@ mod review_cmd;
 mod translation_cmd;
 mod verify_assets_cmd;
 mod verify_cmd;
+mod verify_fix_cmd;
 mod verify_scripts_cmd;
 
 use std::path::{Path, PathBuf};
@@ -149,6 +150,8 @@ enum Commands {
     DiffFrames(review_cmd::DiffFramesArgs),
     /// Combine audit findings, visual diffs, and human flags into an offline review.html dashboard and fix-queue.md
     Review(review_cmd::ReviewArgs),
+    /// Deterministically replay human flags and confirmed fixes, emit diffs, verify-fix-report.json, and review.html
+    VerifyFix(verify_fix_cmd::VerifyFixArgs),
     /// Mount a multi-disc title (e.g. Oreimo Tsuzuku Disc 1 + Disc 2) and verify cross-disc hot-switching & shared system.json persistence
     MultiDiscSmoke {
         /// Path to Disc 1 .iso or extracted UMD directory
@@ -299,6 +302,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
         Commands::DiffFrames(diff_frames) => review_cmd::cmd_diff_frames(diff_frames),
         Commands::Review(review) => review_cmd::cmd_review(review).map(|()| ExitCode::SUCCESS),
+        Commands::VerifyFix(verify_fix) => verify_fix_cmd::cmd_verify_fix(verify_fix),
         Commands::MultiDiscSmoke {
             disc1,
             disc2,

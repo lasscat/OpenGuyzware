@@ -28,9 +28,11 @@ pub use compositor::{
     VIRTUAL_WIDTH,
 };
 pub use frame_qa::{
-    analyze_rendered_frame, diff_rgba_frames, lint_ui_layout, render_diff_overlay_rgba,
-    render_side_by_side_diff_rgba, FrameDiffMetrics, FrameDiffOptions, FrameQaContext,
-    VisualQaFlag, VisualQaKind, VisualQaSeverity,
+    analyze_rendered_frame, compose_before_after_strip_rgba, compose_contact_sheet_rgba,
+    diff_rgba_frames, lint_ui_layout, render_diff_overlay_rgba, render_side_by_side_diff_rgba,
+    ContactSheetTile, FrameDiffMetrics, FrameDiffOptions, FrameQaContext, VisualQaFlag,
+    VisualQaKind, VisualQaSeverity, CONTACT_SHEET_BORDER_PX, CONTACT_SHEET_GUTTER_PX,
+    CONTACT_SHEET_HEADER_PX, CONTACT_SHEET_PADDING_PX,
 };
 pub use gim::{decode_gim, DecodedGim, GfxError, GimPixelFormat, Result, GIM_MAGIC};
 pub use hub_ui::{

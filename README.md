@@ -165,8 +165,11 @@ cargo run --release -p ogw-cli -- audit /path/to/game.iso --pixel-qa --review-ht
 # Compare candidate captures against a golden baseline (writes diff-report.json, strips, and review.html)
 cargo run --release -p ogw-cli -- diff-frames diagnostics/baseline/capture diagnostics/candidate/capture --out-dir diagnostics/diff --threshold 0.005 --tolerance 4
 
-# Build a unified offline review dashboard (audit + human flags + visual diffs)
-cargo run --release -p ogw-cli -- review --audit diagnostics/audit/audit-report.json --human-flags diagnostics/human-flags --diffs diagnostics/diff/diff-report.json --out-dir diagnostics/review
+# Build a unified offline review dashboard (audit + human flags + visual diffs + fix verification)
+cargo run --release -p ogw-cli -- review --audit diagnostics/audit/audit-report.json --human-flags diagnostics/human-flags --diffs diagnostics/diff/diff-report.json --verify-fix diagnostics/verify-fix/verify-fix-report.json --out-dir diagnostics/review
+
+# Replay flagged/confirmed states headlessly and generate Before/After 3-up strips + wipe-slider review.html
+cargo run --release -p ogw-cli -- verify-fix /path/to/game.iso --flags diagnostics/human-flags --audit diagnostics/audit/audit-report.json --decisions diagnostics/review/triage-decisions.json --out-dir diagnostics/verify-fix
 
 # Or inspect the local report first and file confirmed-only deduplicated GitHub issues afterward
 cargo run --release -p ogw-cli -- file-issues diagnostics/audit/audit-report.json --decisions diagnostics/review/triage-decisions.json --confirmed-only --dry-run
@@ -203,8 +206,8 @@ cargo run --release -p ogw-cli -- scene-smoke /path/to/game.iso
 # Capture headless 960x544 GPU PNG frames for Title Screen and/or selected scripts for visual QA
 cargo run --release -p ogw-cli -- capture-frames /path/to/game.iso --title --scripts APR_NONE0000,BST_KIRI0000 --steps 40 --out-dir diagnostics/captures
 
-# Capture the full UI QA overlay suite (Title, Dialogue, Choice, Backlog, Save/Load w/ live GPU thumbnail, Flowchart, Gallery/Music, Settings, Confirm)
-cargo run --release -p ogw-cli -- capture-frames /path/to/game.iso --ui-screens --touch-hud --out-dir diagnostics/captures
+# Capture the full UI QA overlay suite (Title, Dialogue, Choice, Backlog, Save/Load w/ live GPU thumbnail, Flowchart, Gallery/Music, Settings, Confirm) + labeled contact sheet
+cargo run --release -p ogw-cli -- capture-frames /path/to/game.iso --ui-screens --touch-hud --contact-sheet --out-dir diagnostics/captures
 
 # Capture a specific subset of UI overlays with a persistent save directory and custom font (incl. Gen 3.0 free-photo,free-photo-clean,sns -> UI_FREE_PHOTO, UI_FREE_PHOTO_CLEAN, UI_SNS)
 cargo run --release -p ogw-cli -- capture-frames /path/to/game.iso --overlays title,saveload,flowchart,confirm,free-photo,free-photo-clean,sns --save-dir diagnostics/saves --font /path/to/font.otf --out-dir diagnostics/captures

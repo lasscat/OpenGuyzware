@@ -122,6 +122,24 @@ const DIVIDER_COLOR_RGBA: [u8; 4] = [0, 128, 148, 255];
 const MISSING_PANEL_RGBA: [u8; 4] = [24, 0, 24, 255];
 const MISMATCH_OVERLAY_RGBA: [u8; 4] = [255, 0, 200, 255];
 
+/// Outer padding around the grid in [`compose_contact_sheet_rgba`].
+pub const CONTACT_SHEET_PADDING_PX: u32 = 8;
+/// Horizontal and vertical gap between adjacent contact-sheet cells.
+pub const CONTACT_SHEET_GUTTER_PX: u32 = 8;
+/// Height of the per-tile label header bar rendered above each contact-sheet image.
+pub const CONTACT_SHEET_HEADER_PX: u32 = 18;
+/// Border thickness around each contact-sheet cell.
+pub const CONTACT_SHEET_BORDER_PX: u32 = 1;
+
+const CONTACT_SHEET_BG_RGBA: [u8; 4] = [13, 17, 23, 255];
+const CONTACT_SHEET_BORDER_RGBA: [u8; 4] = [48, 54, 61, 255];
+const CONTACT_SHEET_HEADER_RGBA: [u8; 4] = [22, 27, 34, 255];
+const CONTACT_SHEET_TEXT_RGBA: [u8; 4] = [230, 237, 243, 255];
+const FONT_5X7_WIDTH: u32 = 5;
+const FONT_5X7_HEIGHT: u32 = 7;
+const FONT_5X7_ADVANCE: u32 = 6;
+const CONTACT_SHEET_LABEL_PAD_X: u32 = 4;
+
 #[inline]
 fn srgb_luma(r: u8, g: u8, b: u8) -> f64 {
     0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64
@@ -829,6 +847,426 @@ pub fn render_side_by_side_diff_rgba(
     (total_w, max_h, out)
 }
 
+/// Stitches three same-size RGBA8 panels (`[Before | After | Diff]`) horizontally with 2px
+/// dark-cyan dividers (`width = width * 3 + 4`, `height = height`).
+///
+/// Returns `(0, 0, Vec::new())` when `width == 0`, `height == 0`, or on arithmetic overflow.
+/// Any panel shorter than `width * height * 4` falls back to a solid dark-magenta sentinel color
+/// for missing pixels.
+pub fn compose_before_after_strip_rgba(
+    before: &[u8],
+    after: &[u8],
+    diff: &[u8],
+    width: u32,
+    height: u32,
+) -> (u32, u32, Vec<u8>) {
+    if width == 0 || height == 0 {
+        return (0, 0, Vec::new());
+    }
+    let total_w = match width
+        .checked_mul(3)
+        .and_then(|n| n.checked_add(DIVIDER_WIDTH_PX * 2))
+    {
+        Some(n) => n,
+        None => return (0, 0, Vec::new()),
+    };
+    let total_bytes = match (total_w as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+    {
+        Some(n) => n,
+        None => return (0, 0, Vec::new()),
+    };
+
+    let mut out = vec![0u8; total_bytes];
+    let x_div0 = width;
+    let x_after = width + DIVIDER_WIDTH_PX;
+    let x_div1 = x_after + width;
+    let x_diff = x_div1 + DIVIDER_WIDTH_PX;
+
+    for y in 0..height {
+        for x in 0..width {
+            let before_px =
+                sample_rgba_opt(width, height, before, x, y).unwrap_or(MISSING_PANEL_RGBA);
+            let b_dst = pixel_offset(total_w, x, y);
+            out[b_dst..b_dst + 4].copy_from_slice(&before_px);
+
+            let after_px =
+                sample_rgba_opt(width, height, after, x, y).unwrap_or(MISSING_PANEL_RGBA);
+            let a_dst = pixel_offset(total_w, x_after + x, y);
+            out[a_dst..a_dst + 4].copy_from_slice(&after_px);
+
+            let diff_px = sample_rgba_opt(width, height, diff, x, y).unwrap_or(MISSING_PANEL_RGBA);
+            let d_dst = pixel_offset(total_w, x_diff + x, y);
+            out[d_dst..d_dst + 4].copy_from_slice(&diff_px);
+        }
+
+        for dx in 0..DIVIDER_WIDTH_PX {
+            let d0 = pixel_offset(total_w, x_div0 + dx, y);
+            out[d0..d0 + 4].copy_from_slice(&DIVIDER_COLOR_RGBA);
+            let d1 = pixel_offset(total_w, x_div1 + dx, y);
+            out[d1..d1 + 4].copy_from_slice(&DIVIDER_COLOR_RGBA);
+        }
+    }
+
+    (total_w, height, out)
+}
+
+/// Input tile descriptor for [`compose_contact_sheet_rgba`].
+#[derive(Debug, Clone, Copy)]
+pub struct ContactSheetTile<'a> {
+    pub label: &'a str,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: &'a [u8],
+}
+
+/// Stitches labeled RGBA8 screenshots into a dark-slate contact-sheet grid.
+///
+/// When `tiles.len() < cols`, the grid clamps `effective_cols = cols.max(1).min(tiles.len())` so
+/// small sweeps do not leave empty trailing columns. When `tiles.len() >= cols`, it uses
+/// `cols.max(1)` columns and `tiles.len().div_ceil(effective_cols)` rows.
+///
+/// Each cell has a [`CONTACT_SHEET_BORDER_PX`] border, a [`CONTACT_SHEET_HEADER_PX`] bar with
+/// built-in 5×7 pixel-bitmap ASCII text (truncated with `..` when wider than `tile_w - 8`), and a
+/// `tile_w × tile_h` image area. Tiles whose dimensions differ from `(tile_w, tile_h)` are
+/// rescaled via [`crate::image_io::downscale_rgba_bilinear`]; empty or truncated tiles render with
+/// the dark-magenta sentinel color.
+///
+/// Returns `(0, 0, Vec::new())` if `tiles.is_empty()`, `tile_w == 0`, `tile_h == 0`, or on
+/// arithmetic overflow.
+pub fn compose_contact_sheet_rgba(
+    tiles: &[ContactSheetTile<'_>],
+    cols: usize,
+    tile_w: u32,
+    tile_h: u32,
+) -> (u32, u32, Vec<u8>) {
+    if tiles.is_empty() || tile_w == 0 || tile_h == 0 {
+        return (0, 0, Vec::new());
+    }
+    let effective_cols = cols.max(1).min(tiles.len());
+    let rows = tiles.len().div_ceil(effective_cols);
+    let cols_u32 = match u32::try_from(effective_cols) {
+        Ok(c) => c,
+        Err(_) => return (0, 0, Vec::new()),
+    };
+    let rows_u32 = match u32::try_from(rows) {
+        Ok(r) => r,
+        Err(_) => return (0, 0, Vec::new()),
+    };
+
+    let cell_w = match tile_w.checked_add(CONTACT_SHEET_BORDER_PX * 2) {
+        Some(w) => w,
+        None => return (0, 0, Vec::new()),
+    };
+    let cell_h = match CONTACT_SHEET_HEADER_PX
+        .checked_add(tile_h)
+        .and_then(|h| h.checked_add(CONTACT_SHEET_BORDER_PX * 2))
+    {
+        Some(h) => h,
+        None => return (0, 0, Vec::new()),
+    };
+    let sheet_w = match cols_u32
+        .checked_mul(cell_w)
+        .and_then(|w| {
+            w.checked_add(
+                cols_u32
+                    .saturating_sub(1)
+                    .checked_mul(CONTACT_SHEET_GUTTER_PX)?,
+            )
+        })
+        .and_then(|w| w.checked_add(CONTACT_SHEET_PADDING_PX * 2))
+    {
+        Some(w) => w,
+        None => return (0, 0, Vec::new()),
+    };
+    let sheet_h = match rows_u32
+        .checked_mul(cell_h)
+        .and_then(|h| {
+            h.checked_add(
+                rows_u32
+                    .saturating_sub(1)
+                    .checked_mul(CONTACT_SHEET_GUTTER_PX)?,
+            )
+        })
+        .and_then(|h| h.checked_add(CONTACT_SHEET_PADDING_PX * 2))
+    {
+        Some(h) => h,
+        None => return (0, 0, Vec::new()),
+    };
+    let total_bytes = match (sheet_w as usize)
+        .checked_mul(sheet_h as usize)
+        .and_then(|n| n.checked_mul(4))
+    {
+        Some(n) => n,
+        None => return (0, 0, Vec::new()),
+    };
+
+    let mut out = vec![0u8; total_bytes];
+    for px in out.as_chunks_mut::<4>().0 {
+        *px = CONTACT_SHEET_BG_RGBA;
+    }
+
+    for (idx, tile) in tiles.iter().enumerate() {
+        let col = (idx % effective_cols) as u32;
+        let row = (idx / effective_cols) as u32;
+        let cell_x = CONTACT_SHEET_PADDING_PX + col * (cell_w + CONTACT_SHEET_GUTTER_PX);
+        let cell_y = CONTACT_SHEET_PADDING_PX + row * (cell_h + CONTACT_SHEET_GUTTER_PX);
+
+        fill_rect_rgba(
+            &mut out,
+            sheet_w,
+            cell_x,
+            cell_y,
+            cell_w,
+            cell_h,
+            CONTACT_SHEET_BORDER_RGBA,
+        );
+
+        let inner_x = cell_x + CONTACT_SHEET_BORDER_PX;
+        let header_y = cell_y + CONTACT_SHEET_BORDER_PX;
+        fill_rect_rgba(
+            &mut out,
+            sheet_w,
+            inner_x,
+            header_y,
+            tile_w,
+            CONTACT_SHEET_HEADER_PX,
+            CONTACT_SHEET_HEADER_RGBA,
+        );
+
+        let text_x = inner_x + CONTACT_SHEET_LABEL_PAD_X;
+        let text_y = header_y + (CONTACT_SHEET_HEADER_PX.saturating_sub(FONT_5X7_HEIGHT)) / 2;
+        let max_text_w = tile_w.saturating_sub(CONTACT_SHEET_LABEL_PAD_X * 2);
+        draw_label_5x7(
+            &mut out,
+            sheet_w,
+            sheet_h,
+            tile.label,
+            text_x,
+            text_y,
+            max_text_w,
+            CONTACT_SHEET_TEXT_RGBA,
+        );
+
+        let img_y = header_y + CONTACT_SHEET_HEADER_PX;
+        let expected_tile_bytes = (tile.width as usize)
+            .checked_mul(tile.height as usize)
+            .and_then(|n| n.checked_mul(4));
+        let valid_tile = tile.width > 0
+            && tile.height > 0
+            && expected_tile_bytes.is_some_and(|n| tile.rgba.len() >= n);
+
+        if !valid_tile {
+            fill_rect_rgba(
+                &mut out,
+                sheet_w,
+                inner_x,
+                img_y,
+                tile_w,
+                tile_h,
+                MISSING_PANEL_RGBA,
+            );
+        } else if tile.width == tile_w && tile.height == tile_h {
+            blit_rgba(&mut out, sheet_w, inner_x, img_y, tile_w, tile_h, tile.rgba);
+        } else {
+            let scaled = crate::image_io::downscale_rgba_bilinear(
+                tile.width,
+                tile.height,
+                tile.rgba,
+                tile_w,
+                tile_h,
+            );
+            blit_rgba(&mut out, sheet_w, inner_x, img_y, tile_w, tile_h, &scaled);
+        }
+    }
+
+    (sheet_w, sheet_h, out)
+}
+
+fn fill_rect_rgba(dst: &mut [u8], dst_w: u32, x0: u32, y0: u32, w: u32, h: u32, color: [u8; 4]) {
+    for dy in 0..h {
+        let row_start = pixel_offset(dst_w, x0, y0 + dy);
+        for dx in 0..w {
+            let off = row_start + dx as usize * 4;
+            dst[off..off + 4].copy_from_slice(&color);
+        }
+    }
+}
+
+fn blit_rgba(dst: &mut [u8], dst_w: u32, x0: u32, y0: u32, w: u32, h: u32, src: &[u8]) {
+    let row_bytes = w as usize * 4;
+    for dy in 0..h {
+        let dst_off = pixel_offset(dst_w, x0, y0 + dy);
+        let src_off = dy as usize * row_bytes;
+        dst[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
+    }
+}
+
+fn format_label_for_width(label: &str, max_width_px: u32) -> String {
+    if max_width_px < FONT_5X7_WIDTH {
+        return String::new();
+    }
+    let max_chars = ((max_width_px + 1) / FONT_5X7_ADVANCE) as usize;
+    let sanitized: Vec<char> = label
+        .chars()
+        .map(|ch| {
+            if ch.is_control() {
+                ' '
+            } else if ch.is_ascii() && (0x20..=0x7E).contains(&(ch as u8)) {
+                ch
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    if sanitized.len() <= max_chars {
+        sanitized.into_iter().collect()
+    } else if max_chars <= 2 {
+        ".".repeat(max_chars)
+    } else {
+        let mut out: String = sanitized.into_iter().take(max_chars - 2).collect();
+        out.push_str("..");
+        out
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_label_5x7(
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    label: &str,
+    start_x: u32,
+    start_y: u32,
+    max_width_px: u32,
+    color: [u8; 4],
+) {
+    let text = format_label_for_width(label, max_width_px);
+    for (idx, ch) in text.bytes().enumerate() {
+        let gx = start_x + idx as u32 * FONT_5X7_ADVANCE;
+        let glyph = glyph_5x7(ch);
+        for (row_idx, &bits) in glyph.iter().enumerate() {
+            let py = start_y + row_idx as u32;
+            if py >= dst_h {
+                break;
+            }
+            for col_idx in 0..FONT_5X7_WIDTH {
+                if (bits & (1u8 << (FONT_5X7_WIDTH - 1 - col_idx))) != 0 {
+                    let px = gx + col_idx;
+                    if px < dst_w {
+                        let off = pixel_offset(dst_w, px, py);
+                        dst[off..off + 4].copy_from_slice(&color);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Built-in crisp 5×7 pixel-bitmap font for printable ASCII (`0x20..=0x7E`).
+/// Bit 4 is the leftmost column and bit 0 is the rightmost column.
+fn glyph_5x7(ch: u8) -> [u8; 7] {
+    match ch {
+        b' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        b'!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        b'"' => [0x0A, 0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00],
+        b'#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
+        b'$' => [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04],
+        b'%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+        b'&' => [0x08, 0x14, 0x14, 0x08, 0x15, 0x12, 0x0D],
+        b'\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
+        b'(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        b')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        b'*' => [0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00],
+        b'+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        b',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+        b'-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        b'.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        b'/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
+        b'0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        b'1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        b'3' => [0x1F, 0x02, 0x04, 0x06, 0x01, 0x11, 0x0E],
+        b'4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        b'5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        b'6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        b'7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        b'8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        b'9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        b':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        b';' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x04, 0x08],
+        b'<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+        b'=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+        b'>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
+        b'?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
+        b'@' => [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E],
+        b'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        b'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        b'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        b'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        b'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        b'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        b'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        b'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        b'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        b'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        b'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        b'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        b'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        b'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        b'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        b'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        b'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        b'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        b'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        b'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        b'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        b'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        b'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        b'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        b'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        b'[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+        b'\\' => [0x10, 0x10, 0x08, 0x04, 0x02, 0x01, 0x01],
+        b']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        b'^' => [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00],
+        b'_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        b'`' => [0x08, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00],
+        b'a' => [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F],
+        b'b' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E],
+        b'c' => [0x00, 0x00, 0x0E, 0x11, 0x10, 0x11, 0x0E],
+        b'd' => [0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F],
+        b'e' => [0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E],
+        b'f' => [0x06, 0x09, 0x08, 0x1C, 0x08, 0x08, 0x08],
+        b'g' => [0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x0E],
+        b'h' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11],
+        b'i' => [0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E],
+        b'j' => [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C],
+        b'k' => [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12],
+        b'l' => [0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'm' => [0x00, 0x00, 0x1A, 0x15, 0x15, 0x15, 0x11],
+        b'n' => [0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11],
+        b'o' => [0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E],
+        b'p' => [0x00, 0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10],
+        b'q' => [0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x01],
+        b'r' => [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
+        b's' => [0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E],
+        b't' => [0x08, 0x08, 0x1C, 0x08, 0x08, 0x09, 0x06],
+        b'u' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D],
+        b'v' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        b'w' => [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A],
+        b'x' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11],
+        b'y' => [0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E],
+        b'z' => [0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F],
+        b'{' => [0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02],
+        b'|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        b'}' => [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08],
+        b'~' => [0x00, 0x08, 0x15, 0x02, 0x00, 0x00, 0x00],
+        _ => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1168,5 +1606,160 @@ mod tests {
         assert_eq!(get_px(&strip, sw, 18, 0), DIVIDER_COLOR_RGBA);
         assert_eq!(get_px(&strip, sw, 20 + 3, 2), changed);
         assert_eq!(get_px(&strip, sw, 10 + 3, 2), [255, 100, 100, 255]);
+    }
+
+    #[test]
+    fn compose_before_after_strip_places_panels_dividers_and_guards() {
+        assert_eq!(
+            compose_before_after_strip_rgba(&[], &[], &[], 0, 4),
+            (0, 0, Vec::new())
+        );
+        assert_eq!(
+            compose_before_after_strip_rgba(&[], &[], &[], 4, 0),
+            (0, 0, Vec::new())
+        );
+        assert_eq!(
+            compose_before_after_strip_rgba(&[], &[], &[], u32::MAX, 1),
+            (0, 0, Vec::new())
+        );
+
+        let before = make_solid_frame(6, 4, [10, 20, 30, 255]);
+        let after = make_solid_frame(6, 4, [40, 200, 60, 255]);
+        let diff = make_solid_frame(6, 4, [240, 20, 20, 255]);
+
+        let (sw, sh, strip) = compose_before_after_strip_rgba(&before, &after, &diff, 6, 4);
+        assert_eq!((sw, sh), (6 * 3 + DIVIDER_WIDTH_PX * 2, 4));
+        assert_eq!(strip.len(), sw as usize * sh as usize * 4);
+        assert_eq!(get_px(&strip, sw, 0, 0), [10, 20, 30, 255]);
+        assert_eq!(get_px(&strip, sw, 5, 3), [10, 20, 30, 255]);
+        assert_eq!(get_px(&strip, sw, 6, 0), DIVIDER_COLOR_RGBA);
+        assert_eq!(get_px(&strip, sw, 7, 3), DIVIDER_COLOR_RGBA);
+        assert_eq!(get_px(&strip, sw, 8, 0), [40, 200, 60, 255]);
+        assert_eq!(get_px(&strip, sw, 14, 1), DIVIDER_COLOR_RGBA);
+        assert_eq!(get_px(&strip, sw, 15, 2), DIVIDER_COLOR_RGBA);
+        assert_eq!(get_px(&strip, sw, 16, 0), [240, 20, 20, 255]);
+        assert_eq!(get_px(&strip, sw, 21, 3), [240, 20, 20, 255]);
+
+        // Truncated input buffer falls back to MISSING_PANEL_RGBA for absent pixels.
+        let truncated = &before[..4];
+        let (tw, th, tstrip) = compose_before_after_strip_rgba(truncated, &after, &[], 6, 4);
+        assert_eq!((tw, th), (22, 4));
+        assert_eq!(get_px(&tstrip, tw, 0, 0), [10, 20, 30, 255]);
+        assert_eq!(get_px(&tstrip, tw, 1, 0), MISSING_PANEL_RGBA);
+        assert_eq!(get_px(&tstrip, tw, 8, 0), [40, 200, 60, 255]);
+        assert_eq!(get_px(&tstrip, tw, 16, 0), MISSING_PANEL_RGBA);
+    }
+
+    #[test]
+    fn compose_contact_sheet_layout_rescaling_labels_and_guards() {
+        assert_eq!(
+            compose_contact_sheet_rgba(&[], 4, 64, 36),
+            (0, 0, Vec::new())
+        );
+        let red = make_solid_frame(32, 18, [220, 30, 40, 255]);
+        assert_eq!(
+            compose_contact_sheet_rgba(
+                &[ContactSheetTile {
+                    label: "A",
+                    width: 32,
+                    height: 18,
+                    rgba: &red,
+                }],
+                4,
+                0,
+                18
+            ),
+            (0, 0, Vec::new())
+        );
+
+        let cell_w = 32 + CONTACT_SHEET_BORDER_PX * 2;
+        let cell_h = CONTACT_SHEET_HEADER_PX + 18 + CONTACT_SHEET_BORDER_PX * 2;
+
+        // Single tile clamps columns to 1.
+        let one = [ContactSheetTile {
+            label: "SC_01",
+            width: 32,
+            height: 18,
+            rgba: &red,
+        }];
+        let (w1, h1, s1) = compose_contact_sheet_rgba(&one, 4, 32, 18);
+        assert_eq!(w1, CONTACT_SHEET_PADDING_PX * 2 + cell_w);
+        assert_eq!(h1, CONTACT_SHEET_PADDING_PX * 2 + cell_h);
+        assert_eq!(get_px(&s1, w1, 0, 0), CONTACT_SHEET_BG_RGBA);
+        assert_eq!(
+            get_px(&s1, w1, CONTACT_SHEET_PADDING_PX, CONTACT_SHEET_PADDING_PX),
+            CONTACT_SHEET_BORDER_RGBA
+        );
+        let img_x = CONTACT_SHEET_PADDING_PX + CONTACT_SHEET_BORDER_PX;
+        let img_y = CONTACT_SHEET_PADDING_PX + CONTACT_SHEET_BORDER_PX + CONTACT_SHEET_HEADER_PX;
+        assert_eq!(get_px(&s1, w1, img_x, img_y), [220, 30, 40, 255]);
+
+        // Verify crisp header text pixels were actually drawn inside header strip.
+        let hdr_y0 = CONTACT_SHEET_PADDING_PX + CONTACT_SHEET_BORDER_PX;
+        let mut text_px = 0usize;
+        for y in hdr_y0..hdr_y0 + CONTACT_SHEET_HEADER_PX {
+            for x in img_x..img_x + 32 {
+                if get_px(&s1, w1, x, y) == CONTACT_SHEET_TEXT_RGBA {
+                    text_px += 1;
+                }
+            }
+        }
+        assert!(
+            text_px > 10,
+            "expected rendered 5x7 label pixels, got {text_px}"
+        );
+
+        // Partial row (`tiles.len() == 2 < cols == 4`) clamps to 2 columns.
+        let blue_big = make_solid_frame(64, 36, [20, 80, 230, 255]);
+        let two = [
+            ContactSheetTile {
+                label: "FIRST_LONG_LABEL_TRUNCATED",
+                width: 32,
+                height: 18,
+                rgba: &red,
+            },
+            ContactSheetTile {
+                label: "SCALED",
+                width: 64,
+                height: 36,
+                rgba: &blue_big,
+            },
+        ];
+        let (w2, h2, s2) = compose_contact_sheet_rgba(&two, 4, 32, 18);
+        assert_eq!(
+            w2,
+            CONTACT_SHEET_PADDING_PX * 2 + 2 * cell_w + CONTACT_SHEET_GUTTER_PX
+        );
+        assert_eq!(h2, CONTACT_SHEET_PADDING_PX * 2 + cell_h);
+        let tile2_img_x = img_x + cell_w + CONTACT_SHEET_GUTTER_PX;
+        assert_eq!(get_px(&s2, w2, tile2_img_x, img_y), [20, 80, 230, 255]);
+
+        // Multi-row (`tiles.len() == 3 > cols == 2`) wraps to 2 rows, and invalid tile falls back.
+        let three = [
+            two[0],
+            two[1],
+            ContactSheetTile {
+                label: "EMPTY",
+                width: 32,
+                height: 18,
+                rgba: &[0u8; 8],
+            },
+        ];
+        let (w3, h3, s3) = compose_contact_sheet_rgba(&three, 2, 32, 18);
+        assert_eq!(
+            w3,
+            CONTACT_SHEET_PADDING_PX * 2 + 2 * cell_w + CONTACT_SHEET_GUTTER_PX
+        );
+        assert_eq!(
+            h3,
+            CONTACT_SHEET_PADDING_PX * 2 + 2 * cell_h + CONTACT_SHEET_GUTTER_PX
+        );
+        let row2_img_y = img_y + cell_h + CONTACT_SHEET_GUTTER_PX;
+        assert_eq!(get_px(&s3, w3, img_x, row2_img_y), MISSING_PANEL_RGBA);
+
+        // Verify label truncation helper appends "..".
+        assert_eq!(format_label_for_width("ABCDEFGH", 5 * 6 - 1), "ABC..");
+        assert_eq!(format_label_for_width("AB", 100), "AB");
+        assert_eq!(format_label_for_width("ABCDEF", 11), "..");
     }
 }

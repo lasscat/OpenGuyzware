@@ -8,7 +8,10 @@ use ogw_engine::{
     DiagnosticConfig, GalleryTab, NullAudioBackend, PendingConfirmAction, PlayerOverlayMode,
     RuntimeBlock, VnPlayerCore,
 };
-use ogw_gfx::{PhyreLightingPreset, TransitionKind, HIT_TAB_BASE};
+use ogw_gfx::{
+    compose_contact_sheet_rgba, decode_png_rgba, encode_png_rgba, ContactSheetTile,
+    PhyreLightingPreset, TransitionKind, HIT_TAB_BASE,
+};
 use ogw_vfs::{EngineGeneration, MultiDiscMount};
 
 use crate::audit_cmd::HeadlessFrameCapturer;
@@ -139,6 +142,18 @@ pub struct CaptureFramesArgs {
     /// Capture height in pixels
     #[arg(long, default_value_t = 544)]
     pub height: u32,
+    /// Stitch all captured frames into `<DISC_ID>_CONTACT_SHEET.png` inside `--out-dir`
+    #[arg(long)]
+    pub contact_sheet: bool,
+    /// Number of columns in the contact sheet grid
+    #[arg(long, default_value_t = 4)]
+    pub contact_sheet_cols: usize,
+    /// Width of each contact sheet tile in pixels
+    #[arg(long, default_value_t = 320)]
+    pub contact_sheet_tile_width: u32,
+    /// Height of each contact sheet tile in pixels
+    #[arg(long, default_value_t = 180)]
+    pub contact_sheet_tile_height: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -1095,6 +1110,53 @@ fn capture_ui_suite(
     Ok(())
 }
 
+fn write_contact_sheet_from_rows(
+    out_dir: &std::path::Path,
+    disc_id: &str,
+    rows: &[CaptureRow],
+    cols: usize,
+    tile_w: u32,
+    tile_h: u32,
+) -> Result<(PathBuf, u32, u32), Box<dyn std::error::Error>> {
+    let mut decoded = Vec::with_capacity(rows.len());
+    for row in rows {
+        let bytes = std::fs::read(&row.output_path)?;
+        let img = decode_png_rgba(&bytes)?;
+        let label = if !row.target.trim().is_empty() {
+            row.target.clone()
+        } else {
+            let stem = std::path::Path::new(&row.output_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("frame");
+            let prefix = format!("{disc_id}_");
+            stem.strip_prefix(&prefix).unwrap_or(stem).to_string()
+        };
+        decoded.push((label, img));
+    }
+
+    let tiles: Vec<ContactSheetTile<'_>> = decoded
+        .iter()
+        .map(|(label, img)| ContactSheetTile {
+            label: label.as_str(),
+            width: img.width,
+            height: img.height,
+            rgba: img.rgba.as_slice(),
+        })
+        .collect();
+
+    let (sheet_w, sheet_h, sheet_rgba) = compose_contact_sheet_rgba(&tiles, cols, tile_w, tile_h);
+    if sheet_w == 0 || sheet_h == 0 || sheet_rgba.is_empty() {
+        return Err(
+            "failed to compose contact sheet image (invalid dimensions or empty tiles)".into(),
+        );
+    }
+    let sheet_png = encode_png_rgba(sheet_w, sheet_h, &sheet_rgba)?;
+    let sheet_path = out_dir.join(format!("{disc_id}_CONTACT_SHEET.png"));
+    std::fs::write(&sheet_path, sheet_png)?;
+    Ok((sheet_path, sheet_w, sheet_h))
+}
+
 pub fn cmd_capture_frames(args: CaptureFramesArgs) -> Result<(), Box<dyn std::error::Error>> {
     let scripts = parse_script_list(&args.scripts);
     let overlay_targets = if !args.overlays.is_empty() {
@@ -1243,6 +1305,22 @@ pub fn cmd_capture_frames(args: CaptureFramesArgs) -> Result<(), Box<dyn std::er
             row.output_path
         );
     }
+    if args.contact_sheet && !rows.is_empty() {
+        let (sheet_path, sheet_w, sheet_h) = write_contact_sheet_from_rows(
+            &args.out_dir,
+            &disc_id,
+            &rows,
+            args.contact_sheet_cols,
+            args.contact_sheet_tile_width,
+            args.contact_sheet_tile_height,
+        )?;
+        println!(
+            "\nContact sheet saved: {} ({sheet_w}x{sheet_h}, {} tile(s))",
+            sheet_path.display(),
+            rows.len()
+        );
+    }
+
     if !errors.is_empty() {
         eprintln!("\nWarnings ({}):", errors.len());
         for err in &errors {
@@ -1398,5 +1476,96 @@ mod tests {
         assert_eq!(score_scene_state(false, true, true, false, false), 2);
         assert_eq!(score_scene_state(true, false, false, false, false), 1);
         assert_eq!(score_scene_state(false, false, true, false, false), 0);
+    }
+
+    #[test]
+    fn parses_contact_sheet_flags_and_stitches_png() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: CaptureFramesArgs,
+        }
+        let parsed = Wrapper::parse_from([
+            "capture-frames",
+            "game.iso",
+            "--title",
+            "--contact-sheet",
+            "--contact-sheet-cols",
+            "3",
+            "--contact-sheet-tile-width",
+            "160",
+            "--contact-sheet-tile-height",
+            "90",
+        ]);
+        assert!(parsed.args.contact_sheet);
+        assert_eq!(parsed.args.contact_sheet_cols, 3);
+        assert_eq!(parsed.args.contact_sheet_tile_width, 160);
+        assert_eq!(parsed.args.contact_sheet_tile_height, 90);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ogw_capture_sheet_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let make_png = |rgba: [u8; 4]| {
+            let mut buf = Vec::with_capacity(16 * 12 * 4);
+            for _ in 0..(16 * 12) {
+                buf.extend_from_slice(&rgba);
+            }
+            encode_png_rgba(16, 12, &buf).unwrap()
+        };
+        let p1 = tmp.join("ULJS-00293_TITLE.png");
+        let p2 = tmp.join("ULJS-00293_SCR_01.png");
+        let p3 = tmp.join("ULJS-00293_UI_CHOICE.png");
+        std::fs::write(&p1, make_png([200, 40, 40, 255])).unwrap();
+        std::fs::write(&p2, make_png([40, 200, 40, 255])).unwrap();
+        std::fs::write(&p3, make_png([40, 40, 200, 255])).unwrap();
+
+        let rows = vec![
+            CaptureRow {
+                target: "TITLE".to_string(),
+                step: 0,
+                block: "TitleScreen".to_string(),
+                layers: 1,
+                actors_3d: 0,
+                portraits: 0,
+                output_path: p1.display().to_string(),
+            },
+            CaptureRow {
+                target: "SCR_01".to_string(),
+                step: 5,
+                block: "Dialogue".to_string(),
+                layers: 1,
+                actors_3d: 0,
+                portraits: 1,
+                output_path: p2.display().to_string(),
+            },
+            CaptureRow {
+                target: "UI_CHOICE".to_string(),
+                step: 12,
+                block: "Choice".to_string(),
+                layers: 1,
+                actors_3d: 0,
+                portraits: 1,
+                output_path: p3.display().to_string(),
+            },
+        ];
+
+        let (sheet_path, w, h) =
+            write_contact_sheet_from_rows(&tmp, "ULJS-00293", &rows, 2, 64, 36).unwrap();
+        assert_eq!(sheet_path, tmp.join("ULJS-00293_CONTACT_SHEET.png"));
+        assert!(sheet_path.is_file());
+        assert!(w >= 128 && h >= 72);
+
+        let decoded = decode_png_rgba(&std::fs::read(&sheet_path).unwrap()).unwrap();
+        assert_eq!(decoded.width, w);
+        assert_eq!(decoded.height, h);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::report::sanitize_for_issue;
+use super::verify_fix::{FixVerificationRecord, FixVerificationStatus, VerifyFixBatchReport};
 use super::{AuditBatchReport, AuditSeverity, BugFinding, FindingConfidence};
 use crate::{HumanBugFlag, HumanFlagSeverity};
 
@@ -29,6 +30,7 @@ pub enum ReviewStatus {
     ConfirmedFix,
     ApprovedFalsePositive,
     Deferred,
+    VerifiedFixed,
 }
 
 impl ReviewStatus {
@@ -38,6 +40,7 @@ impl ReviewStatus {
             Self::ConfirmedFix => "confirmed_fix",
             Self::ApprovedFalsePositive => "approved_false_positive",
             Self::Deferred => "deferred",
+            Self::VerifiedFixed => "verified_fixed",
         }
     }
 
@@ -47,6 +50,7 @@ impl ReviewStatus {
             Self::ConfirmedFix => "Confirmed Fix",
             Self::ApprovedFalsePositive => "Approved FP",
             Self::Deferred => "Deferred",
+            Self::VerifiedFixed => "Signed Off Fixed",
         }
     }
 }
@@ -386,7 +390,8 @@ pub fn load_human_flags_from_dir(dir: &Path, relative_to: Option<&Path>) -> Vec<
 }
 
 /// Filters a slice of [`BugFinding`]s using a [`TriageDecisionSet`].
-/// Always suppresses `ApprovedFalsePositive`; when `confirmed_only` is `true`, keeps only `ConfirmedFix`.
+/// Always suppresses `ApprovedFalsePositive` and `VerifiedFixed`; when `confirmed_only` is `true`,
+/// keeps only `ConfirmedFix`.
 pub fn filter_findings_by_decisions(
     findings: &[BugFinding],
     decisions: &TriageDecisionSet,
@@ -396,7 +401,10 @@ pub fn filter_findings_by_decisions(
         .iter()
         .filter(|f| {
             let status = decisions.status_for(&f.bug_key);
-            if status == ReviewStatus::ApprovedFalsePositive {
+            if matches!(
+                status,
+                ReviewStatus::ApprovedFalsePositive | ReviewStatus::VerifiedFixed
+            ) {
                 return false;
             }
             if confirmed_only {
@@ -514,6 +522,9 @@ struct UnifiedReviewItem {
     is_visual_diff: bool,
     diff_status: Option<String>,
     diff_metrics: Option<String>,
+    is_verify_fix: bool,
+    verify_status: Option<String>,
+    verify_reason: Option<String>,
     images: ReviewImages,
     initial_status: &'static str,
     initial_note: String,
@@ -611,6 +622,9 @@ fn item_from_finding(
         is_visual_diff: false,
         diff_status: None,
         diff_metrics: None,
+        is_verify_fix: false,
+        verify_status: None,
+        verify_reason: None,
         images: ReviewImages {
             clean: img,
             annotated: None,
@@ -624,9 +638,138 @@ fn item_from_finding(
     }
 }
 
+fn item_from_verify_fix(
+    rec: &FixVerificationRecord,
+    image_prefix: &str,
+    decisions: &TriageDecisionSet,
+) -> UnifiedReviewItem {
+    let (severity, severity_rank) = match rec.status {
+        FixVerificationStatus::StillFailing => ("error", 2),
+        FixVerificationStatus::ChangedNeedsHumanSignOff => ("warn", 1),
+        FixVerificationStatus::Fixed => ("info", 0),
+    };
+    let diff_metrics = rec.diff_metrics.as_ref().map(|m| {
+        format!(
+            "changed {:.3}% ({}/{} px) · RMSE {:.2} · maxΔ {} · dims {}",
+            m.changed_ratio * 100.0,
+            m.changed_pixels,
+            m.total_pixels,
+            m.rmse,
+            m.max_channel_delta,
+            if m.dimensions_match {
+                "match"
+            } else {
+                "MISMATCH"
+            }
+        )
+    });
+    let clean_reason = sanitize_for_issue(&rec.reason);
+    let mut summary_parts = vec![format!(
+        "Verification: {} ({})",
+        rec.status.label(),
+        clean_reason
+    )];
+    if !rec.remaining_codes.is_empty() {
+        summary_parts.push(format!(
+            "Remaining: {}",
+            rec.remaining_codes
+                .iter()
+                .map(|c| sanitize_for_issue(c))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !rec.new_codes.is_empty() {
+        summary_parts.push(format!(
+            "New: {}",
+            rec.new_codes
+                .iter()
+                .map(|c| sanitize_for_issue(c))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let clean_title = sanitize_for_issue(&rec.title);
+    let title = if clean_title.is_empty() {
+        format!(
+            "[Verify][{}] {} @ {}#{}",
+            sanitize_for_issue(&rec.disc_id),
+            rec.status.label(),
+            sanitize_for_issue(&rec.script_stem),
+            rec.target_pc
+        )
+    } else {
+        clean_title
+    };
+    let before = sanitize_relative_image_path(image_prefix, rec.before_image.as_deref());
+    let after = sanitize_relative_image_path(image_prefix, rec.after_image.as_deref());
+    let diff = sanitize_relative_image_path(image_prefix, rec.diff_image.as_deref());
+    let strip = sanitize_relative_image_path(image_prefix, rec.strip_image.as_deref());
+    let status = decisions.status_for(&rec.bug_key);
+    let decision_note = decisions.note_for(&rec.bug_key);
+    let initial_note = if !decision_note.is_empty() {
+        sanitize_for_issue(decision_note)
+    } else {
+        sanitize_for_issue(&rec.note)
+    };
+    UnifiedReviewItem {
+        bug_key: sanitize_for_issue(&rec.bug_key),
+        source: "verify_fix",
+        source_label: "Verify Fix",
+        disc_id: sanitize_for_issue(&rec.disc_id),
+        severity,
+        severity_rank,
+        category: "verify_fix".to_string(),
+        code: format!("verify_{}", rec.status.as_str()),
+        title,
+        summary: summary_parts.join(" · "),
+        script_stem: sanitize_for_issue(&rec.script_stem),
+        pc: Some(rec.reached_pc),
+        occurrences: 1,
+        repro_command: sanitize_for_issue(&rec.repro_command),
+        is_visual_diff: false,
+        diff_status: None,
+        diff_metrics,
+        is_verify_fix: true,
+        verify_status: Some(rec.status.as_str().to_string()),
+        verify_reason: Some(clean_reason),
+        images: ReviewImages {
+            clean: after,
+            annotated: strip.clone(),
+            diff,
+            baseline: before,
+            side_by_side: strip,
+        },
+        initial_status: status.as_str(),
+        initial_note,
+        updated_at_unix_secs: decisions.updated_at_for(&rec.bug_key),
+    }
+}
+
 fn collect_unified_items(input: &ReviewDashboardInput<'_>) -> Vec<UnifiedReviewItem> {
+    collect_unified_items_with_verify_fix(input, None, "")
+}
+
+fn collect_unified_items_with_verify_fix(
+    input: &ReviewDashboardInput<'_>,
+    verify_fix_report: Option<&VerifyFixBatchReport>,
+    verify_fix_image_prefix: &str,
+) -> Vec<UnifiedReviewItem> {
     let mut items = Vec::new();
     let mut seen_keys = BTreeSet::new();
+
+    if let Some(vf_report) = verify_fix_report {
+        for rec in &vf_report.records {
+            let clean_key = sanitize_for_issue(&rec.bug_key);
+            if seen_keys.insert(clean_key) {
+                items.push(item_from_verify_fix(
+                    rec,
+                    verify_fix_image_prefix,
+                    input.decisions,
+                ));
+            }
+        }
+    }
 
     if let Some(report) = input.audit_report {
         for f in report.all_findings() {
@@ -725,6 +868,9 @@ fn collect_unified_items(input: &ReviewDashboardInput<'_>) -> Vec<UnifiedReviewI
                 is_visual_diff: true,
                 diff_status: Some(clean_status),
                 diff_metrics,
+                is_verify_fix: false,
+                verify_status: None,
+                verify_reason: None,
                 images: ReviewImages {
                     clean: cand.clone().or_else(|| base.clone()),
                     annotated: sbs.clone(),
@@ -789,6 +935,9 @@ fn collect_unified_items(input: &ReviewDashboardInput<'_>) -> Vec<UnifiedReviewI
             is_visual_diff: false,
             diff_status: None,
             diff_metrics: None,
+            is_verify_fix: false,
+            verify_status: None,
+            verify_reason: None,
             images: ReviewImages {
                 clean: sanitize_rel_standalone(loaded.clean_image_rel.as_deref()),
                 annotated: sanitize_rel_standalone(loaded.annotated_image_rel.as_deref()),
@@ -851,6 +1000,7 @@ pub fn format_fix_queue_markdown(input: &ReviewDashboardInput<'_>) -> String {
     let mut pending_count = 0usize;
     let mut fp_count = 0usize;
     let mut deferred_count = 0usize;
+    let mut verified_fixed_count = 0usize;
 
     for item in &items {
         match input.decisions.status_for(&item.bug_key) {
@@ -858,6 +1008,7 @@ pub fn format_fix_queue_markdown(input: &ReviewDashboardInput<'_>) -> String {
             ReviewStatus::Pending => pending_count += 1,
             ReviewStatus::ApprovedFalsePositive => fp_count += 1,
             ReviewStatus::Deferred => deferred_count += 1,
+            ReviewStatus::VerifiedFixed => verified_fixed_count += 1,
         }
     }
 
@@ -874,8 +1025,9 @@ pub fn format_fix_queue_markdown(input: &ReviewDashboardInput<'_>) -> String {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "- **Confirmed Fixes:** {} | **Pending:** {} | **Approved FP:** {} | **Deferred:** {} | **Total Items:** {}",
+        "- **Confirmed Fixes:** {} | **Signed Off Fixed:** {} | **Pending:** {} | **Approved FP:** {} | **Deferred:** {} | **Total Items:** {}",
         confirmed.len(),
+        verified_fixed_count,
         pending_count,
         fp_count,
         deferred_count,
@@ -926,20 +1078,21 @@ struct DashboardPayload<'a> {
     initial_decisions: &'a TriageDecisionSet,
 }
 
-/// Renders a 100% offline, self-contained single-file HTML human review dashboard.
-/// Contains zero external URLs or CDN references and safely escapes all embedded data.
-pub fn render_review_dashboard_html(input: &ReviewDashboardInput<'_>) -> String {
-    let clean_title = sanitize_for_issue(input.title);
+fn render_dashboard_from_items(
+    title: &str,
+    items: Vec<UnifiedReviewItem>,
+    initial_decisions: &TriageDecisionSet,
+) -> String {
+    let clean_title = sanitize_for_issue(title);
     let escaped_title = escape_html(&clean_title);
-    let items = collect_unified_items(input);
     let payload = DashboardPayload {
         title: clean_title,
         items,
-        initial_decisions: input.decisions,
+        initial_decisions,
     };
     let json_payload = encode_json_for_script_tag(&payload);
 
-    let mut html = String::with_capacity(24 * 1024 + json_payload.len());
+    let mut html = String::with_capacity(28 * 1024 + json_payload.len());
     html.push_str(DASHBOARD_HEAD_PREFIX);
     html.push_str(&escaped_title);
     html.push_str(DASHBOARD_HEAD_MID);
@@ -948,6 +1101,36 @@ pub fn render_review_dashboard_html(input: &ReviewDashboardInput<'_>) -> String 
     html.push_str(&json_payload);
     html.push_str(DASHBOARD_AFTER_JSON);
     html
+}
+
+/// Renders a 100% offline, self-contained single-file HTML human review dashboard.
+/// Contains zero external URLs or CDN references and safely escapes all embedded data.
+pub fn render_review_dashboard_html(input: &ReviewDashboardInput<'_>) -> String {
+    let items = collect_unified_items(input);
+    render_dashboard_from_items(input.title, items, input.decisions)
+}
+
+/// Renders the unified offline HTML review dashboard including optional fix-verification records
+/// (with interactive Before/After wipe slider and final sign-off controls).
+pub fn render_review_dashboard_with_verify_fix_html(
+    input: &ReviewDashboardInput<'_>,
+    verify_fix_report: Option<&VerifyFixBatchReport>,
+    verify_fix_image_prefix: &str,
+) -> String {
+    let items =
+        collect_unified_items_with_verify_fix(input, verify_fix_report, verify_fix_image_prefix);
+    render_dashboard_from_items(input.title, items, input.decisions)
+}
+
+/// Renders a standalone offline HTML dashboard focused on a [`VerifyFixBatchReport`].
+pub fn render_verify_fix_dashboard_html(
+    report: &VerifyFixBatchReport,
+    decisions: &TriageDecisionSet,
+    title: &str,
+    image_prefix: &str,
+) -> String {
+    let input = ReviewDashboardInput::new(title, decisions);
+    render_review_dashboard_with_verify_fix_html(&input, Some(report), image_prefix)
 }
 
 const DASHBOARD_HEAD_PREFIX: &str = r#"<!doctype html>
@@ -1018,6 +1201,7 @@ button:hover{border-color:var(--accent);background:var(--panel-alt)}
 button.primary{border-color:#2f81f7;background:#1f6feb;color:#fff}
 button.primary:hover{background:#388bfd}
 button.btn-fix.active{background:#9e2a2b;border-color:var(--err);color:#fff}
+button.btn-verified.active{background:#1f6f3b;border-color:#2ea043;color:#fff}
 button.btn-fp.active{background:#238636;border-color:var(--ok);color:#fff}
 button.btn-defer.active{background:#6e40c9;border-color:var(--defer);color:#fff}
 button.btn-pending.active{background:#30363d;border-color:var(--muted);color:#fff}
@@ -1126,6 +1310,88 @@ main{padding:16px 20px 60px;max-width:1400px;margin:0 auto}
 }
 .img-frame img{display:block;width:100%;height:auto;max-height:320px;object-fit:contain}
 .img-missing{font-size:12px;color:var(--muted);padding:24px}
+.wipe-wrap{
+  --wipe:50%;
+  position:relative;
+  background:#05070a;
+  border:1px solid var(--border);
+  border-radius:6px;
+  overflow:hidden;
+  user-select:none;
+  touch-action:none;
+  cursor:ew-resize;
+  line-height:0;
+}
+.wipe-after{
+  display:block;
+  width:100%;
+  height:auto;
+  max-height:320px;
+  object-fit:contain;
+  pointer-events:none;
+}
+.wipe-before-clip{
+  position:absolute;
+  inset:0;
+  clip-path:inset(0 calc(100% - var(--wipe)) 0 0);
+  pointer-events:none;
+}
+.wipe-before-img{
+  display:block;
+  width:100%;
+  height:100%;
+  object-fit:contain;
+}
+.wipe-line{
+  position:absolute;
+  top:0;
+  bottom:0;
+  left:var(--wipe);
+  width:2px;
+  background:#39d0d8;
+  box-shadow:0 0 6px rgba(57,208,216,0.85);
+  transform:translateX(-1px);
+  pointer-events:none;
+}
+.wipe-handle{
+  position:absolute;
+  top:50%;
+  left:50%;
+  width:26px;
+  height:26px;
+  border-radius:999px;
+  background:rgba(13,17,23,0.92);
+  border:2px solid #39d0d8;
+  color:#e6edf3;
+  font-size:11px;
+  font-weight:700;
+  line-height:22px;
+  text-align:center;
+  transform:translate(-50%,-50%);
+  box-shadow:0 2px 8px rgba(0,0,0,0.55);
+}
+.wipe-label{
+  position:absolute;
+  top:8px;
+  padding:2px 7px;
+  border-radius:999px;
+  background:rgba(13,17,23,0.82);
+  border:1px solid rgba(255,255,255,0.2);
+  color:#fff;
+  font-size:10px;
+  font-weight:700;
+  letter-spacing:0.06em;
+  line-height:1.3;
+  pointer-events:none;
+}
+.wipe-label-before{left:8px}
+.wipe-label-after{right:8px}
+.wipe-range{
+  width:100%;
+  margin:4px 0 0;
+  accent-color:#39d0d8;
+  cursor:ew-resize;
+}
 .details{display:flex;flex-direction:column;gap:9px;min-width:0}
 .badges{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .badge{
@@ -1141,9 +1407,21 @@ main{padding:16px 20px 60px;max-width:1400px;margin:0 auto}
 .badge.sev-warn{border-color:var(--warn);color:var(--warn)}
 .badge.sev-info{border-color:var(--info);color:var(--info)}
 .badge.st-confirmed_fix{border-color:var(--err);background:rgba(248,81,73,0.16);color:#ff9b96}
+.badge.st-verified_fixed{border-color:#2ea043;background:rgba(46,160,67,0.22);color:#7ee787}
 .badge.st-approved_false_positive{border-color:var(--ok);background:rgba(63,185,80,0.16);color:#7ee787}
 .badge.st-deferred{border-color:var(--defer);background:rgba(163,113,247,0.16);color:#d2a8ff}
 .badge.st-pending{color:var(--muted)}
+.badge.vf-fixed{border-color:var(--ok);background:rgba(63,185,80,0.18);color:#7ee787}
+.badge.vf-still_failing{border-color:var(--err);background:rgba(248,81,73,0.18);color:#ff9b96}
+.badge.vf-changed_needs_human_sign_off{border-color:var(--warn);background:rgba(210,153,34,0.18);color:#f2cc60}
+.vf-reason{
+  font-size:12px;
+  color:#e6edf3;
+  background:rgba(57,208,216,0.08);
+  border:1px solid rgba(57,208,216,0.32);
+  border-radius:6px;
+  padding:5px 8px;
+}
 .card-title{margin:0;font-size:15px;font-weight:650;word-break:break-word}
 .summary{margin:0;font-size:13px;color:#c9d1d9;word-break:break-word}
 .metrics{
@@ -1222,6 +1500,7 @@ const DASHBOARD_BODY_BEFORE_JSON: &str = r#"</h1>
     <div class="kpi"><div class="kpi-label">Total</div><div class="kpi-val" id="kpi-total">0</div></div>
     <div class="kpi"><div class="kpi-label">Pending</div><div class="kpi-val warn" id="kpi-pending">0</div></div>
     <div class="kpi"><div class="kpi-label">Confirmed Fix</div><div class="kpi-val err" id="kpi-fix">0</div></div>
+    <div class="kpi"><div class="kpi-label">Signed Off Fixed</div><div class="kpi-val ok" id="kpi-verified">0</div></div>
     <div class="kpi"><div class="kpi-label">Approved FP</div><div class="kpi-val ok" id="kpi-fp">0</div></div>
     <div class="kpi"><div class="kpi-label">Deferred</div><div class="kpi-val defer" id="kpi-defer">0</div></div>
     <div class="kpi"><div class="kpi-label">Visual Diffs</div><div class="kpi-val info" id="kpi-diffs">0</div></div>
@@ -1232,6 +1511,7 @@ const DASHBOARD_BODY_BEFORE_JSON: &str = r#"</h1>
       <option value="all">Status: All</option>
       <option value="pending">Pending</option>
       <option value="confirmed_fix">Confirmed Fix</option>
+      <option value="verified_fixed">Signed Off Fixed</option>
       <option value="approved_false_positive">Approved FP</option>
       <option value="deferred">Deferred</option>
     </select>
@@ -1246,7 +1526,7 @@ const DASHBOARD_BODY_BEFORE_JSON: &str = r#"</h1>
     <label class="check-wrap"><input type="checkbox" id="f-diff-only"> Visual Diff Only</label>
   </div>
   <div class="shortcuts">
-    Hotkeys: <kbd>F</kbd> Confirm Fix &middot; <kbd>A</kbd> Approved FP &middot; <kbd>D</kbd> Defer &middot; <kbd>J</kbd>/<kbd>K</kbd> Next/Prev &middot; <kbd>Space</kbd> Cycle View &middot; <kbd>Esc</kbd> Close Zoom
+    Hotkeys: <kbd>F</kbd> Confirm Fix / Reopen &middot; <kbd>S</kbd> Sign Off Fixed &middot; <kbd>A</kbd> Approved FP &middot; <kbd>D</kbd> Defer &middot; <kbd>J</kbd>/<kbd>K</kbd> Next/Prev &middot; <kbd>Space</kbd> Cycle View &middot; <kbd>Esc</kbd> Close Zoom
   </div>
 </header>
 <main>
@@ -1346,12 +1626,13 @@ const DASHBOARD_AFTER_JSON: &str = r##"</script>
   }
 
   function buildFixQueueMarkdown(){
-    let pending = 0, fp = 0, deferred = 0;
+    let pending = 0, fp = 0, deferred = 0, verified = 0;
     const confirmed = [];
     items.forEach(function(it){
       const d = decisions[it.bug_key];
       const st = d ? d.status : "pending";
       if (st === "confirmed_fix") confirmed.push(it);
+      else if (st === "verified_fixed") verified++;
       else if (st === "approved_false_positive") fp++;
       else if (st === "deferred") deferred++;
       else pending++;
@@ -1364,7 +1645,7 @@ const DASHBOARD_AFTER_JSON: &str = r##"</script>
     const lines = [
       "# " + dashboardTitle + " — Prioritized Fix Queue",
       "",
-      "- **Confirmed Fixes:** " + confirmed.length + " | **Pending:** " + pending + " | **Approved FP:** " + fp + " | **Deferred:** " + deferred + " | **Total Items:** " + items.length,
+      "- **Confirmed Fixes:** " + confirmed.length + " | **Signed Off Fixed:** " + verified + " | **Pending:** " + pending + " | **Approved FP:** " + fp + " | **Deferred:** " + deferred + " | **Total Items:** " + items.length,
       ""
     ];
     if (confirmed.length === 0) {
@@ -1382,19 +1663,38 @@ const DASHBOARD_AFTER_JSON: &str = r##"</script>
 
   function statusLabel(st){
     if (st === "confirmed_fix") return "Confirmed Fix";
+    if (st === "verified_fixed") return "Signed Off Fixed";
     if (st === "approved_false_positive") return "Approved FP";
     if (st === "deferred") return "Deferred";
     return "Pending";
   }
 
+  function verifyStatusLabel(st){
+    if (st === "fixed") return "Fixed";
+    if (st === "still_failing") return "Still Failing";
+    if (st === "changed_needs_human_sign_off") return "Needs Sign-Off";
+    return st || "Unknown";
+  }
+
   const activeViews = Object.create(null);
+  const wipePositions = Object.create(null);
   function availableViews(it){
     const views = [];
     const im = it.images || {};
-    if (im.clean) views.push({ key: "clean", label: "Clean", src: im.clean });
+    const hasPair = Boolean(im.baseline && im.clean);
+    if (it.is_verify_fix) {
+      if (hasPair) views.push({ key: "slider", label: "Before / After Slider", before: im.baseline, after: im.clean });
+      if (im.side_by_side || im.annotated) views.push({ key: "side_by_side", label: "3-Up Strip", src: im.side_by_side || im.annotated });
+      if (im.baseline) views.push({ key: "baseline", label: "Before", src: im.baseline });
+      if (im.clean) views.push({ key: "clean", label: "After", src: im.clean });
+      if (im.diff) views.push({ key: "diff", label: "Diff", src: im.diff });
+      return views;
+    }
+    if (hasPair) views.push({ key: "slider", label: "Before / After Slider", before: im.baseline, after: im.clean });
+    if (im.clean) views.push({ key: "clean", label: hasPair ? "After" : "Clean", src: im.clean });
     if (im.diff) views.push({ key: "diff", label: "Diff", src: im.diff });
-    if (im.annotated) views.push({ key: "annotated", label: "Annotated", src: im.annotated });
-    if (im.baseline) views.push({ key: "baseline", label: "Baseline", src: im.baseline });
+    if (im.annotated) views.push({ key: "annotated", label: hasPair ? "3-Up Strip" : "Annotated", src: im.annotated });
+    if (im.baseline) views.push({ key: "baseline", label: hasPair ? "Before" : "Baseline", src: im.baseline });
     if (im.side_by_side && !im.annotated) views.push({ key: "side_by_side", label: "Side-by-Side", src: im.side_by_side });
     return views;
   }
@@ -1436,11 +1736,12 @@ const DASHBOARD_AFTER_JSON: &str = r##"</script>
   let activeIndex = 0;
 
   function updateKpis(){
-    let pending = 0, fix = 0, fp = 0, defer = 0, diffs = 0;
+    let pending = 0, fix = 0, verified = 0, fp = 0, defer = 0, diffs = 0;
     items.forEach(function(it){
       if (it.is_visual_diff) diffs++;
       const st = decisions[it.bug_key] ? decisions[it.bug_key].status : "pending";
       if (st === "confirmed_fix") fix++;
+      else if (st === "verified_fixed") verified++;
       else if (st === "approved_false_positive") fp++;
       else if (st === "deferred") defer++;
       else pending++;
@@ -1448,6 +1749,7 @@ const DASHBOARD_AFTER_JSON: &str = r##"</script>
     document.getElementById("kpi-total").textContent = String(items.length);
     document.getElementById("kpi-pending").textContent = String(pending);
     document.getElementById("kpi-fix").textContent = String(fix);
+    document.getElementById("kpi-verified").textContent = String(verified);
     document.getElementById("kpi-fp").textContent = String(fp);
     document.getElementById("kpi-defer").textContent = String(defer);
     document.getElementById("kpi-diffs").textContent = String(diffs);
@@ -1553,21 +1855,118 @@ const DASHBOARD_AFTER_JSON: &str = r##"</script>
           bar.appendChild(btn);
         });
         media.appendChild(bar);
-        const frame = el("div", "img-frame");
-        const img = document.createElement("img");
-        img.loading = "lazy";
-        img.src = activeView.src;
-        img.alt = it.title + " (" + activeView.label + ")";
-        img.addEventListener("error", function(){
-          frame.innerHTML = "";
-          frame.appendChild(el("div", "img-missing", "Image unavailable: " + activeView.src));
-        });
-        frame.addEventListener("click", function(ev){
-          ev.stopPropagation();
-          openLightbox(activeView.src);
-        });
-        frame.appendChild(img);
-        media.appendChild(frame);
+        if (activeView && activeView.key === "slider") {
+          const savedPct = typeof wipePositions[it.bug_key] === "number" ? wipePositions[it.bug_key] : 50;
+          const wrap = el("div", "wipe-wrap");
+          wrap.style.setProperty("--wipe", savedPct + "%");
+
+          const afterImg = document.createElement("img");
+          afterImg.className = "wipe-after";
+          afterImg.loading = "lazy";
+          afterImg.draggable = false;
+          afterImg.src = activeView.after;
+          afterImg.alt = it.title + " (After)";
+
+          const clip = el("div", "wipe-before-clip");
+          const beforeImg = document.createElement("img");
+          beforeImg.className = "wipe-before-img";
+          beforeImg.loading = "lazy";
+          beforeImg.draggable = false;
+          beforeImg.src = activeView.before;
+          beforeImg.alt = it.title + " (Before)";
+          clip.appendChild(beforeImg);
+
+          const line = el("div", "wipe-line");
+          line.appendChild(el("div", "wipe-handle", "↔"));
+
+          const lblBefore = el("span", "wipe-label wipe-label-before", "BEFORE");
+          const lblAfter = el("span", "wipe-label wipe-label-after", "AFTER");
+
+          const range = document.createElement("input");
+          range.type = "range";
+          range.className = "wipe-range";
+          range.min = "0";
+          range.max = "100";
+          range.value = String(savedPct);
+          range.setAttribute("aria-label", "Before and after wipe position");
+
+          const applyWipe = function(pct){
+            const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+            wipePositions[it.bug_key] = clamped;
+            wrap.style.setProperty("--wipe", clamped + "%");
+            range.value = String(clamped);
+          };
+
+          const updateFromPointer = function(ev){
+            const rect = wrap.getBoundingClientRect();
+            if (rect.width > 0) {
+              applyWipe(((ev.clientX - rect.left) / rect.width) * 100);
+            }
+          };
+
+          let dragging = false;
+          wrap.addEventListener("pointerdown", function(ev){
+            ev.stopPropagation();
+            dragging = true;
+            if (wrap.setPointerCapture) {
+              try { wrap.setPointerCapture(ev.pointerId); } catch (_) {}
+            }
+            updateFromPointer(ev);
+          });
+          wrap.addEventListener("pointermove", function(ev){
+            if (!dragging) return;
+            ev.stopPropagation();
+            updateFromPointer(ev);
+          });
+          wrap.addEventListener("pointerup", function(ev){
+            dragging = false;
+            ev.stopPropagation();
+          });
+          wrap.addEventListener("pointercancel", function(){ dragging = false; });
+          wrap.addEventListener("click", function(ev){ ev.stopPropagation(); });
+          wrap.addEventListener("dblclick", function(ev){
+            ev.stopPropagation();
+            openLightbox(activeView.after);
+          });
+
+          range.addEventListener("input", function(ev){
+            ev.stopPropagation();
+            applyWipe(Number(range.value));
+          });
+          range.addEventListener("click", function(ev){ ev.stopPropagation(); });
+
+          const onErr = function(src){
+            wrap.innerHTML = "";
+            wrap.style.cursor = "default";
+            wrap.appendChild(el("div", "img-missing", "Image unavailable: " + src));
+          };
+          afterImg.addEventListener("error", function(){ onErr(activeView.after); });
+          beforeImg.addEventListener("error", function(){ onErr(activeView.before); });
+
+          wrap.appendChild(afterImg);
+          wrap.appendChild(clip);
+          wrap.appendChild(line);
+          wrap.appendChild(lblBefore);
+          wrap.appendChild(lblAfter);
+          media.appendChild(wrap);
+          media.appendChild(range);
+        } else {
+          const frame = el("div", "img-frame");
+          const img = document.createElement("img");
+          img.loading = "lazy";
+          img.src = activeView.src;
+          img.alt = it.title + " (" + activeView.label + ")";
+          img.addEventListener("error", function(){
+            frame.innerHTML = "";
+            frame.appendChild(el("div", "img-missing", "Image unavailable: " + activeView.src));
+          });
+          frame.addEventListener("click", function(ev){
+            ev.stopPropagation();
+            openLightbox(activeView.src);
+          });
+          frame.appendChild(img);
+          media.appendChild(frame);
+        }
         card.appendChild(media);
       }
 
@@ -1575,6 +1974,9 @@ const DASHBOARD_AFTER_JSON: &str = r##"</script>
       const badges = el("div", "badges");
       badges.appendChild(el("span", "badge sev-" + it.severity, it.severity.toUpperCase()));
       badges.appendChild(el("span", "badge st-" + st, statusLabel(st)));
+      if (it.is_verify_fix && it.verify_status) {
+        badges.appendChild(el("span", "badge vf-" + it.verify_status, verifyStatusLabel(it.verify_status)));
+      }
       badges.appendChild(el("span", "badge", it.source_label));
       badges.appendChild(el("span", "badge", it.disc_id));
       badges.appendChild(el("span", "badge", it.category + " / " + it.code));
@@ -1588,15 +1990,23 @@ const DASHBOARD_AFTER_JSON: &str = r##"</script>
 
       details.appendChild(el("h2", "card-title", it.title));
       details.appendChild(el("p", "summary", it.summary));
+      if (it.is_verify_fix && it.verify_reason) details.appendChild(el("div", "vf-reason", it.verify_reason));
       if (it.diff_metrics) details.appendChild(el("div", "metrics", it.diff_metrics));
 
       const triageRow = el("div", "triage-row");
-      [
+      const triageButtons = it.is_verify_fix ? [
+        { key: "verified_fixed", label: "Sign Off Fixed", cls: "btn-verified" },
+        { key: "confirmed_fix", label: "Reopen", cls: "btn-fix" },
+        { key: "deferred", label: "Defer (D)", cls: "btn-defer" },
+        { key: "pending", label: "Reset Pending", cls: "btn-pending" }
+      ] : [
         { key: "confirmed_fix", label: "Confirm Fix (F)", cls: "btn-fix" },
+        { key: "verified_fixed", label: "Sign Off Fixed (S)", cls: "btn-verified" },
         { key: "approved_false_positive", label: "Approved FP (A)", cls: "btn-fp" },
         { key: "deferred", label: "Defer (D)", cls: "btn-defer" },
         { key: "pending", label: "Reset Pending", cls: "btn-pending" }
-      ].forEach(function(opt){
+      ];
+      triageButtons.forEach(function(opt){
         const btn = el("button", opt.cls + (st === opt.key ? " active" : ""), opt.label);
         btn.type = "button";
         btn.addEventListener("click", function(ev){
@@ -1690,6 +2100,8 @@ const DASHBOARD_AFTER_JSON: &str = r##"</script>
       renderList(true);
     } else if (key === "f") {
       setStatus(active.bug_key, "confirmed_fix");
+    } else if (key === "s") {
+      setStatus(active.bug_key, "verified_fixed");
     } else if (key === "a") {
       setStatus(active.bug_key, "approved_false_positive");
     } else if (key === "d") {
@@ -2086,5 +2498,180 @@ mod tests {
             "BLJS-10238"
         );
         assert_eq!(infer_disc_id_from_filename("frame_01.png"), "UNKNOWN");
+    }
+
+    #[test]
+    fn verify_fix_dashboard_has_wipe_slider_signoff_xss_escaping_and_verified_fixed_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ogw_vf_review_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = tmp.join("triage-decisions.json");
+
+        let mut decisions = TriageDecisionSet::default();
+        decisions.upsert(TriageDecision {
+            bug_key: "vf_signed".to_string(),
+            status: ReviewStatus::VerifiedFixed,
+            note: "Signed off cleanly".to_string(),
+            updated_at_unix_secs: 500,
+        });
+        decisions.upsert(TriageDecision {
+            bug_key: "vf_open".to_string(),
+            status: ReviewStatus::ConfirmedFix,
+            note: "Still needs work".to_string(),
+            updated_at_unix_secs: 500,
+        });
+        decisions.save_to_path(&path).unwrap();
+        let reloaded = TriageDecisionSet::load_from_path(&path).unwrap();
+        assert_eq!(
+            reloaded.status_for("vf_signed"),
+            ReviewStatus::VerifiedFixed
+        );
+        assert_eq!(ReviewStatus::VerifiedFixed.as_str(), "verified_fixed");
+        assert_eq!(ReviewStatus::VerifiedFixed.label(), "Signed Off Fixed");
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let audit = sample_batch(vec![
+            sample_finding(
+                "vf_signed",
+                "ULJS-00293",
+                AuditSeverity::Error,
+                "pixel_solid_black_frame",
+                "older audit",
+            ),
+            sample_finding(
+                "vf_open",
+                "ULJS-00293",
+                AuditSeverity::Warn,
+                "offscreen_portrait",
+                "still broken",
+            ),
+        ]);
+        // VerifiedFixed is suppressed just like ApprovedFalsePositive.
+        let filtered = filter_report_by_decisions(&audit, &reloaded, false);
+        assert_eq!(filtered.total_findings, 1);
+        assert_eq!(filtered.games[0].findings[0].bug_key, "vf_open");
+        let confirmed = filter_report_by_decisions(&audit, &reloaded, true);
+        assert_eq!(confirmed.total_findings, 1);
+        assert_eq!(confirmed.games[0].findings[0].bug_key, "vf_open");
+
+        let md = format_fix_queue_markdown(&ReviewDashboardInput {
+            audit_report: Some(&audit),
+            pixel_qa_findings: &[],
+            human_flags: &[],
+            diff_report: None,
+            decisions: &reloaded,
+            title: "Verify Queue",
+            audit_image_prefix: "",
+            diff_image_prefix: "",
+        });
+        assert!(md.contains("**Confirmed Fixes:** 1"));
+        assert!(md.contains("**Signed Off Fixed:** 1"));
+        assert!(!md.contains("vf_signed"));
+
+        let xss_reason = "</script><script>alert('vf')</script> /Users/alice/secret.iso";
+        let vf_report = VerifyFixBatchReport::from_records(
+            "ULJS-00293",
+            vec![
+                FixVerificationRecord {
+                    bug_key: "vf_signed".to_string(),
+                    source: "human_flag".to_string(),
+                    disc_id: "ULJS-00293".to_string(),
+                    title: "Portrait crop <script>".to_string(),
+                    script_stem: "SCR_01".to_string(),
+                    target_pc: 42,
+                    reached_pc: 42,
+                    reached_target: true,
+                    choice_path: vec![],
+                    status: FixVerificationStatus::ChangedNeedsHumanSignOff,
+                    reason: xss_reason.to_string(),
+                    expected_codes: vec![],
+                    remaining_codes: vec![],
+                    new_codes: vec![],
+                    diff_metrics: None,
+                    before_image: Some("frames/before/vf_signed.png".to_string()),
+                    after_image: Some("frames/after/vf_signed.png".to_string()),
+                    diff_image: Some("diffs/vf_signed_diff.png".to_string()),
+                    strip_image: Some("diffs/vf_signed_strip.png".to_string()),
+                    note: "Check edge C:\\Users\\alice\\rom.iso".to_string(),
+                    repro_command: "cargo run --release -p ogw-cli -- verify-fix <iso>".to_string(),
+                },
+                FixVerificationRecord {
+                    bug_key: "vf_fail".to_string(),
+                    source: "confirmed_fix".to_string(),
+                    disc_id: "ULJS-00293".to_string(),
+                    title: "Still failing".to_string(),
+                    script_stem: "SCR_02".to_string(),
+                    target_pc: 10,
+                    reached_pc: 10,
+                    reached_target: true,
+                    choice_path: vec![],
+                    status: FixVerificationStatus::StillFailing,
+                    reason: "Expected defect code(s) still present".to_string(),
+                    expected_codes: vec!["pixel_solid_black_frame".to_string()],
+                    remaining_codes: vec!["pixel_solid_black_frame".to_string()],
+                    new_codes: vec![],
+                    diff_metrics: None,
+                    before_image: Some("frames/before/vf_fail.png".to_string()),
+                    after_image: Some("frames/after/vf_fail.png".to_string()),
+                    diff_image: Some("diffs/vf_fail_diff.png".to_string()),
+                    strip_image: Some("diffs/vf_fail_strip.png".to_string()),
+                    note: String::new(),
+                    repro_command: String::new(),
+                },
+            ],
+        );
+
+        let html =
+            render_verify_fix_dashboard_html(&vf_report, &reloaded, "Verify Fix Dashboard", "");
+        assert!(html.contains("wipe-wrap"));
+        assert!(html.contains("wipe-range"));
+        assert!(html.contains("Before / After Slider"));
+        assert!(html.contains("Sign Off Fixed"));
+        assert!(html.contains("Reopen"));
+        assert!(html.contains("verified_fixed"));
+        assert!(html.contains("frames/before/vf_signed.png"));
+        assert!(html.contains("frames/after/vf_signed.png"));
+        assert!(html.contains("diffs/vf_signed_strip.png"));
+        assert!(!html.contains("http://") && !html.contains("https://"));
+        assert!(!html.contains("<script>alert('vf')</script>"));
+        assert!(html.contains("\\u003c/script\\u003e"));
+        assert!(!html.contains("/Users/alice"));
+        assert!(!html.contains("C:\\Users\\alice"));
+
+        let combined = render_review_dashboard_with_verify_fix_html(
+            &ReviewDashboardInput {
+                audit_report: Some(&audit),
+                pixel_qa_findings: &[],
+                human_flags: &[],
+                diff_report: None,
+                decisions: &reloaded,
+                title: "Combined Review",
+                audit_image_prefix: "../audit/",
+                diff_image_prefix: "",
+            },
+            Some(&vf_report),
+            "../vf/",
+        );
+        assert!(combined.contains("../vf/frames/before/vf_signed.png"));
+        assert!(combined.contains("\"source\":\"verify_fix\""));
+        assert!(!combined.contains("http://") && !combined.contains("https://"));
+        // Verify deduplication inside embedded `items`: `vf_signed` appears once as `verify_fix`.
+        let marker = "<script id=\"ogw-review-data\" type=\"application/json\">";
+        let json_start = combined.find(marker).unwrap() + marker.len();
+        let json_end = combined[json_start..].find("</script>").unwrap() + json_start;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&combined[json_start..json_end]).unwrap();
+        let items = parsed["items"].as_array().unwrap();
+        let vf_matches: Vec<&serde_json::Value> = items
+            .iter()
+            .filter(|it| it["bug_key"] == "vf_signed")
+            .collect();
+        assert_eq!(vf_matches.len(), 1);
+        assert_eq!(vf_matches[0]["source"], "verify_fix");
     }
 }
