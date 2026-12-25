@@ -14,6 +14,8 @@ pub mod psp_tex;
 pub mod sup;
 pub mod text;
 pub mod tga;
+pub mod ui_skin;
+pub mod ui_upscale;
 pub mod vn_ui;
 
 pub use bitmap_font::{
@@ -36,21 +38,26 @@ pub use frame_qa::{
 };
 pub use gim::{decode_gim, DecodedGim, GfxError, GimPixelFormat, Result, GIM_MAGIC};
 pub use hub_ui::{
-    push_cg_fullscreen_ui, push_cg_gallery_grid_ui, push_confirm_dialog_ui,
-    push_flowchart_overlay_ui, push_gallery_header_overlay_ui, push_gallery_header_ui,
-    push_gen3_free_photo_ui, push_gen3_sns_browser_ui, push_load_slot_overlay_ui,
-    push_movie_theater_ui, push_music_gallery_ui, push_save_load_slot_overlay_ui,
-    push_save_load_slot_overlay_v2, push_settings_overlay_ui, push_title_screen_ui,
-    push_toradora_clock_hud_ui, push_toradora_extras_list_ui, CgCardView, CgFullscreenView,
-    ConfirmDialogView, FlowchartEdgeView, FlowchartNodeView, FlowchartOverlayView,
-    GalleryListItemView, Gen3FreePhotoHudView, Gen3SnsBrowserView, Gen3SnsPostCardView,
-    Gen3SnsRouteTabView, LoadSlotRowView, MusicDeckView, SaveSlotCardExtras, SettingsRowView,
-    TitleMenuItemView, TitleScreenView, ToradoraClockView, HIT_ACTION_A, HIT_ACTION_B,
-    HIT_ACTION_C, HIT_ACTION_D, HIT_ACTION_E, HIT_ACTION_F, HIT_ACTION_G, HIT_ACTION_H,
-    HIT_ACTION_I, HIT_ACTION_J, HIT_ACTION_K, HIT_ACTION_L, HIT_ACTION_M, HIT_ACTION_N,
-    HIT_ACTION_O, HIT_ACTION_P, HIT_ACTION_Q, HIT_ACTION_R, HIT_BACK, HIT_CONFIRM_CANCEL,
-    HIT_CONFIRM_OK, HIT_DELETE_BASE, HIT_SUBTAB_BASE, HIT_TAB_BASE, SETTINGS_SLIDER_W,
-    SETTINGS_SLIDER_X,
+    push_cg_fullscreen_ui, push_cg_fullscreen_ui_styled, push_cg_gallery_grid_ui,
+    push_cg_gallery_grid_ui_styled, push_confirm_dialog_ui, push_confirm_dialog_ui_styled,
+    push_flowchart_overlay_ui, push_flowchart_overlay_ui_styled, push_gallery_header_overlay_ui,
+    push_gallery_header_overlay_ui_styled, push_gallery_header_ui, push_gallery_header_ui_styled,
+    push_gen3_free_photo_ui, push_gen3_free_photo_ui_styled, push_gen3_sns_browser_ui,
+    push_gen3_sns_browser_ui_styled, push_load_slot_overlay_ui, push_movie_theater_ui,
+    push_movie_theater_ui_styled, push_music_gallery_ui, push_music_gallery_ui_styled,
+    push_save_load_slot_overlay_styled, push_save_load_slot_overlay_ui,
+    push_save_load_slot_overlay_v2, push_settings_overlay_ui, push_settings_overlay_ui_styled,
+    push_title_screen_ui, push_title_screen_ui_styled, push_toradora_clock_hud_ui,
+    push_toradora_clock_hud_ui_styled, push_toradora_extras_list_ui,
+    push_toradora_extras_list_ui_styled, CgCardView, CgFullscreenView, ConfirmDialogView,
+    FlowchartEdgeView, FlowchartNodeView, FlowchartOverlayView, GalleryListItemView,
+    Gen3FreePhotoHudView, Gen3SnsBrowserView, Gen3SnsPostCardView, Gen3SnsRouteTabView,
+    LoadSlotRowView, MusicDeckView, SaveSlotCardExtras, SettingsRowView, TitleMenuItemView,
+    TitleScreenView, ToradoraClockView, HIT_ACTION_A, HIT_ACTION_B, HIT_ACTION_C, HIT_ACTION_D,
+    HIT_ACTION_E, HIT_ACTION_F, HIT_ACTION_G, HIT_ACTION_H, HIT_ACTION_I, HIT_ACTION_J,
+    HIT_ACTION_K, HIT_ACTION_L, HIT_ACTION_M, HIT_ACTION_N, HIT_ACTION_O, HIT_ACTION_P,
+    HIT_ACTION_Q, HIT_ACTION_R, HIT_BACK, HIT_CONFIRM_CANCEL, HIT_CONFIRM_OK, HIT_DELETE_BASE,
+    HIT_SUBTAB_BASE, HIT_TAB_BASE, SETTINGS_SLIDER_W, SETTINGS_SLIDER_X,
 };
 pub use image_io::{
     decode_image_rgba, decode_png_rgba, downscale_rgba_bilinear, encode_png_rgba, DecodedRgbaImage,
@@ -91,17 +98,28 @@ pub use text::{BitmapGlyphProvider, GlyphAtlas, JapaneseFont, RasterizedGlyph, T
 pub use tga::{
     build_synthetic_grayscale_tga, decode_tga_grayscale, decode_tga_rgba, DecodedGrayscaleImage,
 };
+pub use ui_skin::{
+    compute_opaque_content_bounds, push_nine_slice, push_skinned_panel_box, push_sprite_slice,
+    slice_from_pixels, slice_full_texture, NineSliceInsets, SpriteFrameLayout, UiDialogueLayout,
+    UiPaletteTokens, UiRenderStyle, UiSkinSet, UiSpriteSlice, UiThemeMode, UiTitleButtonSprites,
+};
+pub use ui_upscale::{
+    PassthroughUiUpscaler, UiTextureMeta, UiTextureUpscaler, UiUpscaleConfig, UiUpscaleMethod,
+};
 pub use vn_ui::{
-    push_backlog_overlay_interactive, push_backlog_overlay_ui, push_banner_ui, push_banner_ui_at,
-    push_border_frame, push_choice_menu_ui, push_debug_inspector_ui, push_dialogue_box_ui,
-    push_dialogue_box_ui_with_options, push_mobile_touch_hud_ui,
-    push_mobile_touch_hud_ui_with_inset, push_movie_handoff_ui, push_mp_topic_menu_ui,
-    push_ois_choice_ui, push_ois_hit_indicator_ui, push_oreimo_document_ui, push_panel_box,
-    push_toradora_hud_ui, push_toradora_map_select_ui, push_tsukkomi_hud,
-    push_visual_debug_bounds_ui, BacklogEntryView, BacklogLineView, ChoiceButtonView,
-    DebugDiagnosticView, DebugInspectorView, DialogueBoxView, InventoryItemView,
-    MobileTouchHudView, MpTopicItemView, MpTopicMenuView, MpTopicOptionView, OisChoiceButtonView,
-    OreimoDocumentView, ToradoraHudView, ToradoraMapEventView, ToradoraMapSelectView,
-    TouchHudButton, TouchHudHitRect, TownMapPinView, TsukkomiHudView, UiHitRect,
-    VisualDebugBoundsView, VisualDebugBox,
+    push_backlog_overlay_interactive, push_backlog_overlay_interactive_styled,
+    push_backlog_overlay_ui, push_banner_ui, push_banner_ui_at, push_banner_ui_at_styled,
+    push_border_frame, push_choice_menu_ui, push_choice_menu_ui_styled, push_debug_inspector_ui,
+    push_dialogue_box_ui, push_dialogue_box_ui_styled, push_dialogue_box_ui_with_options,
+    push_mobile_touch_hud_ui, push_mobile_touch_hud_ui_with_inset, push_movie_handoff_ui,
+    push_mp_topic_menu_ui, push_mp_topic_menu_ui_styled, push_ois_choice_ui,
+    push_ois_choice_ui_styled, push_ois_hit_indicator_ui, push_oreimo_document_ui,
+    push_oreimo_document_ui_styled, push_panel_box, push_toradora_hud_ui,
+    push_toradora_hud_ui_styled, push_toradora_map_select_ui, push_toradora_map_select_ui_styled,
+    push_tsukkomi_hud, push_tsukkomi_hud_styled, push_visual_debug_bounds_ui, BacklogEntryView,
+    BacklogLineView, ChoiceButtonView, DebugDiagnosticView, DebugInspectorView, DialogueBoxView,
+    InventoryItemView, MobileTouchHudView, MpTopicItemView, MpTopicMenuView, MpTopicOptionView,
+    OisChoiceButtonView, OreimoDocumentView, ToradoraHudView, ToradoraMapEventView,
+    ToradoraMapSelectView, TouchHudButton, TouchHudHitRect, TownMapPinView, TsukkomiHudView,
+    UiHitRect, VisualDebugBoundsView, VisualDebugBox,
 };

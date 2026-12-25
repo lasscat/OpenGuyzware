@@ -1,15 +1,16 @@
 use ogw_gfx::{
-    push_cg_fullscreen_ui, push_cg_gallery_grid_ui, push_gallery_header_ui, push_movie_theater_ui,
-    push_music_gallery_ui, push_toradora_clock_hud_ui, push_toradora_extras_list_ui, CgCardView,
-    CgFullscreenView, DrawCommand, GalleryListItemView, MeshCommand, MusicDeckView, QuadCommand,
-    SceneCompositor, TextureRef, ToradoraClockView, HIT_ACTION_A, HIT_ACTION_B, HIT_ACTION_C,
-    HIT_ACTION_D, HIT_ACTION_E, HIT_ACTION_F, HIT_BACK, HIT_SUBTAB_BASE, HIT_TAB_BASE,
-    VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
+    push_cg_fullscreen_ui_styled, push_cg_gallery_grid_ui_styled, push_gallery_header_ui_styled,
+    push_movie_theater_ui_styled, push_music_gallery_ui_styled, push_toradora_clock_hud_ui_styled,
+    push_toradora_extras_list_ui_styled, CgCardView, CgFullscreenView, DrawCommand,
+    GalleryListItemView, MeshCommand, MusicDeckView, QuadCommand, SceneCompositor, TextureRef,
+    ToradoraClockView, HIT_ACTION_A, HIT_ACTION_B, HIT_ACTION_C, HIT_ACTION_D, HIT_ACTION_E,
+    HIT_ACTION_F, HIT_BACK, HIT_SUBTAB_BASE, HIT_TAB_BASE, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
 };
 
 use super::render::current_wall_clock_strings;
 use super::{
-    AudioOutputBackend, GalleryTab, PlayerAction, PlayerOverlayMode, ToradoraExtraTab, VnPlayerCore,
+    ui_render_style_for, AudioOutputBackend, GalleryTab, PlayerAction, PlayerOverlayMode,
+    ToradoraExtraTab, VnPlayerCore,
 };
 use crate::assets::UiSfxKind;
 use crate::portrait::MotionPortraitActor;
@@ -909,7 +910,8 @@ impl VnPlayerCore {
             } else {
                 None
             };
-            push_cg_fullscreen_ui(
+            let ui_style = ui_render_style_for(&self.settings, self.resolved_ui_skin.as_ref());
+            push_cg_fullscreen_ui_styled(
                 ui_quads,
                 &mut self.glyph_atlas,
                 &CgFullscreenView {
@@ -920,6 +922,7 @@ impl VnPlayerCore {
                     has_linked_audio: has_audio,
                 },
                 vp_scale,
+                &ui_style,
             );
             return;
         }
@@ -985,7 +988,8 @@ impl VnPlayerCore {
                 .unwrap_or_else(|| ("MP_YASUKO".into(), 1));
             let voice_rms = audio.map_or(0.0, AudioOutputBackend::current_voice_rms);
 
-            self.choice_hit_rects = push_toradora_clock_hud_ui(
+            let ui_style = ui_render_style_for(&self.settings, self.resolved_ui_skin.as_ref());
+            self.choice_hit_rects = push_toradora_clock_hud_ui_styled(
                 ui_quads,
                 &mut self.glyph_atlas,
                 &ToradoraClockView {
@@ -999,6 +1003,7 @@ impl VnPlayerCore {
                     voice_rms,
                 },
                 vp_scale,
+                &ui_style,
             );
             return;
         }
@@ -1057,13 +1062,17 @@ impl VnPlayerCore {
             return;
         }
 
-        let mut hits = push_gallery_header_ui(
-            ui_quads,
-            &mut self.glyph_atlas,
-            &tab_defs,
-            &status_right,
-            vp_scale,
-        );
+        let mut hits = {
+            let ui_style = ui_render_style_for(&self.settings, self.resolved_ui_skin.as_ref());
+            push_gallery_header_ui_styled(
+                ui_quads,
+                &mut self.glyph_atlas,
+                &tab_defs,
+                &status_right,
+                vp_scale,
+                &ui_style,
+            )
+        };
 
         match self.gallery_ui.tab {
             GalleryTab::Cg => {
@@ -1140,13 +1149,15 @@ impl VnPlayerCore {
                     total_pages,
                     total_groups
                 );
-                push_cg_gallery_grid_ui(
+                let ui_style = ui_render_style_for(&self.settings, self.resolved_ui_skin.as_ref());
+                push_cg_gallery_grid_ui_styled(
                     ui_quads,
                     &mut self.glyph_atlas,
                     &cards,
                     &page_label,
                     vp_scale,
                     &mut hits,
+                    &ui_style,
                 );
             }
             GalleryTab::Music => {
@@ -1215,13 +1226,15 @@ impl VnPlayerCore {
                     elapsed_secs: elapsed,
                     duration_secs: dur,
                 };
-                push_music_gallery_ui(
+                let ui_style = ui_render_style_for(&self.settings, self.resolved_ui_skin.as_ref());
+                push_music_gallery_ui_styled(
                     ui_quads,
                     &mut self.glyph_atlas,
                     &items,
                     &deck,
                     vp_scale,
                     &mut hits,
+                    &ui_style,
                 );
             }
             GalleryTab::Movies => {
@@ -1254,7 +1267,15 @@ impl VnPlayerCore {
                         active: false,
                     })
                     .collect();
-                push_movie_theater_ui(ui_quads, &mut self.glyph_atlas, &items, vp_scale, &mut hits);
+                let ui_style = ui_render_style_for(&self.settings, self.resolved_ui_skin.as_ref());
+                push_movie_theater_ui_styled(
+                    ui_quads,
+                    &mut self.glyph_atlas,
+                    &items,
+                    vp_scale,
+                    &mut hits,
+                    &ui_style,
+                );
             }
             GalleryTab::ToradoraExtras => {
                 let sub_idx = match self.gallery_ui.toradora_tab {
@@ -1334,7 +1355,9 @@ impl VnPlayerCore {
                         base_lbl
                     };
 
-                    push_toradora_extras_list_ui(
+                    let ui_style =
+                        ui_render_style_for(&self.settings, self.resolved_ui_skin.as_ref());
+                    push_toradora_extras_list_ui_styled(
                         ui_quads,
                         &mut self.glyph_atlas,
                         sub_idx,
@@ -1344,6 +1367,7 @@ impl VnPlayerCore {
                         0.0,
                         vp_scale,
                         &mut hits,
+                        &ui_style,
                     );
 
                     // If previewing a 3D `card.res.gz` rig, append `.fgeo2` stage prop + animated 3D `.fmdl`+`.fskl`+`.fmot` meshes!
@@ -1426,7 +1450,9 @@ impl VnPlayerCore {
                             )
                         })
                         .unwrap_or_else(|| "Toradora Album Voice".into());
-                    push_toradora_extras_list_ui(
+                    let ui_style =
+                        ui_render_style_for(&self.settings, self.resolved_ui_skin.as_ref());
+                    push_toradora_extras_list_ui_styled(
                         ui_quads,
                         &mut self.glyph_atlas,
                         sub_idx,
@@ -1436,6 +1462,7 @@ impl VnPlayerCore {
                         rms,
                         vp_scale,
                         &mut hits,
+                        &ui_style,
                     );
                 }
             }

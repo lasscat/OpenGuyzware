@@ -37,6 +37,10 @@ pub struct UserSettings {
     pub confirm_destructive_actions: bool,
     /// Preferred fullscreen display mode (`ogw-desktop` window toggle).
     pub fullscreen: bool,
+    /// When `false` (default), renders in-game menus, dialogue boxes, choices, and overlays
+    /// using the game's original native UI textures and palette (Legacy mode).
+    /// When `true`, uses OpenGuyzware's procedural HiDPI dark-slate Modern UI.
+    pub modern_ui: bool,
 }
 
 impl Default for UserSettings {
@@ -57,6 +61,7 @@ impl Default for UserSettings {
             dialogue_box_opacity: 1.0,
             confirm_destructive_actions: true,
             fullscreen: false,
+            modern_ui: false,
         }
     }
 }
@@ -80,6 +85,15 @@ impl UserSettings {
             }
         }
         self
+    }
+
+    /// Resolves the active in-game UI rendering mode (`Legacy` by default when `modern_ui` is `false`).
+    pub fn ui_theme_mode(&self) -> ogw_gfx::UiThemeMode {
+        if self.modern_ui {
+            ogw_gfx::UiThemeMode::Modern
+        } else {
+            ogw_gfx::UiThemeMode::Legacy
+        }
     }
 
     pub fn to_json(&self) -> Result<String> {
@@ -121,6 +135,7 @@ mod tests {
             dialogue_box_opacity: 0.1,
             confirm_destructive_actions: false,
             fullscreen: true,
+            modern_ui: true,
             ..Default::default()
         };
         let json = s.to_json().unwrap();
@@ -142,6 +157,8 @@ mod tests {
         assert!((loaded.dialogue_box_opacity - 0.35).abs() < 1e-5);
         assert!(!loaded.confirm_destructive_actions);
         assert!(loaded.fullscreen);
+        assert!(loaded.modern_ui);
+        assert_eq!(loaded.ui_theme_mode(), ogw_gfx::UiThemeMode::Modern);
 
         // Partial JSON uses sane defaults for missing fields
         let partial = UserSettings::from_json(r#"{"skip_unread": true}"#).unwrap();
@@ -153,5 +170,12 @@ mod tests {
         assert!((partial.dialogue_box_opacity - 1.0).abs() < 1e-5);
         assert!(partial.confirm_destructive_actions);
         assert!(!partial.fullscreen);
+        assert!(!partial.modern_ui);
+        assert_eq!(partial.ui_theme_mode(), ogw_gfx::UiThemeMode::Legacy);
+        assert!(!UserSettings::default().modern_ui);
+        assert_eq!(
+            UserSettings::default().ui_theme_mode(),
+            ogw_gfx::UiThemeMode::Legacy
+        );
     }
 }

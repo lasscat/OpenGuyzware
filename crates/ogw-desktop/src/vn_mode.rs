@@ -209,6 +209,21 @@ impl DesktopApp {
                     {
                         req_overlay_action = Some(PlayerAction::OpenSettings);
                     }
+                    let modern_ui = vn.core.is_modern_ui();
+                    let ui_chip_label = if modern_ui {
+                        "UI: Modern"
+                    } else {
+                        "UI: Legacy"
+                    };
+                    if ui
+                        .selectable_label(modern_ui, ui_chip_label)
+                        .on_hover_text(
+                            "Switch between Legacy (authentic native game UI, default) and Modern (OpenGuyzware procedural UI)",
+                        )
+                        .clicked()
+                    {
+                        vn.core.set_modern_ui(!modern_ui);
+                    }
                     if ui
                         .button("Hide")
                         .on_hover_text("Hide HUD & dialogue window (H)")

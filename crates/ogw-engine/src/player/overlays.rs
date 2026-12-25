@@ -2,16 +2,17 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use ogw_gfx::{
-    push_flowchart_overlay_ui, push_save_load_slot_overlay_v2, push_settings_overlay_ui,
-    push_title_screen_ui, FlowchartEdgeView, FlowchartNodeView, FlowchartOverlayView,
-    LoadSlotRowView, QuadCommand, SaveSlotCardExtras, SceneCompositor, SettingsRowView,
-    TitleMenuItemView, TitleScreenView, SETTINGS_SLIDER_W, SETTINGS_SLIDER_X,
+    push_flowchart_overlay_ui_styled, push_save_load_slot_overlay_styled,
+    push_settings_overlay_ui_styled, push_title_screen_ui_styled, FlowchartEdgeView,
+    FlowchartNodeView, FlowchartOverlayView, LoadSlotRowView, QuadCommand, SaveSlotCardExtras,
+    SceneCompositor, SettingsRowView, TitleMenuItemView, TitleScreenView, SETTINGS_SLIDER_W,
+    SETTINGS_SLIDER_X,
 };
 
 use super::render::format_generation_label;
 use super::{
-    AudioOutputBackend, PendingConfirmAction, PlayerAction, PlayerOverlayMode, TitleMenuItem,
-    VnPlayerCore, SAVE_SLOT_COUNT, SAVE_TOTAL_ROWS, SETTINGS_ROW_COUNT,
+    ui_render_style_for, AudioOutputBackend, PendingConfirmAction, PlayerAction, PlayerOverlayMode,
+    TitleMenuItem, VnPlayerCore, SAVE_SLOT_COUNT, SAVE_TOTAL_ROWS, SETTINGS_ROW_COUNT,
 };
 use crate::assets::UiSfxKind;
 use crate::flowchart::FlowchartNodeKind;
@@ -608,6 +609,7 @@ impl VnPlayerCore {
                     !self.settings.confirm_destructive_actions;
             }
             13 => self.settings.fullscreen = !self.settings.fullscreen,
+            14 => self.settings.modern_ui = !self.settings.modern_ui,
             _ => return,
         }
         self.persist_settings();
@@ -764,7 +766,8 @@ impl VnPlayerCore {
             "Up/Down/Click: Select  |  Enter/Space: Confirm  |  F8: Disc Switch"
         };
 
-        self.choice_hit_rects = push_title_screen_ui(
+        let ui_style = ui_render_style_for(&self.settings, self.resolved_ui_skin.as_ref());
+        self.choice_hit_rects = push_title_screen_ui_styled(
             ui_quads,
             &mut self.glyph_atlas,
             &TitleScreenView {
@@ -777,6 +780,7 @@ impl VnPlayerCore {
                 footer_hint,
             },
             vp_scale,
+            &ui_style,
         );
     }
 
@@ -924,7 +928,8 @@ impl VnPlayerCore {
 
         let is_save = self.overlay_mode == PlayerOverlayMode::SaveSlot;
         let can_toggle = self.return_mode == PlayerOverlayMode::InGame;
-        self.choice_hit_rects = push_save_load_slot_overlay_v2(
+        let ui_style = ui_render_style_for(&self.settings, self.resolved_ui_skin.as_ref());
+        self.choice_hit_rects = push_save_load_slot_overlay_styled(
             ui_quads,
             &mut self.glyph_atlas,
             is_save,
@@ -934,6 +939,7 @@ impl VnPlayerCore {
             page,
             TOTAL_ROWS.div_ceil(PER_PAGE),
             vp_scale,
+            &ui_style,
         );
     }
 
@@ -1047,7 +1053,8 @@ impl VnPlayerCore {
         } else {
             "ROUTE FLOWCHART"
         };
-        self.choice_hit_rects = push_flowchart_overlay_ui(
+        let ui_style = ui_render_style_for(&self.settings, self.resolved_ui_skin.as_ref());
+        self.choice_hit_rects = push_flowchart_overlay_ui_styled(
             ui_quads,
             &mut self.glyph_atlas,
             &FlowchartOverlayView {
@@ -1062,6 +1069,7 @@ impl VnPlayerCore {
                 selected_unlocked: sel_unlocked,
             },
             vp_scale,
+            &ui_style,
         );
     }
 
@@ -1125,6 +1133,11 @@ impl VnPlayerCore {
                 "Fullscreen".to_string()
             } else {
                 "Windowed".to_string()
+            },
+            if s.modern_ui {
+                "Modern (OpenGuyzware)".to_string()
+            } else {
+                "Legacy (Native)".to_string()
             },
         ];
 
@@ -1227,10 +1240,24 @@ impl VnPlayerCore {
                 bar_fill: None,
                 selected: self.settings_selected == 13,
             },
+            SettingsRowView {
+                index: 14,
+                label: "In-Game UI Mode",
+                value_text: &vals[14],
+                bar_fill: None,
+                selected: self.settings_selected == 14,
+            },
         ];
 
         let footer = "Settings auto-saved";
-        self.choice_hit_rects =
-            push_settings_overlay_ui(ui_quads, &mut self.glyph_atlas, &rows, footer, vp_scale);
+        let ui_style = ui_render_style_for(&self.settings, self.resolved_ui_skin.as_ref());
+        self.choice_hit_rects = push_settings_overlay_ui_styled(
+            ui_quads,
+            &mut self.glyph_atlas,
+            &rows,
+            footer,
+            vp_scale,
+            &ui_style,
+        );
     }
 }

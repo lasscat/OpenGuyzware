@@ -15,6 +15,7 @@ pub mod scene;
 pub mod script_host;
 pub mod settings;
 pub mod translation;
+pub mod ui_skin;
 
 pub use library::{GameLibrary, GameLibraryEntry, LibraryDiscEntry, LibraryScanReport};
 pub use patches::{
@@ -122,3 +123,4 @@ pub use translation::{
     ScriptTranslationCheck, ScriptTranslationFile, ScriptTranslationOverrides, TranslationEntry,
     TranslationEntryKind,
 };
+pub use ui_skin::{ResolvedUiSkin, UiSkinResolver};

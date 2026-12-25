@@ -2,15 +2,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ogw_gfx::{
     compose_phyre_scene_commands, lint_ui_layout, mat4_from_offset_yaw_scale, mat4_mul,
-    push_backlog_overlay_interactive, push_banner_ui, push_banner_ui_at, push_choice_menu_ui,
-    push_confirm_dialog_ui, push_dialogue_box_ui_with_options, push_mobile_touch_hud_ui_with_inset,
-    push_movie_handoff_ui, push_mp_topic_menu_ui, push_ois_choice_ui, push_ois_hit_indicator_ui,
-    push_oreimo_document_ui, push_panel_box, push_toradora_hud_ui, push_toradora_map_select_ui,
-    push_tsukkomi_hud, push_visual_debug_bounds_ui, BacklogEntryView, BlendMode, CameraTransform,
-    ChoiceButtonView, ConfirmDialogView, DialogueBoxView, DrawCommand, InventoryItemView,
-    MeshCommand, MobileTouchHudView, MpTopicItemView, MpTopicMenuView, MpTopicOptionView,
-    OisChoiceButtonView, OreimoDocumentView, PhyreRenderOptions, PhyreScenePart, PhyreSubmesh,
-    QuadCommand, SceneCompositor, TextRenderOptions, TextureRef, ToradoraHudView,
+    push_backlog_overlay_interactive_styled, push_banner_ui_at_styled, push_choice_menu_ui_styled,
+    push_confirm_dialog_ui_styled, push_dialogue_box_ui_styled,
+    push_mobile_touch_hud_ui_with_inset, push_movie_handoff_ui, push_mp_topic_menu_ui_styled,
+    push_ois_choice_ui_styled, push_ois_hit_indicator_ui, push_oreimo_document_ui_styled,
+    push_panel_box, push_toradora_hud_ui_styled, push_toradora_map_select_ui_styled,
+    push_tsukkomi_hud_styled, push_visual_debug_bounds_ui, BacklogEntryView, BlendMode,
+    CameraTransform, ChoiceButtonView, ConfirmDialogView, DialogueBoxView, DrawCommand,
+    InventoryItemView, MeshCommand, MobileTouchHudView, MpTopicItemView, MpTopicMenuView,
+    MpTopicOptionView, OisChoiceButtonView, OreimoDocumentView, PhyreRenderOptions, PhyreScenePart,
+    PhyreSubmesh, QuadCommand, SceneCompositor, TextRenderOptions, TextureRef, ToradoraHudView,
     ToradoraMapEventView, ToradoraMapSelectView, TownMapPinView, TsukkomiHudView, ViewportRect,
     VisualDebugBoundsView, VisualDebugBox, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
 };
@@ -18,7 +19,10 @@ use ogw_live2d::BlendMode as Live2dBlendMode;
 use ogw_motionportrait::FGEO2_SOLID_TEXTURE_KEY;
 use ogw_script::LayerSlot;
 
-use super::{AudioOutputBackend, GalleryTab, PlayerOverlayMode, ToradoraExtraTab, VnPlayerCore};
+use super::{
+    ui_render_style_for, AudioOutputBackend, GalleryTab, PlayerOverlayMode, ToradoraExtraTab,
+    VnPlayerCore,
+};
 use crate::assets::Gen3PhyrePartRole;
 use crate::save::OreimoDocumentKind;
 use crate::scene::{
@@ -72,7 +76,16 @@ impl VnPlayerCore {
         if self.compositor_cache_dirty {
             compositor.clear_texture_cache();
             self.portrait_gpu_keys.clear();
+            self.ui_skin_textures_uploaded = false;
             self.compositor_cache_dirty = false;
+        }
+        if !self.settings.modern_ui && !self.ui_skin_textures_uploaded {
+            if let Some(resolved) = &self.resolved_ui_skin {
+                for (key, gim) in &resolved.textures {
+                    compositor.ensure_texture(device, queue, key, gim.width, gim.height, &gim.rgba);
+                }
+            }
+            self.ui_skin_textures_uploaded = true;
         }
         if self.transition_snapshot_dirty {
             compositor.invalidate_transition_snapshot();
@@ -134,6 +147,8 @@ impl VnPlayerCore {
             self.render_debug_inspector(&mut ui_quads, vp.scale, &[]);
         }
 
+        let ui_style = ui_render_style_for(&self.settings, self.resolved_ui_skin.as_ref());
+
         if let Some((ref msg, rem)) = self.toast_message {
             let a = rem.clamp(0.0, 1.0);
             if a > 0.01 && !msg.is_empty() {
@@ -157,34 +172,85 @@ impl VnPlayerCore {
                 } else {
                     228.0
                 };
-                push_panel_box(
-                    &mut ui_quads,
-                    [toast_x, toast_y, toast_w, toast_h],
-                    [0.04, 0.07, 0.14, 0.90 * a],
-                    [0.58, 0.84, 1.0, 0.80 * a],
-                    0.8,
-                    0.26 * a,
-                    true,
-                );
-                ui_quads.push(QuadCommand::solid_hud(
-                    [toast_x, toast_y, 2.5, toast_h],
-                    [0.50, 0.88, 1.0, 0.95 * a],
-                ));
-                self.glyph_atlas.push_plain_text(
-                    &mut ui_quads,
-                    &fitted,
-                    toast_x + (toast_w - tw) * 0.5,
-                    toast_y + 3.2,
-                    font_size,
-                    vp.scale,
-                    [1.0, 0.98, 0.92, a],
-                    true,
-                );
+                if let Some(skin) = ui_style.active_legacy_skin() {
+                    let pal = skin.palette;
+                    push_panel_box(
+                        &mut ui_quads,
+                        [toast_x, toast_y, toast_w, toast_h],
+                        [
+                            pal.panel_fill[0],
+                            pal.panel_fill[1],
+                            pal.panel_fill[2],
+                            pal.panel_fill[3] * a,
+                        ],
+                        [
+                            pal.panel_border[0],
+                            pal.panel_border[1],
+                            pal.panel_border[2],
+                            pal.panel_border[3] * a,
+                        ],
+                        0.8,
+                        if pal.is_light_surface {
+                            0.14 * a
+                        } else {
+                            0.26 * a
+                        },
+                        true,
+                    );
+                    ui_quads.push(QuadCommand::solid_hud(
+                        [toast_x, toast_y, 2.5, toast_h],
+                        [
+                            pal.accent_rgb[0],
+                            pal.accent_rgb[1],
+                            pal.accent_rgb[2],
+                            0.95 * a,
+                        ],
+                    ));
+                    self.glyph_atlas.push_plain_text_styled(
+                        &mut ui_quads,
+                        &fitted,
+                        toast_x + (toast_w - tw) * 0.5,
+                        toast_y + 3.2,
+                        font_size,
+                        vp.scale,
+                        [
+                            pal.body_text[0],
+                            pal.body_text[1],
+                            pal.body_text[2],
+                            pal.body_text[3] * a,
+                        ],
+                        pal.body_shadow.map(|s| [s[0], s[1], s[2], s[3] * a]),
+                    );
+                } else {
+                    push_panel_box(
+                        &mut ui_quads,
+                        [toast_x, toast_y, toast_w, toast_h],
+                        [0.04, 0.07, 0.14, 0.90 * a],
+                        [0.58, 0.84, 1.0, 0.80 * a],
+                        0.8,
+                        0.26 * a,
+                        true,
+                    );
+                    ui_quads.push(QuadCommand::solid_hud(
+                        [toast_x, toast_y, 2.5, toast_h],
+                        [0.50, 0.88, 1.0, 0.95 * a],
+                    ));
+                    self.glyph_atlas.push_plain_text(
+                        &mut ui_quads,
+                        &fitted,
+                        toast_x + (toast_w - tw) * 0.5,
+                        toast_y + 3.2,
+                        font_size,
+                        vp.scale,
+                        [1.0, 0.98, 0.92, a],
+                        true,
+                    );
+                }
             }
         }
 
         if let Some((pending, selected_confirm)) = self.pending_confirm {
-            self.choice_hit_rects = push_confirm_dialog_ui(
+            self.choice_hit_rects = push_confirm_dialog_ui_styled(
                 &mut ui_quads,
                 &mut self.glyph_atlas,
                 &ConfirmDialogView {
@@ -196,6 +262,7 @@ impl VnPlayerCore {
                     destructive: pending.is_destructive(),
                 },
                 vp.scale,
+                &ui_style,
             );
         }
 
@@ -1061,6 +1128,7 @@ impl VnPlayerCore {
         }
 
         // 6. HiDPI VN UI overlays (skipped when `ui_hidden == true`)
+        let ui_style = ui_render_style_for(&self.settings, self.resolved_ui_skin.as_ref());
         let state = self.runtime.state();
         if !self.runtime.ui_hidden {
             let inv_views: Vec<InventoryItemView<'_>> = state
@@ -1122,7 +1190,7 @@ impl VnPlayerCore {
                 || self.inventory_open
                 || (state.map_overlay_active && !pin_views.is_empty())
             {
-                push_toradora_hud_ui(
+                push_toradora_hud_ui_styled(
                     ui_quads,
                     &mut self.glyph_atlas,
                     &ToradoraHudView {
@@ -1139,6 +1207,7 @@ impl VnPlayerCore {
                         map_event_labels: &map_labels,
                     },
                     vp_scale,
+                    &ui_style,
                 );
             }
 
@@ -1147,7 +1216,7 @@ impl VnPlayerCore {
                 if self.show_touch_hud {
                     let top_inset_virtual =
                         (self.touch_hud_top_inset_px.max(0.0) / vp_scale.max(0.5)).clamp(0.0, 28.0);
-                    push_banner_ui_at(
+                    push_banner_ui_at_styled(
                         ui_quads,
                         &mut self.glyph_atlas,
                         banner,
@@ -1155,14 +1224,18 @@ impl VnPlayerCore {
                         Some(8.0),
                         25.0 + top_inset_virtual,
                         vp_scale,
+                        &ui_style,
                     );
                 } else {
-                    push_banner_ui(
+                    push_banner_ui_at_styled(
                         ui_quads,
                         &mut self.glyph_atlas,
                         banner,
                         banner_alpha,
+                        None,
+                        5.0,
                         vp_scale,
+                        &ui_style,
                     );
                 }
             } else if let (Some(ref key), Some(ref img)) =
@@ -1197,7 +1270,16 @@ impl VnPlayerCore {
             if let Some(ref toast) = state.keyword_toast {
                 let toast_alpha = toast.remaining_secs.clamp(0.0, 1.0);
                 let msg = format!("キーワード取得: {}", toast.display_name);
-                push_banner_ui(ui_quads, &mut self.glyph_atlas, &msg, toast_alpha, vp_scale);
+                push_banner_ui_at_styled(
+                    ui_quads,
+                    &mut self.glyph_atlas,
+                    &msg,
+                    toast_alpha,
+                    None,
+                    5.0,
+                    vp_scale,
+                    &ui_style,
+                );
             }
 
             // Gen 2.0c (*Haganai Portable*) Neighbor's Club `AAA` floating speech bubbles (`OP 1012`).
@@ -1251,7 +1333,25 @@ impl VnPlayerCore {
                     } else {
                         None
                     };
-                    let text_left_inset = if win_face.is_some() { 96.0 } else { 0.0 };
+                    let (face_rect, text_left_inset) = if win_face.is_some() {
+                        if let Some(skin) = ui_style.active_legacy_skin() {
+                            let layout = skin.dialogue_layout;
+                            let rect = if layout.window_face_rect[2] > 4.0
+                                && layout.window_face_rect[3] > 4.0
+                            {
+                                layout.window_face_rect
+                            } else {
+                                [18.0, 194.0, 80.0, 64.0]
+                            };
+                            let base_text_x = layout.box_rect[0] + layout.text_padding[0].max(0.0);
+                            let inset = (rect[0] + rect[2] + 8.0 - base_text_x).max(8.0);
+                            (rect, inset)
+                        } else {
+                            ([18.0, 194.0, 80.0, 64.0], 96.0)
+                        }
+                    } else {
+                        ([18.0, 194.0, 80.0, 64.0], 0.0)
+                    };
                     let mouth = dlg.sample_mouth_open(self.runtime.external_voice_rms());
                     let effective_alpha =
                         (state.window_alpha * self.settings.dialogue_box_opacity).clamp(0.0, 1.0);
@@ -1260,8 +1360,9 @@ impl VnPlayerCore {
                         ruby_scale: 0.48,
                         line_height_mult: 1.22,
                         font_scale: self.settings.font_scale,
+                        ..TextRenderOptions::default()
                     };
-                    push_dialogue_box_ui_with_options(
+                    push_dialogue_box_ui_styled(
                         ui_quads,
                         &mut self.glyph_atlas,
                         &DialogueBoxView {
@@ -1280,6 +1381,7 @@ impl VnPlayerCore {
                         vp_scale,
                         self.elapsed_secs,
                         text_opts,
+                        &ui_style,
                     );
                     // Gen 3.0 transparent dialogue-window face inset (`script_window_face.dat`).
                     if let Some((path, img)) = win_face {
@@ -1289,7 +1391,7 @@ impl VnPlayerCore {
                         let alpha = state.window_alpha.clamp(0.0, 1.0);
                         ui_quads.push(QuadCommand::textured_hud(
                             key,
-                            [18.0, 194.0, 80.0, 64.0],
+                            face_rect,
                             [1.0, 1.0, 1.0, alpha],
                         ));
                     }
@@ -1317,12 +1419,13 @@ impl VnPlayerCore {
                         selected: ch.selected == cancel.index,
                     });
                 }
-                self.choice_hit_rects = push_choice_menu_ui(
+                self.choice_hit_rects = push_choice_menu_ui_styled(
                     ui_quads,
                     &mut self.glyph_atlas,
                     &btns,
                     ch.is_debug_menu,
                     vp_scale,
+                    &ui_style,
                 );
             }
 
@@ -1337,8 +1440,13 @@ impl VnPlayerCore {
                         selected: ois.selected == o.index,
                     })
                     .collect();
-                self.choice_hit_rects =
-                    push_ois_choice_ui(ui_quads, &mut self.glyph_atlas, &btns, vp_scale);
+                self.choice_hit_rects = push_ois_choice_ui_styled(
+                    ui_quads,
+                    &mut self.glyph_atlas,
+                    &btns,
+                    vp_scale,
+                    &ui_style,
+                );
             }
 
             // Gen 1.1 Toradora town-map hub / Gen 2.0c `OP 1005` / Gen 2.2 `OP 1003` Map Select overlay.
@@ -1359,7 +1467,7 @@ impl VnPlayerCore {
                             selected: ms.selected == i,
                         })
                         .collect();
-                    self.choice_hit_rects = push_toradora_map_select_ui(
+                    self.choice_hit_rects = push_toradora_map_select_ui_styled(
                         ui_quads,
                         &mut self.glyph_atlas,
                         &ToradoraMapSelectView {
@@ -1369,6 +1477,7 @@ impl VnPlayerCore {
                             events: &events,
                         },
                         vp_scale,
+                        &ui_style,
                     );
                 } else {
                     let labels: Vec<String> = ms
@@ -1393,12 +1502,13 @@ impl VnPlayerCore {
                             selected: ms.selected == i,
                         })
                         .collect();
-                    self.choice_hit_rects = push_choice_menu_ui(
+                    self.choice_hit_rects = push_choice_menu_ui_styled(
                         ui_quads,
                         &mut self.glyph_atlas,
                         &btns,
                         false,
                         vp_scale,
+                        &ui_style,
                     );
                 }
             }
@@ -1430,8 +1540,14 @@ impl VnPlayerCore {
                         selected: aaa.selected == i,
                     })
                     .collect();
-                self.choice_hit_rects =
-                    push_choice_menu_ui(ui_quads, &mut self.glyph_atlas, &btns, false, vp_scale);
+                self.choice_hit_rects = push_choice_menu_ui_styled(
+                    ui_quads,
+                    &mut self.glyph_atlas,
+                    &btns,
+                    false,
+                    vp_scale,
+                    &ui_style,
+                );
             }
 
             if let Some(ref mp_menu) = state.mp_topic_menu {
@@ -1465,7 +1581,7 @@ impl VnPlayerCore {
                     } else {
                         (None, Vec::new())
                     };
-                self.choice_hit_rects = push_mp_topic_menu_ui(
+                self.choice_hit_rects = push_mp_topic_menu_ui_styled(
                     ui_quads,
                     &mut self.glyph_atlas,
                     &MpTopicMenuView {
@@ -1475,12 +1591,13 @@ impl VnPlayerCore {
                         options: &opt_views,
                     },
                     vp_scale,
+                    &ui_style,
                 );
             }
 
             if let Some(ref doc) = state.document_popup {
                 if doc.visible {
-                    push_oreimo_document_ui(
+                    push_oreimo_document_ui_styled(
                         ui_quads,
                         &mut self.glyph_atlas,
                         &OreimoDocumentView {
@@ -1492,6 +1609,7 @@ impl VnPlayerCore {
                         },
                         vp_scale,
                         self.elapsed_secs,
+                        &ui_style,
                     );
                 }
             }
@@ -1513,7 +1631,7 @@ impl VnPlayerCore {
                 } else {
                     0.0
                 };
-                push_tsukkomi_hud(
+                push_tsukkomi_hud_styled(
                     ui_quads,
                     &mut self.glyph_atlas,
                     &TsukkomiHudView {
@@ -1522,6 +1640,7 @@ impl VnPlayerCore {
                     },
                     vp_scale,
                     self.elapsed_secs,
+                    &ui_style,
                 );
             }
 
@@ -1550,13 +1669,14 @@ impl VnPlayerCore {
                         is_playing: self.backlog_playing_entry == Some(i),
                     })
                     .collect();
-                self.backlog_hit_rects = push_backlog_overlay_interactive(
+                self.backlog_hit_rects = push_backlog_overlay_interactive_styled(
                     ui_quads,
                     &mut self.glyph_atlas,
                     &views,
                     self.runtime.backlog_scroll,
                     vp_scale,
                     self.show_touch_hud,
+                    &ui_style,
                 );
             }
 

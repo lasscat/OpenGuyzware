@@ -102,6 +102,22 @@ impl UiOverlayTarget {
     }
 }
 
+/// In-game UI rendering mode selectable on the CLI (`--ui-mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum CliUiMode {
+    /// Native game UI textures and layouts (default)
+    #[default]
+    Legacy,
+    /// OpenGuyzware procedural UI (opt-in)
+    Modern,
+}
+
+impl CliUiMode {
+    pub fn is_modern(self) -> bool {
+        matches!(self, Self::Modern)
+    }
+}
+
 #[derive(Args, Debug, Clone)]
 pub struct CaptureFramesArgs {
     /// Path to a .iso file or extracted PSP/PS3 game directory
@@ -127,6 +143,9 @@ pub struct CaptureFramesArgs {
     /// Enable the slim mobile touch HUD bar during capture
     #[arg(long)]
     pub touch_hud: bool,
+    /// In-game UI rendering mode: native game textures (legacy, default) or OpenGuyzware procedural UI (modern)
+    #[arg(long, value_enum, default_value_t = CliUiMode::Legacy)]
+    pub ui_mode: CliUiMode,
     /// Optional custom .ttf/.otf/.ttc font override used during capture
     #[arg(long)]
     pub font: Option<PathBuf>,
@@ -1202,6 +1221,7 @@ pub fn cmd_capture_frames(args: CaptureFramesArgs) -> Result<(), Box<dyn std::er
         args.touch_hud,
         DiagnosticConfig::default(),
     )?;
+    player.settings.modern_ui = args.ui_mode.is_modern();
     if args.touch_hud {
         player.show_touch_hud = true;
     }
@@ -1567,5 +1587,53 @@ mod tests {
         assert_eq!(decoded.height, h);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_capture_frames_ui_mode_defaults_to_legacy_and_accepts_modern() {
+        let default_cli =
+            crate::Cli::try_parse_from(["ogw-cli", "capture-frames", "game.iso"]).unwrap();
+        let crate::Commands::CaptureFrames(default_args) = default_cli.command else {
+            panic!("expected CaptureFrames subcommand");
+        };
+        assert_eq!(default_args.ui_mode, CliUiMode::Legacy);
+        assert!(!default_args.ui_mode.is_modern());
+
+        let legacy_cli = crate::Cli::try_parse_from([
+            "ogw-cli",
+            "capture-frames",
+            "game.iso",
+            "--ui-mode",
+            "legacy",
+        ])
+        .unwrap();
+        let crate::Commands::CaptureFrames(legacy_args) = legacy_cli.command else {
+            panic!("expected CaptureFrames subcommand");
+        };
+        assert_eq!(legacy_args.ui_mode, CliUiMode::Legacy);
+        assert!(!legacy_args.ui_mode.is_modern());
+
+        let modern_cli = crate::Cli::try_parse_from([
+            "ogw-cli",
+            "capture-frames",
+            "game.iso",
+            "--ui-mode",
+            "modern",
+        ])
+        .unwrap();
+        let crate::Commands::CaptureFrames(modern_args) = modern_cli.command else {
+            panic!("expected CaptureFrames subcommand");
+        };
+        assert_eq!(modern_args.ui_mode, CliUiMode::Modern);
+        assert!(modern_args.ui_mode.is_modern());
+
+        assert!(crate::Cli::try_parse_from([
+            "ogw-cli",
+            "capture-frames",
+            "game.iso",
+            "--ui-mode",
+            "invalid",
+        ])
+        .is_err());
     }
 }

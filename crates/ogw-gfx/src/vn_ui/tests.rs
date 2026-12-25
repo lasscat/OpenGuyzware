@@ -679,3 +679,798 @@ fn toradora_map_select_exploration_modes_pass_layout_lint() {
     let f9 = lint_ui_layout(&q9, &h9);
     assert!(f9.is_empty(), "9-event QA flags: {f9:?}");
 }
+
+fn synthetic_light_anime_skin() -> crate::ui_skin::UiSkinSet {
+    use crate::ui_skin::{
+        slice_from_pixels, NineSliceInsets, SpriteFrameLayout, UiDialogueLayout, UiPaletteTokens,
+        UiSkinSet,
+    };
+
+    let panel_slice = |key: &str| {
+        slice_from_pixels(key, 128, 64, [0, 0, 128, 64], true).with_nine_slice(NineSliceInsets {
+            left: 8.0,
+            top: 8.0,
+            right: 8.0,
+            bottom: 8.0,
+        })
+    };
+
+    UiSkinSet {
+        skin_id: "synthetic-light-anime".into(),
+        palette: UiPaletteTokens::light_anime_default(),
+        dialogue_layout: UiDialogueLayout {
+            box_rect: [10.0, 184.0, 460.0, 80.0],
+            nameplate_integrated: true,
+            nameplate_rect: [18.0, 174.0, 124.0, 18.0],
+            text_padding: [12.0, 14.0, 12.0, 8.0],
+            wait_cursor_pos: [446.0, 244.0],
+            wait_cursor_size: [14.0, 14.0],
+            status_row_pos: [462.0, 172.0],
+            window_face_rect: [14.0, 188.0, 56.0, 72.0],
+        },
+        dialogue_window: Some(panel_slice("ui_win")),
+        dialogue_window_notice: Some(panel_slice("ui_win_notice")),
+        dialogue_nameplate: None,
+        dialogue_wait_cursor: Some(
+            slice_from_pixels("ui_wait", 32, 66, [0, 0, 32, 66], false)
+                .with_frames(SpriteFrameLayout::VerticalStrip { frames: 3 }),
+        ),
+        status_auto: Some(slice_from_pixels("ui_auto", 64, 18, [0, 0, 64, 18], false)),
+        status_skip: Some(slice_from_pixels("ui_skip", 64, 18, [0, 0, 64, 18], false)),
+        status_auto_skip: Some(slice_from_pixels(
+            "ui_auto_skip",
+            96,
+            18,
+            [0, 0, 96, 18],
+            false,
+        )),
+        window_face_frame: Some(panel_slice("ui_wf")),
+        choice_normal: Some(panel_slice("ui_ch_n")),
+        choice_selected: Some(panel_slice("ui_ch_s")),
+        choice_visited: Some(panel_slice("ui_ch_v")),
+        choice_disabled: Some(panel_slice("ui_ch_d")),
+        choice_compact_normal: Some(panel_slice("ui_ch_cn")),
+        choice_compact_selected: Some(panel_slice("ui_ch_cs")),
+        ois_icons: Some(
+            slice_from_pixels("ui_ois", 64, 192, [0, 0, 64, 192], false)
+                .with_frames(SpriteFrameLayout::VerticalStrip { frames: 3 }),
+        ),
+        ois_focus: Some(slice_from_pixels(
+            "ui_ois_focus",
+            110,
+            40,
+            [0, 0, 110, 40],
+            false,
+        )),
+        document_memo_frame: Some(panel_slice("ui_memo")),
+        document_mail_frame: Some(panel_slice("ui_mail")),
+        toradora_hud_plate: Some(panel_slice("ui_hud_plate")),
+        toradora_item_window: Some(panel_slice("ui_item_win")),
+        toradora_topic_on: Some(panel_slice("ui_topic_on")),
+        toradora_topic_off: Some(panel_slice("ui_topic_off")),
+        backlog_bg: Some(slice_from_pixels(
+            "ui_bl_bg",
+            480,
+            272,
+            [0, 0, 480, 272],
+            false,
+        )),
+        backlog_row_frame: Some(panel_slice("ui_bl_row")),
+        backlog_voice_on: Some(slice_from_pixels(
+            "ui_bl_von",
+            24,
+            16,
+            [0, 0, 24, 16],
+            false,
+        )),
+        backlog_voice_off: Some(slice_from_pixels(
+            "ui_bl_voff",
+            24,
+            16,
+            [0, 0, 24, 16],
+            false,
+        )),
+        scrollbar_track: Some(slice_from_pixels(
+            "ui_sb_track",
+            8,
+            64,
+            [0, 0, 8, 64],
+            false,
+        )),
+        scrollbar_thumb: Some(slice_from_pixels(
+            "ui_sb_thumb",
+            8,
+            24,
+            [0, 0, 8, 24],
+            false,
+        )),
+        cursor_sprite: Some(slice_from_pixels(
+            "ui_cursor",
+            16,
+            16,
+            [0, 0, 16, 16],
+            false,
+        )),
+        ..UiSkinSet::default()
+    }
+}
+
+fn synthetic_dark_classic_skin() -> crate::ui_skin::UiSkinSet {
+    use crate::ui_skin::{slice_from_pixels, UiDialogueLayout, UiPaletteTokens, UiSkinSet};
+
+    UiSkinSet {
+        skin_id: "synthetic-dark-classic".into(),
+        palette: UiPaletteTokens::dark_classic_default(),
+        dialogue_layout: UiDialogueLayout {
+            box_rect: [0.0, 184.0, 480.0, 88.0],
+            nameplate_integrated: false,
+            nameplate_rect: [12.0, 166.0, 118.0, 18.0],
+            text_padding: [14.0, 10.0, 14.0, 8.0],
+            wait_cursor_pos: [454.0, 250.0],
+            wait_cursor_size: [12.0, 12.0],
+            status_row_pos: [472.0, 168.0],
+            window_face_rect: [8.0, 188.0, 60.0, 76.0],
+        },
+        dialogue_window: Some(slice_from_pixels(
+            "dark_win",
+            480,
+            88,
+            [0, 0, 480, 88],
+            false,
+        )),
+        dialogue_nameplate: Some(slice_from_pixels(
+            "dark_np",
+            118,
+            18,
+            [0, 0, 118, 18],
+            false,
+        )),
+        status_auto: Some(slice_from_pixels(
+            "dark_auto",
+            48,
+            14,
+            [0, 0, 48, 14],
+            false,
+        )),
+        backlog_bg: Some(slice_from_pixels(
+            "dark_bl_bg",
+            480,
+            272,
+            [0, 0, 480, 272],
+            false,
+        )),
+        choice_normal: Some(
+            slice_from_pixels("dark_ch_n", 300, 26, [0, 0, 300, 26], false).with_nine_slice(
+                crate::ui_skin::NineSliceInsets {
+                    left: 6.0,
+                    top: 6.0,
+                    right: 6.0,
+                    bottom: 6.0,
+                },
+            ),
+        ),
+        choice_selected: Some(
+            slice_from_pixels("dark_ch_s", 300, 26, [0, 0, 300, 26], false).with_nine_slice(
+                crate::ui_skin::NineSliceInsets {
+                    left: 6.0,
+                    top: 6.0,
+                    right: 6.0,
+                    bottom: 6.0,
+                },
+            ),
+        ),
+        ..UiSkinSet::default()
+    }
+}
+
+fn has_cached_texture(quads: &[QuadCommand], key: &str) -> bool {
+    quads
+        .iter()
+        .any(|q| matches!(&q.texture, TextureRef::Cached(k) if k == key))
+}
+
+fn any_cached_texture(quads: &[QuadCommand]) -> bool {
+    quads
+        .iter()
+        .any(|q| matches!(q.texture, TextureRef::Cached(_)))
+}
+
+fn assert_all_vn_ui_screens_clean_for_style(
+    style: &crate::ui_skin::UiRenderStyle<'_>,
+    expect_cached_textures: bool,
+    label: &str,
+) {
+    use crate::frame_qa::lint_ui_layout;
+    use crate::text::TextRenderOptions;
+
+    let mut atlas = GlyphAtlas::new(JapaneseFont::fallback());
+    let line = DialogueLine::parse("《テスト：てすと》表示の確認メッセージです。");
+
+    // 1. Dialogue (normal & notice with integrated/separate nameplate + badges + inset)
+    for is_notice in [false, true] {
+        let mut q = Vec::new();
+        push_dialogue_box_ui_styled(
+            &mut q,
+            &mut atlas,
+            &DialogueBoxView {
+                speaker: Some("テスト話者"),
+                line: &line,
+                revealed_chars: 100,
+                typewriter_complete: true,
+                is_notice,
+                already_read: true,
+                window_alpha: 1.0,
+                auto_mode: true,
+                skip_read_mode: is_notice,
+                voice_mouth_open: 0.75,
+                text_left_inset: if is_notice { 0.0 } else { 64.0 },
+            },
+            2.0,
+            0.25,
+            TextRenderOptions::default(),
+            style,
+        );
+        let flags = lint_ui_layout(&q, &[]);
+        assert!(
+            flags.is_empty(),
+            "{label} dialogue(notice={is_notice}): {flags:?}"
+        );
+        if expect_cached_textures {
+            assert!(
+                any_cached_texture(&q),
+                "{label} dialogue expected Cached quad"
+            );
+        } else {
+            assert!(
+                !any_cached_texture(&q),
+                "{label} dialogue unexpected Cached quad"
+            );
+        }
+    }
+
+    // 2. Choice menus (3 options & 6 options, normal & debug)
+    let choices3 = [
+        ChoiceButtonView {
+            index: 0,
+            label: "選択肢１",
+            visited: true,
+            enabled: true,
+            selected: true,
+        },
+        ChoiceButtonView {
+            index: 1,
+            label: "選択肢２",
+            visited: false,
+            enabled: true,
+            selected: false,
+        },
+        ChoiceButtonView {
+            index: 2,
+            label: "無効選択肢",
+            visited: false,
+            enabled: false,
+            selected: false,
+        },
+    ];
+    let choices6: Vec<ChoiceButtonView<'_>> = (0..6)
+        .map(|i| ChoiceButtonView {
+            index: i,
+            label: "選択肢アイテムのラベル",
+            visited: i % 2 == 0,
+            enabled: i != 5,
+            selected: i == 1,
+        })
+        .collect();
+    for (tag, buttons, dbg) in [
+        ("choice3", &choices3[..], false),
+        ("choice6", &choices6[..], true),
+    ] {
+        let mut q = Vec::new();
+        let h = push_choice_menu_ui_styled(&mut q, &mut atlas, buttons, dbg, 2.0, style);
+        assert_eq!(h.len(), buttons.len());
+        let flags = lint_ui_layout(&q, &h);
+        assert!(flags.is_empty(), "{label} {tag}: {flags:?}");
+        assert_eq!(
+            any_cached_texture(&q),
+            expect_cached_textures,
+            "{label} {tag}"
+        );
+    }
+
+    // 3. O.I.S. choice (3 options & 6 options)
+    let ois3 = [
+        OisChoiceButtonView {
+            index: 0,
+            icon_id: 0,
+            visited: false,
+            selected: true,
+        },
+        OisChoiceButtonView {
+            index: 1,
+            icon_id: 1,
+            visited: true,
+            selected: false,
+        },
+        OisChoiceButtonView {
+            index: 2,
+            icon_id: 2,
+            visited: false,
+            selected: false,
+        },
+    ];
+    let ois6: Vec<OisChoiceButtonView> = (0..6)
+        .map(|i| OisChoiceButtonView {
+            index: i,
+            icon_id: i as u32,
+            visited: i % 2 == 1,
+            selected: i == 2,
+        })
+        .collect();
+    for (tag, opts) in [("ois3", &ois3[..]), ("ois6", &ois6[..])] {
+        let mut q = Vec::new();
+        let h = push_ois_choice_ui_styled(&mut q, &mut atlas, opts, 2.0, style);
+        assert_eq!(h.len(), opts.len());
+        let flags = lint_ui_layout(&q, &h);
+        assert!(flags.is_empty(), "{label} {tag}: {flags:?}");
+    }
+
+    // 4. Tsukkomi HUD (including out-of-bounds rect clamping)
+    let mut tq = Vec::new();
+    push_tsukkomi_hud_styled(
+        &mut tq,
+        &mut atlas,
+        &TsukkomiHudView {
+            rect: [-10, -5, 160, 90],
+            progress: 0.65,
+        },
+        2.0,
+        1.2,
+        style,
+    );
+    let tflags = lint_ui_layout(&tq, &[]);
+    assert!(tflags.is_empty(), "{label} tsukkomi: {tflags:?}");
+
+    // 5. Backlog (populated > 5 rows with scrolling & empty)
+    let bl_entries: Vec<BacklogEntryView<'_>> = (0..7)
+        .map(|i| BacklogEntryView {
+            entry_index: i,
+            speaker: Some(if i % 2 == 0 { "話者A" } else { "話者B" }),
+            line: &line,
+            voiced: i % 2 == 0,
+            is_playing: i == 4,
+        })
+        .collect();
+    for (tag, entries, scroll) in [
+        ("backlog_populated", &bl_entries[..], 1),
+        ("backlog_empty", &[], 0),
+    ] {
+        let mut q = Vec::new();
+        let h = push_backlog_overlay_interactive_styled(
+            &mut q, &mut atlas, entries, scroll, 2.0, false, style,
+        );
+        let flags = lint_ui_layout(&q, &h);
+        assert!(flags.is_empty(), "{label} {tag}: {flags:?}");
+    }
+
+    // 6. MP Topic Menu (topic stage & option stage)
+    let topics = [
+        MpTopicItemView {
+            index: 0,
+            title: "話題Ａ",
+            selected: true,
+        },
+        MpTopicItemView {
+            index: 1,
+            title: "話題Ｂ",
+            selected: false,
+        },
+    ];
+    let opts = [
+        MpTopicOptionView {
+            index: 0,
+            label: "普通に話す",
+            selected: true,
+        },
+        MpTopicOptionView {
+            index: 1,
+            label: "強く言う",
+            selected: false,
+        },
+    ];
+    let mut mp1 = Vec::new();
+    let mh1 = push_mp_topic_menu_ui_styled(
+        &mut mp1,
+        &mut atlas,
+        &MpTopicMenuView {
+            emotion_label: "喜",
+            topics: &topics,
+            expanded_topic_title: None,
+            options: &[],
+        },
+        2.0,
+        style,
+    );
+    assert!(lint_ui_layout(&mp1, &mh1).is_empty(), "{label} mp_topics");
+
+    let mut mp2 = Vec::new();
+    let mh2 = push_mp_topic_menu_ui_styled(
+        &mut mp2,
+        &mut atlas,
+        &MpTopicMenuView {
+            emotion_label: "喜",
+            topics: &topics,
+            expanded_topic_title: Some("話題Ａ"),
+            options: &opts,
+        },
+        2.0,
+        style,
+    );
+    assert!(lint_ui_layout(&mp2, &mh2).is_empty(), "{label} mp_opts");
+
+    // 7. Toradora HUD (calendar, location, >4 inventory items open, map pins)
+    let inv = vec![
+        InventoryItemView {
+            name: "アイテム1",
+            description: "説明1",
+        },
+        InventoryItemView {
+            name: "アイテム2",
+            description: "説明2",
+        },
+        InventoryItemView {
+            name: "アイテム3",
+            description: "説明3",
+        },
+        InventoryItemView {
+            name: "アイテム4",
+            description: "説明4",
+        },
+        InventoryItemView {
+            name: "アイテム5",
+            description: "説明5",
+        },
+    ];
+    let mut hq = Vec::new();
+    push_toradora_hud_ui_styled(
+        &mut hq,
+        &mut atlas,
+        &ToradoraHudView {
+            calendar_date: Some((1, 4, 15)),
+            location_name: Some("教室"),
+            inventory: &inv,
+            inventory_open: true,
+            map_overlay_active: true,
+            map_pins: &[TownMapPinView {
+                name: "駅",
+                x: 470,
+                y: 80,
+            }],
+            map_event_labels: &["イベントA", "イベントB"],
+        },
+        2.0,
+        style,
+    );
+    let hflags = lint_ui_layout(&hq, &[]);
+    assert!(hflags.is_empty(), "{label} toradora_hud: {hflags:?}");
+
+    // 8. Toradora Map Select (trigger & exploration)
+    let map_events: Vec<ToradoraMapEventView<'_>> = (0..9)
+        .map(|i| ToradoraMapEventView {
+            index: i,
+            zone: "学校",
+            label: "場所",
+            x: 40 + (i as i32 * 40) % 400,
+            y: 120 + (i as i32 * 20) % 100,
+            in_current_zone: i % 2 == 0,
+            is_jump: i == 8,
+            selected: i == 7,
+        })
+        .collect();
+    let mut mq_trig = Vec::new();
+    let mh_trig = push_toradora_map_select_ui_styled(
+        &mut mq_trig,
+        &mut atlas,
+        &ToradoraMapSelectView {
+            current_zone: "学校",
+            trigger_scene_title: Some("放課後"),
+            trigger_scene_actors: "A / B",
+            events: &map_events[..1],
+        },
+        2.0,
+        style,
+    );
+    assert!(
+        lint_ui_layout(&mq_trig, &mh_trig).is_empty(),
+        "{label} map_trigger"
+    );
+
+    let mut mq_exp = Vec::new();
+    let mh_exp = push_toradora_map_select_ui_styled(
+        &mut mq_exp,
+        &mut atlas,
+        &ToradoraMapSelectView {
+            current_zone: "学校",
+            trigger_scene_title: None,
+            trigger_scene_actors: "",
+            events: &map_events,
+        },
+        2.0,
+        style,
+    );
+    assert!(
+        lint_ui_layout(&mq_exp, &mh_exp).is_empty(),
+        "{label} map_explore"
+    );
+
+    // 9. Oreimo Document (mail/BBS >6 lines & memo)
+    let doc_lines: Vec<String> = (0..8).map(|i| format!("本文テスト行 #{i}")).collect();
+    for is_mail_bbs in [true, false] {
+        let mut dq = Vec::new();
+        push_oreimo_document_ui_styled(
+            &mut dq,
+            &mut atlas,
+            &OreimoDocumentView {
+                is_mail_bbs,
+                title: Some("文書タイトル"),
+                author: Some("差出人"),
+                date: Some("2026/12/25"),
+                lines: &doc_lines,
+            },
+            2.0,
+            0.4,
+            style,
+        );
+        let dflags = lint_ui_layout(&dq, &[]);
+        assert!(
+            dflags.is_empty(),
+            "{label} doc(mail={is_mail_bbs}): {dflags:?}"
+        );
+    }
+
+    // 10. Banner
+    let mut bq = Vec::new();
+    push_banner_ui_at_styled(
+        &mut bq,
+        &mut atlas,
+        "章タイトル",
+        1.0,
+        Some(8.0),
+        12.0,
+        2.0,
+        style,
+    );
+    let bflags = lint_ui_layout(&bq, &[]);
+    assert!(bflags.is_empty(), "{label} banner: {bflags:?}");
+}
+
+#[test]
+fn styled_vn_ui_renders_legacy_skins_modern_mode_and_partial_fallbacks_cleanly() {
+    use crate::ui_skin::{UiPaletteTokens, UiRenderStyle, UiSkinSet};
+
+    let light_skin = synthetic_light_anime_skin();
+    let dark_skin = synthetic_dark_classic_skin();
+    let fallback_light = UiSkinSet {
+        skin_id: "fallback-light".into(),
+        palette: UiPaletteTokens::light_anime_default(),
+        ..UiSkinSet::default()
+    };
+    let fallback_dark = UiSkinSet {
+        skin_id: "fallback-dark".into(),
+        palette: UiPaletteTokens::warm_parchment_default(),
+        ..UiSkinSet::default()
+    };
+
+    assert_all_vn_ui_screens_clean_for_style(&UiRenderStyle::modern(), false, "modern");
+    assert_all_vn_ui_screens_clean_for_style(
+        &UiRenderStyle::legacy(Some(&light_skin)),
+        true,
+        "legacy_light",
+    );
+    assert_all_vn_ui_screens_clean_for_style(
+        &UiRenderStyle::legacy(Some(&dark_skin)),
+        true,
+        "legacy_dark",
+    );
+    assert_all_vn_ui_screens_clean_for_style(
+        &UiRenderStyle::legacy(Some(&fallback_light)),
+        false,
+        "fallback_light",
+    );
+    assert_all_vn_ui_screens_clean_for_style(
+        &UiRenderStyle::legacy(Some(&fallback_dark)),
+        false,
+        "fallback_dark",
+    );
+    assert_all_vn_ui_screens_clean_for_style(&UiRenderStyle::legacy(None), false, "legacy_none");
+}
+
+#[test]
+fn legacy_vn_ui_emits_expected_native_sprites_and_animates_wait_cursor() {
+    use crate::text::TextRenderOptions;
+    use crate::ui_skin::UiRenderStyle;
+
+    let skin = synthetic_light_anime_skin();
+    let style = UiRenderStyle::legacy(Some(&skin));
+    let modern = UiRenderStyle::modern();
+    let mut atlas = GlyphAtlas::new(JapaneseFont::fallback());
+    let line = DialogueLine::parse("テスト");
+
+    let view = DialogueBoxView {
+        speaker: Some("話者"),
+        line: &line,
+        revealed_chars: 10,
+        typewriter_complete: true,
+        is_notice: false,
+        already_read: false,
+        window_alpha: 1.0,
+        auto_mode: true,
+        skip_read_mode: true,
+        voice_mouth_open: 0.0,
+        text_left_inset: 0.0,
+    };
+
+    let mut q_t0 = Vec::new();
+    push_dialogue_box_ui_styled(
+        &mut q_t0,
+        &mut atlas,
+        &view,
+        2.0,
+        0.0,
+        TextRenderOptions::default(),
+        &style,
+    );
+    let mut q_t1 = Vec::new();
+    push_dialogue_box_ui_styled(
+        &mut q_t1,
+        &mut atlas,
+        &view,
+        2.0,
+        0.2, // floor(0.2 * 6.0) == 1 -> frame 1 of vertical 3-frame wait cursor
+        TextRenderOptions::default(),
+        &style,
+    );
+    let mut q_mod = Vec::new();
+    push_dialogue_box_ui_styled(
+        &mut q_mod,
+        &mut atlas,
+        &view,
+        2.0,
+        0.0,
+        TextRenderOptions::default(),
+        &modern,
+    );
+
+    assert!(has_cached_texture(&q_t0, "ui_win"));
+    assert!(has_cached_texture(&q_t0, "ui_auto_skip"));
+    assert!(has_cached_texture(&q_t0, "ui_wait"));
+    assert!(!any_cached_texture(&q_mod));
+
+    let uv0 = q_t0
+        .iter()
+        .find(|q| matches!(&q.texture, TextureRef::Cached(k) if k == "ui_wait"))
+        .unwrap()
+        .uv;
+    let uv1 = q_t1
+        .iter()
+        .find(|q| matches!(&q.texture, TextureRef::Cached(k) if k == "ui_wait"))
+        .unwrap()
+        .uv;
+    assert_ne!(
+        uv0, uv1,
+        "animated wait cursor UV should advance across frames"
+    );
+
+    // Choice 6-option compact sprite + cursor sprite
+    let choices6: Vec<ChoiceButtonView<'_>> = (0..6)
+        .map(|i| ChoiceButtonView {
+            index: i,
+            label: "opt",
+            visited: i == 2,
+            enabled: i != 3,
+            selected: i == 1,
+        })
+        .collect();
+    let mut qc = Vec::new();
+    let _ = push_choice_menu_ui_styled(&mut qc, &mut atlas, &choices6, false, 2.0, &style);
+    assert!(has_cached_texture(&qc, "ui_ch_cs"));
+    assert!(has_cached_texture(&qc, "ui_ch_cn"));
+    assert!(has_cached_texture(&qc, "ui_ch_v"));
+    assert!(has_cached_texture(&qc, "ui_ch_d"));
+    assert!(has_cached_texture(&qc, "ui_cursor"));
+
+    // Backlog native bg + row frame + voice on/off + scrollbar
+    let entries = [
+        BacklogEntryView {
+            entry_index: 0,
+            speaker: Some("A"),
+            line: &line,
+            voiced: true,
+            is_playing: true,
+        },
+        BacklogEntryView {
+            entry_index: 1,
+            speaker: Some("B"),
+            line: &line,
+            voiced: true,
+            is_playing: false,
+        },
+        BacklogEntryView {
+            entry_index: 2,
+            speaker: Some("C"),
+            line: &line,
+            voiced: false,
+            is_playing: false,
+        },
+        BacklogEntryView {
+            entry_index: 3,
+            speaker: Some("D"),
+            line: &line,
+            voiced: false,
+            is_playing: false,
+        },
+        BacklogEntryView {
+            entry_index: 4,
+            speaker: Some("E"),
+            line: &line,
+            voiced: false,
+            is_playing: false,
+        },
+        BacklogEntryView {
+            entry_index: 5,
+            speaker: Some("F"),
+            line: &line,
+            voiced: false,
+            is_playing: false,
+        },
+    ];
+    let mut qbl = Vec::new();
+    let _ = push_backlog_overlay_interactive_styled(
+        &mut qbl, &mut atlas, &entries, 1, 2.0, false, &style,
+    );
+    assert!(has_cached_texture(&qbl, "ui_bl_bg"));
+    assert!(has_cached_texture(&qbl, "ui_bl_row"));
+    assert!(has_cached_texture(&qbl, "ui_bl_von"));
+    assert!(has_cached_texture(&qbl, "ui_bl_voff"));
+    assert!(has_cached_texture(&qbl, "ui_sb_track"));
+    assert!(has_cached_texture(&qbl, "ui_sb_thumb"));
+
+    // O.I.S. native icon + focus ring
+    let mut qois = Vec::new();
+    let _ = push_ois_choice_ui_styled(
+        &mut qois,
+        &mut atlas,
+        &[OisChoiceButtonView {
+            index: 0,
+            icon_id: 1,
+            visited: false,
+            selected: true,
+        }],
+        2.0,
+        &style,
+    );
+    assert!(has_cached_texture(&qois, "ui_ois"));
+    assert!(has_cached_texture(&qois, "ui_ois_focus"));
+
+    // Notice dialogue uses notice window + integrated nameplate uses dark charcoal text without extra pill
+    let mut qnotice = Vec::new();
+    push_dialogue_box_ui_styled(
+        &mut qnotice,
+        &mut atlas,
+        &DialogueBoxView {
+            is_notice: true,
+            ..view
+        },
+        2.0,
+        0.0,
+        TextRenderOptions::default(),
+        &style,
+    );
+    assert!(has_cached_texture(&qnotice, "ui_win_notice"));
+    assert!(
+        qnotice
+            .iter()
+            .any(|q| matches!(q.texture, TextureRef::GlyphAtlas)
+                && q.color == skin.palette.notice_text),
+        "expected dialogue glyphs using palette notice_text"
+    );
+}

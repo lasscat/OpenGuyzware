@@ -1389,3 +1389,88 @@ fn visual_debug_bounds_toggle_and_human_flag_bundle_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn legacy_vs_modern_ui_mode_defaults_settings_row_14_and_persists() {
+    use ogw_gfx::UiThemeMode;
+
+    let base = std::env::temp_dir().join(format!(
+        "ogw_ui_theme_mode_test_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let disc = base.join("disc");
+    let save_dir = base.join("saves");
+    build_m7_synthetic_disc(&disc);
+
+    let mount = MultiDiscMount::open_discs(std::slice::from_ref(&disc), &[], false).unwrap();
+    let mut core = VnPlayerCore::open(mount, None, Some(&save_dir), false).unwrap();
+    let mut audio = NullAudioBackend::default();
+
+    // 1. Default mode is Legacy (Native Game UI) with a resolved UI skin.
+    assert_eq!(SETTINGS_ROW_COUNT, 15);
+    assert!(!core.is_modern_ui());
+    assert!(!core.settings.modern_ui);
+    assert!(core.resolved_ui_skin.is_some());
+    assert!(!core.ui_skin_textures_uploaded);
+    {
+        let style = core.active_ui_render_style();
+        assert_eq!(style.mode, UiThemeMode::Legacy);
+        assert!(style.active_legacy_skin().is_some());
+    }
+
+    // 2. Navigating to Settings row 14 and toggling flips to Modern UI and persists.
+    core.open_settings(PlayerOverlayMode::InGame);
+    assert_eq!(core.settings_selected, 0);
+    core.handle_action(PlayerAction::NavigateUp, &mut audio);
+    assert_eq!(core.settings_selected, 14);
+    assert!(!core.set_settings_slider_from_virtual_x(14, 280.0, &mut audio));
+    core.handle_action(PlayerAction::Advance, &mut audio);
+    assert!(core.settings.modern_ui);
+    assert!(core.is_modern_ui());
+    {
+        let style = core.active_ui_render_style();
+        assert_eq!(style.mode, UiThemeMode::Modern);
+        assert!(style.active_legacy_skin().is_none());
+    }
+    let persisted = core.save_manager.load_or_default_settings();
+    assert!(persisted.modern_ui);
+    assert_eq!(persisted.ui_theme_mode(), UiThemeMode::Modern);
+
+    // Re-opening a fresh player core over the same save_dir loads Modern UI cleanly.
+    let mount2 = MultiDiscMount::open_discs(&[disc], &[], false).unwrap();
+    let core2 = VnPlayerCore::open(mount2, None, Some(&save_dir), false).unwrap();
+    assert!(core2.is_modern_ui());
+    assert_eq!(core2.active_ui_render_style().mode, UiThemeMode::Modern);
+
+    // 3. Clicking row 14 in Settings toggles back to Legacy UI and persists.
+    core.last_viewport = ViewportRect::fit_aspect(960, 544);
+    core.choice_hit_rects = vec![UiHitRect {
+        index: 14,
+        rect: [16.0, 200.0, 440.0, 21.5],
+    }];
+    let _ = core.handle_pointer_tap(300.0, 420.0, &mut audio);
+    assert!(!core.settings.modern_ui);
+    assert!(!core.is_modern_ui());
+    {
+        let style = core.active_ui_render_style();
+        assert_eq!(style.mode, UiThemeMode::Legacy);
+        assert!(style.active_legacy_skin().is_some());
+    }
+    let persisted_legacy = core.save_manager.load_or_default_settings();
+    assert!(!persisted_legacy.modern_ui);
+    assert_eq!(persisted_legacy.ui_theme_mode(), UiThemeMode::Legacy);
+
+    // 4. Direct helper set_modern_ui toggles & persists cleanly.
+    core.set_modern_ui(true);
+    assert!(core.is_modern_ui());
+    assert!(core.save_manager.load_or_default_settings().modern_ui);
+    core.set_modern_ui(false);
+    assert!(!core.is_modern_ui());
+    assert!(!core.save_manager.load_or_default_settings().modern_ui);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -24,6 +24,8 @@ use ogw_gfx::{
 use ogw_vfs::MultiDiscMount;
 use serde::Deserialize;
 
+use crate::capture_cmd::CliUiMode;
+
 const SCREENSHOT_WIDTH: u32 = 960;
 const SCREENSHOT_HEIGHT: u32 = 544;
 
@@ -67,6 +69,9 @@ pub struct AuditArgs {
     /// Run pixel-level frame QA and UI layout linting on captured frames
     #[arg(long)]
     pub pixel_qa: bool,
+    /// In-game UI rendering mode: native game textures (legacy, default) or OpenGuyzware procedural UI (modern)
+    #[arg(long, value_enum, default_value_t = CliUiMode::Legacy)]
+    pub ui_mode: CliUiMode,
     /// Write an offline single-file review.html dashboard and fix-queue.md into --out-dir
     #[arg(long)]
     pub review_html: bool,
@@ -556,6 +561,7 @@ pub fn cmd_audit(args: AuditArgs) -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
         };
+        player.settings.modern_ui = args.ui_mode.is_modern();
 
         // Reset compositor texture cache between distinct discs so texture keys don't collide.
         if let Some(ref mut cap) = capturer {
@@ -1286,5 +1292,40 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("--decisions"));
+    }
+
+    #[test]
+    fn parses_audit_ui_mode_defaults_to_legacy_and_accepts_modern() {
+        use crate::capture_cmd::CliUiMode;
+
+        let default_cli = crate::Cli::try_parse_from(["ogw-cli", "audit", "roms"]).unwrap();
+        let crate::Commands::Audit(default_args) = default_cli.command else {
+            panic!("expected Audit subcommand");
+        };
+        assert_eq!(default_args.ui_mode, CliUiMode::Legacy);
+        assert!(!default_args.ui_mode.is_modern());
+
+        let legacy_cli =
+            crate::Cli::try_parse_from(["ogw-cli", "audit", "roms", "--ui-mode", "legacy"])
+                .unwrap();
+        let crate::Commands::Audit(legacy_args) = legacy_cli.command else {
+            panic!("expected Audit subcommand");
+        };
+        assert_eq!(legacy_args.ui_mode, CliUiMode::Legacy);
+        assert!(!legacy_args.ui_mode.is_modern());
+
+        let modern_cli =
+            crate::Cli::try_parse_from(["ogw-cli", "audit", "roms", "--ui-mode", "modern"])
+                .unwrap();
+        let crate::Commands::Audit(modern_args) = modern_cli.command else {
+            panic!("expected Audit subcommand");
+        };
+        assert_eq!(modern_args.ui_mode, CliUiMode::Modern);
+        assert!(modern_args.ui_mode.is_modern());
+
+        assert!(
+            crate::Cli::try_parse_from(["ogw-cli", "audit", "roms", "--ui-mode", "invalid"])
+                .is_err()
+        );
     }
 }

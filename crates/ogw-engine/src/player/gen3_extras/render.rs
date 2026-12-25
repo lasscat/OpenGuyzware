@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use ogw_gfx::{
     compose_phyre_scene_commands, mat4_from_offset_yaw_scale, mat4_mul,
-    push_gallery_header_overlay_ui, push_gen3_free_photo_ui, push_gen3_sns_browser_ui, DrawCommand,
-    Gen3FreePhotoHudView, Gen3SnsBrowserView, Gen3SnsPostCardView, Gen3SnsRouteTabView,
-    PhyreRenderOptions, PhyreScenePart, PhyreSubmesh, QuadCommand, SceneCompositor, UiHitRect,
-    VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
+    push_gallery_header_overlay_ui_styled, push_gen3_free_photo_ui_styled,
+    push_gen3_sns_browser_ui_styled, DrawCommand, Gen3FreePhotoHudView, Gen3SnsBrowserView,
+    Gen3SnsPostCardView, Gen3SnsRouteTabView, PhyreRenderOptions, PhyreScenePart, PhyreSubmesh,
+    QuadCommand, SceneCompositor, UiHitRect, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
 };
 use ogw_script::SnsPostEntry;
 
@@ -17,7 +17,7 @@ use super::sns::{
 use super::FREE_PHOTO_EXPRESSIONS;
 use crate::assets::{Gen3PhyrePartRole, ResolvedGimAsset};
 use crate::gen3_catalog::decode_gen3_sns_avatar_gim;
-use crate::player::VnPlayerCore;
+use crate::player::{ui_render_style_for, VnPlayerCore};
 
 impl VnPlayerCore {
     #[allow(clippy::too_many_arguments)]
@@ -197,15 +197,17 @@ impl VnPlayerCore {
             self.choice_hit_rects = Vec::new();
             return;
         }
+        let ui_style = ui_render_style_for(&self.settings, self.resolved_ui_skin.as_ref());
         let mut hits: Vec<UiHitRect> = if self.gallery_ui.free_photo.hud_hidden {
             Vec::new()
         } else {
-            push_gallery_header_overlay_ui(
+            push_gallery_header_overlay_ui_styled(
                 ui_quads,
                 &mut self.glyph_atlas,
                 tab_defs,
                 status_right,
                 vp_scale,
+                &ui_style,
             )
         };
 
@@ -277,7 +279,7 @@ impl VnPlayerCore {
             })
             .unwrap_or_else(|| ("None".to_string(), 1));
 
-        push_gen3_free_photo_ui(
+        push_gen3_free_photo_ui_styled(
             ui_quads,
             &mut self.glyph_atlas,
             &Gen3FreePhotoHudView {
@@ -308,6 +310,7 @@ impl VnPlayerCore {
             },
             vp_scale,
             &mut hits,
+            &ui_style,
         );
         self.choice_hit_rects = hits;
     }
@@ -350,7 +353,15 @@ impl VnPlayerCore {
                 schedule_summary: "No SNS catalog loaded",
                 event_badges: &[],
             };
-            push_gen3_sns_browser_ui(ui_quads, &mut self.glyph_atlas, &view, vp_scale, hits);
+            let ui_style = ui_render_style_for(&self.settings, self.resolved_ui_skin.as_ref());
+            push_gen3_sns_browser_ui_styled(
+                ui_quads,
+                &mut self.glyph_atlas,
+                &view,
+                vp_scale,
+                hits,
+                &ui_style,
+            );
             return;
         };
 
@@ -583,7 +594,8 @@ impl VnPlayerCore {
             })
             .collect();
 
-        push_gen3_sns_browser_ui(
+        let ui_style = ui_render_style_for(&self.settings, self.resolved_ui_skin.as_ref());
+        push_gen3_sns_browser_ui_styled(
             ui_quads,
             &mut self.glyph_atlas,
             &Gen3SnsBrowserView {
@@ -598,6 +610,7 @@ impl VnPlayerCore {
             },
             vp_scale,
             hits,
+            &ui_style,
         );
     }
 }

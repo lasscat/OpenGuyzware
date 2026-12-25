@@ -72,7 +72,7 @@ pub const SAVE_SLOT_COUNT: usize = 11;
 /// Total Save/Load overlay rows (`0` = Quick Save, `1..=11` = numbered slots `1..=11`).
 pub const SAVE_TOTAL_ROWS: usize = SAVE_SLOT_COUNT + 1;
 
-const SETTINGS_ROW_COUNT: usize = 14;
+const SETTINGS_ROW_COUNT: usize = 15;
 
 /// Destructive or session-switching action awaiting user confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,6 +307,8 @@ pub struct VnPlayerCore {
     gallery_ui: GalleryUiState,
     title_backdrop: Option<ResolvedGimAsset>,
     title_logo: Option<ResolvedGimAsset>,
+    pub(crate) resolved_ui_skin: Option<crate::ui_skin::ResolvedUiSkin>,
+    pub(crate) ui_skin_textures_uploaded: bool,
     ui_sfx_cache: HashMap<UiSfxKind, Option<DecodedAudio>>,
     audio_volumes_synced: bool,
     pub elapsed_secs: f32,
@@ -420,6 +422,8 @@ impl VnPlayerCore {
             gallery_ui: GalleryUiState::default(),
             title_backdrop: None,
             title_logo: None,
+            resolved_ui_skin: None,
+            ui_skin_textures_uploaded: false,
             ui_sfx_cache: HashMap::new(),
             audio_volumes_synced: false,
             elapsed_secs: 0.0,
@@ -517,12 +521,32 @@ impl VnPlayerCore {
     fn reload_title_assets(&mut self) {
         self.title_backdrop = self.runtime.host_mut().resolve_title_backdrop_asset();
         self.title_logo = self.runtime.host_mut().resolve_title_logo_asset();
+        self.resolved_ui_skin = Some(crate::ui_skin::UiSkinResolver::load_for_host(
+            self.runtime.host_mut(),
+        ));
+        self.ui_skin_textures_uploaded = false;
         self.ui_sfx_cache.clear();
         self.flowchart = None;
         self.gallery_catalog = None;
         self.gen3_free_photo_catalog = None;
         self.gen3_sns_catalog = None;
         self.gallery_ui = GalleryUiState::default();
+    }
+
+    /// Returns the active [`ogw_gfx::UiRenderStyle`] based on `settings.modern_ui` and the loaded native UI skin.
+    pub fn active_ui_render_style(&self) -> ogw_gfx::UiRenderStyle<'_> {
+        ui_render_style_for(&self.settings, self.resolved_ui_skin.as_ref())
+    }
+
+    /// Returns `true` when OpenGuyzware's opt-in procedural Modern UI is active (`false` = Legacy Native Game UI).
+    pub fn is_modern_ui(&self) -> bool {
+        self.settings.modern_ui
+    }
+
+    /// Switches between Legacy Native Game UI (`false`) and Modern OpenGuyzware UI (`true`), persisting `settings.json`.
+    pub fn set_modern_ui(&mut self, enabled: bool) {
+        self.settings.modern_ui = enabled;
+        self.persist_settings();
     }
 
     /// Loads or resets the active font (e.g. from `--font` CLI flag or Settings).
@@ -653,5 +677,16 @@ impl VnPlayerCore {
         if let Some(Some(ref decoded)) = self.ui_sfx_cache.get(&kind) {
             let _ = audio.play_se(decoded.clone(), 0.85);
         }
+    }
+}
+
+pub(super) fn ui_render_style_for<'a>(
+    settings: &UserSettings,
+    resolved: Option<&'a crate::ui_skin::ResolvedUiSkin>,
+) -> ogw_gfx::UiRenderStyle<'a> {
+    if settings.modern_ui {
+        ogw_gfx::UiRenderStyle::modern()
+    } else {
+        ogw_gfx::UiRenderStyle::legacy(resolved.map(|r| &r.skin))
     }
 }

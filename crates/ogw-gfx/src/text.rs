@@ -24,6 +24,9 @@ pub struct TextRenderOptions {
     pub ruby_scale: f32,
     pub line_height_mult: f32,
     pub font_scale: f32,
+    /// Optional RGBA outline/drop-shadow tint (alpha multiplied by foreground glyph alpha).
+    /// Pass `None` for crisp shadowless ink on light surfaces.
+    pub shadow_color: Option<[f32; 4]>,
 }
 
 impl Default for TextRenderOptions {
@@ -33,6 +36,7 @@ impl Default for TextRenderOptions {
             ruby_scale: 0.48,
             line_height_mult: 1.22,
             font_scale: 1.0,
+            shadow_color: Some([0.0, 0.0, 0.0, 0.72]),
         }
     }
 }
@@ -455,8 +459,39 @@ impl GlyphAtlas {
         color: [f32; 4],
         shadow: bool,
     ) -> f32 {
+        let shadow_color = if shadow {
+            Some([0.0, 0.0, 0.0, 0.72])
+        } else {
+            None
+        };
+        self.push_plain_text_styled(
+            out,
+            text,
+            x,
+            y,
+            virtual_size,
+            viewport_scale,
+            color,
+            shadow_color,
+        )
+    }
+
+    /// Emits crisp HiDPI quads for a single-line plain text string with an optional customizable
+    /// outline/drop-shadow color (multiplied by `color[3]`, skipped when `None`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_plain_text_styled(
+        &mut self,
+        out: &mut Vec<QuadCommand>,
+        text: &str,
+        x: f32,
+        y: f32,
+        font_size: f32,
+        viewport_scale: f32,
+        color: [f32; 4],
+        shadow_color: Option<[f32; 4]>,
+    ) -> f32 {
         let scale = viewport_scale.max(0.5);
-        let px_size = virtual_size * scale;
+        let px_size = font_size * scale;
         let ascent_v = self.font.ascent_px(px_size) / scale;
         let baseline_y = y + ascent_v;
         let mut cursor_x = x;
@@ -468,11 +503,18 @@ impl GlyphAtlas {
                 let gy = baseline_y + g.offset_y / scale;
                 let gw = g.width / scale;
                 let gh = g.height / scale;
-                if shadow {
-                    push_outlined_glyph(out, gx, gy, gw, gh, g.uv, color, virtual_size, 0.72);
-                } else {
-                    out.push(QuadCommand::glyph([gx, gy, gw, gh], g.uv, color));
-                }
+                push_outlined_glyph(
+                    out,
+                    gx,
+                    gy,
+                    gw,
+                    gh,
+                    g.uv,
+                    color,
+                    font_size,
+                    shadow_color,
+                    1.0,
+                );
             }
             cursor_x += g.advance / scale;
         }
@@ -545,8 +587,23 @@ impl GlyphAtlas {
         let ruby_ascent_v = self.font.ascent_px(ruby_px) / scale;
         let limit = revealed_chars.unwrap_or(usize::MAX);
 
-        let emphasis_color = [1.0, 0.88, 0.42, base_color[3]];
-        let ruby_color = [0.92, 0.96, 1.0, base_color[3] * 0.96];
+        let base_luma = 0.2126 * base_color[0] + 0.7152 * base_color[1] + 0.0722 * base_color[2];
+        let is_dark_text = base_luma < 0.45;
+        let emphasis_color = if is_dark_text {
+            [0.72, 0.24, 0.06, base_color[3]]
+        } else {
+            [1.0, 0.88, 0.42, base_color[3]]
+        };
+        let ruby_color = if is_dark_text {
+            [
+                (base_color[0] * 1.15).clamp(0.0, 0.42),
+                (base_color[1] * 1.15).clamp(0.0, 0.42),
+                (base_color[2] * 1.15).clamp(0.0, 0.48),
+                base_color[3] * 0.96,
+            ]
+        } else {
+            [0.92, 0.96, 1.0, base_color[3] * 0.96]
+        };
 
         // 1. Flatten segments into measurable layout units with stable typewriter indices.
         let mut units: Vec<LayoutUnit<'_>> = Vec::new();
@@ -568,7 +625,7 @@ impl GlyphAtlas {
                         base_px,
                         scale,
                         active_color,
-                        0.76,
+                        1.0,
                         &mut next_idx,
                     );
                 }
@@ -579,7 +636,7 @@ impl GlyphAtlas {
                         base_px,
                         scale,
                         emphasis_color,
-                        0.80,
+                        1.05,
                         &mut next_idx,
                     );
                 }
@@ -654,6 +711,7 @@ impl GlyphAtlas {
                                 g.uv,
                                 color,
                                 eff_size,
+                                options.shadow_color,
                                 shadow_mul,
                             );
                         }
@@ -680,6 +738,7 @@ impl GlyphAtlas {
                                     g.uv,
                                     color,
                                     eff_size,
+                                    options.shadow_color,
                                     shadow_mul,
                                 );
                             }
@@ -715,7 +774,8 @@ impl GlyphAtlas {
                                     g.uv,
                                     color,
                                     eff_size,
-                                    0.76,
+                                    options.shadow_color,
+                                    1.0,
                                 );
                             }
                             bx += g.advance / scale;
@@ -744,7 +804,8 @@ impl GlyphAtlas {
                                         g.uv,
                                         ruby_color,
                                         ruby_vsize,
-                                        0.78,
+                                        options.shadow_color,
+                                        1.02,
                                     );
                                 }
                                 rx += g.advance / scale;
@@ -1080,8 +1141,8 @@ fn wrap_layout_units<'a>(units: &[LayoutUnit<'a>], max_width: f32) -> Vec<Vec<La
     lines
 }
 
-/// Emits a glyph with a crisp 4-direction dark outline halo + subtle bottom-right drop shadow
-/// for high readability over both dark panels and bright artwork.
+/// Emits a glyph with an optional 4-direction outline halo + subtle bottom-right drop shadow.
+/// Shadow alpha is multiplied by `color[3]`; passing `None` skips all shadow quads.
 #[allow(clippy::too_many_arguments)]
 fn push_outlined_glyph(
     out: &mut Vec<QuadCommand>,
@@ -1092,31 +1153,37 @@ fn push_outlined_glyph(
     uv: [f32; 4],
     color: [f32; 4],
     virtual_size: f32,
-    shadow_strength: f32,
+    shadow_color: Option<[f32; 4]>,
+    shadow_mul: f32,
 ) {
-    let d = (0.38 * (virtual_size / 10.0)).clamp(0.24, 0.50);
-    let halo_a = color[3] * shadow_strength * 0.48;
-    let drop_a = color[3] * shadow_strength * 0.90;
-    out.push(QuadCommand::glyph(
-        [gx - d, gy - d, gw, gh],
-        uv,
-        [0.0, 0.0, 0.0, halo_a],
-    ));
-    out.push(QuadCommand::glyph(
-        [gx + d, gy - d, gw, gh],
-        uv,
-        [0.0, 0.0, 0.0, halo_a],
-    ));
-    out.push(QuadCommand::glyph(
-        [gx - d, gy + d, gw, gh],
-        uv,
-        [0.0, 0.0, 0.0, halo_a * 1.1],
-    ));
-    out.push(QuadCommand::glyph(
-        [gx + d * 1.25, gy + d * 1.35, gw, gh],
-        uv,
-        [0.0, 0.0, 0.0, drop_a],
-    ));
+    if let Some(sc) = shadow_color {
+        let base_a = (sc[3] * color[3] * shadow_mul).clamp(0.0, 1.0);
+        if base_a > 0.001 {
+            let d = (0.38 * (virtual_size / 10.0)).clamp(0.24, 0.50);
+            let halo_a = base_a * 0.48;
+            let drop_a = base_a * 0.90;
+            out.push(QuadCommand::glyph(
+                [gx - d, gy - d, gw, gh],
+                uv,
+                [sc[0], sc[1], sc[2], halo_a],
+            ));
+            out.push(QuadCommand::glyph(
+                [gx + d, gy - d, gw, gh],
+                uv,
+                [sc[0], sc[1], sc[2], halo_a],
+            ));
+            out.push(QuadCommand::glyph(
+                [gx - d, gy + d, gw, gh],
+                uv,
+                [sc[0], sc[1], sc[2], halo_a * 1.1],
+            ));
+            out.push(QuadCommand::glyph(
+                [gx + d * 1.25, gy + d * 1.35, gw, gh],
+                uv,
+                [sc[0], sc[1], sc[2], drop_a],
+            ));
+        }
+    }
     out.push(QuadCommand::glyph([gx, gy, gw, gh], uv, color));
 }
 
@@ -1469,5 +1536,56 @@ mod tests {
         assert!(long.ends_with('…'), "expected ellipsis, got {long:?}");
         assert!(atlas.measure_plain_width(&long, 10.0, 2.0) <= 40.01);
         assert_eq!(atlas.truncate_plain_text("Hello", 0.0, 10.0, 2.0), "");
+    }
+
+    #[test]
+    fn honors_custom_and_disabled_shadow_color() {
+        let mut atlas = GlyphAtlas::new(JapaneseFont::fallback());
+        let mut no_shadow = Vec::new();
+        atlas.push_plain_text_styled(
+            &mut no_shadow,
+            "AB",
+            10.0,
+            10.0,
+            12.0,
+            2.0,
+            [0.15, 0.18, 0.22, 0.8],
+            None,
+        );
+        assert_eq!(no_shadow.len(), 2);
+
+        let mut white_halo = Vec::new();
+        atlas.push_plain_text_styled(
+            &mut white_halo,
+            "A",
+            10.0,
+            10.0,
+            12.0,
+            2.0,
+            [0.15, 0.18, 0.22, 0.5],
+            Some([1.0, 1.0, 1.0, 0.40]),
+        );
+        assert_eq!(white_halo.len(), 5);
+        assert!((white_halo[0].color[0] - 1.0).abs() < 1e-6);
+        assert!((white_halo[3].color[3] - (0.40 * 0.5 * 0.90)).abs() < 1e-5);
+
+        let mut dlg_no_shadow = Vec::new();
+        let line = DialogueLine::parse("AB");
+        atlas.push_dialogue_line_with_options(
+            &mut dlg_no_shadow,
+            &line,
+            10.0,
+            10.0,
+            200.0,
+            12.0,
+            2.0,
+            [0.15, 0.18, 0.22, 1.0],
+            None,
+            TextRenderOptions {
+                shadow_color: None,
+                ..TextRenderOptions::default()
+            },
+        );
+        assert_eq!(dlg_no_shadow.len(), 2);
     }
 }
