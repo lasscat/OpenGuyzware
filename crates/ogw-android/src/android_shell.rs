@@ -24,6 +24,7 @@ struct PendingJniCommands {
     launch_config: Option<AndroidLaunchConfig>,
     disc2_path: Option<PathBuf>,
     override_dir: Option<PathBuf>,
+    community_patch: Option<PathBuf>,
     custom_font: Option<Option<PathBuf>>,
     request_disc_switch: bool,
     request_library_picker: bool,
@@ -109,6 +110,30 @@ pub extern "system" fn Java_dev_openguyzware_android_MainActivity_nativeSetOverr
             .unwrap_or_default();
         if let Ok(mut q) = jni_queue().lock() {
             q.override_dir = Some(dir);
+        }
+        Ok(())
+    });
+}
+
+/// JNI entrypoint invoked by Kotlin `MainActivity` to non-destructively install a downloaded
+/// community language patch (`.zip`, `.xdelta`, `.patch`, `.ppf`, `.bps`, `.ups`, `.ips`, `.json`)
+/// staged via Android SAF.
+#[no_mangle]
+pub extern "system" fn Java_dev_openguyzware_android_MainActivity_nativeInstallCommunityPatch<
+    'local,
+>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    patch_path: JString<'local>,
+) {
+    let _ = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        if let Some(path) = read_jstring(env, &patch_path)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(mut q) = jni_queue().lock() {
+                q.community_patch = Some(PathBuf::from(path));
+            }
         }
         Ok(())
     });
@@ -400,6 +425,12 @@ pub fn android_main(app: AndroidApp) {
             if let Some(ov_dir) = q.override_dir.take() {
                 if let Err(err) = state.set_override_dir(ov_dir) {
                     log::error!("Failed to set override dir: {err}");
+                }
+            }
+            if let Some(patch_path) = q.community_patch.take() {
+                if let Err(err) = state.install_community_patch(patch_path) {
+                    log::error!("Failed to install community patch: {err}");
+                    state.last_error = Some(err);
                 }
             }
             if let Some(font_opt) = q.custom_font.take() {

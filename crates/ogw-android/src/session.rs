@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use ogw_engine::{
-    GalleryTab, PlayerAction, PlayerOverlayMode, RuntimeBlock, VnPlayerCore, SAVE_TOTAL_ROWS,
+    inspect_community_patch, install_community_patch_standalone, GalleryTab,
+    InstalledLanguagePatch, PlayerAction, PlayerOverlayMode, RuntimeBlock, VnPlayerCore,
+    SAVE_TOTAL_ROWS,
 };
 use ogw_gfx::{SceneCompositor, TouchHudButton, ViewportRect};
 use ogw_vfs::MultiDiscMount;
@@ -276,6 +278,65 @@ impl AndroidPlayerState {
             player.notify(format!("Mod/translation folder active: {name}"));
         }
         Ok(())
+    }
+
+    /// Installs a downloaded community language patch (`.zip`, `.xdelta`, `.patch`, `.ppf`,
+    /// `.bps`, `.ups`, `.ips`, `.tar.gz`, `.json`, or folder) non-destructively into
+    /// `<save_dir>/patches/` and activates its overlay on the active Android session.
+    pub fn install_community_patch(
+        &mut self,
+        patch_path: PathBuf,
+    ) -> Result<InstalledLanguagePatch, String> {
+        let save_dir = self
+            .save_dir
+            .clone()
+            .ok_or_else(|| "no active save directory — open a game first".to_string())?;
+        let mut discs = Vec::new();
+        if let Some(ref d1) = self.session_config.disc1_path {
+            discs.push(d1.clone());
+        }
+        if let Some(ref d2) = self.session_config.disc2_path {
+            if d2.exists() {
+                discs.push(d2.clone());
+            }
+        }
+        if discs.is_empty() {
+            return Err("no mounted disc configured — select a game .iso or folder first".into());
+        }
+        let inspected = inspect_community_patch(&patch_path).map_err(|e| e.to_string())?;
+        let patches_root = save_dir.join("patches");
+        let outcome = install_community_patch_standalone(&inspected, &discs, &patches_root, |_| {})
+            .map_err(|e| e.to_string())?;
+
+        if !self
+            .session_config
+            .override_dirs
+            .iter()
+            .any(|p| p == &outcome.patch.overlay_dir)
+        {
+            self.session_config
+                .override_dirs
+                .push(outcome.patch.overlay_dir.clone());
+        }
+        let _ = self.session_config.save(&save_dir);
+
+        // Reload the active session so UMD-level overlays (patched first.dat / RES.DAT) take effect immediately.
+        let cfg = AndroidLaunchConfig {
+            disc1_path: discs[0].clone(),
+            disc2_path: discs.get(1).cloned(),
+            save_dir,
+            override_dirs: self.session_config.override_dirs.clone(),
+            custom_font_path: self.session_config.custom_font_path.clone(),
+            start_script: None,
+        };
+        self.open_config(cfg)?;
+        if let Some(ref mut player) = self.player {
+            player.notify(format!(
+                "{} patch active: {}",
+                outcome.patch.language, outcome.patch.display_name
+            ));
+        }
+        Ok(outcome.patch)
     }
 
     /// Sets or resets a custom `.ttf` / `.otf` / `.ttc` font file selected via Android SAF.

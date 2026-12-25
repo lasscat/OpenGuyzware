@@ -4,8 +4,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ogw_engine::{
-    GalleryTab, GameLibrary, PlayerAction, PlayerOverlayMode, SaveManager, SAVE_SLOT_COUNT,
+    default_patches_root_dir, inspect_community_patch, is_supported_patch_drop_path,
+    match_patch_to_library, GalleryTab, GameLibrary, PatchInstallOutcome, PatchMatchResult,
+    PlayerAction, PlayerOverlayMode, SaveManager, SAVE_SLOT_COUNT,
 };
+use ogw_vfs::is_extracted_umd_dir;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -22,6 +25,10 @@ use crate::library_ui::{
     render_library_ui, LibraryAction, LibraryCoverTextures, LibraryPlatformFilter, LibrarySortOrder,
 };
 use crate::model::AssetCatalog;
+use crate::patch_ui::{
+    render_patch_overlays, PatchModalAction, PatchNoticeModal, PatchUiState,
+    PendingPatchTargetPicker,
+};
 use crate::renderer::GpuState;
 use crate::vn_player::VnSession;
 use crate::Args;
@@ -47,6 +54,9 @@ pub(crate) struct DesktopApp {
     pub(crate) library: GameLibrary,
     pub(crate) library_path: PathBuf,
     pub(crate) cover_cache_dir: PathBuf,
+    pub(crate) patches_root_dir: PathBuf,
+    pub(crate) playing_series_id: Option<String>,
+    pub(crate) patch_ui: PatchUiState,
     pub(crate) library_selected: Option<String>,
     pub(crate) library_filter: String,
     pub(crate) library_platform_filter: LibraryPlatformFilter,
@@ -87,9 +97,13 @@ impl DesktopApp {
     pub(crate) fn new(args: Args, catalog: Option<AssetCatalog>, vn: Option<VnSession>) -> Self {
         let library_path = GameLibrary::default_library_path();
         let cover_cache_dir = GameLibrary::default_cover_cache_dir();
+        let patches_root_dir = default_patches_root_dir();
         let mut library = GameLibrary::load_or_default(&library_path);
         library.sort_by_recent_then_title();
         let library_selected = library.games.first().map(|g| g.logical_series_id.clone());
+        let playing_series_id = vn
+            .as_ref()
+            .map(|v| v.core.runtime.logical_series_id().to_string());
 
         let (mode, status) = if args.path.is_none() {
             (
@@ -135,6 +149,9 @@ impl DesktopApp {
             library,
             library_path,
             cover_cache_dir,
+            patches_root_dir,
+            playing_series_id,
+            patch_ui: PatchUiState::default(),
             library_selected,
             library_filter: String::new(),
             library_platform_filter: LibraryPlatformFilter::All,
@@ -319,14 +336,412 @@ impl DesktopApp {
 
         self.umd_path = Some(disc1);
         self.disc2_path = disc2;
-        self.override_dirs = entry.override_dirs.clone();
+        self.override_dirs = entry.effective_override_dirs();
         self.custom_font = entry.custom_font_path.clone();
         self.initial_script = None;
+        self.playing_series_id = Some(entry.logical_series_id.clone());
 
         self.library.mark_played(&entry.logical_series_id);
         self.save_library();
 
         self.switch_mode(target_mode);
+    }
+
+    pub(crate) fn reload_active_session_for_patch(&mut self, series_id: &str) {
+        let Some(entry) = self.library.find_game(series_id).cloned() else {
+            return;
+        };
+        let Some(disc1) = entry.primary_disc_path().cloned() else {
+            return;
+        };
+        let disc2 = entry.disc2_path().cloned();
+
+        // Preserve current script if user was mid-game when dropping a patch!
+        let resume_script = self.vn.as_ref().and_then(|vn| {
+            if vn.core.overlay_mode == PlayerOverlayMode::InGame {
+                let sid = vn.core.runtime.vm().state().script_id;
+                vn.core
+                    .runtime
+                    .host()
+                    .resolved_scripts()
+                    .get(sid)
+                    .map(|s| s.stem.clone())
+            } else {
+                None
+            }
+        });
+
+        if let Some(ref mut vn) = self.vn {
+            vn.stop_movie(&mut self.audio);
+            vn.core.persist_system_save();
+        }
+        self.audio.stop_all();
+        self.vn = None;
+        self.catalog = None;
+        self.explorer.clear_previews();
+        if let Some(ref mut gpu) = self.gpu {
+            gpu.compositor.clear_texture_cache();
+            gpu.live2d_compositor.clear_texture_cache();
+            gpu.mp_compositor.clear_texture_cache();
+        }
+
+        self.umd_path = Some(disc1);
+        self.disc2_path = disc2;
+        self.override_dirs = entry.effective_override_dirs();
+        self.custom_font = entry.custom_font_path.clone();
+        self.initial_script = resume_script;
+        self.playing_series_id = Some(entry.logical_series_id.clone());
+
+        if self.ensure_vn_session() {
+            if let Some(ref mut vn) = self.vn {
+                let badge = entry
+                    .active_language_badge()
+                    .unwrap_or_else(|| "Patch".to_string());
+                vn.notify(format!("Language patch active ({badge})!"));
+            }
+            self.mode = AppMode::Playable;
+            self.update_window_title();
+        }
+    }
+
+    pub(crate) fn poll_patch_worker(&mut self) {
+        let Some((result, auto_reload_playing)) = self.patch_ui.poll_worker() else {
+            return;
+        };
+        match result {
+            Ok(outcome) => self.on_patch_install_succeeded(outcome, auto_reload_playing),
+            Err(err) => {
+                self.status_message = format!("Patch install failed: {err}");
+                self.patch_ui.notice_modal = Some(PatchNoticeModal {
+                    title: "Community Patch Could Not Be Applied".to_string(),
+                    is_error: true,
+                    summary: "The community patch could not be applied to the target disc."
+                        .to_string(),
+                    detail_lines: vec![
+                        err,
+                        "Tip: Verify you are using an unmodified clean Japanese ISO dump matching the patch's README requirements. Your original ISO was not modified."
+                            .to_string(),
+                    ],
+                    installed_series_id: None,
+                    installed_patch_id: None,
+                });
+            }
+        }
+        if let Some(ref gpu) = self.gpu {
+            gpu.window.request_redraw();
+        }
+    }
+
+    fn on_patch_install_succeeded(
+        &mut self,
+        outcome: PatchInstallOutcome,
+        auto_reload_playing: bool,
+    ) {
+        let sid = outcome.series_id.clone();
+        let patch_id = outcome.patch.id.clone();
+        let patch_name = outcome.patch.display_name.clone();
+        let lang = outcome.patch.language.clone();
+        let format_label = outcome.patch.format_label.clone();
+        let authors = outcome.patch.authors.clone();
+        let summary_excerpt = outcome.patch.attribution_summary.clone();
+        let files_count = outcome.patch.files_patched_count;
+
+        if let Err(err) = self.library.upsert_language_patch(&sid, outcome.patch) {
+            self.status_message = format!("Installed patch but failed to update library: {err}");
+            return;
+        }
+        self.library_selected = Some(sid.clone());
+        self.save_library();
+
+        let game_title = self
+            .library
+            .find_game(&sid)
+            .map(|g| g.title.clone())
+            .unwrap_or_else(|| sid.clone());
+
+        self.status_message = format!(
+            "Installed {lang} patch '{patch_name}' for {game_title} ({files_count} patched file(s))"
+        );
+
+        let is_currently_playing_this_game = self.mode == AppMode::Playable
+            && self
+                .playing_series_id
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(&sid));
+
+        if auto_reload_playing && is_currently_playing_this_game {
+            self.reload_active_session_for_patch(&sid);
+            return;
+        }
+
+        let mut details = vec![
+            format!("Game: {game_title} [{sid}]"),
+            format!("Patch: {patch_name} ({format_label}, {files_count} patched file(s))"),
+        ];
+        if let Some(ref a) = authors {
+            details.push(format!("Community Credits: {a}"));
+        }
+        if let Some(ref ex) = summary_excerpt {
+            details.push(ex.clone());
+        }
+        if outcome.skipped_helpers > 0 {
+            details.push(format!(
+                "Safely ignored {} bundled helper executable/script file(s) — applied natively.",
+                outcome.skipped_helpers
+            ));
+        }
+        for w in outcome.warnings {
+            details.push(format!("Note: {w}"));
+        }
+        details.push(
+            "Your original clean disc dump was not modified. Toggle Japanese ↔ translated anytime in the game inspector."
+                .to_string(),
+        );
+
+        self.patch_ui.notice_modal = Some(PatchNoticeModal {
+            title: format!("{lang} Patch Ready!"),
+            is_error: false,
+            summary: format!("{game_title} is now ready to play in {lang}!"),
+            detail_lines: details,
+            installed_series_id: Some(sid),
+            installed_patch_id: Some(patch_id),
+        });
+    }
+
+    pub(crate) fn handle_patch_modal_action(&mut self, action: PatchModalAction) {
+        match action {
+            PatchModalAction::ConfirmTargetGame(series_id) => {
+                if let Some(picker) = self.patch_ui.pending_picker.take() {
+                    if let Some(game) = self.library.find_game(&series_id).cloned() {
+                        self.patch_ui.start_install(
+                            picker.inspected,
+                            game,
+                            self.patches_root_dir.clone(),
+                            picker.auto_reload_playing,
+                        );
+                    }
+                }
+            }
+            PatchModalAction::LaunchInstalledGame(series_id) => {
+                self.launch_from_library(&series_id, AppMode::Playable);
+            }
+            PatchModalAction::OpenPatchCredits(series_id, patch_id) => {
+                self.open_patch_credits(&series_id, &patch_id);
+            }
+        }
+    }
+
+    pub(crate) fn open_patch_credits(&mut self, series_id: &str, patch_id: &str) {
+        let Some(game) = self.library.find_game(series_id) else {
+            return;
+        };
+        let Some(patch) = game
+            .language_patches
+            .iter()
+            .find(|p| p.id == patch_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.patch_ui.open_credits(game.title.clone(), patch);
+    }
+
+    /// Handles any file or directory dragged and dropped onto the OpenGuyzware desktop window:
+    /// - `.iso` or extracted UMD/PS3 disc folder -> adds to Game Library (auto-pairing multi-disc)
+    /// - `.ttf` / `.otf` / `.ttc` font -> attaches custom font to active/selected game
+    /// - Community language patch (`.zip`, `.xdelta`, `.patch`, `.ppf`, `.bps`, `.ups`, `.ips`,
+    ///   `.tar.gz`, `.7z`, `.json`, or folder) -> inspects, auto-matches across library, and installs!
+    pub(crate) fn handle_dropped_path(&mut self, path: PathBuf) {
+        if self.patch_ui.active_job.is_some() {
+            self.status_message =
+                "Wait for the active patch installation to finish before dropping another file."
+                    .to_string();
+            return;
+        }
+
+        // 1. Custom font drop (.ttf / .otf / .ttc)
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc"))
+        {
+            let target_sid = if self.mode == AppMode::Playable {
+                self.playing_series_id.clone()
+            } else {
+                self.library_selected.clone()
+            };
+            if let Some(sid) = target_sid {
+                if self
+                    .library
+                    .set_custom_font(&sid, Some(path.clone()))
+                    .is_ok()
+                {
+                    self.save_library();
+                    self.custom_font = Some(path.clone());
+                    if let Some(ref mut vn) = self.vn {
+                        let _ = vn.core.set_custom_font(Some(path.as_path()), true);
+                    }
+                    self.status_message = format!("Applied custom font: {}", path.display());
+                    return;
+                }
+            }
+        }
+
+        // 2. Game disc drop (.iso or extracted UMD/PS3 directory)
+        let is_iso = path.is_file()
+            && path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("iso"));
+        if is_iso || (path.is_dir() && is_extracted_umd_dir(&path)) {
+            match self.library.add_disc(&path, Some(&self.cover_cache_dir)) {
+                Ok((entry, _)) => {
+                    if let Some(ref p) = entry.icon0_cache_path {
+                        self.cover_textures.invalidate_path(p);
+                    }
+                    if let Some(ref p) = entry.pic1_cache_path {
+                        self.cover_textures.invalidate_path(p);
+                    }
+                    self.library_selected = Some(entry.logical_series_id.clone());
+                    self.status_message = format!(
+                        "Added {} [{}] ({} disc(s)) to library",
+                        entry.title,
+                        entry.logical_series_id,
+                        entry.discs.len()
+                    );
+                    self.refresh_saved_series_ids();
+                    self.save_library();
+                }
+                Err(err) => {
+                    self.status_message = format!("Failed to add disc: {err}");
+                }
+            }
+            return;
+        }
+
+        // 3. Community language patch drop!
+        if !is_supported_patch_drop_path(&path) {
+            self.status_message = format!(
+                "Unrecognized dropped file: {} (drop a .iso game disc, .ttf/.otf font, or community patch .zip/.xdelta/.patch/.ppf/.bps/.ups/.ips/folder)",
+                path.display()
+            );
+            return;
+        }
+
+        // If the user is playing a CLI-launched game that isn't yet in library.json, register it seamlessly
+        // so drag-and-drop patching works even when launched via `ogw-desktop game.iso --play`!
+        if self.mode == AppMode::Playable {
+            if let Some(ref umd_path) = self.umd_path.clone() {
+                let already_present = self
+                    .playing_series_id
+                    .as_deref()
+                    .and_then(|sid| self.library.find_game(sid))
+                    .is_some();
+                if !already_present {
+                    if let Ok((entry, _)) =
+                        self.library.add_disc(umd_path, Some(&self.cover_cache_dir))
+                    {
+                        if let Some(ref d2) = self.disc2_path.clone() {
+                            let _ = self.library.attach_disc_to_game(
+                                &entry.logical_series_id,
+                                d2,
+                                Some(&self.cover_cache_dir),
+                            );
+                        }
+                        self.playing_series_id = Some(entry.logical_series_id.clone());
+                        self.save_library();
+                    }
+                }
+            }
+        }
+
+        let preferred_sid = if self.mode == AppMode::Playable {
+            self.playing_series_id.clone()
+        } else {
+            self.library_selected.clone()
+        };
+        let auto_reload = self.mode == AppMode::Playable;
+        self.begin_patch_install_from_path(path, preferred_sid.as_deref(), None, auto_reload);
+    }
+
+    pub(crate) fn begin_patch_install_from_path(
+        &mut self,
+        path: PathBuf,
+        preferred_series_id: Option<&str>,
+        explicit_series_id: Option<&str>,
+        auto_reload_playing: bool,
+    ) {
+        let inspected = match inspect_community_patch(&path) {
+            Ok(i) => i,
+            Err(err) => {
+                self.status_message = format!("Could not read community patch: {err}");
+                self.patch_ui.notice_modal = Some(PatchNoticeModal {
+                    title: "Unsupported Community Patch".to_string(),
+                    is_error: true,
+                    summary: format!(
+                        "Could not inspect {}",
+                        path.file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string())
+                    ),
+                    detail_lines: vec![err.to_string()],
+                    installed_series_id: None,
+                    installed_patch_id: None,
+                });
+                return;
+            }
+        };
+
+        if let Some(forced_sid) = explicit_series_id {
+            if let Some(game) = self.library.find_game(forced_sid).cloned() {
+                self.patch_ui.start_install(
+                    inspected,
+                    game,
+                    self.patches_root_dir.clone(),
+                    auto_reload_playing,
+                );
+                return;
+            }
+        }
+
+        match match_patch_to_library(&inspected, &self.library, preferred_series_id) {
+            PatchMatchResult::Matched {
+                series_id, reason, ..
+            } => {
+                if let Some(game) = self.library.find_game(&series_id).cloned() {
+                    self.status_message = format!("Installing patch ({reason})...");
+                    self.patch_ui.start_install(
+                        inspected,
+                        game,
+                        self.patches_root_dir.clone(),
+                        auto_reload_playing,
+                    );
+                }
+            }
+            PatchMatchResult::Ambiguous { candidates } => {
+                self.patch_ui.pending_picker = Some(PendingPatchTargetPicker {
+                    inspected,
+                    candidates,
+                    auto_reload_playing,
+                });
+            }
+            PatchMatchResult::NoMatchingGameInLibrary { message, .. } => {
+                self.status_message = message.clone();
+                self.patch_ui.notice_modal = Some(PatchNoticeModal {
+                    title: "Add Clean Game Dump First".to_string(),
+                    is_error: false,
+                    summary: "No matching game found in your library yet.".to_string(),
+                    detail_lines: vec![
+                        message,
+                        "Community patch rules require your own legally dumped original Japanese ISO or disc folder."
+                            .to_string(),
+                    ],
+                    installed_series_id: None,
+                    installed_patch_id: None,
+                });
+            }
+        }
     }
 
     pub(crate) fn switch_mode(&mut self, target: AppMode) {
@@ -371,6 +786,7 @@ impl DesktopApp {
     }
 
     fn render_frame(&mut self) {
+        self.poll_patch_worker();
         match self.mode {
             AppMode::Library => self.render_library_frame(),
             AppMode::Explorer => self.render_explorer_frame(),
@@ -386,6 +802,7 @@ impl DesktopApp {
         let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
         let ctx = gpu.egui_ctx.clone();
         let mut pending_action: Option<LibraryAction> = None;
+        let mut patch_modal_action: Option<PatchModalAction> = None;
 
         let full_output = ctx.run(raw_input, |ctx| {
             let gpu_ref = &mut *gpu;
@@ -404,6 +821,7 @@ impl DesktopApp {
                     gpu_ref.upload_rgba_texture(w, h, rgba, wgpu::FilterMode::Linear, None)
                 },
             );
+            patch_modal_action = render_patch_overlays(ctx, &mut self.patch_ui, &self.library);
         });
 
         gpu.egui_state
@@ -476,6 +894,9 @@ impl DesktopApp {
 
         if let Some(act) = pending_action {
             self.handle_library_action(act);
+        }
+        if let Some(pact) = patch_modal_action {
+            self.handle_patch_modal_action(pact);
         }
     }
 
@@ -626,6 +1047,52 @@ impl DesktopApp {
                     }
                 }
             }
+            LibraryAction::InstallLanguagePatch(sid) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Install Community Language Patch (.zip, .xdelta, .patch, .ppf, .bps, .ups, .ips, .json)")
+                    .add_filter(
+                        "Community Language Patches",
+                        &[
+                            "zip", "xdelta", "xdelta3", "vcdiff", "delta", "patch", "xd", "ppf",
+                            "bps", "ups", "ips", "tar", "tgz", "gz", "7z", "rar", "json",
+                        ],
+                    )
+                    .pick_file()
+                {
+                    self.begin_patch_install_from_path(path, Some(&sid), Some(&sid), false);
+                }
+            }
+            LibraryAction::ToggleLanguagePatch(sid, patch_id, enabled) => {
+                if let Err(err) = self
+                    .library
+                    .set_language_patch_enabled(&sid, &patch_id, enabled)
+                {
+                    self.status_message = format!("Failed to toggle patch: {err}");
+                } else {
+                    self.status_message = if enabled {
+                        "Enabled language patch (launch to play translated)".to_string()
+                    } else {
+                        "Disabled language patch (launch to play original Japanese)".to_string()
+                    };
+                    self.save_library();
+                }
+            }
+            LibraryAction::ViewLanguagePatchCredits(sid, patch_id) => {
+                self.open_patch_credits(&sid, &patch_id);
+            }
+            LibraryAction::RemoveLanguagePatch(sid, patch_id) => {
+                match self.library.remove_language_patch(&sid, &patch_id, true) {
+                    Ok(true) => {
+                        self.status_message =
+                            "Removed language patch (original disc dump untouched)".to_string();
+                        self.save_library();
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        self.status_message = format!("Failed to remove patch: {err}");
+                    }
+                }
+            }
             LibraryAction::AddOverrideDir(sid) => {
                 if let Some(dir) = rfd::FileDialog::new()
                     .set_title("Select Mod / Translation Override Folder")
@@ -746,6 +1213,27 @@ impl ApplicationHandler for DesktopApp {
                 }
                 self.audio.stop_all();
                 event_loop.exit();
+            }
+            WindowEvent::HoveredFile(path) => {
+                if !self.patch_ui.hovered_files.iter().any(|p| p == &path) {
+                    self.patch_ui.hovered_files.push(path);
+                }
+                if let Some(gpu) = self.gpu.as_ref() {
+                    gpu.window.request_redraw();
+                }
+            }
+            WindowEvent::HoveredFileCancelled => {
+                self.patch_ui.hovered_files.clear();
+                if let Some(gpu) = self.gpu.as_ref() {
+                    gpu.window.request_redraw();
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.patch_ui.hovered_files.clear();
+                self.handle_dropped_path(path);
+                if let Some(gpu) = self.gpu.as_ref() {
+                    gpu.window.request_redraw();
+                }
             }
             WindowEvent::ModifiersChanged(new_mods) => {
                 self.modifiers = new_mods.state();
@@ -926,6 +1414,12 @@ impl ApplicationHandler for DesktopApp {
                     let alt_enter = code == KeyCode::Enter && self.modifiers.alt_key();
                     if (alt_enter || code == KeyCode::F12) && !key_ev.repeat {
                         self.toggle_fullscreen();
+                    } else if self.patch_ui.has_blocking_modal() {
+                        if code == KeyCode::Escape && self.patch_ui.active_job.is_none() {
+                            self.patch_ui.pending_picker = None;
+                            self.patch_ui.credits_modal = None;
+                            self.patch_ui.notice_modal = None;
+                        }
                     } else if self.mode == AppMode::Library && !egui_wants_kb {
                         self.handle_library_key(code);
                     } else if self.mode == AppMode::Explorer
@@ -967,6 +1461,7 @@ impl ApplicationHandler for DesktopApp {
                     || self.audio.is_playing()
                     || live2d_animating
                     || mp_animating
+                    || self.patch_ui.active_job.is_some()
                 {
                     if let Some(gpu) = self.gpu.as_ref() {
                         gpu.window.request_redraw();

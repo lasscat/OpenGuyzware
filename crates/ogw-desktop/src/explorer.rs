@@ -16,6 +16,7 @@ use crate::explorer_ui::render_explorer_ui;
 use crate::model::{
     self, auto_frame_phyre_camera, resolve_phyre_submesh_texture_key, AssetCatalog, DecodedLayer,
 };
+use crate::patch_ui::{render_patch_overlays, PatchModalAction};
 use crate::renderer::{ActivePreview, GpuState, PHYRE_WHITE_TEXTURE_KEY};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -939,6 +940,7 @@ impl DesktopApp {
             self.explorer.tick_previews(gpu, &self.audio);
 
         let mut actions = ExplorerActions::default();
+        let mut patch_modal_action: Option<PatchModalAction> = None;
         let full_output = ctx.run(raw_input, |ctx| {
             actions = render_explorer_ui(
                 ctx,
@@ -951,6 +953,7 @@ impl DesktopApp {
                 phyre_tex_id,
                 mp_tex_id,
             );
+            patch_modal_action = render_patch_overlays(ctx, &mut self.patch_ui, &self.library);
         });
 
         gpu.egui_state
@@ -1050,5 +1053,8 @@ impl DesktopApp {
             &mut self.status_message,
         );
         self.catalog = Some(catalog);
+        if let Some(pact) = patch_modal_action {
+            self.handle_patch_modal_action(pact);
+        }
     }
 }

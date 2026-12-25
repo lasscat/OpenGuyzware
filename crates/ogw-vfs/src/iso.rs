@@ -513,8 +513,7 @@ impl Seek for UmdRangeReader {
     }
 }
 
-/// Unified UMD source supporting both raw `.iso` files and extracted UMD directories.
-pub enum UmdSource {
+enum UmdBackend {
     Iso {
         path: PathBuf,
         reader: IsoReader<File>,
@@ -526,50 +525,119 @@ pub enum UmdSource {
     },
 }
 
+/// Unified UMD source supporting both raw `.iso` files and extracted UMD directories,
+/// with optional non-destructive UMD-level file overlays (e.g. patched `first.dat`,
+/// `RES.DAT`, `resource.dat`, `SCRIPT.cpk`, or Gen 1.0 loose `data/` files).
+pub struct UmdSource {
+    backend: UmdBackend,
+    /// Stacked UMD-level overlay files (`normalized_ci_rel_path -> (UmdFileEntry, host_path)`).
+    overlay_files: BTreeMap<String, (UmdFileEntry, PathBuf)>,
+}
+
 impl UmdSource {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        if path.is_dir() {
+        let backend = if path.is_dir() {
             let mut files = BTreeMap::new();
             let mut index_ci = BTreeMap::new();
             walk_host_dir(path, path, &mut files, &mut index_ci)?;
-            Ok(Self::Directory {
+            UmdBackend::Directory {
                 root: path.to_path_buf(),
                 files,
                 index_ci,
-            })
+            }
         } else {
             let file = File::open(path)?;
-            Ok(Self::Iso {
+            UmdBackend::Iso {
                 path: path.to_path_buf(),
                 reader: IsoReader::open(file)?,
-            })
+            }
+        };
+        Ok(Self {
+            backend,
+            overlay_files: BTreeMap::new(),
+        })
+    }
+
+    /// Opens a `.iso` or extracted UMD directory with stacked UMD-level overlay directories
+    /// applied on top (later directories shadow earlier ones and the base disc).
+    pub fn open_with_overlays(path: impl AsRef<Path>, overlay_dirs: &[PathBuf]) -> Result<Self> {
+        let mut src = Self::open(path)?;
+        for dir in overlay_dirs {
+            src.push_umd_overlay(dir)?;
         }
+        Ok(src)
+    }
+
+    /// Layers a UMD-root overlay directory (containing `PSP_GAME/...`, `PS3_GAME/...`, etc.)
+    /// on top of the base disc without modifying the underlying `.iso` or folder.
+    pub fn push_umd_overlay(&mut self, dir: impl AsRef<Path>) -> Result<()> {
+        let root = dir.as_ref();
+        if !root.is_dir() {
+            return Ok(());
+        }
+        let mut files = BTreeMap::new();
+        let mut index_ci = BTreeMap::new();
+        walk_host_dir(root, root, &mut files, &mut index_ci)?;
+        for (key_ci, canon_rel) in index_ci {
+            if let Some(entry) = files.remove(&canon_rel) {
+                let host_path = root.join(&entry.path);
+                self.overlay_files.insert(key_ci, (entry, host_path));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the number of UMD-level files currently shadowed/added by overlays.
+    pub fn umd_overlay_file_count(&self) -> usize {
+        self.overlay_files.len()
     }
 
     pub fn source_path(&self) -> &Path {
-        match self {
-            Self::Iso { path, .. } => path.as_path(),
-            Self::Directory { root, .. } => root.as_path(),
+        match &self.backend {
+            UmdBackend::Iso { path, .. } => path.as_path(),
+            UmdBackend::Directory { root, .. } => root.as_path(),
         }
     }
 
     pub fn list_files(&self) -> Vec<UmdFileEntry> {
-        match self {
-            Self::Iso { reader, .. } => reader.entries().cloned().collect(),
-            Self::Directory { files, .. } => files.values().cloned().collect(),
+        if self.overlay_files.is_empty() {
+            return match &self.backend {
+                UmdBackend::Iso { reader, .. } => reader.entries().cloned().collect(),
+                UmdBackend::Directory { files, .. } => files.values().cloned().collect(),
+            };
         }
+        let mut merged: BTreeMap<String, UmdFileEntry> = BTreeMap::new();
+        match &self.backend {
+            UmdBackend::Iso { reader, .. } => {
+                for e in reader.entries() {
+                    merged.insert(normalize_umd_path(&e.path), e.clone());
+                }
+            }
+            UmdBackend::Directory { files, .. } => {
+                for e in files.values() {
+                    merged.insert(normalize_umd_path(&e.path), e.clone());
+                }
+            }
+        }
+        for (key_ci, (ov_entry, _)) in &self.overlay_files {
+            merged.insert(key_ci.clone(), ov_entry.clone());
+        }
+        let mut out: Vec<UmdFileEntry> = merged.into_values().collect();
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        out
     }
 
     pub fn find(&self, path: &str) -> Option<&UmdFileEntry> {
-        match self {
-            Self::Iso { reader, .. } => reader.find(path),
-            Self::Directory {
+        let norm = normalize_umd_path(path);
+        if let Some((entry, _)) = self.overlay_files.get(&norm) {
+            return Some(entry);
+        }
+        match &self.backend {
+            UmdBackend::Iso { reader, .. } => reader.find(path),
+            UmdBackend::Directory {
                 files, index_ci, ..
-            } => {
-                let norm = normalize_umd_path(path);
-                index_ci.get(&norm).and_then(|canon| files.get(canon))
-            }
+            } => index_ci.get(&norm).and_then(|canon| files.get(canon)),
         }
     }
 
@@ -588,8 +656,23 @@ impl UmdSource {
     /// Opens an independent bounded `Read + Seek` handle for a sub-range `[offset..offset+len)`
     /// of a file inside the UMD without loading the surrounding file into RAM.
     pub fn open_range_reader(&self, path: &str, offset: u64, len: u64) -> Result<UmdRangeReader> {
-        match self {
-            Self::Iso {
+        let norm = normalize_umd_path(path);
+        if let Some((entry, host_path)) = self.overlay_files.get(&norm) {
+            let end = offset
+                .checked_add(len)
+                .ok_or_else(|| VfsError::OutOfBounds("range overflow".into()))?;
+            if end > entry.size {
+                return Err(VfsError::OutOfBounds(format!(
+                    "{}: requested [{}..{}] exceeds file size {}",
+                    entry.path, offset, end, entry.size
+                )));
+            }
+            let file = File::open(host_path)?;
+            return UmdRangeReader::new(file, offset, len);
+        }
+
+        match &self.backend {
+            UmdBackend::Iso {
                 path: iso_path,
                 reader,
             } => {
@@ -605,12 +688,11 @@ impl UmdSource {
                     UmdRangeReader::new_multi(file, segments)
                 }
             }
-            Self::Directory {
+            UmdBackend::Directory {
                 root,
                 files,
                 index_ci,
             } => {
-                let norm = normalize_umd_path(path);
                 let entry = index_ci
                     .get(&norm)
                     .and_then(|canon| files.get(canon))
@@ -631,14 +713,17 @@ impl UmdSource {
     }
 
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
-        match self {
-            Self::Iso { reader, .. } => reader.read_file(path),
-            Self::Directory {
+        let norm = normalize_umd_path(path);
+        if let Some((_, host_path)) = self.overlay_files.get(&norm) {
+            return Ok(std::fs::read(host_path)?);
+        }
+        match &mut self.backend {
+            UmdBackend::Iso { reader, .. } => reader.read_file(path),
+            UmdBackend::Directory {
                 root,
                 files,
                 index_ci,
             } => {
-                let norm = normalize_umd_path(path);
                 let entry = index_ci
                     .get(&norm)
                     .and_then(|canon| files.get(canon))
@@ -650,14 +735,30 @@ impl UmdSource {
     }
 
     pub fn read_range(&mut self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
-        match self {
-            Self::Iso { reader, .. } => reader.read_range(path, offset, len),
-            Self::Directory {
+        let norm = normalize_umd_path(path);
+        if let Some((entry, host_path)) = self.overlay_files.get(&norm) {
+            let end = offset
+                .checked_add(len as u64)
+                .ok_or_else(|| VfsError::OutOfBounds("range overflow".into()))?;
+            if end > entry.size {
+                return Err(VfsError::OutOfBounds(format!(
+                    "{}: requested [{}..{}] exceeds file size {}",
+                    entry.path, offset, end, entry.size
+                )));
+            }
+            let mut f = File::open(host_path)?;
+            f.seek(SeekFrom::Start(offset))?;
+            let mut buf = vec![0u8; len];
+            f.read_exact(&mut buf)?;
+            return Ok(buf);
+        }
+        match &mut self.backend {
+            UmdBackend::Iso { reader, .. } => reader.read_range(path, offset, len),
+            UmdBackend::Directory {
                 root,
                 files,
                 index_ci,
             } => {
-                let norm = normalize_umd_path(path);
                 let entry = index_ci
                     .get(&norm)
                     .and_then(|canon| files.get(canon))

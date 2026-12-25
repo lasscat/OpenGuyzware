@@ -258,11 +258,8 @@ fn open_configured_vfs(
     override_dirs: &[PathBuf],
     verify_crc: bool,
 ) -> Result<MountedVfs> {
-    let mut vfs = MountedVfs::open(path)?;
+    let mut vfs = MountedVfs::open_with_overrides(path, override_dirs)?;
     vfs.set_verify_crc(verify_crc);
-    for dir in override_dirs {
-        vfs.push_override_dir(dir);
-    }
     Ok(vfs)
 }
 

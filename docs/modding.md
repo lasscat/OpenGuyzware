@@ -1,6 +1,47 @@
 # Modding & Fan-Translation Guide
 
-OpenGuyzware makes fan translations, HD texture packs, and audio mods completely non-destructive—you **never need to repack `.obj.gz`, `RES.DAT`, `resource.dat`, `RESOURCE.DAT`, or `.iso` disc images**.
+OpenGuyzware makes community fan translations, HD texture packs, and audio mods completely **non-destructive**—you **never overwrite your clean `.iso` or extracted disc dump**, and you never need to run platform-specific `.bat` / `.exe` / `mkisofs` repacking scripts.
+
+---
+
+## 0. Drag-and-Drop Community Language Patches (All Supported Games)
+
+OpenGuyzware includes a native, cross-game **Community Language Patch** installer designed to be effortless while strictly respecting community translation project rules:
+
+### How to Use (One Step)
+1. Download the official community translation patch directly from the fan-translation project's release page (never pre-patched ISOs).
+2. **Drag and drop** the downloaded file (or `.zip` archive / extracted folder) straight onto the OpenGuyzware desktop window—either in the **Game Library** or **while playing a game**—or click **`+ Install Community Language Patch...`** in the game's inspector panel.
+3. OpenGuyzware automatically inspects the patch, matches it to the right game and disc in your library (including multi-disc titles like *Oreimo Tsuzuku* Disc 1 + Disc 2), installs it non-destructively in the background, and activates it.
+4. Toggle any installed patch **On / Off** with one click to switch between **English (or any installed language)** and **original Japanese** anytime.
+
+### Supported Community Patch Formats
+- **Binary Delta Patches** (standalone or inside `.zip` / `.tar.gz` / `.7z` / folders, auto-detected by magic bytes):
+  - **xdelta3 / VCDIFF** (`.xdelta`, `.xdelta3`, `.vcdiff`, `.delta`, `.patch`) — pure-Rust streaming RFC 3284 + `VCD_ADLER32` checksum verification (supports whole-ISO patches like *Toradora! Portable!* as well as per-file `first.dat.xdelta` / `RES.DAT.xdelta` patches).
+  - **PPF v1 / v2 / v3** (`.ppf`) — with file-size check, 1024-byte blockcheck, and `FILE_ID.DIZ` credits preservation.
+  - **BPS** (`.bps`) & **UPS** (`.ups`) — with source/target/patch CRC-32 verification and metadata preservation.
+  - **IPS / IPS32** (`.ips`).
+- **UMD / Repacker File Packs** (e.g. Rinjinbu-style `data/first.dat` + `RES.DAT` packs, `PSP_GAME/...`, `PS3_GAME/...`, patched `.cpk` archives) — mounted directly as non-destructive UMD overlays without running bundled `.bat` / `.exe` / `mkisofs` scripts.
+- **OpenGuyzware JSON Translation Packs** (`<GAME_ID>/translations/*.json`, `translations/*.json`, or single `.json`).
+- **Loose Asset / Texture Override Packs** (`.gim`, `.obj`, `.obj.gz`, CSVs).
+
+### Respecting Community Patch Rules
+- **Zero bundled translations or copyrighted assets**: OpenGuyzware never ships fan translations or copyrighted game files; users always obtain community patches directly from the translators' official releases and supply their own legally dumped Japanese disc.
+- **Verbatim attribution & rules preserved**: Bundled `README`, `CREDITS`, `LICENSE`, `CHANGELOG`, PPF `FILE_ID.DIZ`, BPS metadata, and VCDIFF headers are saved alongside each installed patch and readable anytime via the **Credits** button (both in the Library and via the in-game `🌐` badge).
+- **Non-destructive & space-efficient**: Original clean `.iso` dumps are never modified. For whole-ISO binary patches, OpenGuyzware extracts only the changed game data files into `<user-data>/OpenGuyzware/patches/<SERIES_ID>/<patch_id>/overlay/` (streaming untouched audio/video straight from your original ISO and saving 80%–98% disk space).
+- **Safe execution**: Bundled third-party `.exe`, `.bat`, `.sh`, `.dll`, and `mkisofs` helper binaries inside patch archives are safely ignored and never executed.
+
+### CLI Parity (`ogw-cli`)
+```bash
+# Inspect any downloaded community patch (format, target game, credits/README, skipped helpers)
+cargo run --release -p ogw-cli -- inspect-patch /path/to/community-patch.zip
+
+# Install non-destructively into your OpenGuyzware library (auto-matches target game & disc)
+cargo run --release -p ogw-cli -- install-patch /path/to/community-patch.zip
+
+# Or install standalone against explicit disc ISO(s) for headless QA / CLI workflows
+cargo run --release -p ogw-cli -- install-patch /path/to/community-patch.zip \
+  --disc /path/to/game.iso --out-dir ./installed-patches
+```
 
 ---
 

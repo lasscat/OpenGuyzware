@@ -86,7 +86,29 @@ pub struct MountedVfs {
 impl MountedVfs {
     /// Mounts a `.iso` disc image or extracted UMD/PS3 directory.
     pub fn open(umd_path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_overrides(umd_path, &[])
+    }
+
+    /// Mounts a `.iso` disc image or extracted UMD/PS3 directory with stacked override directories
+    /// applied from the start — supporting BOTH UMD-level file overlays (patched `first.dat`,
+    /// `RES.DAT`, `resource.dat`, `FIRST.DAT`, `RESOURCE.DAT`, `.cpk`, `envpsp.dat`, Gen 1.0
+    /// loose `data/` files) AND seekmap/loose-asset/JSON-translation overrides.
+    pub fn open_with_overrides(
+        umd_path: impl AsRef<Path>,
+        override_dirs: &[PathBuf],
+    ) -> Result<Self> {
         let mut umd = UmdSource::open(umd_path)?;
+
+        // Read base disc ID first so disc-scoped UMD overlays (`umd_overlay/<DISC_ID>/...`) resolve cleanly.
+        let base_disc_id = read_umd_disc_id(&mut umd);
+
+        if !override_dirs.is_empty() {
+            let umd_overlays = discover_umd_overlay_roots(override_dirs, base_disc_id.as_deref());
+            for ov_root in umd_overlays {
+                umd.push_umd_overlay(ov_root)?;
+            }
+        }
+
         let features = detect_disc_features(&mut umd)?;
         let game_root = if features.is_ps3 {
             "PS3_GAME"
@@ -99,24 +121,7 @@ impl MountedVfs {
             "PS3_GAME"
         };
 
-        let disc_id = umd
-            .read_file("UMD_DATA.BIN")
-            .ok()
-            .and_then(|b| UmdData::parse(&b).ok())
-            .map(|u| format_disc_id(&u.disc_id))
-            .or_else(|| {
-                umd.read_file(UMD_PARAM_SFO_PATH)
-                    .or_else(|_| umd.read_file(PS3_PARAM_SFO_PATH))
-                    .ok()
-                    .and_then(|b| ParamSfo::parse(&b).ok())
-                    .and_then(|s| s.disc_id().map(format_disc_id))
-            })
-            .or_else(|| {
-                umd.read_file(PS3_DISC_SFB_PATH)
-                    .ok()
-                    .and_then(|b| parse_ps3_disc_sfb_title_id(&b))
-                    .map(|id| format_disc_id(&id))
-            });
+        let disc_id = read_umd_disc_id(&mut umd).or(base_disc_id);
 
         let primary_first = format!("{game_root}/USRDIR/first.dat");
         let fallback_first = format!("{alt_root}/USRDIR/first.dat");
@@ -167,7 +172,7 @@ impl MountedVfs {
             first_dat_bytes,
             seekmap,
             cpk_archives,
-            override_dirs: Vec::new(),
+            override_dirs: override_dirs.to_vec(),
             verify_crc: false,
         })
     }
@@ -578,6 +583,73 @@ impl MountedVfs {
     }
 }
 
+fn read_umd_disc_id(umd: &mut UmdSource) -> Option<String> {
+    umd.read_file("UMD_DATA.BIN")
+        .ok()
+        .and_then(|b| UmdData::parse(&b).ok())
+        .map(|u| format_disc_id(&u.disc_id))
+        .or_else(|| {
+            umd.read_file(UMD_PARAM_SFO_PATH)
+                .or_else(|_| umd.read_file(PS3_PARAM_SFO_PATH))
+                .ok()
+                .and_then(|b| ParamSfo::parse(&b).ok())
+                .and_then(|s| s.disc_id().map(format_disc_id))
+        })
+        .or_else(|| {
+            umd.read_file(PS3_DISC_SFB_PATH)
+                .ok()
+                .and_then(|b| parse_ps3_disc_sfb_title_id(&b))
+                .map(|id| format_disc_id(&id))
+        })
+}
+
+fn is_umd_overlay_root(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s.eq_ignore_ascii_case("PSP_GAME")
+            || s.eq_ignore_ascii_case("PS3_GAME")
+            || s.eq_ignore_ascii_case("UMD_DATA.BIN")
+            || s.eq_ignore_ascii_case("PS3_DISC.SFB")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Discovers UMD-level overlay roots inside stacked override directories (lowest to highest
+/// priority), supporting `<override>/umd_overlay/<DISC_ID>`, `<override>/umd_overlay`,
+/// `<override>/<DISC_ID>`, and `<override>` when they contain `PSP_GAME/` / `PS3_GAME/` / `UMD_DATA.BIN`.
+fn discover_umd_overlay_roots(override_dirs: &[PathBuf], disc_id: Option<&str>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in override_dirs {
+        let mut candidates = Vec::new();
+        candidates.push(dir.clone());
+        candidates.push(dir.join("umd_overlay"));
+        if let Some(id) = disc_id {
+            let formatted = format_disc_id(id);
+            let compact = formatted.replace('-', "");
+            candidates.push(dir.join(&compact));
+            candidates.push(dir.join(&formatted));
+            candidates.push(dir.join("umd_overlay").join(&compact));
+            candidates.push(dir.join("umd_overlay").join(&formatted));
+        }
+        for cand in candidates {
+            if is_umd_overlay_root(&cand) && !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+    }
+    out
+}
+
 fn find_in_first_dat(first: &GpdaArchive<'_>, virtual_path: &str) -> Option<(String, String)> {
     let cleaned = virtual_path.replace('\\', "/");
     let trimmed = cleaned.trim_start_matches('/');
@@ -915,5 +987,56 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&umd_dir);
+    }
+
+    #[test]
+    fn opens_with_umd_level_overlay_replacing_first_dat_and_res_dat_non_destructively() {
+        let base_dir = make_temp_dir("umd_ov_base");
+        let patch_ov = make_temp_dir("umd_ov_patch");
+        build_synthetic_umd_dir(&base_dir, true);
+
+        // Build a patched first.dat + RES.DAT inside `<patch_ov>/umd_overlay/NPJH-50568/...`
+        let patched_payload = b"ENGLISH_TRANSLATED_SCRIPT_PAYLOAD!!";
+        let mut patched_archive = vec![0u8; 8192];
+        patched_archive[2048..2048 + patched_payload.len()].copy_from_slice(patched_payload);
+        let crc_en = crc32_mpeg2(patched_payload);
+        let sm_text = format!(
+            "res.dat 0 8192 0 0 1 \r\n\
+             \timage_bg 2048 6144 0 0 1 \r\n\
+             \t\tSCENE01.obj.gz 2048 {} {crc_en} \r\n",
+            patched_payload.len()
+        );
+        let mut sm_gz = GzEncoder::new(Vec::new(), Compression::default());
+        sm_gz.write_all(sm_text.as_bytes()).unwrap();
+        let nested_sm = build_synthetic_gpda(&[("res.map.gz", &sm_gz.finish().unwrap())]);
+        let patched_first = build_synthetic_gpda(&[("seekmap", &nested_sm)]);
+
+        let ov_root = patch_ov.join("umd_overlay/NPJH-50568");
+        std::fs::create_dir_all(ov_root.join("PSP_GAME/USRDIR")).unwrap();
+        std::fs::create_dir_all(ov_root.join("PSP_GAME/INSDIR")).unwrap();
+        std::fs::write(ov_root.join("PSP_GAME/USRDIR/first.dat"), &patched_first).unwrap();
+        std::fs::write(ov_root.join("PSP_GAME/INSDIR/RES.DAT"), &patched_archive).unwrap();
+
+        // Mount with overlay: patched first.dat + RES.DAT take effect while original base dir stays untouched!
+        let mut vfs_patched =
+            MountedVfs::open_with_overrides(&base_dir, std::slice::from_ref(&patch_ov)).unwrap();
+        vfs_patched.set_verify_crc(true);
+        assert_eq!(vfs_patched.umd().umd_overlay_file_count(), 2);
+        assert_eq!(
+            vfs_patched.read_virtual("image_bg/SCENE01.obj.gz").unwrap(),
+            patched_payload
+        );
+
+        // Original clean disc mounted without overlay still returns untouched original data!
+        let mut vfs_clean = MountedVfs::open(&base_dir).unwrap();
+        assert_eq!(
+            vfs_clean
+                .read_virtual_decompressed("image_bg/SCENE01.obj.gz")
+                .unwrap(),
+            b"COMPRESSED_SCRIPT_DATA"
+        );
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let _ = std::fs::remove_dir_all(&patch_ov);
     }
 }

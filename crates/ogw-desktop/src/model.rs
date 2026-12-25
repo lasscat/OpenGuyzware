@@ -122,11 +122,8 @@ impl AssetCatalog {
         override_dirs: &[PathBuf],
         verify_crc: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let mut vfs = MountedVfs::open(&umd_path)?;
+        let mut vfs = MountedVfs::open_with_overrides(&umd_path, override_dirs)?;
         vfs.set_verify_crc(verify_crc);
-        for dir in override_dirs {
-            vfs.push_override_dir(dir);
-        }
 
         let umd_data = vfs
             .umd_mut()

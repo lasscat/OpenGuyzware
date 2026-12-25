@@ -35,6 +35,15 @@ pub enum VfsError {
     #[error("gzip decompression failed: {0}")]
     InvalidGzip(String),
 
+    #[error("invalid ZIP archive: {0}")]
+    InvalidZip(String),
+
+    #[error("invalid binary patch: {0}")]
+    InvalidPatch(String),
+
+    #[error("patch source mismatch: {0}")]
+    PatchSourceMismatch(String),
+
     #[error("entry not found: {0}")]
     NotFound(String),
 

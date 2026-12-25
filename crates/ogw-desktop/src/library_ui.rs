@@ -232,6 +232,10 @@ pub enum LibraryAction {
     ScanFolder,
     AttachDisc2Iso(String),
     AttachDisc2Folder(String),
+    InstallLanguagePatch(String),
+    ToggleLanguagePatch(String, String, bool),
+    ViewLanguagePatchCredits(String, String),
+    RemoveLanguagePatch(String, String),
     AddOverrideDir(String),
     RemoveOverrideDir(String, usize),
     PickCustomFont(String),
@@ -363,7 +367,7 @@ where
             ui.label(RichText::new(status_message).weak());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    RichText::new("Arrows: select • Enter / Double-click: launch • Alt+Enter / F12: fullscreen")
+                    RichText::new("Drag & drop .iso or community language patch (.zip/.xdelta/.ppf/.bps) anywhere • Enter: launch")
                         .weak()
                         .size(11.0),
                 );
@@ -407,11 +411,11 @@ where
                     );
                     ui.add_space(10.0);
                     ui.label(
-                        "Add legally dumped PSP or PS3 Guyzware .iso files or extracted disc directories.",
+                        "Drag & drop legally dumped PSP/PS3 .iso files (or extracted disc folders) directly onto this window.",
                     );
                     ui.label(
                         RichText::new(
-                            "Real ICON0.PNG / PIC1.PNG cover art and PARAM.SFO titles load directly from disc, and multi-disc titles pair automatically.",
+                            "Real ICON0.PNG / PIC1.PNG cover art loads from disc, multi-disc titles pair automatically, and community language patches (.zip / .xdelta / .ppf / .bps) install with one drag-and-drop.",
                         )
                         .weak(),
                     );
@@ -588,6 +592,14 @@ where
                                             &format!("1/{} Discs", game.disc_total),
                                             Color32::from_rgb(88, 62, 22),
                                             Color32::from_rgb(250, 204, 118),
+                                        );
+                                    }
+                                    if let Some(lang_badge) = game.active_language_badge() {
+                                        draw_badge_pill(
+                                            ui,
+                                            &format!("🌐 {lang_badge}"),
+                                            Color32::from_rgb(22, 86, 56),
+                                            Color32::from_rgb(152, 248, 192),
                                         );
                                     }
                                     if !game.override_dirs.is_empty() {
@@ -809,7 +821,100 @@ fn render_selected_game_inspector<F>(
     });
 
     ui.separator();
-    ui.label(RichText::new("Mod / Fan-Translation Overrides").strong());
+    ui.label(RichText::new("Language Patches (Community Translations)").strong());
+    if game.language_patches.is_empty() {
+        ui.label(
+            RichText::new(
+                "Drop any downloaded community patch (.zip, .xdelta, .patch, .ppf, .bps, .ups, .ips, or JSON pack) onto this window.",
+            )
+            .weak()
+            .size(11.5),
+        );
+    } else {
+        for patch in &game.language_patches {
+            egui::Frame::NONE
+                .fill(if patch.enabled {
+                    Color32::from_rgb(20, 42, 34)
+                } else {
+                    Color32::from_rgb(22, 26, 36)
+                })
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    if patch.enabled {
+                        Color32::from_rgb(76, 178, 126)
+                    } else {
+                        Color32::from_rgb(56, 66, 86)
+                    },
+                ))
+                .corner_radius(5.0)
+                .inner_margin(egui::Margin::symmetric(6, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut enabled = patch.enabled;
+                        let lbl = format!("[{}] {}", patch.language_code, patch.display_name);
+                        if ui
+                            .checkbox(&mut enabled, RichText::new(lbl).strong().size(12.0))
+                            .on_hover_text("Toggle between patched language and original Japanese")
+                            .clicked()
+                        {
+                            *action = Some(LibraryAction::ToggleLanguagePatch(
+                                sid.clone(),
+                                patch.id.clone(),
+                                enabled,
+                            ));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Uninstall patch (never touches original ISO)")
+                                .clicked()
+                            {
+                                *action = Some(LibraryAction::RemoveLanguagePatch(
+                                    sid.clone(),
+                                    patch.id.clone(),
+                                ));
+                            }
+                            if ui
+                                .small_button("Credits")
+                                .on_hover_text("View preserved community README, credits & rules")
+                                .clicked()
+                            {
+                                *action = Some(LibraryAction::ViewLanguagePatchCredits(
+                                    sid.clone(),
+                                    patch.id.clone(),
+                                ));
+                            }
+                        });
+                    });
+                    let mut meta_parts = vec![patch.format_label.clone()];
+                    if let Some(ref authors) = patch.authors {
+                        meta_parts.push(format!("by {authors}"));
+                    }
+                    if !patch.target_disc_ids.is_empty() {
+                        meta_parts.push(patch.target_disc_ids.join(", "));
+                    }
+                    ui.label(RichText::new(meta_parts.join(" · ")).weak().size(10.5));
+                });
+            ui.add_space(4.0);
+        }
+    }
+    if ui
+        .button("+ Install Community Language Patch...")
+        .on_hover_text(
+            "Select a downloaded .zip, .xdelta, .patch, .ppf, .bps, .ups, .ips, .tar.gz, or JSON translation pack",
+        )
+        .clicked()
+    {
+        *action = Some(LibraryAction::InstallLanguagePatch(sid.clone()));
+    }
+    ui.label(
+        RichText::new("Non-destructive: original disc dumps are never modified; community credits & rules are preserved.")
+            .weak()
+            .size(10.5),
+    );
+
+    ui.separator();
+    ui.label(RichText::new("Advanced Mod / Loose-File Overrides").strong());
     if game.override_dirs.is_empty() {
         ui.label(RichText::new("None configured").weak().size(11.5));
     } else {
@@ -903,6 +1008,7 @@ mod tests {
             icon0_cache_path: None,
             pic1_cache_path: None,
             override_dirs: Vec::new(),
+            language_patches: Vec::new(),
             custom_font_path: None,
             last_played_unix,
             added_at_unix: 0,

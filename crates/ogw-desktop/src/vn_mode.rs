@@ -9,6 +9,7 @@ use ogw_engine::{
 use crate::app::{AppMode, DesktopApp};
 use crate::diagnostics;
 use crate::library_ui::truncate_with_ellipsis;
+use crate::patch_ui::{render_patch_overlays, PatchModalAction};
 use crate::pmf_player::{ENDING_OVERLAY_REF_HEIGHT, ENDING_OVERLAY_REF_WIDTH};
 
 /// Fits a 16:9 movie viewport rectangle inside the usable screen area below `top_inset`.
@@ -99,6 +100,24 @@ impl DesktopApp {
         let mut req_switch_disc = false;
         let mut req_toggle_bounds = false;
         let mut req_overlay_action: Option<PlayerAction> = None;
+        let mut req_open_patch_credits: Option<(String, String)> = None;
+        let mut patch_modal_action: Option<PatchModalAction> = None;
+
+        let active_patch_badge = self
+            .playing_series_id
+            .as_deref()
+            .and_then(|sid| self.library.find_game(sid))
+            .and_then(|g| {
+                g.active_language_patches().first().map(|p| {
+                    (
+                        g.logical_series_id.clone(),
+                        p.id.clone(),
+                        p.language_code.clone(),
+                        p.display_name.clone(),
+                        p.authors.clone(),
+                    )
+                })
+            });
 
         let ui_hidden = self.vn.as_ref().is_some_and(|v| {
             v.core.overlay_mode == PlayerOverlayMode::InGame && v.core.runtime.ui_hidden
@@ -110,6 +129,7 @@ impl DesktopApp {
         };
 
         let full_output = ctx.run(raw_input, |ctx| {
+            patch_modal_action = render_patch_overlays(ctx, &mut self.patch_ui, &self.library);
             let Some(ref mut vn) = self.vn else {
                 return;
             };
@@ -317,6 +337,28 @@ impl DesktopApp {
                         .clicked()
                     {
                         switch_to_library = true;
+                    }
+                    if let Some((ref sid, ref pid, ref code, ref pname, ref authors)) =
+                        active_patch_badge
+                    {
+                        let tip = match authors {
+                            Some(a) => format!(
+                                "Active language patch: {pname} (by {a}) — click for credits/README, or drag another patch onto the window"
+                            ),
+                            None => format!(
+                                "Active language patch: {pname} — click for credits/README, or drag another patch onto the window"
+                            ),
+                        };
+                        if ui
+                            .button(
+                                RichText::new(format!("🌐 {code}"))
+                                    .color(Color32::from_rgb(152, 248, 192)),
+                            )
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            req_open_patch_credits = Some((sid.clone(), pid.clone()));
+                        }
                     }
                     if vn.pmf_player.is_decoding_live() {
                         let progress_txt = vn
@@ -880,6 +922,12 @@ impl DesktopApp {
         }
 
         // Process deferred VN actions
+        if let Some((sid, pid)) = req_open_patch_credits {
+            self.open_patch_credits(&sid, &pid);
+        }
+        if let Some(pact) = patch_modal_action {
+            self.handle_patch_modal_action(pact);
+        }
         if switch_to_library {
             self.switch_mode(AppMode::Library);
             return;

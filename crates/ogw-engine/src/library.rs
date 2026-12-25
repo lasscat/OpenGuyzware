@@ -8,6 +8,7 @@ use ogw_vfs::{
 use serde::{Deserialize, Serialize};
 
 use crate::fingerprint::{EngineError, Result};
+use crate::patches::{remove_installed_patch_files, InstalledLanguagePatch};
 use crate::profile::{canonical_series_save_id, lookup_known_game};
 use crate::save::default_user_data_dir;
 
@@ -56,6 +57,9 @@ pub struct GameLibraryEntry {
     /// Per-game loose-file mod / fan-translation override directories.
     #[serde(default)]
     pub override_dirs: Vec<PathBuf>,
+    /// Managed non-destructive community language patches installed via drag-and-drop or picker.
+    #[serde(default)]
+    pub language_patches: Vec<InstalledLanguagePatch>,
     /// Optional per-game custom `.ttf` / `.otf` / `.ttc` font file path.
     #[serde(default)]
     pub custom_font_path: Option<PathBuf>,
@@ -106,6 +110,46 @@ impl GameLibraryEntry {
     /// Returns `true` when two or more discs are paired under this card.
     pub fn is_multi_disc(&self) -> bool {
         self.discs.len() > 1
+    }
+
+    /// Returns all currently enabled community language patches on this game card.
+    pub fn active_language_patches(&self) -> Vec<&InstalledLanguagePatch> {
+        self.language_patches
+            .iter()
+            .filter(|p| p.enabled && p.overlay_dir.is_dir())
+            .collect()
+    }
+
+    /// Returns a compact active language badge code (e.g. `"EN"`, `"ES"`) when at least one
+    /// managed language patch is currently enabled on this game card.
+    pub fn active_language_badge(&self) -> Option<String> {
+        let active = self.active_language_patches();
+        if active.is_empty() {
+            return None;
+        }
+        let mut codes: Vec<&str> = active.iter().map(|p| p.language_code.as_str()).collect();
+        codes.dedup();
+        Some(codes.join("+"))
+    }
+
+    /// Combines enabled community language patch overlays (in install order) with any manual
+    /// loose-file override directories (higher precedence so user tweaks can layer cleanly on top).
+    pub fn effective_override_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        for patch in &self.language_patches {
+            if patch.enabled
+                && patch.overlay_dir.is_dir()
+                && !dirs.iter().any(|p| p == &patch.overlay_dir)
+            {
+                dirs.push(patch.overlay_dir.clone());
+            }
+        }
+        for dir in &self.override_dirs {
+            if !dirs.iter().any(|p| p == dir) {
+                dirs.push(dir.clone());
+            }
+        }
+        dirs
     }
 }
 
@@ -321,6 +365,7 @@ impl GameLibrary {
             icon0_cache_path: icon0_path,
             pic1_cache_path: pic1_path,
             override_dirs: Vec::new(),
+            language_patches: Vec::new(),
             custom_font_path: None,
             last_played_unix: None,
             added_at_unix: now_unix(),
@@ -395,6 +440,83 @@ impl GameLibrary {
         Ok(())
     }
 
+    /// Registers (or updates) a managed community language patch on `series_id`.
+    ///
+    /// When the installed patch is enabled, any competing language patch targeting overlapping
+    /// discs is automatically toggled off so switching patches stays effortless while keeping
+    /// complementary Disc 1 + Disc 2 patches active together.
+    pub fn upsert_language_patch(
+        &mut self,
+        series_id: &str,
+        patch: InstalledLanguagePatch,
+    ) -> Result<()> {
+        let game = self
+            .find_game_mut(series_id)
+            .ok_or_else(|| EngineError::Runtime(format!("game {series_id} not in library")))?;
+
+        if patch.enabled {
+            disable_overlapping_patches(
+                &mut game.language_patches,
+                &patch.id,
+                &patch.target_disc_ids,
+            );
+        }
+
+        if let Some(existing) = game.language_patches.iter_mut().find(|p| p.id == patch.id) {
+            *existing = patch;
+        } else {
+            game.language_patches.push(patch);
+        }
+        Ok(())
+    }
+
+    /// Enables or disables a managed community language patch (instant Original ↔ Translated toggle).
+    pub fn set_language_patch_enabled(
+        &mut self,
+        series_id: &str,
+        patch_id: &str,
+        enabled: bool,
+    ) -> Result<()> {
+        let game = self
+            .find_game_mut(series_id)
+            .ok_or_else(|| EngineError::Runtime(format!("game {series_id} not in library")))?;
+        let target_discs = game
+            .language_patches
+            .iter()
+            .find(|p| p.id == patch_id)
+            .map(|p| p.target_disc_ids.clone())
+            .ok_or_else(|| EngineError::Runtime(format!("language patch {patch_id} not found")))?;
+
+        if enabled {
+            disable_overlapping_patches(&mut game.language_patches, patch_id, &target_discs);
+        }
+        if let Some(slot) = game.language_patches.iter_mut().find(|p| p.id == patch_id) {
+            slot.enabled = enabled;
+        }
+        Ok(())
+    }
+
+    /// Removes a managed community language patch from `series_id`, optionally deleting its
+    /// managed overlay & credits folder on disk (never touches the user's clean ISO).
+    pub fn remove_language_patch(
+        &mut self,
+        series_id: &str,
+        patch_id: &str,
+        delete_files: bool,
+    ) -> Result<bool> {
+        let game = self
+            .find_game_mut(series_id)
+            .ok_or_else(|| EngineError::Runtime(format!("game {series_id} not in library")))?;
+        let Some(pos) = game.language_patches.iter().position(|p| p.id == patch_id) else {
+            return Ok(false);
+        };
+        let removed = game.language_patches.remove(pos);
+        if delete_files {
+            remove_installed_patch_files(&removed)?;
+        }
+        Ok(true)
+    }
+
     /// Sets or clears a per-game custom `.ttf` / `.otf` / `.ttc` font path.
     pub fn set_custom_font(&mut self, series_id: &str, font: Option<PathBuf>) -> Result<()> {
         let game = self
@@ -429,6 +551,30 @@ impl GameLibrary {
                 .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
                 .then_with(|| a.logical_series_id.cmp(&b.logical_series_id))
         });
+    }
+}
+
+fn disable_overlapping_patches(
+    patches: &mut [InstalledLanguagePatch],
+    keep_id: &str,
+    new_discs: &[String],
+) {
+    for other in patches.iter_mut() {
+        if other.id == keep_id || !other.enabled {
+            continue;
+        }
+        let overlaps = new_discs.is_empty()
+            || other.target_disc_ids.is_empty()
+            || new_discs.iter().any(|nd| {
+                let n1 = normalize_disc_id(nd);
+                other
+                    .target_disc_ids
+                    .iter()
+                    .any(|od| normalize_disc_id(od) == n1)
+            });
+        if overlaps {
+            other.enabled = false;
+        }
     }
 }
 

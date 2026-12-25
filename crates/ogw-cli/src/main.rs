@@ -3,6 +3,7 @@ mod capture_cmd;
 mod diagnose_cmd;
 mod inspect_cmd;
 mod library_cmd;
+mod patch_cmd;
 mod review_cmd;
 mod translation_cmd;
 mod verify_assets_cmd;
@@ -23,6 +24,7 @@ use crate::inspect_cmd::{
     cmd_pmf_info, cmd_seekmap,
 };
 use crate::library_cmd::cmd_scan_library;
+use crate::patch_cmd::{cmd_inspect_patch, cmd_install_patch};
 use crate::translation_cmd::{cmd_dump_translations, cmd_verify_translations};
 use crate::verify_assets_cmd::{cmd_verify_live2d, cmd_verify_motionportrait};
 use crate::verify_cmd::cmd_verify;
@@ -176,6 +178,25 @@ enum Commands {
         /// Translation directory (<dir>, <dir>/translations, or <dir>/<GAME_ID>/translations)
         trans_dir: PathBuf,
     },
+    /// Inspect any downloaded community language patch (.zip, .xdelta, .patch, .ppf, .bps, .ups, .ips, .tar.gz, JSON, or folder)
+    InspectPatch {
+        /// Path to the community patch file, archive, or folder
+        path: PathBuf,
+    },
+    /// Non-destructively install a downloaded community language patch into your library or a standalone overlay directory
+    InstallPatch {
+        /// Path to the community patch file, archive, or folder
+        patch: PathBuf,
+        /// Optional clean disc .iso or extracted UMD directory path(s) (omit to install into your OpenGuyzware library)
+        #[arg(long = "disc")]
+        discs: Vec<PathBuf>,
+        /// Optional target directory for the managed non-destructive patch overlay & preserved credits
+        #[arg(long = "out-dir")]
+        out_dir: Option<PathBuf>,
+        /// Optional explicit target series ID when installing into your library (e.g. ULJS-00186, NPJH-50568)
+        #[arg(long = "series")]
+        series: Option<String>,
+    },
     /// Scan a directory of .iso / extracted UMD dumps, extract ICON0.PNG/PIC1.PNG cover art, and verify auto multi-disc pairing
     ScanLibrary {
         /// Directory (or single .iso / UMD folder) to scan
@@ -314,6 +335,13 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         Commands::VerifyTranslations { path, trans_dir } => {
             cmd_verify_translations(path, trans_dir).map(|()| ExitCode::SUCCESS)
         }
+        Commands::InspectPatch { path } => cmd_inspect_patch(path).map(|()| ExitCode::SUCCESS),
+        Commands::InstallPatch {
+            patch,
+            discs,
+            out_dir,
+            series,
+        } => cmd_install_patch(patch, discs, out_dir, series).map(|()| ExitCode::SUCCESS),
         Commands::ScanLibrary { dir, out_dir } => {
             cmd_scan_library(dir, out_dir).map(|()| ExitCode::SUCCESS)
         }

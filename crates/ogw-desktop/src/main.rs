@@ -7,6 +7,7 @@ mod gamepad;
 mod input;
 mod library_ui;
 mod model;
+mod patch_ui;
 mod pmf_player;
 mod renderer;
 mod vn_mode;

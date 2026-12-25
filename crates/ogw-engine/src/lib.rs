@@ -6,6 +6,7 @@ pub mod flowchart;
 pub mod gallery;
 pub mod gen3_catalog;
 pub mod library;
+pub mod patches;
 pub mod player;
 pub mod portrait;
 pub mod profile;
@@ -16,6 +17,14 @@ pub mod settings;
 pub mod translation;
 
 pub use library::{GameLibrary, GameLibraryEntry, LibraryDiscEntry, LibraryScanReport};
+pub use patches::{
+    default_patches_root_dir, inspect_community_patch, install_community_patch_for_game,
+    install_community_patch_standalone, is_supported_patch_drop_path, load_patch_credit_docs,
+    match_patch_to_library, remove_installed_patch_files, DiscoveredBinaryPatch, DiscoveredUmdFile,
+    InspectedCommunityPatch, InstalledLanguagePatch, MatchConfidence, PatchAttribution,
+    PatchContainerKind, PatchCreditDoc, PatchInstallOutcome, PatchInstallProgress,
+    PatchMatchResult, PatchPayloadKind,
+};
 
 pub use assets::{
     decode_gim_or_bundle, infer_live2d_textures_for_model, mp_bundle_name_for_model_id,

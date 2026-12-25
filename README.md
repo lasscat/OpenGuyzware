@@ -11,7 +11,7 @@ Target platforms: **Windows**, **macOS** (Apple Silicon & Intel), **Linux** (inc
 ## Project Goals
 
 - **Native behavioral reimplementation** (like ScummVM / OpenMW / DevilutionX), not a 100% byte-matching MIPS decompilation.
-- **Zero-CLI Game Library Launcher**: Launch `ogw-desktop` with no arguments (or use Android SAF pickers) to scan/add `.iso` images or extracted UMD folders, display real PSP `ICON0.PNG` / `PIC1.PNG` cover art and `PARAM.SFO` titles, automatically pair multi-disc titles under one logical card, and persist per-game mod/translation folders and custom fonts in `library.json`.
+- **Zero-CLI Game Library Launcher & Drag-and-Drop Community Language Patches**: Launch `ogw-desktop` with no arguments (or use Android SAF pickers) to drag & drop or scan `.iso` images and extracted disc folders, display real `ICON0.PNG` / `PIC1.PNG` cover art and `PARAM.SFO` titles, auto-pair multi-disc titles under one logical card, and **drag & drop downloaded community language patches** (`.zip`, `.xdelta`/`.vcdiff`/`.patch`, `.ppf`, `.bps`, `.ups`, `.ips`, `.tar.gz`, Rinjinbu-style `data/` packs, or JSON translation packs) directly onto the app to install them non-destructively across any supported game—preserving verbatim translator credits/READMEs, never modifying your original ISO, never executing bundled `.bat`/`.exe` helpers, and letting you toggle Japanese ↔ English with one click.
 - **Multi-version engine support** via clean `GameProfile` abstractions covering all 11 verified PSP discs plus verified PS3 *Oreimo Happy End* (`BLJS-10238`) across **11 engine variants**: Gen 1.0 (*Haruhi no Yakusoku*, 2007), Gen 1.1 (*Toradora!*, 2009), Gen 1.1b (*Ookami Kakushi*, 2009), Gen 2.0 (*Oreimo*, 2011), Gen 2.0b (*Haruhi no Tsuisou*, 2011), Gen 2.0c (*Haganai*, 2012), Gen 2.1 (*Oreimo Tsuzuku* D1/D2, 2012), Gen 2.2 (*Henneko*, 2013), CPK-era titles *Anohana* (`CpkAno`, 2012) and *Toaru Ensemble* (`CpkSsb`, 2013), and Gen 3.0 PS3 *Oreimo Happy End* (`BLJS-10238` / `NPJB-00412`, 2013), with future PS Vita releases planned.
 - **Clean-room portrait & 3D runtimes**:
   - **Live2D 1.x** (`.moc` / `.mtn` / `hit*.txt` + `.lbd` bundles, `OP 1500` & `OP 1080`) for Gen 2.0 / 2.0c / 2.1 / 2.2 / `CpkSsb` titles.
@@ -180,8 +180,15 @@ See [docs/visual-qa-workflow.md](docs/visual-qa-workflow.md) for the full end-to
 
 Each finding receives a deterministic `bug_key` embedded as `<!-- ogw-bug-key: ... -->` inside created GitHub issues so re-running `audit --file-issues` skips bugs that already have an issue. Low-confidence heuristic warnings (such as `blank_dialogue`) are recorded in the local report and skipped on GitHub unless `--include-low-confidence` is passed. Pass `--no-screenshots` to skip image capture/uploads, or `--screenshot-release-tag <tag>` to customize the GitHub prerelease used to host issue images.
 
-### Fan-Translation, Library, Inspection & Verification CLI (`ogw-cli`)
+### Fan-Translation, Community Patch, Library, Inspection & Verification CLI (`ogw-cli`)
 ```bash
+# Inspect any downloaded community language patch (.zip, .xdelta, .patch, .ppf, .bps, .ups, .ips, .tar.gz, JSON, or folder)
+cargo run --release -p ogw-cli -- inspect-patch /path/to/community-patch.zip
+
+# Non-destructively install a community language patch into your Game Library (or against explicit --disc ISO(s))
+cargo run --release -p ogw-cli -- install-patch /path/to/community-patch.zip
+cargo run --release -p ogw-cli -- install-patch /path/to/community-patch.zip --disc /path/to/game.iso --out-dir ./patches
+
 # Scan a directory of .iso / extracted UMD dumps, extract ICON0.PNG/PIC1.PNG covers, and verify auto multi-disc pairing
 cargo run --release -p ogw-cli -- scan-library /path/to/roms
 

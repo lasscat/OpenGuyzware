@@ -81,31 +81,64 @@ impl DialogueLine {
     }
 }
 
-/// Extracts an optional leading speaker prefix like `桐乃「...」`, `きりりん「...」`, or `竜児（...）`.
+/// Extracts an optional leading speaker prefix like `桐乃「...」`, `きりりん「...」`, `竜児（...）`,
+/// or community fan-translation styles (`Kirino「...」`, `Kirino: "..."`).
 /// Keeps the opening quotation mark inside the returned body so rendering preserves quotes.
 fn extract_speaker_prefix(raw: &str) -> (Option<String>, &str) {
     let mut quote_pos = None;
     let mut quote_ch = '\0';
     let mut char_count = 0usize;
+    let mut has_ascii_alpha = false;
 
     for (idx, ch) in raw.char_indices() {
         if matches!(ch, '「' | '『' | '（') {
-            let max_len = if ch == '『' { 6 } else { 16 };
+            let max_len = if ch == '『' {
+                6
+            } else if has_ascii_alpha {
+                28
+            } else {
+                16
+            };
             if idx > 0 && char_count <= max_len {
                 quote_pos = Some(idx);
                 quote_ch = ch;
             }
             break;
         }
-        // Stop scanning if we hit sentence punctuation, control tags, or whitespace that disqualifies a speaker tag.
+        // Support English fan-translation `Speaker: "..."` / `Speaker: “...”` / `Speaker: 「...」`
+        if ch == ':' && idx > 0 && char_count <= 24 && has_ascii_alpha {
+            let after_colon = &raw[idx + 1..];
+            let trimmed_start = after_colon.trim_start_matches([' ', '\t']);
+            if trimmed_start.starts_with('"')
+                || trimmed_start.starts_with('“')
+                || trimmed_start.starts_with('「')
+                || trimmed_start.starts_with('『')
+            {
+                let prefix = raw[..idx].trim();
+                let valid_speaker = !prefix.is_empty()
+                    && prefix.chars().next().is_some_and(|c| c.is_alphanumeric())
+                    && !prefix
+                        .chars()
+                        .any(|c| matches!(c, '.' | ',' | '!' | '?' | ';' | '"' | '“'));
+                if valid_speaker {
+                    return (Some(prefix.to_string()), trimmed_start);
+                }
+            }
+            break;
+        }
+        // Stop scanning if we hit sentence punctuation, control tags, or line breaks that disqualify a speaker tag.
         if matches!(
             ch,
             '。' | '、' | '！' | '？' | '＿' | '\n' | '\r' | '《' | '≪' | '¶'
-        ) {
+        ) || (has_ascii_alpha && matches!(ch, '.' | '!' | '?' | ',' | ';'))
+        {
             break;
         }
+        if ch.is_ascii_alphabetic() {
+            has_ascii_alpha = true;
+        }
         char_count += 1;
-        if char_count > 16 {
+        if char_count > 28 {
             break;
         }
     }
@@ -539,5 +572,28 @@ mod tests {
             line.plain_text(),
             "桐乃「妹(いもうと)と人生相談(じんせいそうだん)よ！」"
         );
+    }
+
+    #[test]
+    fn parses_english_fan_translation_speaker_prefixes() {
+        let bracket = DialogueLine::parse("Kyousuke's Mother「Dinner is ready!」");
+        assert_eq!(bracket.speaker_name.as_deref(), Some("Kyousuke's Mother"));
+        assert_eq!(
+            bracket.segments,
+            vec![TextSegment::Text("「Dinner is ready!」".into())]
+        );
+
+        let colon = DialogueLine::parse("Kirino: \"I have a life consultation for you.\"");
+        assert_eq!(colon.speaker_name.as_deref(), Some("Kirino"));
+        assert_eq!(
+            colon.segments,
+            vec![TextSegment::Text(
+                "\"I have a life consultation for you.\"".into()
+            )]
+        );
+
+        // Prose sentences with punctuation before quotes are never misidentified as speakers.
+        let narration = DialogueLine::parse("He looked at me. \"What are you doing?\"");
+        assert_eq!(narration.speaker_name, None);
     }
 }
