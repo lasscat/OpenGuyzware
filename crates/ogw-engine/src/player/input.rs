@@ -190,7 +190,8 @@ impl VnPlayerCore {
             | PlayerAction::OpenTitleMenu
             | PlayerAction::OpenFlowchart
             | PlayerAction::OpenGallery
-            | PlayerAction::OpenSettings => {}
+            | PlayerAction::OpenSettings
+            | PlayerAction::SnapFreePhoto => {}
         }
     }
 

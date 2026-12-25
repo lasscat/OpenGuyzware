@@ -293,6 +293,16 @@ impl Gen3ActorState {
         }
     }
 
+    /// Snapshots the currently evaluated body and hair poses and begins a smooth cross-fade
+    /// transition into the next animation clip.
+    pub fn begin_pose_crossfade(&mut self, duration_secs: f32, ease: PhyreAnimEase) {
+        self.prev_body_pose = self.sample_current_body_pose();
+        self.prev_hair_pose = self.sample_current_hair_pose();
+        self.blend_elapsed_secs = 0.0;
+        self.blend_duration_secs = duration_secs.max(0.0);
+        self.blend_ease = ease;
+    }
+
     fn blend_progress(&self) -> f32 {
         if self.blend_duration_secs <= 1e-6 || self.blend_elapsed_secs >= self.blend_duration_secs {
             1.0

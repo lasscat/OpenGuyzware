@@ -819,3 +819,486 @@ fn gen3_sns_timeline_route_switching_and_scrolling_work() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn gen3_free_photo_v2_accessory_crossfade_and_snap_lifecycle() {
+    use crate::assets::{Gen3PhyreModelBundle, Gen3PhyrePart, Gen3PhyrePartRole};
+    use crate::gen3_catalog::{
+        match_gen3_accessory_bundle_stem, Gen3AccessoryCatalogEntry, Gen3CostumeCatalogEntry,
+        Gen3FreePhotoCatalog, Gen3StageCatalogEntry,
+    };
+    use crate::save::SaveSnapshot;
+    use ogw_gfx::hub_ui::{HIT_ACTION_P, HIT_ACTION_Q, HIT_ACTION_R};
+    use ogw_gfx::{mat4_identity, PhyreMesh, PhyreSkeleton};
+    use ogw_script::{MotionKind, MotionListCsv, MotionListEntry};
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Arc;
+
+    // 1. Catalog bundle stem matching resolves heroine-specific & shared ALL_* accessories.
+    let available = vec![
+        "acc_kirino_acce_headphone".to_string(),
+        "acc_ayase_acce_headphone".to_string(),
+        "acc_kirino_swi_glasses".to_string(),
+        "acc_kuroneko_swi_garland".to_string(),
+        "acc_manami_acce_glasses".to_string(),
+        "acc_manami_bat_headband".to_string(),
+    ];
+    assert_eq!(
+        match_gen3_accessory_bundle_stem(
+            "kiri_headphone.dds.phyre",
+            "HeroA_Headphone",
+            None,
+            &available
+        )
+        .as_deref(),
+        Some("acc_kirino_acce_headphone")
+    );
+    assert_eq!(
+        match_gen3_accessory_bundle_stem(
+            "all_hanakazari.dds.phyre",
+            "ALL_Flower",
+            Some("ayase"),
+            &available
+        )
+        .as_deref(),
+        Some("acc_kuroneko_swi_garland")
+    );
+    assert_eq!(
+        match_gen3_accessory_bundle_stem(
+            "all_megane.dds.phyre",
+            "ALL_Glasses",
+            Some("manami"),
+            &available
+        )
+        .as_deref(),
+        Some("acc_manami_acce_glasses")
+    );
+    assert_eq!(
+        match_gen3_accessory_bundle_stem(
+            "all_headband.dds.phyre",
+            "ALL_Headband",
+            Some("kirino"),
+            &available
+        )
+        .as_deref(),
+        Some("acc_manami_bat_headband")
+    );
+    assert_eq!(
+        match_gen3_accessory_bundle_stem("unknown_item.dds.phyre", "Unknown", None, &available),
+        None
+    );
+
+    let base = std::env::temp_dir().join(format!(
+        "ogw_m19_fp_v2_test_{}_{}",
+        std::process::id(),
+        SaveSnapshot::now_unix()
+    ));
+    let disc = base.join("disc1");
+    let save_dir = base.join("saves");
+    build_m7_synthetic_disc(&disc);
+
+    let mount = MultiDiscMount::open_discs(&[disc], &[], false).unwrap();
+    let mut core = VnPlayerCore::open(mount, None, Some(&save_dir), false).unwrap();
+    let mut audio = NullAudioBackend::default();
+
+    let mut motion_lists = BTreeMap::new();
+    motion_lists.insert(
+        "adv_kiri_a".to_string(),
+        MotionListCsv {
+            entries: vec![
+                MotionListEntry {
+                    motion_name: "SYNTH_IDLE_A".into(),
+                    kind: MotionKind::Idle,
+                    clip_stem: "synth_idle_a".into(),
+                },
+                MotionListEntry {
+                    motion_name: "SYNTH_WAVE_B".into(),
+                    kind: MotionKind::Behave,
+                    clip_stem: "synth_wave_b".into(),
+                },
+            ],
+        },
+    );
+
+    core.gen3_free_photo_catalog = Some(Gen3FreePhotoCatalog {
+        costumes: vec![Gen3CostumeCatalogEntry {
+            heroine_name: "Kirino".into(),
+            costume_name: "Uniform".into(),
+            call_name: "kir_uni".into(),
+            model_bundle_stem: Some("kirino_uni_a".into()),
+            motion_bundle_stem: Some("adv_kiri_a".into()),
+            thumbnail_name: None,
+            stage_allowed: vec![true],
+        }],
+        stages: vec![Gen3StageCatalogEntry {
+            index: 0,
+            display_name: "Studio".into(),
+            call_name: "st0".into(),
+            bg_texture: None,
+            stage_bundle_stem: None,
+        }],
+        accessories: vec![
+            Gen3AccessoryCatalogEntry {
+                label: "Headphones".into(),
+                thumbnail_name: "kiri_headphone.dds.phyre".into(),
+                bundle_stem: Some("acc_kirino_acce_headphone".into()),
+            },
+            Gen3AccessoryCatalogEntry {
+                label: "Glasses".into(),
+                thumbnail_name: "all_megane.dds.phyre".into(),
+                bundle_stem: Some("acc_manami_acce_glasses".into()),
+            },
+        ],
+        heroine_defaults: Vec::new(),
+        motion_lists,
+    });
+
+    core.open_gallery_tab(GalleryTab::FreePhoto, PlayerOverlayMode::TitleMenu);
+    assert_eq!(core.gen3_free_photo_accessory_count(), 2);
+    assert_eq!(core.gallery_ui.free_photo.accessory_index, 0);
+
+    // 2. Accessory cycling (0 -> 1 -> 2 -> 0) and clearing actor.accessories on None.
+    core.handle_gen3_free_photo_action_button(HIT_ACTION_R, &mut audio);
+    assert_eq!(core.gallery_ui.free_photo.focused_row, 4);
+    assert_eq!(core.gallery_ui.free_photo.accessory_index, 1);
+    // Attach a synthetic accessory bundle and verify selecting None clears it.
+    let synth_acc = Arc::new(Gen3PhyreModelBundle {
+        bundle_name: "acc_synth".into(),
+        meshes: Vec::new(),
+        parts: Vec::new(),
+        textures: HashMap::new(),
+    });
+    core.gallery_ui
+        .free_photo
+        .actor
+        .as_mut()
+        .unwrap()
+        .accessories
+        .push(synth_acc);
+    assert_eq!(
+        core.gallery_ui
+            .free_photo
+            .actor
+            .as_ref()
+            .unwrap()
+            .accessories
+            .len(),
+        1
+    );
+    core.handle_gen3_free_photo_action_button(HIT_ACTION_R, &mut audio);
+    assert_eq!(core.gallery_ui.free_photo.accessory_index, 2);
+    core.handle_gen3_free_photo_action_button(HIT_ACTION_R, &mut audio);
+    assert_eq!(core.gallery_ui.free_photo.accessory_index, 0);
+    assert!(core
+        .gallery_ui
+        .free_photo
+        .actor
+        .as_ref()
+        .unwrap()
+        .accessories
+        .is_empty());
+
+    // Reverse wrap (0 -> 2) and direct select helper
+    core.handle_gen3_free_photo_action_button(HIT_ACTION_Q, &mut audio);
+    assert_eq!(core.gallery_ui.free_photo.accessory_index, 2);
+    core.select_gen3_free_photo_accessory(0);
+    assert_eq!(core.gallery_ui.free_photo.accessory_index, 0);
+
+    // 3. Pose cross-fade snapshots body pose on motion switch, advances, and clears after 0.30s.
+    let synth_mesh = Arc::new(PhyreMesh {
+        submeshes: Vec::new(),
+        bounds_min: [0.0; 3],
+        bounds_max: [1.0; 3],
+        texture_refs: Vec::new(),
+        asset_refs: Vec::new(),
+        skeleton: Some(PhyreSkeleton {
+            inverse_bind_matrices: vec![mat4_identity()],
+            default_pose: vec![mat4_identity()],
+            current_pose: vec![mat4_identity()],
+            matrix_names: vec!["root".into()],
+            matrix_parents: vec![-1],
+        }),
+        nodes: Vec::new(),
+        materials: Vec::new(),
+        import_refs: Vec::new(),
+    });
+    core.gallery_ui.free_photo.actor.as_mut().unwrap().bundle =
+        Some(Arc::new(Gen3PhyreModelBundle {
+            bundle_name: "synth_body".into(),
+            meshes: Vec::new(),
+            parts: vec![Gen3PhyrePart {
+                mesh_name: "synth_body.dae.phyre".into(),
+                role: Gen3PhyrePartRole::Body,
+                mesh: synth_mesh,
+                segment_textures: Vec::new(),
+                default_texture_key: None,
+            }],
+            textures: HashMap::new(),
+        }));
+
+    core.step_gen3_free_photo_motion(1);
+    {
+        let actor = core.gallery_ui.free_photo.actor.as_ref().unwrap();
+        assert!(actor.prev_body_pose.is_some());
+        assert!((actor.blend_duration_secs - 0.30).abs() < 1e-5);
+        assert_eq!(actor.blend_elapsed_secs, 0.0);
+        assert_eq!(actor.motion_name.as_deref(), Some("SYNTH_WAVE_B"));
+    }
+    // Tick in 0.10s chunks (player tick clamps dt <= 0.10): midpoint still blending.
+    core.tick(0.10, &mut audio).unwrap();
+    core.tick(0.05, &mut audio).unwrap();
+    {
+        let actor = core.gallery_ui.free_photo.actor.as_ref().unwrap();
+        assert!(actor.prev_body_pose.is_some());
+        assert!(actor.blend_elapsed_secs > 0.10 && actor.blend_elapsed_secs < 0.30);
+    }
+    core.tick(0.10, &mut audio).unwrap();
+    core.tick(0.10, &mut audio).unwrap();
+    {
+        let actor = core.gallery_ui.free_photo.actor.as_ref().unwrap();
+        assert!(actor.prev_body_pose.is_none());
+        assert!(actor.blend_elapsed_secs >= actor.blend_duration_secs);
+    }
+
+    // 4. Photo-snap lifecycle via HIT_ACTION_P and PlayerAction::SnapFreePhoto.
+    core.set_gen3_free_photo_hud_hidden(false);
+    core.handle_gen3_free_photo_action_button(HIT_ACTION_P, &mut audio);
+    assert!(core.has_pending_free_photo_snap());
+    assert!(core.gallery_ui.free_photo.hud_hidden);
+
+    let rgba = vec![255u8; 4 * 4 * 4];
+    let saved_path = core.save_free_photo_rgba(4, 4, &rgba).unwrap();
+    assert!(!core.has_pending_free_photo_snap());
+    assert!(!core.gallery_ui.free_photo.hud_hidden);
+    assert!(saved_path.is_file());
+    assert!(saved_path.starts_with(save_dir.join("photos")));
+    let raw_png = std::fs::read(&saved_path).unwrap();
+    let decoded = ogw_gfx::decode_png_rgba(&raw_png).unwrap();
+    assert_eq!((decoded.width, decoded.height), (4, 4));
+    assert!(core
+        .toast_message
+        .as_ref()
+        .is_some_and(|(m, _)| m.starts_with("Saved photo: ")));
+
+    // When HUD was already hidden before snapping, restore it back to hidden afterwards.
+    core.set_gen3_free_photo_hud_hidden(true);
+    core.handle_action(PlayerAction::SnapFreePhoto, &mut audio);
+    assert!(core.has_pending_free_photo_snap());
+    assert!(core.gallery_ui.free_photo.hud_hidden);
+    let _ = core.take_free_photo_snap_request().unwrap();
+    assert!(!core.has_pending_free_photo_snap());
+    assert!(core.gallery_ui.free_photo.hud_hidden);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn gen3_sns_avatar_mapping_sheet_crop_and_post_filters() {
+    use super::gen3_extras::{crop_tweeticon_cell, match_sns_avatar_name, Gen3SnsPostFilter};
+    use crate::gen3_catalog::{Gen3SnsCatalog, Gen3SnsRouteCatalog};
+    use crate::save::SaveSnapshot;
+    use ogw_gfx::{
+        DecodedGim, GimPixelFormat, HIT_ACTION_C, HIT_ACTION_D, HIT_ACTION_E, HIT_ACTION_F,
+    };
+    use ogw_script::{SnsEventTriggerEntry, SnsPostEntry, SnsRecordKind};
+
+    // 1. Real Gen 3.0 `tweeticon_00..19` mapping + prefix fallback + None fallback.
+    let sheet_names: Vec<String> = (0..20)
+        .map(|i| format!("tweeticon_{i:02}.dds.phyre"))
+        .collect();
+    assert_eq!(
+        match_sns_avatar_name(&sheet_names, "KYO", 1).as_deref(),
+        Some("tweeticon_00.dds.phyre")
+    );
+    assert_eq!(
+        match_sns_avatar_name(&sheet_names, "KIR", 5).as_deref(),
+        Some("tweeticon_01.dds.phyre")
+    );
+    assert_eq!(
+        match_sns_avatar_name(&sheet_names, "KUR", 16).as_deref(),
+        Some("tweeticon_02.dds.phyre")
+    );
+    assert_eq!(
+        match_sns_avatar_name(&sheet_names, "SAY", 2).as_deref(),
+        Some("tweeticon_19.dds.phyre")
+    );
+    assert_eq!(match_sns_avatar_name(&sheet_names, "ZZZ", 1), None);
+    let prefix_names = vec!["kir_icon_02.dds.phyre".to_string()];
+    assert_eq!(
+        match_sns_avatar_name(&prefix_names, "KIR", 2).as_deref(),
+        Some("kir_icon_02.dds.phyre")
+    );
+    assert_eq!(match_sns_avatar_name(&[], "KIR", 1), None);
+
+    // 2. Expression cell cropping on a synthetic 576×340 5-column sheet.
+    let w = 576u32;
+    let h = 340u32;
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    // Paint cell 0 (row=0, col=0) red and cell 6 (row=1, col=1) green.
+    for y in 2..112u32 {
+        for x in 2..112u32 {
+            let p = ((y * w + x) * 4) as usize;
+            rgba[p..p + 4].copy_from_slice(&[220, 40, 40, 255]);
+        }
+    }
+    for y in 114..224u32 {
+        for x in 114..224u32 {
+            let p = ((y * w + x) * 4) as usize;
+            rgba[p..p + 4].copy_from_slice(&[40, 220, 80, 255]);
+        }
+    }
+    let sheet = DecodedGim {
+        width: w,
+        height: h,
+        rgba,
+        pixel_format: GimPixelFormat::Rgba8888,
+        swizzled: false,
+        file_info: None,
+    };
+    let (idx7, cell7) = crop_tweeticon_cell(&sheet, 7).unwrap();
+    assert_eq!(idx7, 6);
+    assert_eq!((cell7.width, cell7.height), (110, 110));
+    assert_eq!(&cell7.rgba[0..4], &[40, 220, 80, 255]);
+    // Empty cell falls back to cell 0
+    let (idx_fb, cell_fb) = crop_tweeticon_cell(&sheet, 3).unwrap();
+    assert_eq!(idx_fb, 0);
+    assert_eq!(&cell_fb.rgba[0..4], &[220, 40, 40, 255]);
+
+    // 3. Post filtering (All / Choices / Events / Photos) + scroll clamping via HIT_ACTION_C..=F.
+    let base = std::env::temp_dir().join(format!(
+        "ogw_m19_sns_filter_test_{}_{}",
+        std::process::id(),
+        SaveSnapshot::now_unix()
+    ));
+    let disc = base.join("disc1");
+    let save_dir = base.join("saves");
+    build_m7_synthetic_disc(&disc);
+    let mount = MultiDiscMount::open_discs(&[disc], &[], false).unwrap();
+    let mut core = VnPlayerCore::open(mount, None, Some(&save_dir), false).unwrap();
+    let mut audio = NullAudioBackend::default();
+
+    let posts = vec![
+        SnsPostEntry {
+            kind: SnsRecordKind::Select,
+            thread_id: "TH_0".into(),
+            speaker_code: "KIR".into(),
+            icon_expr_id: 1,
+            body_text: "Choice 1".into(),
+            extra_tags: Vec::new(),
+        },
+        SnsPostEntry {
+            kind: SnsRecordKind::Good,
+            thread_id: "TH_0".into(),
+            speaker_code: "KYO".into(),
+            icon_expr_id: 1,
+            body_text: "Good reply".into(),
+            extra_tags: Vec::new(),
+        },
+        SnsPostEntry {
+            kind: SnsRecordKind::Chat,
+            thread_id: "EV_B_01".into(),
+            speaker_code: "KUR".into(),
+            icon_expr_id: 1,
+            body_text: "Event chat".into(),
+            extra_tags: Vec::new(),
+        },
+        SnsPostEntry {
+            kind: SnsRecordKind::Photo,
+            thread_id: "TH_PH".into(),
+            speaker_code: "AYA".into(),
+            icon_expr_id: 1,
+            body_text: "Photo post".into(),
+            extra_tags: Vec::new(),
+        },
+        SnsPostEntry {
+            kind: SnsRecordKind::Bad,
+            thread_id: "TH_1".into(),
+            speaker_code: "MAN".into(),
+            icon_expr_id: 1,
+            body_text: "Bad reply".into(),
+            extra_tags: Vec::new(),
+        },
+        SnsPostEntry {
+            kind: SnsRecordKind::Through,
+            thread_id: "TH_1".into(),
+            speaker_code: "KAN".into(),
+            icon_expr_id: 1,
+            body_text: "Through reply".into(),
+            extra_tags: Vec::new(),
+        },
+    ];
+    core.gen3_sns_catalog = Some(Gen3SnsCatalog {
+        env: None,
+        routes: vec![Gen3SnsRouteCatalog {
+            route_index: 0,
+            route_name: "csv01_kirino".into(),
+            posts,
+            schedule: Vec::new(),
+            b_event_triggers: vec![SnsEventTriggerEntry {
+                event_script_stem: "EV_B_01".into(),
+                param: 0,
+                start_month: 5,
+                start_day: 1,
+                end_month: 5,
+                end_day: 10,
+                reserved: 0,
+                condition_expr: None,
+                unlock_hint: None,
+            }],
+            sa_event_triggers: Vec::new(),
+        }],
+        avatar_names: sheet_names,
+    });
+
+    core.open_gallery_tab(GalleryTab::Sns, PlayerOverlayMode::TitleMenu);
+    core.last_viewport = ViewportRect::fit_aspect(960, 544);
+    core.choice_hit_rects = vec![
+        UiHitRect {
+            index: HIT_ACTION_C,
+            rect: [10.0, 64.0, 40.0, 14.0],
+        },
+        UiHitRect {
+            index: HIT_ACTION_D,
+            rect: [55.0, 64.0, 50.0, 14.0],
+        },
+        UiHitRect {
+            index: HIT_ACTION_E,
+            rect: [110.0, 64.0, 45.0, 14.0],
+        },
+        UiHitRect {
+            index: HIT_ACTION_F,
+            rect: [160.0, 64.0, 45.0, 14.0],
+        },
+    ];
+
+    // All: 6 posts, scrolling reaches 5
+    core.step_gen3_sns_scroll(10);
+    assert_eq!(core.gallery_ui.sns.scroll_index, 5);
+
+    // Tap Choices (HIT_ACTION_D): 4 posts (Select, Good, Bad, Through), scroll resets & clamps to 3
+    core.handle_gallery_tap(75.0, 70.0, &mut audio);
+    assert_eq!(core.gallery_ui.sns.filter, Gen3SnsPostFilter::Choices);
+    assert_eq!(core.gallery_ui.sns.scroll_index, 0);
+    core.step_gen3_sns_scroll(10);
+    assert_eq!(core.gallery_ui.sns.scroll_index, 3);
+
+    // Tap Events (HIT_ACTION_E): 1 post (`EV_B_01`), scroll clamps to 0
+    core.handle_gallery_tap(130.0, 70.0, &mut audio);
+    assert_eq!(core.gallery_ui.sns.filter, Gen3SnsPostFilter::Events);
+    core.step_gen3_sns_scroll(10);
+    assert_eq!(core.gallery_ui.sns.scroll_index, 0);
+
+    // Tap Photos (HIT_ACTION_F): 1 post, scroll clamps to 0
+    core.handle_gallery_tap(180.0, 70.0, &mut audio);
+    assert_eq!(core.gallery_ui.sns.filter, Gen3SnsPostFilter::Photos);
+    core.step_gen3_sns_scroll(10);
+    assert_eq!(core.gallery_ui.sns.scroll_index, 0);
+
+    // Tap All (HIT_ACTION_C): restores all 6 posts
+    core.handle_gallery_tap(25.0, 70.0, &mut audio);
+    assert_eq!(core.gallery_ui.sns.filter, Gen3SnsPostFilter::All);
+    core.step_gen3_sns_scroll(10);
+    assert_eq!(core.gallery_ui.sns.scroll_index, 5);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

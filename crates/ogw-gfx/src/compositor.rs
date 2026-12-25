@@ -820,13 +820,19 @@ var s_diffuse: sampler;
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let texel = textureSample(t_diffuse, s_diffuse, in.uv);
-    return texel * in.color;
+    return vec4<f32>(
+        clamp(texel.rgb * in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)),
+        clamp(texel.a * in.color.a, 0.0, 1.0),
+    );
 }
 
 @fragment
 fn fs_opaque(in: VertexOutput) -> @location(0) vec4<f32> {
     let texel = textureSample(t_diffuse, s_diffuse, in.uv);
-    return vec4<f32>(texel.rgb * in.color.rgb, 1.0);
+    return vec4<f32>(
+        clamp(texel.rgb * in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)),
+        1.0,
+    );
 }
 
 @fragment
@@ -835,7 +841,10 @@ fn fs_alpha_test(in: VertexOutput) -> @location(0) vec4<f32> {
     if (texel.a < in.alpha_threshold) {
         discard;
     }
-    return vec4<f32>(texel.rgb * in.color.rgb, in.color.a);
+    return vec4<f32>(
+        clamp(texel.rgb * in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)),
+        clamp(in.color.a, 0.0, 1.0),
+    );
 }
 
 @fragment
@@ -2669,7 +2678,8 @@ fn append_single_command(
             }
         }
         DrawCommand::Mesh3d(m) => {
-            if m.color[3] <= 0.0005
+            if !m.color[3].is_finite()
+                || m.color[3] <= 0.0005
                 || m.positions.is_empty()
                 || m.positions.len() != m.uvs.len()
                 || m.positions.len() != m.depths.len()
@@ -2695,10 +2705,10 @@ fn append_single_command(
                 let z = m.depths[i].clamp(0.0, 1.0);
                 let vc = vcols.and_then(|cs| cs.get(i).copied()).unwrap_or([1.0; 4]);
                 let color = [
-                    vc[0] * m.color[0],
-                    vc[1] * m.color[1],
-                    vc[2] * m.color[2],
-                    vc[3] * m.color[3],
+                    sanitize_mesh3d_channel(vc[0] * m.color[0], 1.25, 1.0),
+                    sanitize_mesh3d_channel(vc[1] * m.color[1], 1.25, 1.0),
+                    sanitize_mesh3d_channel(vc[2] * m.color[2], 1.25, 1.0),
+                    sanitize_mesh3d_channel(vc[3] * m.color[3], 1.0, 0.0),
                 ];
                 vertices.push(CompositorVertex {
                     pos: [ndc[0], ndc[1], z],
@@ -2777,6 +2787,15 @@ fn append_single_command(
                 );
             }
         }
+    }
+}
+
+#[inline]
+fn sanitize_mesh3d_channel(v: f32, max_val: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, max_val)
+    } else {
+        fallback
     }
 }
 
@@ -3237,6 +3256,38 @@ mod tests {
         assert!((verts[9].alpha_threshold - 0.2).abs() < 1e-5);
         assert!((verts[0].color[0] - 0.8).abs() < 1e-5);
         assert!((verts[2].color[0] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn sanitizes_mesh3d_vertex_colors_without_nans_and_preserves_headroom() {
+        let vp = ViewportRect::fit_aspect(960, 544);
+        let cam = CameraTransform::default();
+        let cmds = vec![DrawCommand::Mesh3d(Mesh3dCommand {
+            texture: TextureRef::Cached("char".into()),
+            positions: vec![[10.0, 10.0], [50.0, 10.0], [30.0, 60.0]],
+            depths: vec![0.2, 0.3, 0.4],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
+            vertex_colors: Some(vec![
+                [1.18, 2.5, -0.4, 1.5],
+                [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN],
+                [0.6, 0.7, 0.8, 1.0],
+            ]),
+            indices: vec![0, 1, 2],
+            color: [1.0, 1.0, 1.0, 1.0],
+            alpha_mode: AlphaMode::Opaque,
+            wrap_repeat: true,
+            transform: MeshTransform::IDENTITY,
+            apply_camera: false,
+            depth_test: true,
+            depth_write: true,
+            cull_backface: false,
+        })];
+
+        let (verts, _idxs, batches) = build_indexed_batches(vp, cam, &cmds);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(verts[0].color, [1.18, 1.25, 0.0, 1.0]);
+        assert_eq!(verts[1].color, [1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(verts[2].color, [0.6, 0.7, 0.8, 1.0]);
     }
 
     #[test]

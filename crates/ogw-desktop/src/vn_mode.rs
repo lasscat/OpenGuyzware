@@ -552,7 +552,11 @@ impl DesktopApp {
             .vn
             .as_mut()
             .is_some_and(|vn| vn.core.take_diagnostic_dump_request());
-        let offscreen = if dump {
+        let snap_photo = self
+            .vn
+            .as_ref()
+            .is_some_and(|vn| vn.core.has_pending_free_photo_snap());
+        let offscreen = if dump || snap_photo {
             diagnostics::capture_target(&gpu.device, &output_frame.texture)
         } else {
             None
@@ -567,10 +571,14 @@ impl DesktopApp {
                 label: Some("ogw-desktop-vn-encoder"),
             });
 
-        if !ui_hidden {
+        if !ui_hidden && !snap_photo {
             self.vn_hud_height_logical = measured_hud_h;
         }
-        let top_bar_logical_h = if ui_hidden { 0.0 } else { measured_hud_h };
+        let top_bar_logical_h = if ui_hidden || snap_photo {
+            0.0
+        } else {
+            measured_hud_h
+        };
 
         // Pass 1: Native HiDPI wgpu 2D scene compositor + Japanese ruby text & VN UI
         if let Some(ref mut vn) = self.vn {
@@ -587,34 +595,37 @@ impl DesktopApp {
             );
         }
 
-        // Pass 2: Slim egui HUD bar & optional Save/Chapter modals layered on top (`LoadOp::Load`)
-        gpu.egui_renderer.update_buffers(
-            &gpu.device,
-            &gpu.queue,
-            &mut encoder,
-            &tris,
-            &screen_desc,
-        );
-        {
-            let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ogw-desktop-vn-hud-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
-            let mut rpass = rpass.forget_lifetime();
-            gpu.egui_renderer.render(&mut rpass, &tris, &screen_desc);
+        // Pass 2: Slim egui HUD bar & optional Save/Chapter modals layered on top (`LoadOp::Load`).
+        // Omitted on single-frame HUD-free Free Photo snap captures.
+        if !snap_photo {
+            gpu.egui_renderer.update_buffers(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                &tris,
+                &screen_desc,
+            );
+            {
+                let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ogw-desktop-vn-hud-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                });
+                let mut rpass = rpass.forget_lifetime();
+                gpu.egui_renderer.render(&mut rpass, &tris, &screen_desc);
+            }
         }
 
-        let readback = dump.then(|| {
+        let readback = (dump || snap_photo).then(|| {
             diagnostics::Readback::record(
                 &gpu.device,
                 &mut encoder,
@@ -626,8 +637,23 @@ impl DesktopApp {
         output_frame.present();
 
         if let (Some(vn), Some(readback)) = (&mut self.vn, readback) {
-            let dir = self.library_path.with_file_name("diagnostics");
-            vn.dump_diagnostics(&dir, readback.png(&gpu.device));
+            let png_res = readback.png(&gpu.device);
+            if snap_photo {
+                match &png_res {
+                    Ok(bytes) => {
+                        let _ = vn.core.save_free_photo_png_bytes(bytes);
+                    }
+                    Err(err) => {
+                        let _ = vn.core.take_free_photo_snap_request();
+                        vn.notify(format!("Photo capture failed: {err}"));
+                    }
+                }
+                gpu.window.request_redraw();
+            }
+            if dump {
+                let dir = self.library_path.with_file_name("diagnostics");
+                vn.dump_diagnostics(&dir, png_res);
+            }
         }
 
         for id in &full_output.textures_delta.free {

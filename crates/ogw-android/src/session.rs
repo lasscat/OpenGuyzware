@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use ogw_engine::{PlayerAction, PlayerOverlayMode, RuntimeBlock, VnPlayerCore, SAVE_TOTAL_ROWS};
+use ogw_engine::{
+    GalleryTab, PlayerAction, PlayerOverlayMode, RuntimeBlock, VnPlayerCore, SAVE_TOTAL_ROWS,
+};
 use ogw_gfx::{SceneCompositor, TouchHudButton, ViewportRect};
 use ogw_vfs::MultiDiscMount;
 use serde::{Deserialize, Serialize};
@@ -76,9 +78,26 @@ impl AndroidSessionConfig {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+enum GalleryGestureTrace {
+    Drag {
+        dx: f32,
+        dy: f32,
+        is_pan: bool,
+        consumed: bool,
+    },
+    Pinch {
+        delta: f32,
+        consumed: bool,
+    },
+    SwipeRoute(i8),
+    SuppressedSwipe,
+}
+
 /// Platform-independent Android player session state integrating:
 /// - Shared [`VnPlayerCore`] (rendering, virtual `480×272` hit-testing, glyph atlas, audio cues, save thumbnails)
-/// - Mobile [`TouchGestureRecognizer`] (tap, two-finger tap, long-press, swipe backlog)
+/// - Mobile [`TouchGestureRecognizer`] (tap, drag/orbit, two-finger pan, pinch zoom, two-finger tap, long-press, swipe)
 /// - Hardware [`AndroidGamepadState`] (analog stick scrolling, L2/R2 Quick-Load/Disc Switch, Back overlay nav)
 /// - Native `.pmf` cutscene demuxing bridge (`ogw-video::PsmfDemuxer` -> Kotlin `MediaCodec` + `AudioTrack`)
 /// - Persistent [`AndroidSessionConfig`] (disc paths, loose-file override dirs, custom `.ttf`/`.otf` font)
@@ -96,6 +115,8 @@ pub struct AndroidPlayerState {
     library_picker_requested: bool,
     attempted_movie_filename: Option<String>,
     movie_playing_externally: bool,
+    #[cfg(test)]
+    gallery_gesture_trace: Vec<GalleryGestureTrace>,
 }
 
 /// Public session handle for embedders of the Android player.
@@ -126,6 +147,8 @@ impl AndroidPlayerState {
             library_picker_requested: false,
             attempted_movie_filename: None,
             movie_playing_externally: false,
+            #[cfg(test)]
+            gallery_gesture_trace: Vec::new(),
         }
     }
 
@@ -418,6 +441,18 @@ impl AndroidPlayerState {
         }
     }
 
+    /// Feeds a simultaneous batch of pointer move updates (from a single Android `MotionEvent`)
+    /// so two-finger pinch and parallel pan compute deltas atomically.
+    pub fn on_touch_move_batch(
+        &mut self,
+        updates: &[(i32, f32, f32)],
+        audio: &mut AndroidAudioBridge,
+    ) {
+        if let Some(gesture) = self.gestures.on_pointers_move(updates) {
+            self.dispatch_gesture(gesture, audio);
+        }
+    }
+
     /// Feeds hardware gamepad analog stick, D-pad hat, and L2/R2 trigger axes into
     /// [`AndroidGamepadState`] and dispatches any triggered actions immediately.
     #[allow(clippy::too_many_arguments)]
@@ -448,10 +483,44 @@ impl AndroidPlayerState {
             TouchGesture::Hover { x, y } => {
                 player.handle_pointer_moved(x, y);
             }
-            TouchGesture::DragMove { dx, dy } => {
-                if player.overlay_mode == PlayerOverlayMode::Flowchart {
+            TouchGesture::DragMove { dx, dy } => match player.overlay_mode {
+                PlayerOverlayMode::Flowchart => {
                     let scale = player.last_viewport.scale.max(0.001);
                     player.pan_flowchart(-dx / scale, -dy / scale);
+                }
+                PlayerOverlayMode::Gallery => {
+                    let consumed = player.handle_pointer_drag(dx, dy, false);
+                    #[cfg(test)]
+                    self.gallery_gesture_trace.push(GalleryGestureTrace::Drag {
+                        dx,
+                        dy,
+                        is_pan: false,
+                        consumed,
+                    });
+                    let _ = consumed;
+                }
+                _ => {}
+            },
+            TouchGesture::TwoFingerDrag { dx, dy } => {
+                if player.overlay_mode == PlayerOverlayMode::Gallery {
+                    let consumed = player.handle_pointer_drag(dx, dy, true);
+                    #[cfg(test)]
+                    self.gallery_gesture_trace.push(GalleryGestureTrace::Drag {
+                        dx,
+                        dy,
+                        is_pan: true,
+                        consumed,
+                    });
+                    let _ = consumed;
+                }
+            }
+            TouchGesture::PinchZoom(delta) => {
+                if player.overlay_mode == PlayerOverlayMode::Gallery {
+                    let consumed = player.handle_pinch_zoom(delta);
+                    #[cfg(test)]
+                    self.gallery_gesture_trace
+                        .push(GalleryGestureTrace::Pinch { delta, consumed });
+                    let _ = consumed;
                 }
             }
             TouchGesture::Tap { x, y } => {
@@ -461,12 +530,29 @@ impl AndroidPlayerState {
                 player.handle_action(PlayerAction::ToggleUiHidden, audio);
             }
             TouchGesture::SwipeUp => {
-                if player.overlay_mode != PlayerOverlayMode::Flowchart {
-                    player.handle_action(PlayerAction::ScrollBacklog(1), audio);
+                if matches!(
+                    player.overlay_mode,
+                    PlayerOverlayMode::Flowchart | PlayerOverlayMode::Gallery
+                ) {
+                    #[cfg(test)]
+                    if player.overlay_mode == PlayerOverlayMode::Gallery {
+                        self.gallery_gesture_trace
+                            .push(GalleryGestureTrace::SuppressedSwipe);
+                    }
+                    return;
                 }
+                player.handle_action(PlayerAction::ScrollBacklog(1), audio);
             }
             TouchGesture::SwipeDown => {
-                if player.overlay_mode == PlayerOverlayMode::Flowchart {
+                if matches!(
+                    player.overlay_mode,
+                    PlayerOverlayMode::Flowchart | PlayerOverlayMode::Gallery
+                ) {
+                    #[cfg(test)]
+                    if player.overlay_mode == PlayerOverlayMode::Gallery {
+                        self.gallery_gesture_trace
+                            .push(GalleryGestureTrace::SuppressedSwipe);
+                    }
                     return;
                 }
                 if player.runtime.backlog_open {
@@ -486,7 +572,19 @@ impl AndroidPlayerState {
                     player.load_slot_selected = ((page + 1) % total_pages) * 6;
                 }
                 PlayerOverlayMode::Gallery => {
-                    player.handle_action(PlayerAction::NavigateRight, audio);
+                    if player.active_gallery_tab() == GalleryTab::FreePhoto {
+                        // Single-finger horizontal drag already orbited the 3D camera.
+                        #[cfg(test)]
+                        self.gallery_gesture_trace
+                            .push(GalleryGestureTrace::SuppressedSwipe);
+                    } else {
+                        #[cfg(test)]
+                        if player.active_gallery_tab() == GalleryTab::Sns {
+                            self.gallery_gesture_trace
+                                .push(GalleryGestureTrace::SwipeRoute(1));
+                        }
+                        player.handle_action(PlayerAction::NavigateRight, audio);
+                    }
                 }
                 _ => {}
             },
@@ -497,7 +595,19 @@ impl AndroidPlayerState {
                     player.load_slot_selected = ((page + total_pages - 1) % total_pages) * 6;
                 }
                 PlayerOverlayMode::Gallery => {
-                    player.handle_action(PlayerAction::NavigateLeft, audio);
+                    if player.active_gallery_tab() == GalleryTab::FreePhoto {
+                        // Single-finger horizontal drag already orbited the 3D camera.
+                        #[cfg(test)]
+                        self.gallery_gesture_trace
+                            .push(GalleryGestureTrace::SuppressedSwipe);
+                    } else {
+                        #[cfg(test)]
+                        if player.active_gallery_tab() == GalleryTab::Sns {
+                            self.gallery_gesture_trace
+                                .push(GalleryGestureTrace::SwipeRoute(-1));
+                        }
+                        player.handle_action(PlayerAction::NavigateLeft, audio);
+                    }
                 }
                 _ => {}
             },
@@ -944,6 +1054,129 @@ mod tests {
         );
         let (sx, sy) = state.player.as_ref().unwrap().flowchart_scroll;
         assert!(sx > 100.0 && sy > 50.0, "expected pan: ({sx}, {sy})");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dispatches_gallery_free_photo_orbit_pan_pinch_and_sns_drag_swipes() {
+        let base = std::env::temp_dir().join(format!(
+            "ogw_android_gallery_touch_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let d1 = base.join("disc1");
+        let save_dir = base.join("saves");
+        build_synthetic_disc(&d1, 1, "GalleryTouchTest");
+
+        let mut audio = AndroidAudioBridge::new();
+        let mut state = AndroidSession::new();
+        state.on_resize(960, 544);
+        state
+            .open_config(AndroidLaunchConfig {
+                disc1_path: d1,
+                disc2_path: None,
+                save_dir,
+                override_dirs: Vec::new(),
+                custom_font_path: None,
+                start_script: None,
+            })
+            .unwrap();
+
+        // --- Free Photo 3D Studio: DragMove orbit, TwoFingerDrag pan, PinchZoom zoom ---
+        state
+            .player
+            .as_mut()
+            .unwrap()
+            .open_gallery_tab(GalleryTab::FreePhoto, PlayerOverlayMode::TitleMenu);
+        state.gallery_gesture_trace.clear();
+
+        // Single-finger drag -> 3D orbit (is_pan = false)
+        state.on_touch(0, TouchPhase::Down, 400.0, 250.0, &mut audio);
+        state.on_touch(0, TouchPhase::Move, 450.0, 270.0, &mut audio);
+        state.on_touch(0, TouchPhase::Up, 450.0, 270.0, &mut audio);
+
+        // Two-finger parallel pan -> 3D camera pan (is_pan = true)
+        state.on_touch(0, TouchPhase::Down, 200.0, 250.0, &mut audio);
+        state.on_touch(1, TouchPhase::Down, 400.0, 250.0, &mut audio);
+        state.on_touch_move_batch(&[(0, 240.0, 260.0), (1, 440.0, 260.0)], &mut audio);
+        state.on_touch(0, TouchPhase::Up, 240.0, 260.0, &mut audio);
+        state.on_touch(1, TouchPhase::Up, 440.0, 260.0, &mut audio);
+
+        // Two-finger spread -> PinchZoom(+)
+        state.on_touch(0, TouchPhase::Down, 200.0, 250.0, &mut audio);
+        state.on_touch(1, TouchPhase::Down, 400.0, 250.0, &mut audio);
+        state.on_touch_move_batch(&[(0, 180.0, 250.0), (1, 420.0, 250.0)], &mut audio);
+        state.on_touch(0, TouchPhase::Up, 180.0, 250.0, &mut audio);
+        state.on_touch(1, TouchPhase::Up, 420.0, 250.0, &mut audio);
+
+        // Vertical swipes in Free Photo must not open backlog; horizontal swipes are suppressed
+        state.dispatch_gesture(TouchGesture::SwipeUp, &mut audio);
+        state.dispatch_gesture(TouchGesture::SwipeDown, &mut audio);
+        state.dispatch_gesture(TouchGesture::SwipeLeft, &mut audio);
+        state.dispatch_gesture(TouchGesture::SwipeRight, &mut audio);
+        assert!(!state.player.as_ref().unwrap().runtime.backlog_open);
+
+        assert_eq!(
+            state.gallery_gesture_trace,
+            vec![
+                GalleryGestureTrace::Drag {
+                    dx: 50.0,
+                    dy: 20.0,
+                    is_pan: false,
+                    consumed: true,
+                },
+                GalleryGestureTrace::Drag {
+                    dx: 40.0,
+                    dy: 10.0,
+                    is_pan: true,
+                    consumed: true,
+                },
+                GalleryGestureTrace::Pinch {
+                    delta: 0.2,
+                    consumed: true,
+                },
+                GalleryGestureTrace::SuppressedSwipe,
+                GalleryGestureTrace::SuppressedSwipe,
+                GalleryGestureTrace::SuppressedSwipe,
+                GalleryGestureTrace::SuppressedSwipe,
+            ]
+        );
+
+        // --- SNS Timeline: continuous drag scrolling + route switching on horizontal swipe ---
+        state
+            .player
+            .as_mut()
+            .unwrap()
+            .open_gallery_tab(GalleryTab::Sns, PlayerOverlayMode::TitleMenu);
+        state.gallery_gesture_trace.clear();
+
+        state.on_touch(0, TouchPhase::Down, 480.0, 350.0, &mut audio);
+        state.on_touch(0, TouchPhase::Move, 480.0, 230.0, &mut audio);
+        state.on_touch(0, TouchPhase::Up, 480.0, 230.0, &mut audio);
+        state.dispatch_gesture(TouchGesture::SwipeDown, &mut audio);
+        state.dispatch_gesture(TouchGesture::SwipeLeft, &mut audio);
+        state.dispatch_gesture(TouchGesture::SwipeRight, &mut audio);
+        assert!(!state.player.as_ref().unwrap().runtime.backlog_open);
+
+        assert_eq!(
+            state.gallery_gesture_trace,
+            vec![
+                GalleryGestureTrace::Drag {
+                    dx: 0.0,
+                    dy: -120.0,
+                    is_pan: false,
+                    consumed: true,
+                },
+                GalleryGestureTrace::SuppressedSwipe,
+                GalleryGestureTrace::SuppressedSwipe,
+                GalleryGestureTrace::SwipeRoute(1),
+                GalleryGestureTrace::SwipeRoute(-1),
+            ]
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

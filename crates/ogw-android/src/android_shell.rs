@@ -597,8 +597,16 @@ fn drain_android_input(
                         state.on_touch(p.pointer_id(), TouchPhase::Up, p.x(), p.y(), audio);
                     }
                     MotionAction::Move => {
+                        let mut updates = [(0i32, 0.0f32, 0.0f32); 8];
+                        let mut count = 0;
                         for p in me.pointers() {
-                            state.on_touch(p.pointer_id(), TouchPhase::Move, p.x(), p.y(), audio);
+                            if count < updates.len() {
+                                updates[count] = (p.pointer_id(), p.x(), p.y());
+                                count += 1;
+                            }
+                        }
+                        if count > 0 {
+                            state.on_touch_move_batch(&updates[..count], audio);
                         }
                     }
                     MotionAction::Cancel => {

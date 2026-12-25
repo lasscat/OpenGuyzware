@@ -365,6 +365,115 @@ impl PhyreCamera {
     }
 }
 
+/// Lighting & shading preset applied to projected PhyreEngine 3D characters and stages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PhyreLightingPreset {
+    /// Clean neutral-bright key light with soft cool shadow floor and subtle cool-white rim.
+    #[default]
+    Studio,
+    /// Golden-hour low-side key light with soft violet-rose shadow fill and warm golden rim.
+    WarmSunset,
+    /// Cool moonlight key light with sapphire-blue shadow fill and crisp cyan-silver rim.
+    CoolNight,
+    /// Unlit reference mode preserving pure texture albedo (`[1.0, 1.0, 1.0, 1.0]`, zero rim).
+    Flat,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PhyreLightingParams {
+    key_light_dir: [f32; 3],
+    shadow_color: [f32; 3],
+    lit_color: [f32; 3],
+    rim_color: [f32; 3],
+    rim_strength: f32,
+    stage_shadow: [f32; 3],
+    stage_lit: [f32; 3],
+}
+
+impl PhyreLightingPreset {
+    const ALL: [Self; 4] = [Self::Studio, Self::WarmSunset, Self::CoolNight, Self::Flat];
+
+    /// Human-readable label for UI selectors and debug overlays.
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Studio => "Studio",
+            Self::WarmSunset => "Warm Sunset",
+            Self::CoolNight => "Cool Night",
+            Self::Flat => "Flat",
+        }
+    }
+
+    /// Returns all available lighting presets in cycle order.
+    pub const fn all() -> &'static [Self] {
+        &Self::ALL
+    }
+
+    /// Advances to the next lighting preset, wrapping back to [`Self::Studio`].
+    pub const fn next(&self) -> Self {
+        match self {
+            Self::Studio => Self::WarmSunset,
+            Self::WarmSunset => Self::CoolNight,
+            Self::CoolNight => Self::Flat,
+            Self::Flat => Self::Studio,
+        }
+    }
+
+    /// Steps back to the previous lighting preset, wrapping to [`Self::Flat`].
+    pub const fn prev(&self) -> Self {
+        match self {
+            Self::Studio => Self::Flat,
+            Self::WarmSunset => Self::Studio,
+            Self::CoolNight => Self::WarmSunset,
+            Self::Flat => Self::CoolNight,
+        }
+    }
+
+    fn key_light_dir(self) -> [f32; 3] {
+        normalize3(self.params().key_light_dir)
+    }
+
+    const fn params(self) -> PhyreLightingParams {
+        match self {
+            Self::Studio => PhyreLightingParams {
+                key_light_dir: [0.35, 0.65, 0.67],
+                shadow_color: [0.66, 0.68, 0.75],
+                lit_color: [1.02, 1.01, 1.00],
+                rim_color: [0.92, 0.96, 1.05],
+                rim_strength: 0.18,
+                stage_shadow: [0.80, 0.81, 0.85],
+                stage_lit: [1.00, 1.00, 1.00],
+            },
+            Self::WarmSunset => PhyreLightingParams {
+                key_light_dir: [0.78, 0.28, 0.56],
+                shadow_color: [0.68, 0.55, 0.66],
+                lit_color: [1.14, 0.94, 0.76],
+                rim_color: [1.18, 0.88, 0.56],
+                rim_strength: 0.24,
+                stage_shadow: [0.80, 0.72, 0.78],
+                stage_lit: [1.08, 0.95, 0.82],
+            },
+            Self::CoolNight => PhyreLightingParams {
+                key_light_dir: [-0.45, 0.68, 0.58],
+                shadow_color: [0.48, 0.54, 0.72],
+                lit_color: [0.78, 0.88, 1.06],
+                rim_color: [0.76, 0.94, 1.18],
+                rim_strength: 0.26,
+                stage_shadow: [0.62, 0.68, 0.82],
+                stage_lit: [0.82, 0.90, 1.04],
+            },
+            Self::Flat => PhyreLightingParams {
+                key_light_dir: [0.35, 0.65, 0.67],
+                shadow_color: [1.0, 1.0, 1.0],
+                lit_color: [1.0, 1.0, 1.0],
+                rim_color: [0.0, 0.0, 0.0],
+                rim_strength: 0.0,
+                stage_shadow: [1.0, 1.0, 1.0],
+                stage_lit: [1.0, 1.0, 1.0],
+            },
+        }
+    }
+}
+
 /// Rendering options for [`PhyreSubmesh::project_skinned_to_mesh3d`] and [`PhyreMesh::render_to_commands`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PhyreRenderOptions {
@@ -386,6 +495,11 @@ pub struct PhyreRenderOptions {
     pub tint: [f32; 4],
     /// When `true`, sorts triangles back-to-front by average view-space Z.
     pub painter_sort: bool,
+    /// Mood lighting preset applied to half-Lambert, cel ramp, shadow fill, and rim tints.
+    pub lighting_preset: PhyreLightingPreset,
+    /// Enables soft anime cel/half-Lambert shading and view-dependent Fresnel rim highlight
+    /// (enabled for [`Self::character`], disabled for stage helpers).
+    pub cel_shading: bool,
 }
 
 impl Default for PhyreRenderOptions {
@@ -396,8 +510,10 @@ impl Default for PhyreRenderOptions {
 
 impl PhyreRenderOptions {
     /// Recommended options for PhyreEngine character parts (`body`, `hair`, `face`, accessories):
-    /// `flip_v = true`, `wrap_repeat = true`, `AlphaMode::Opaque` (ignores DXT5 lighting mask alpha).
+    /// `flip_v = true`, `wrap_repeat = true`, `AlphaMode::Opaque` (ignores DXT5 lighting mask alpha),
+    /// soft anime cel/half-Lambert + subtle Fresnel rim enabled with [`PhyreLightingPreset::Studio`].
     pub fn character() -> Self {
+        let lighting_preset = PhyreLightingPreset::Studio;
         Self {
             model_matrix: mat4_identity(),
             flip_v: true,
@@ -406,14 +522,17 @@ impl PhyreRenderOptions {
             depth_test: true,
             depth_write: true,
             cull_backface: false,
-            light_dir: normalize3([0.35, 0.65, 0.67]),
+            light_dir: lighting_preset.key_light_dir(),
             tint: [1.0, 1.0, 1.0, 1.0],
             painter_sort: true,
+            lighting_preset,
+            cel_shading: true,
         }
     }
 
-    /// Recommended options for opaque static stage geometry.
+    /// Recommended options for opaque static stage geometry (natural gentle lighting, no character rim).
     pub fn stage_opaque() -> Self {
+        let lighting_preset = PhyreLightingPreset::Studio;
         Self {
             model_matrix: mat4_identity(),
             flip_v: true,
@@ -422,14 +541,18 @@ impl PhyreRenderOptions {
             depth_test: true,
             depth_write: true,
             cull_backface: false,
-            light_dir: normalize3([0.35, 0.65, 0.67]),
+            light_dir: lighting_preset.key_light_dir(),
             tint: [1.0, 1.0, 1.0, 1.0],
             painter_sort: false,
+            lighting_preset,
+            cel_shading: false,
         }
     }
 
-    /// Recommended options for depth-tested, non-depth-writing transparent stage overlays.
+    /// Recommended options for depth-tested, non-depth-writing transparent stage overlays
+    /// (natural gentle lighting, no character rim).
     pub fn stage_transparent() -> Self {
+        let lighting_preset = PhyreLightingPreset::Studio;
         Self {
             model_matrix: mat4_identity(),
             flip_v: true,
@@ -438,10 +561,19 @@ impl PhyreRenderOptions {
             depth_test: true,
             depth_write: false,
             cull_backface: false,
-            light_dir: normalize3([0.35, 0.65, 0.67]),
+            light_dir: lighting_preset.key_light_dir(),
             tint: [1.0, 1.0, 1.0, 1.0],
             painter_sort: true,
+            lighting_preset,
+            cel_shading: false,
         }
+    }
+
+    /// Sets [`Self::lighting_preset`] and aligns [`Self::light_dir`] to that preset's key light angle.
+    pub fn with_lighting_preset(mut self, preset: PhyreLightingPreset) -> Self {
+        self.lighting_preset = preset;
+        self.light_dir = preset.key_light_dir();
+        self
     }
 }
 
@@ -554,11 +686,12 @@ impl PhyreSubmesh {
                 let nrm = self
                     .normals
                     .iter()
-                    .map(|&n| normalize3(mat4_transform_vector(m, n)))
+                    .map(|&n| transform_normal_safe(m, n))
                     .collect();
                 return (pos, nrm);
             }
-            return (self.positions.clone(), self.normals.clone());
+            let nrm = self.normals.iter().map(|&n| normalize3(n)).collect();
+            return (self.positions.clone(), nrm);
         }
 
         // Build per-segment skinning matrix palette: skin[b] = ibm[skel_idx] * world[hier_idx].
@@ -589,7 +722,7 @@ impl PhyreSubmesh {
             let mut wsum = 0.0f32;
             for k in 0..4 {
                 let wk = w[k];
-                if wk.abs() <= 1e-8 {
+                if !wk.is_finite() || wk.abs() <= 1e-8 {
                     continue;
                 }
                 let bi = idx[k] as usize;
@@ -599,13 +732,13 @@ impl PhyreSubmesh {
                 }
                 wsum += wk;
             }
-            if wsum <= 1e-6 {
+            if !wsum.is_finite() || wsum <= 1e-6 {
                 mv = mat4_identity();
             }
 
             out_pos.push(mat4_transform_point(&mv, p));
             if has_normals {
-                out_nrm.push(normalize3(mat4_transform_vector(&mv, self.normals[vi])));
+                out_nrm.push(transform_normal_safe(&mv, self.normals[vi]));
             }
         }
 
@@ -672,14 +805,20 @@ impl PhyreSubmesh {
                 },
             ]);
 
-            let shade = if let Some(&n) = normals.get(vi) {
-                let rn = normalize3(mat4_transform_vector(&opts.model_matrix, n));
-                let half_lambert = (dot3(rn, light_dir) * 0.5 + 0.5).clamp(0.0, 1.0);
-                0.68 + 0.32 * half_lambert
+            let vcol = if opts.lighting_preset == PhyreLightingPreset::Flat {
+                [1.0, 1.0, 1.0, 1.0]
+            } else if let Some(&n) = normals.get(vi) {
+                let world_n = transform_normal_safe(&opts.model_matrix, n);
+                let view_dir = normalize3([
+                    camera.eye[0] - world[0],
+                    camera.eye[1] - world[1],
+                    camera.eye[2] - world[2],
+                ]);
+                shade_vertex_lighting(world_n, view_dir, light_dir, opts)
             } else {
-                1.0
+                [1.0, 1.0, 1.0, 1.0]
             };
-            vcolors.push([shade, shade, shade, 1.0]);
+            vcolors.push(vcol);
         }
 
         let mut tris: Vec<(f32, [u32; 3])> = Vec::with_capacity(self.indices.len() / 3);
@@ -1878,6 +2017,110 @@ impl LookAtBasis {
     }
 }
 
+/// Transforms a normal vector by the upper-left 3×3 inverse-transpose (cofactor) of a
+/// row-major matrix, safely normalizing degenerate, zero, or non-finite inputs to `[0, 0, 1]`.
+fn transform_normal_safe(m: &Mat4, n: [f32; 3]) -> [f32; 3] {
+    if !n[0].is_finite() || !n[1].is_finite() || !n[2].is_finite() {
+        return [0.0, 0.0, 1.0];
+    }
+    let r0 = [m[0], m[1], m[2]];
+    let r1 = [m[4], m[5], m[6]];
+    let r2 = [m[8], m[9], m[10]];
+    let c0 = cross3(r1, r2);
+    let c1 = cross3(r2, r0);
+    let c2 = cross3(r0, r1);
+    let det = dot3(r0, c0);
+    let transformed = if det.is_finite() && det.abs() > 1e-12 {
+        let inv_det = 1.0 / det;
+        [
+            (n[0] * c0[0] + n[1] * c1[0] + n[2] * c2[0]) * inv_det,
+            (n[0] * c0[1] + n[1] * c1[1] + n[2] * c2[1]) * inv_det,
+            (n[0] * c0[2] + n[1] * c1[2] + n[2] * c2[2]) * inv_det,
+        ]
+    } else {
+        mat4_transform_vector(m, n)
+    };
+    normalize3(transformed)
+}
+
+#[inline]
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if (edge1 - edge0).abs() <= 1e-6 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn clamp_finite_rgb(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.25)
+    } else {
+        1.0
+    }
+}
+
+/// Evaluates linear-space vertex shading for PhyreEngine characters (soft anime cel/half-Lambert
+/// + view-dependent Fresnel rim highlight) and stage geometry (gentle half-Lambert mood grading).
+fn shade_vertex_lighting(
+    world_normal: [f32; 3],
+    view_dir: [f32; 3],
+    light_dir: [f32; 3],
+    opts: &PhyreRenderOptions,
+) -> [f32; 4] {
+    if opts.lighting_preset == PhyreLightingPreset::Flat {
+        return [1.0, 1.0, 1.0, 1.0];
+    }
+
+    let n = normalize3(world_normal);
+    let l = normalize3(light_dir);
+    let v = normalize3(view_dir);
+    let params = opts.lighting_preset.params();
+
+    let n_dot_l = dot3(n, l).clamp(-1.0, 1.0);
+    let half_lambert = (n_dot_l * 0.5 + 0.5).clamp(0.0, 1.0);
+
+    if opts.cel_shading {
+        let cel_band = smoothstep(0.32, 0.56, half_lambert);
+        let diffuse_t = (0.35 * half_lambert + 0.65 * cel_band).clamp(0.0, 1.0);
+
+        // Use |dot(N, V)| so double-sided hair/ribbon meshes only gain rim at grazing edges.
+        let n_dot_v = dot3(n, v).abs().clamp(0.0, 1.0);
+        let fresnel = (1.0 - n_dot_v).clamp(0.0, 1.0).powf(2.6);
+        let rim_mask = smoothstep(0.32, 0.85, fresnel) * (0.45 + 0.55 * half_lambert);
+        let rim = (rim_mask * params.rim_strength).max(0.0);
+
+        let r = lerp_f32(params.shadow_color[0], params.lit_color[0], diffuse_t)
+            + params.rim_color[0] * rim;
+        let g = lerp_f32(params.shadow_color[1], params.lit_color[1], diffuse_t)
+            + params.rim_color[1] * rim;
+        let b = lerp_f32(params.shadow_color[2], params.lit_color[2], diffuse_t)
+            + params.rim_color[2] * rim;
+        [
+            clamp_finite_rgb(r),
+            clamp_finite_rgb(g),
+            clamp_finite_rgb(b),
+            1.0,
+        ]
+    } else {
+        let r = lerp_f32(params.stage_shadow[0], params.stage_lit[0], half_lambert);
+        let g = lerp_f32(params.stage_shadow[1], params.stage_lit[1], half_lambert);
+        let b = lerp_f32(params.stage_shadow[2], params.stage_lit[2], half_lambert);
+        [
+            clamp_finite_rgb(r),
+            clamp_finite_rgb(g),
+            clamp_finite_rgb(b),
+            1.0,
+        ]
+    }
+}
+
 /// Convenience helper converting `(offset, yaw_rad, scale)` into a row-major `Mat4`.
 pub fn phyre_model_matrix(offset: [f32; 3], yaw_rad: f32, scale: f32) -> Mat4 {
     mat4_from_offset_yaw_scale(offset, yaw_rad, scale)
@@ -2270,5 +2513,331 @@ mod tests {
             }
             _ => panic!("expected three DrawCommand::Mesh3d entries"),
         }
+    }
+
+    #[test]
+    fn lighting_preset_cycles_all_variants_and_labels() {
+        let all = PhyreLightingPreset::all();
+        assert_eq!(
+            all,
+            &[
+                PhyreLightingPreset::Studio,
+                PhyreLightingPreset::WarmSunset,
+                PhyreLightingPreset::CoolNight,
+                PhyreLightingPreset::Flat,
+            ]
+        );
+        assert_eq!(PhyreLightingPreset::default(), PhyreLightingPreset::Studio);
+
+        let mut p = PhyreLightingPreset::Studio;
+        for expected in [
+            PhyreLightingPreset::WarmSunset,
+            PhyreLightingPreset::CoolNight,
+            PhyreLightingPreset::Flat,
+            PhyreLightingPreset::Studio,
+        ] {
+            assert!(!p.label().is_empty());
+            p = p.next();
+            assert_eq!(p, expected);
+        }
+
+        for expected in [
+            PhyreLightingPreset::Flat,
+            PhyreLightingPreset::CoolNight,
+            PhyreLightingPreset::WarmSunset,
+            PhyreLightingPreset::Studio,
+        ] {
+            p = p.prev();
+            assert_eq!(p, expected);
+        }
+
+        assert!(PhyreRenderOptions::character().cel_shading);
+        assert!(!PhyreRenderOptions::stage_opaque().cel_shading);
+        assert!(!PhyreRenderOptions::stage_transparent().cel_shading);
+        assert_eq!(
+            PhyreRenderOptions::default().lighting_preset,
+            PhyreLightingPreset::Studio
+        );
+    }
+
+    #[test]
+    fn normal_propagation_handles_static_skinned_nonuniform_and_degenerate_normals() {
+        let positions = vec![
+            [-0.2, 0.0, 0.0],
+            [0.2, 0.0, 0.0],
+            [0.0, 0.4, 0.0],
+            [0.0, 0.2, 0.0],
+        ];
+        let normals = vec![
+            [0.0, 0.0, 0.0],           // zero normal
+            [f32::NAN, 1.0, 0.0],      // NaN normal
+            [f32::INFINITY, 0.0, 0.0], // Inf normal
+            [1.0, 1.0, 0.0],           // unnormalized diagonal normal
+        ];
+        let sub_static = PhyreSubmesh {
+            vertex_count: 4,
+            index_count: 6,
+            positions: positions.clone(),
+            normals: normals.clone(),
+            uvs: vec![[0.0, 0.0]; 4],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            bounds_min: [-0.2, 0.0, 0.0],
+            bounds_max: [0.2, 0.4, 0.0],
+            material_index: 0,
+            matrix_index: -1,
+            skin_bones: Vec::new(),
+            skin_weights: Vec::new(),
+            skin_indices: Vec::new(),
+            resolved_texture_ref: None,
+        };
+        let empty_skel = PhyreSkeleton {
+            inverse_bind_matrices: Vec::new(),
+            default_pose: Vec::new(),
+            current_pose: Vec::new(),
+            matrix_names: Vec::new(),
+            matrix_parents: Vec::new(),
+        };
+
+        let (_, static_nrms) = sub_static.skin_vertices(&empty_skel, &[]);
+        for (i, n) in static_nrms.iter().enumerate() {
+            assert!(
+                n[0].is_finite() && n[1].is_finite() && n[2].is_finite(),
+                "static normal {i} non-finite: {n:?}"
+            );
+            let len = dot3(*n, *n).sqrt();
+            assert!(
+                (len - 1.0).abs() < 1e-4,
+                "static normal {i} not unit: {n:?}"
+            );
+        }
+        assert_eq!(static_nrms[0], [0.0, 0.0, 1.0]);
+        assert_eq!(static_nrms[1], [0.0, 0.0, 1.0]);
+        assert_eq!(static_nrms[2], [0.0, 0.0, 1.0]);
+        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((static_nrms[3][0] - inv_sqrt2).abs() < 1e-4);
+        assert!((static_nrms[3][1] - inv_sqrt2).abs() < 1e-4);
+
+        // Rigid bone-attached submesh with non-uniform scale (2, 1, 1) uses inverse-transpose.
+        let mut sub_rigid = sub_static.clone();
+        sub_rigid.matrix_index = 0;
+        let non_uniform = mat4_from_trs([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [2.0, 1.0, 1.0]);
+        let (_, rigid_nrms) = sub_rigid.skin_vertices(&empty_skel, &[non_uniform]);
+        // (1, 1, 0) * diag(1/2, 1, 1) = (0.5, 1.0, 0.0) normalized -> x < y
+        assert!(rigid_nrms[3][0] < rigid_nrms[3][1]);
+        assert!((dot3(rigid_nrms[3], rigid_nrms[3]).sqrt() - 1.0).abs() < 1e-4);
+        for n in &rigid_nrms[0..3] {
+            assert_eq!(*n, [0.0, 0.0, 1.0]);
+        }
+
+        // Skinned submesh with degenerate normal & NaN weight produces finite normals and colors.
+        let skel = PhyreSkeleton {
+            inverse_bind_matrices: vec![mat4_identity()],
+            default_pose: vec![mat4_identity()],
+            current_pose: vec![mat4_identity()],
+            matrix_names: vec!["root".into()],
+            matrix_parents: vec![-1],
+        };
+        let sub_skinned = PhyreSubmesh {
+            vertex_count: 4,
+            index_count: 6,
+            positions,
+            normals,
+            uvs: vec![[0.0, 0.0]; 4],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            bounds_min: [-0.2, 0.0, 0.0],
+            bounds_max: [0.2, 0.4, 0.0],
+            material_index: 0,
+            matrix_index: -1,
+            skin_bones: vec![PhyreSkinBoneRemap {
+                hierarchy_matrix_index: 0,
+                skeleton_matrix_index: 0,
+            }],
+            skin_weights: vec![
+                [1.0, 0.0, 0.0, 0.0],
+                [f32::NAN, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+            ],
+            skin_indices: vec![[0, 0, 0, 0]; 4],
+            resolved_texture_ref: None,
+        };
+        let rot90 = mat4_from_trs(
+            [0.0, 0.0, 0.0],
+            [
+                0.0,
+                std::f32::consts::FRAC_1_SQRT_2,
+                0.0,
+                std::f32::consts::FRAC_1_SQRT_2,
+            ],
+            [1.0, 1.0, 1.0],
+        );
+        let (sp, sn) = sub_skinned.skin_vertices(&skel, &[rot90]);
+        let cam = PhyreCamera {
+            eye: [0.0, 0.2, 3.0],
+            target: [0.0, 0.2, 0.0],
+            ..PhyreCamera::default()
+        };
+        let opts = PhyreRenderOptions::character();
+        let cmds = sub_skinned.project_skinned_to_mesh3d("test", &sp, &sn, &cam, &opts);
+        assert_eq!(cmds.len(), 1);
+        for c in cmds[0].vertex_colors.as_ref().unwrap() {
+            for &ch in c {
+                assert!(
+                    ch.is_finite() && (0.0..=1.25).contains(&ch),
+                    "bad color {c:?}"
+                );
+            }
+        }
+        assert!(
+            sn[3][2] < -0.5,
+            "expected +X component rotated toward -Z, got {:?}",
+            sn[3]
+        );
+    }
+
+    #[test]
+    fn character_half_lambert_rim_and_stage_shading_and_all_presets() {
+        let cam = PhyreCamera {
+            eye: [0.0, 0.0, 4.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_deg: 35.0,
+            aspect: VIRTUAL_WIDTH / VIRTUAL_HEIGHT,
+            near: 0.1,
+            far: 100.0,
+        };
+        let luma = |c: [f32; 4]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+
+        // 4 vertices placed near the origin so V ≈ [0, 0, 1].
+        let base_opts = PhyreRenderOptions::character();
+        let l = base_opts.light_dir;
+        let positions = vec![[0.0, 0.0, 0.0]; 4];
+        let normals = vec![
+            l,                     // 0: front-lit (N == L)
+            [-l[0], -l[1], -l[2]], // 1: back-lit (N == -L)
+            [1.0, 0.0, 0.0],       // 2: grazing silhouette (dot(N, V) ≈ 0)
+            [0.0, 0.0, -1.0],      // 3: straight away from camera (dot(N, V) ≈ -1)
+        ];
+        let sub = PhyreSubmesh {
+            vertex_count: 4,
+            index_count: 6,
+            positions: positions.clone(),
+            normals: normals.clone(),
+            uvs: vec![[0.0, 0.0]; 4],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            bounds_min: [-0.1, -0.1, -0.1],
+            bounds_max: [0.1, 0.1, 0.1],
+            material_index: 0,
+            matrix_index: -1,
+            skin_bones: Vec::new(),
+            skin_weights: Vec::new(),
+            skin_indices: Vec::new(),
+            resolved_texture_ref: None,
+        };
+
+        let char_studio =
+            sub.project_skinned_to_mesh3d("c", &positions, &normals, &cam, &base_opts);
+        let stage_studio = sub.project_skinned_to_mesh3d(
+            "s",
+            &positions,
+            &normals,
+            &cam,
+            &PhyreRenderOptions::stage_opaque(),
+        );
+        let flat_opts =
+            PhyreRenderOptions::character().with_lighting_preset(PhyreLightingPreset::Flat);
+        let flat_cmds = sub.project_skinned_to_mesh3d("f", &positions, &normals, &cam, &flat_opts);
+
+        let cc = char_studio[0].vertex_colors.as_ref().unwrap();
+        let sc = stage_studio[0].vertex_colors.as_ref().unwrap();
+        let fc = flat_cmds[0].vertex_colors.as_ref().unwrap();
+
+        // Character lit face > back-facing shadow floor, and shadow stays luminous (> 0.60 linear).
+        assert!(luma(cc[0]) > luma(cc[1]) + 0.20, "cc={cc:?}");
+        assert!(luma(cc[1]) > 0.60, "shadow too dark: {:?}", cc[1]);
+
+        // Grazing silhouette normal exhibits measurable rim boost over stage_opaque and Flat.
+        assert!(
+            luma(cc[2]) > luma(sc[2]) + 0.10,
+            "expected rim boost: char={:?} stage={:?}",
+            cc[2],
+            sc[2]
+        );
+        assert!(
+            luma(cc[2]) > luma(fc[2]) + 0.05,
+            "expected grazing rim > flat 1.0: char={:?} flat={:?}",
+            cc[2],
+            fc[2]
+        );
+        // Straight back-facing normal must NOT get a bogus rim boost above lit face.
+        assert!(luma(cc[3]) < luma(cc[0]), "back normal rim leak: cc={cc:?}");
+
+        // Stage keeps vibrant natural lighting without excessive contrast or rim bloom.
+        assert!(luma(sc[0]) > luma(sc[2]) && luma(sc[2]) > luma(sc[1]));
+        assert!(luma(sc[1]) >= 0.78, "stage shadow too dark: {:?}", sc[1]);
+        assert!(
+            luma(sc[2]) <= luma(sc[0]) + 1e-4,
+            "stage should not rim-bloom: sc={sc:?}"
+        );
+
+        // Flat preset yields exact [1.0, 1.0, 1.0, 1.0] for both character and stage.
+        for c in fc {
+            assert_eq!(*c, [1.0, 1.0, 1.0, 1.0]);
+        }
+        let stage_flat = sub.project_skinned_to_mesh3d(
+            "sf",
+            &positions,
+            &normals,
+            &cam,
+            &PhyreRenderOptions::stage_opaque().with_lighting_preset(PhyreLightingPreset::Flat),
+        );
+        for c in stage_flat[0].vertex_colors.as_ref().unwrap() {
+            assert_eq!(*c, [1.0, 1.0, 1.0, 1.0]);
+        }
+
+        // All 4 presets produce distinct, finite, in-range RGBA vertex colors.
+        let mut lit_samples = Vec::new();
+        for &preset in PhyreLightingPreset::all() {
+            let opts = PhyreRenderOptions::character().with_lighting_preset(preset);
+            let cmds = sub.project_skinned_to_mesh3d("p", &positions, &normals, &cam, &opts);
+            let cols = cmds[0].vertex_colors.as_ref().unwrap();
+            for c in cols {
+                for &ch in &c[..3] {
+                    assert!(
+                        ch.is_finite() && (0.0..=1.25).contains(&ch),
+                        "{preset:?} RGB out of range: {c:?}"
+                    );
+                }
+                assert_eq!(c[3], 1.0);
+            }
+            lit_samples.push((preset, cols[0], cols[1], cols[2]));
+        }
+
+        // Check pairwise distinctness across all 4 presets.
+        for i in 0..lit_samples.len() {
+            for j in (i + 1)..lit_samples.len() {
+                let (_, a0, _, _) = lit_samples[i];
+                let (_, b0, _, _) = lit_samples[j];
+                let diff = (a0[0] - b0[0]).abs() + (a0[1] - b0[1]).abs() + (a0[2] - b0[2]).abs();
+                assert!(
+                    diff > 0.02,
+                    "presets {:?} and {:?} too similar: {a0:?} vs {b0:?}",
+                    lit_samples[i].0,
+                    lit_samples[j].0
+                );
+            }
+        }
+
+        // WarmSunset is warmer than CoolNight; CoolNight is cooler than Studio.
+        let warm_lit = lit_samples[1].1;
+        let cool_lit = lit_samples[2].1;
+        assert!(
+            warm_lit[0] > warm_lit[2],
+            "warm should lean amber: {warm_lit:?}"
+        );
+        assert!(
+            cool_lit[2] > cool_lit[0],
+            "cool should lean blue: {cool_lit:?}"
+        );
     }
 }

@@ -58,6 +58,7 @@ pub enum PlayerAction {
     OpenFlowchart,
     OpenGallery,
     OpenSettings,
+    SnapFreePhoto,
 }
 
 /// Total numbered save slots (`slot_00.json`..`slot_10.json`) alongside Quick Save (row `0`).
@@ -335,6 +336,10 @@ pub struct VnPlayerCore {
     last_ingame_thumb_from_gpu: bool,
     /// Set to `true` when the user selects "Game Library" from the native Title Screen.
     return_to_library_requested: bool,
+    /// Pending HUD-free Free Photo Studio PNG capture request (consumed by platform renderer).
+    free_photo_snap_requested: bool,
+    /// Saved `free_photo.hud_hidden` state restored after capturing a HUD-free photo snap.
+    free_photo_snap_prev_hud_hidden: Option<bool>,
 }
 
 impl VnPlayerCore {
@@ -428,6 +433,8 @@ impl VnPlayerCore {
             last_ingame_thumb: None,
             last_ingame_thumb_from_gpu: false,
             return_to_library_requested: false,
+            free_photo_snap_requested: false,
+            free_photo_snap_prev_hud_hidden: None,
         };
         core.reload_title_assets();
         Ok(core)

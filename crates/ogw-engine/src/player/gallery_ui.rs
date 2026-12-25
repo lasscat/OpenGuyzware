@@ -817,6 +817,22 @@ impl VnPlayerCore {
                         self.step_gen3_sns_scroll(1);
                         self.play_ui_sfx(UiSfxKind::Cursor, audio);
                     }
+                    HIT_ACTION_C => {
+                        self.set_gen3_sns_filter(super::gen3_extras::Gen3SnsPostFilter::All);
+                        self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                    }
+                    HIT_ACTION_D => {
+                        self.set_gen3_sns_filter(super::gen3_extras::Gen3SnsPostFilter::Choices);
+                        self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                    }
+                    HIT_ACTION_E => {
+                        self.set_gen3_sns_filter(super::gen3_extras::Gen3SnsPostFilter::Events);
+                        self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                    }
+                    HIT_ACTION_F => {
+                        self.set_gen3_sns_filter(super::gen3_extras::Gen3SnsPostFilter::Photos);
+                        self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                    }
                     _ => {}
                 },
                 _ => {}

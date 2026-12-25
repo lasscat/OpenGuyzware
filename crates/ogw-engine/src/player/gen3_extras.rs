@@ -1,14 +1,17 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ogw_gfx::{
     compose_phyre_scene_commands, mat4_from_offset_yaw_scale, mat4_mul,
-    push_gallery_header_overlay_ui, push_gen3_free_photo_ui, push_gen3_sns_browser_ui, DrawCommand,
-    Gen3FreePhotoHudView, Gen3SnsBrowserView, Gen3SnsPostCardView, Gen3SnsRouteTabView,
-    PhyreCamera, PhyreRenderOptions, PhyreScenePart, PhyreSubmesh, QuadCommand, SceneCompositor,
-    UiHitRect, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
+    push_gallery_header_overlay_ui, push_gen3_free_photo_ui, push_gen3_sns_browser_ui, DecodedGim,
+    DrawCommand, Gen3FreePhotoHudView, Gen3SnsBrowserView, Gen3SnsPostCardView,
+    Gen3SnsRouteTabView, GimPixelFormat, PhyreCamera, PhyreLightingPreset, PhyreRenderOptions,
+    PhyreScenePart, PhyreSubmesh, QuadCommand, SceneCompositor, UiHitRect, VIRTUAL_HEIGHT,
+    VIRTUAL_WIDTH,
 };
-use ogw_script::{MotionKind, SnsRecordKind};
+use ogw_script::{MotionKind, SnsPostEntry, SnsRecordKind};
 use ogw_vfs::EngineGeneration;
 
 use super::{
@@ -18,7 +21,8 @@ use crate::assets::{
     Gen3PhyreModelBundle, Gen3PhyrePartRole, ResolvedGimAsset, SceneAssetResolver, UiSfxKind,
 };
 use crate::gen3_catalog::{
-    load_gen3_free_photo_catalog, load_gen3_sns_catalog, Gen3FreePhotoCatalog, Gen3SnsCatalog,
+    decode_gen3_sns_avatar_gim, load_gen3_free_photo_catalog, load_gen3_sns_catalog,
+    match_gen3_accessory_bundle_stem, Gen3FreePhotoCatalog, Gen3SnsCatalog, Gen3SnsRouteCatalog,
 };
 use crate::scene::{gen3_face_expr_alias, gen3_stage_bundle_for_name, Gen3ActorState};
 
@@ -33,7 +37,7 @@ const FREE_PHOTO_MAX_PITCH: f32 = 55.0;
 const FREE_PHOTO_FOV_Y_DEG: f32 = 28.0;
 const FREE_PHOTO_ASPECT: f32 = 1280.0 / 720.0;
 const FREE_PHOTO_HUD_TARGET_SHIFT_X: f32 = -0.24;
-const FREE_PHOTO_ROW_COUNT: usize = 4;
+const FREE_PHOTO_ROW_COUNT: usize = 5;
 
 /// Curated facial expression presets mapped via `gen3_face_expr_alias` and loaded `face_anim` clips.
 pub(super) const FREE_PHOTO_EXPRESSIONS: &[(&str, &str)] = &[
@@ -58,6 +62,9 @@ pub(super) struct Gen3FreePhotoState {
     pub(super) stage_index: usize,
     pub(super) motion_index: usize,
     pub(super) expression_index: usize,
+    /// Selected accessory slot (`0` = `None`, `1..=N` = `catalog.accessories[idx - 1]`).
+    pub(super) accessory_index: usize,
+    pub(super) lighting_preset: PhyreLightingPreset,
     pub(super) focused_row: usize,
     pub(super) yaw_deg: f32,
     pub(super) pitch_deg: f32,
@@ -82,6 +89,8 @@ impl Default for Gen3FreePhotoState {
             stage_index: 0,
             motion_index: 0,
             expression_index: 0,
+            accessory_index: 0,
+            lighting_preset: PhyreLightingPreset::Studio,
             focused_row: 0,
             yaw_deg: FREE_PHOTO_DEFAULT_YAW,
             pitch_deg: FREE_PHOTO_DEFAULT_PITCH,
@@ -145,12 +154,61 @@ impl Gen3FreePhotoState {
     }
 }
 
+/// Interactive post filter modes for the Gen 3.0 SNS Timeline Browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Gen3SnsPostFilter {
+    #[default]
+    All,
+    Choices,
+    Events,
+    Photos,
+}
+
+impl Gen3SnsPostFilter {
+    pub(super) fn index(self) -> usize {
+        match self {
+            Self::All => 0,
+            Self::Choices => 1,
+            Self::Events => 2,
+            Self::Photos => 3,
+        }
+    }
+
+    pub(super) fn matches(self, post: &SnsPostEntry, route: &Gen3SnsRouteCatalog) -> bool {
+        match self {
+            Self::All => true,
+            Self::Choices => matches!(
+                post.kind,
+                SnsRecordKind::Select
+                    | SnsRecordKind::Good
+                    | SnsRecordKind::Bad
+                    | SnsRecordKind::Stick
+                    | SnsRecordKind::Through
+            ),
+            Self::Events => {
+                matches!(post.kind, SnsRecordKind::CTable | SnsRecordKind::Table)
+                    || (!post.thread_id.is_empty()
+                        && (route
+                            .b_event_triggers
+                            .iter()
+                            .any(|e| e.event_script_stem.eq_ignore_ascii_case(&post.thread_id))
+                            || route.sa_event_triggers.iter().any(|e| {
+                                e.event_script_stem.eq_ignore_ascii_case(&post.thread_id)
+                            })))
+            }
+            Self::Photos => matches!(post.kind, SnsRecordKind::Photo),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Gen3SnsUiState {
     pub(super) route_index: usize,
     pub(super) scroll_index: usize,
     pub(super) drag_accum_px: f32,
+    pub(super) filter: Gen3SnsPostFilter,
     pub(super) avatar_cache: HashMap<String, Option<ResolvedGimAsset>>,
+    pub(super) avatar_cell_cache: HashMap<(String, usize), DecodedGim>,
 }
 
 /// Returns allowed stage indices for `costume_idx`, falling back to all stages when
@@ -386,7 +444,7 @@ fn sns_route_display_label(route_name: &str) -> String {
 
 fn sns_speaker_style(code: &str) -> (String, &'static str, [f32; 3]) {
     let low = code.trim().to_ascii_lowercase();
-    if low.starts_with("kir") || code.contains("桐乃") {
+    if low.starts_with("kir") || code.contains("桐乃") || code.contains("きり") {
         ("Kirino".to_string(), "KI", [0.98, 0.56, 0.24])
     } else if low.starts_with("kur") || code.contains("黒猫") || code.contains("瑠璃") {
         ("Kuroneko".to_string(), "KU", [0.68, 0.50, 0.96])
@@ -396,14 +454,36 @@ fn sns_speaker_style(code: &str) -> (String, &'static str, [f32; 3]) {
         ("Kanako".to_string(), "KA", [0.98, 0.46, 0.66])
     } else if low.starts_with("man") || code.contains("麻奈実") {
         ("Manami".to_string(), "MA", [0.44, 0.88, 0.62])
-    } else if low.starts_with("kyo") || code.contains("京介") {
+    } else if low.starts_with("kyo") || code.contains("京介") || code.contains("きょう") {
         ("Kyosuke".to_string(), "KY", [0.56, 0.70, 0.92])
     } else if low.starts_with("sao") || code.contains("沙織") {
         ("Saori".to_string(), "SA", [0.96, 0.76, 0.34])
     } else if low.starts_with("sen") || code.contains("瀬菜") {
         ("Sena".to_string(), "SE", [0.40, 0.86, 0.88])
-    } else if low.starts_with("aka") || code.contains("赤城") {
+    } else if low.starts_with("aka") || code.contains("赤城") || code.contains("浩平") {
         ("Akagi".to_string(), "AK", [0.76, 0.62, 0.96])
+    } else if low.starts_with("dai") || code.contains("大介") {
+        ("Daisuke".to_string(), "DA", [0.62, 0.68, 0.76])
+    } else if low.starts_with("yos") || code.contains("佳乃") {
+        ("Yoshino".to_string(), "YO", [0.92, 0.66, 0.56])
+    } else if low.starts_with("bur") || code.contains("ブリジット") {
+        ("Bridget".to_string(), "BR", [0.94, 0.54, 0.78])
+    } else if low.starts_with("hin") || code.contains("日向") {
+        ("Hinata".to_string(), "HI", [0.98, 0.68, 0.46])
+    } else if low.starts_with("tam") || code.contains("珠希") {
+        ("Tamaki".to_string(), "TA", [0.56, 0.84, 0.74])
+    } else if low.starts_with("iwa") || code.contains("ロック") {
+        ("Rock".to_string(), "RK", [0.58, 0.66, 0.86])
+    } else if low.starts_with("jij") || code.contains("爺ちゃん") {
+        ("Grandpa".to_string(), "GP", [0.74, 0.72, 0.64])
+    } else if low.starts_with("kat") || code.contains("彼方") {
+        ("Kanata".to_string(), "KT", [0.66, 0.62, 0.92])
+    } else if low.starts_with("mis") || code.contains("美咲") {
+        ("Misaki".to_string(), "MS", [0.88, 0.58, 0.66])
+    } else if low.starts_with("mik") || code.contains("御鏡") {
+        ("Mikagami".to_string(), "MK", [0.52, 0.74, 0.88])
+    } else if low.starts_with("say") || code.contains("沙也佳") {
+        ("Sayaka".to_string(), "SY", [0.92, 0.72, 0.50])
     } else {
         let name = if code.trim().is_empty() {
             "Unknown".to_string()
@@ -423,6 +503,65 @@ fn sns_speaker_style(code: &str) -> (String, &'static str, [f32; 3]) {
     }
 }
 
+/// Maps Gen 3.0 SNS speaker codes to their `RESOURCE.DAT/character_icon.dat/tweeticon_XX.dds.phyre`
+/// sheet index (matching `ENV_SNS.DAT` account order `0..=19`).
+fn sns_speaker_tweeticon_index(speaker_code: &str) -> Option<usize> {
+    let low = speaker_code.trim().to_ascii_lowercase();
+    if low.starts_with("kyo") || speaker_code.contains("京介") || speaker_code.contains("きょう")
+    {
+        Some(0)
+    } else if low.starts_with("kir")
+        || speaker_code.contains("桐乃")
+        || speaker_code.contains("きり")
+    {
+        Some(1)
+    } else if low.starts_with("kur")
+        || speaker_code.contains("黒猫")
+        || speaker_code.contains("瑠璃")
+    {
+        Some(2)
+    } else if low.starts_with("aya") || speaker_code.contains("あやせ") {
+        Some(3)
+    } else if low.starts_with("kan") || speaker_code.contains("加奈子") {
+        Some(4)
+    } else if low.starts_with("man") || speaker_code.contains("麻奈実") {
+        Some(5)
+    } else if low.starts_with("sao") || speaker_code.contains("沙織") {
+        Some(6)
+    } else if low.starts_with("sen") || speaker_code.contains("瀬菜") {
+        Some(7)
+    } else if low.starts_with("aka")
+        || speaker_code.contains("赤城")
+        || speaker_code.contains("浩平")
+    {
+        Some(8)
+    } else if low.starts_with("dai") || speaker_code.contains("大介") {
+        Some(9)
+    } else if low.starts_with("yos") || speaker_code.contains("佳乃") {
+        Some(10)
+    } else if low.starts_with("bur") || speaker_code.contains("ブリジット") {
+        Some(11)
+    } else if low.starts_with("hin") || speaker_code.contains("日向") {
+        Some(12)
+    } else if low.starts_with("tam") || speaker_code.contains("珠希") {
+        Some(13)
+    } else if low.starts_with("iwa") || speaker_code.contains("ロック") {
+        Some(14)
+    } else if low.starts_with("jij") || speaker_code.contains("爺ちゃん") {
+        Some(15)
+    } else if low.starts_with("kat") || speaker_code.contains("彼方") {
+        Some(16)
+    } else if low.starts_with("mis") || speaker_code.contains("美咲") {
+        Some(17)
+    } else if low.starts_with("mik") || speaker_code.contains("御鏡") {
+        Some(18)
+    } else if low.starts_with("say") || speaker_code.contains("沙也佳") {
+        Some(19)
+    } else {
+        None
+    }
+}
+
 fn sns_kind_badge(kind: SnsRecordKind) -> &'static str {
     match kind {
         SnsRecordKind::Select => "SELECT",
@@ -437,7 +576,7 @@ fn sns_kind_badge(kind: SnsRecordKind) -> &'static str {
     }
 }
 
-fn match_sns_avatar_name(
+pub(super) fn match_sns_avatar_name(
     avatar_names: &[String],
     speaker_code: &str,
     icon_expr_id: u16,
@@ -445,6 +584,17 @@ fn match_sns_avatar_name(
     if avatar_names.is_empty() {
         return None;
     }
+    // 1. Real Gen 3.0 `tweeticon_00..19.dds.phyre` speaker-sheet lookup (1 file per account).
+    if let Some(sheet_idx) = sns_speaker_tweeticon_index(speaker_code) {
+        let token = format!("tweeticon_{sheet_idx:02}");
+        if let Some(found) = avatar_names
+            .iter()
+            .find(|n| n.to_ascii_lowercase().contains(&token))
+        {
+            return Some(found.clone());
+        }
+    }
+    // 2. Prefix-based matching fallback for standalone per-expression/synthetic icon sets.
     let low = speaker_code.trim().to_ascii_lowercase();
     let prefix = if low.starts_with("kir") || speaker_code.contains("桐乃") {
         "kir"
@@ -484,6 +634,106 @@ fn match_sns_avatar_name(
                 .find(|n| n.to_ascii_lowercase().contains(prefix))
         })
         .cloned()
+}
+
+/// Crops one `110×110` expression cell out of a Gen 3.0 5-column `tweeticon_XX.dds.phyre`
+/// sprite sheet (`576×228`/`340`/`452`, `2px` margin, `112px` pitch). Returns `None` for
+/// standalone non-sheet icon textures.
+pub(super) fn crop_tweeticon_cell(
+    sheet: &DecodedGim,
+    icon_expr_id: u16,
+) -> Option<(usize, DecodedGim)> {
+    const COLS: usize = 5;
+    const MARGIN: u32 = 2;
+    const STRIDE: u32 = 112;
+    const CELL_SIZE: u32 = 110;
+
+    if sheet.width < 560 || sheet.height < 224 {
+        return None;
+    }
+    let rows = (sheet.height.saturating_sub(MARGIN) / STRIDE).max(1) as usize;
+    let total_cells = COLS * rows;
+    let requested = icon_expr_id.saturating_sub(1) as usize;
+    let primary = if requested < total_cells {
+        requested
+    } else {
+        0
+    };
+
+    let extract = |cell_idx: usize| -> (DecodedGim, bool) {
+        let col = (cell_idx % COLS) as u32;
+        let row = (cell_idx / COLS) as u32;
+        let sx0 = MARGIN + col * STRIDE;
+        let sy0 = MARGIN + row * STRIDE;
+        let mut rgba = vec![0u8; (CELL_SIZE * CELL_SIZE * 4) as usize];
+        let mut has_opaque = false;
+        for dy in 0..CELL_SIZE {
+            let sy = sy0 + dy;
+            if sy >= sheet.height {
+                break;
+            }
+            for dx in 0..CELL_SIZE {
+                let sx = sx0 + dx;
+                if sx >= sheet.width {
+                    break;
+                }
+                let si = ((sy * sheet.width + sx) * 4) as usize;
+                let di = ((dy * CELL_SIZE + dx) * 4) as usize;
+                let px = &sheet.rgba[si..si + 4];
+                if px[3] > 8 {
+                    has_opaque = true;
+                }
+                rgba[di..di + 4].copy_from_slice(px);
+            }
+        }
+        (
+            DecodedGim {
+                width: CELL_SIZE,
+                height: CELL_SIZE,
+                rgba,
+                pixel_format: GimPixelFormat::Rgba8888,
+                swizzled: false,
+                file_info: None,
+            },
+            has_opaque,
+        )
+    };
+
+    let (img, non_empty) = extract(primary);
+    if non_empty || primary == 0 {
+        Some((primary, img))
+    } else {
+        let (fallback, _) = extract(0);
+        Some((0, fallback))
+    }
+}
+
+fn filtered_sns_posts(
+    route: &Gen3SnsRouteCatalog,
+    filter: Gen3SnsPostFilter,
+) -> Vec<&SnsPostEntry> {
+    route
+        .posts
+        .iter()
+        .filter(|p| filter.matches(p, route))
+        .collect()
+}
+
+fn sns_filter_counts(route: &Gen3SnsRouteCatalog) -> [usize; 4] {
+    let mut counts = [0usize; 4];
+    for post in &route.posts {
+        counts[0] += 1;
+        if Gen3SnsPostFilter::Choices.matches(post, route) {
+            counts[1] += 1;
+        }
+        if Gen3SnsPostFilter::Events.matches(post, route) {
+            counts[2] += 1;
+        }
+        if Gen3SnsPostFilter::Photos.matches(post, route) {
+            counts[3] += 1;
+        }
+    }
+    counts
 }
 
 impl VnPlayerCore {
@@ -780,6 +1030,214 @@ impl VnPlayerCore {
         self.gallery_ui.free_photo.motion_index = next_motion_idx;
         self.gallery_ui.free_photo.actor = Some(actor);
         self.gallery_ui.free_photo.actor_loaded_for = Some(costume_idx);
+        self.attach_selected_free_photo_accessory();
+    }
+
+    /// Returns the number of catalog accessories (excluding slot `0` = `None`).
+    pub fn gen3_free_photo_accessory_count(&self) -> usize {
+        self.gen3_free_photo_catalog
+            .as_ref()
+            .map_or(0, |c| c.accessories.len())
+    }
+
+    /// Shows or hides the Gen 3.0 Free Photo Studio HUD overlay.
+    pub fn set_gen3_free_photo_hud_hidden(&mut self, hidden: bool) {
+        self.gallery_ui.free_photo.hud_hidden = hidden;
+    }
+
+    /// Selects a Free Photo accessory slot (`0` = `None`, `1..=N` = catalog accessory) and updates
+    /// `actor.accessories` immediately.
+    pub fn select_gen3_free_photo_accessory(&mut self, idx: usize) {
+        self.ensure_gen3_free_photo_loaded();
+        let count = self.gen3_free_photo_accessory_count();
+        self.gallery_ui.free_photo.accessory_index = if count == 0 { 0 } else { idx.min(count) };
+        self.attach_selected_free_photo_accessory();
+    }
+
+    /// Cycles the Free Photo accessory selector across `None` (`0`) and all catalog entries (`1..=N`).
+    pub fn step_gen3_free_photo_accessory(&mut self, delta: isize) {
+        self.ensure_gen3_free_photo_loaded();
+        let total = self.gen3_free_photo_accessory_count() + 1;
+        let next = (self.gallery_ui.free_photo.accessory_index as isize + delta)
+            .rem_euclid(total as isize) as usize;
+        self.gallery_ui.free_photo.accessory_index = next;
+        self.attach_selected_free_photo_accessory();
+    }
+
+    fn attach_selected_free_photo_accessory(&mut self) {
+        let acc_idx = self.gallery_ui.free_photo.accessory_index;
+        if acc_idx == 0 {
+            if let Some(ref mut actor) = self.gallery_ui.free_photo.actor {
+                actor.accessories.clear();
+            }
+            return;
+        }
+        let Some(acc) = self
+            .gen3_free_photo_catalog
+            .as_ref()
+            .and_then(|c| c.accessories.get(acc_idx - 1))
+            .cloned()
+        else {
+            if let Some(ref mut actor) = self.gallery_ui.free_photo.actor {
+                actor.accessories.clear();
+            }
+            return;
+        };
+        let hero_prefix = self
+            .gen3_free_photo_catalog
+            .as_ref()
+            .and_then(|c| c.costumes.get(self.gallery_ui.free_photo.costume_index))
+            .and_then(|costume| {
+                heroine_prefix_hint(&costume.heroine_name, costume.model_bundle_stem.as_deref())
+            })
+            .or_else(|| {
+                self.gallery_ui
+                    .free_photo
+                    .actor
+                    .as_ref()
+                    .and_then(|a| heroine_prefix_hint(&a.name, a.bundle_name.as_deref()))
+            });
+
+        self.ensure_free_photo_resolver();
+        let resolved_stem = {
+            let resolver = self.gallery_ui.free_photo.resolver.as_ref().unwrap();
+            let acc_bundles: Vec<String> = resolver
+                .gen3_model_bundle_names()
+                .into_iter()
+                .filter(|n| n.starts_with("acc_"))
+                .collect();
+            match_gen3_accessory_bundle_stem(
+                &acc.thumbnail_name,
+                &acc.label,
+                hero_prefix,
+                &acc_bundles,
+            )
+            .or(acc.bundle_stem)
+        };
+
+        let bundle = if let Some(ref stem) = resolved_stem {
+            let vfs = self.runtime.host_mut().vfs_mut();
+            let resolver = self.gallery_ui.free_photo.resolver.as_mut().unwrap();
+            resolver.resolve_gen3_phyre_bundle(vfs, stem).ok().flatten()
+        } else {
+            None
+        };
+
+        if let Some(ref mut actor) = self.gallery_ui.free_photo.actor {
+            actor.accessories.clear();
+            if let Some(acc_bundle) = bundle {
+                actor.accessories.push(acc_bundle);
+            }
+        }
+    }
+
+    /// Requests a single clean HUD-free PNG snap capture on the next rendered frame.
+    pub fn request_free_photo_snap(&mut self) {
+        if self.free_photo_snap_prev_hud_hidden.is_none() {
+            self.free_photo_snap_prev_hud_hidden = Some(self.gallery_ui.free_photo.hud_hidden);
+        }
+        self.gallery_ui.free_photo.hud_hidden = true;
+        self.free_photo_snap_requested = true;
+        self.toast_message = None;
+    }
+
+    /// Returns `true` when a HUD-free Free Photo snap capture is pending for the next frame.
+    pub fn has_pending_free_photo_snap(&self) -> bool {
+        self.free_photo_snap_requested
+    }
+
+    /// Computes the output PNG path under `<save_dir>/photos/<disc_id>_<unix_ms>.png`.
+    pub fn next_free_photo_output_path(&self) -> PathBuf {
+        let raw_disc = self.runtime.host().disc_id();
+        let safe_disc: String = raw_disc
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let disc_label = if safe_disc.is_empty() {
+            "unknown"
+        } else {
+            safe_disc.as_str()
+        };
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        self.save_manager
+            .save_dir()
+            .join("photos")
+            .join(format!("{disc_label}_{ts_ms}.png"))
+    }
+
+    /// Consumes a pending snap request, restores the previous `hud_hidden` state, and returns
+    /// the target photo output path.
+    pub fn take_free_photo_snap_request(&mut self) -> Option<PathBuf> {
+        if !self.free_photo_snap_requested {
+            return None;
+        }
+        self.free_photo_snap_requested = false;
+        if let Some(prev) = self.free_photo_snap_prev_hud_hidden.take() {
+            self.gallery_ui.free_photo.hud_hidden = prev;
+        }
+        Some(self.next_free_photo_output_path())
+    }
+
+    fn restore_hud_after_photo_snap(&mut self) {
+        self.free_photo_snap_requested = false;
+        if let Some(prev) = self.free_photo_snap_prev_hud_hidden.take() {
+            self.gallery_ui.free_photo.hud_hidden = prev;
+        }
+    }
+
+    /// Saves pre-encoded PNG bytes into `<save_dir>/photos/<disc_id>_<unix_ms>.png`, restores
+    /// `hud_hidden`, and displays a toast notification.
+    pub fn save_free_photo_png_bytes(
+        &mut self,
+        png_bytes: &[u8],
+    ) -> std::result::Result<PathBuf, String> {
+        let path = self.next_free_photo_output_path();
+        self.restore_hud_after_photo_snap();
+        if let Some(parent) = path.parent() {
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                let msg = format!("Photo save failed: {err}");
+                self.notify(msg.clone());
+                return Err(msg);
+            }
+        }
+        if let Err(err) = std::fs::write(&path, png_bytes) {
+            let msg = format!("Photo save failed: {err}");
+            self.notify(msg.clone());
+            return Err(msg);
+        }
+        let filename = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "photo.png".to_string());
+        self.notify(format!("Saved photo: {filename}"));
+        Ok(path)
+    }
+
+    /// Encodes an RGBA8 buffer to PNG and saves it via [`Self::save_free_photo_png_bytes`].
+    pub fn save_free_photo_rgba(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> std::result::Result<PathBuf, String> {
+        match ogw_gfx::encode_png_rgba(width, height, rgba) {
+            Ok(png) => self.save_free_photo_png_bytes(&png),
+            Err(err) => {
+                self.restore_hud_after_photo_snap();
+                let msg = format!("Photo encode failed: {err}");
+                self.notify(msg.clone());
+                Err(msg)
+            }
+        }
     }
 
     fn load_gen3_free_photo_stage(&mut self, stage_idx: usize) {
@@ -857,6 +1315,23 @@ impl VnPlayerCore {
         self.ensure_gen3_free_photo_loaded();
     }
 
+    /// Returns the active 3D lighting preset for Gen 3.0 Free Photo Studio.
+    pub fn gen3_free_photo_lighting(&self) -> PhyreLightingPreset {
+        self.gallery_ui.free_photo.lighting_preset
+    }
+
+    /// Sets the active 3D lighting preset for Gen 3.0 Free Photo Studio.
+    pub fn set_gen3_free_photo_lighting(&mut self, preset: PhyreLightingPreset) {
+        self.gallery_ui.free_photo.lighting_preset = preset;
+    }
+
+    /// Steps the active 3D lighting preset forward or backward.
+    pub fn step_gen3_free_photo_lighting(&mut self, delta: isize) {
+        let cur = self.gallery_ui.free_photo.lighting_preset;
+        self.gallery_ui.free_photo.lighting_preset =
+            if delta >= 0 { cur.next() } else { cur.prev() };
+    }
+
     pub(super) fn step_gen3_free_photo_stage(&mut self, delta: isize) {
         let Some(cat) = self.gen3_free_photo_catalog.as_ref() else {
             return;
@@ -888,6 +1363,7 @@ impl VnPlayerCore {
         self.gallery_ui.free_photo.motion_index = next;
         let mopt = self.gallery_ui.free_photo.active_motions[next].clone();
         if let Some(ref mut actor) = self.gallery_ui.free_photo.actor {
+            actor.begin_pose_crossfade(0.30, ogw_gfx::PhyreAnimEase::EaseInOut);
             actor.motion_name = Some(mopt.motion_name.clone());
             actor.idle_motion_name = Some(mopt.motion_name);
             actor.motion_is_behave = false;
@@ -943,12 +1419,19 @@ impl VnPlayerCore {
         self.gallery_ui.sns.drag_accum_px = 0.0;
     }
 
+    pub(super) fn set_gen3_sns_filter(&mut self, filter: Gen3SnsPostFilter) {
+        self.gallery_ui.sns.filter = filter;
+        self.gallery_ui.sns.scroll_index = 0;
+        self.gallery_ui.sns.drag_accum_px = 0.0;
+    }
+
     pub(super) fn step_gen3_sns_scroll(&mut self, delta: isize) {
+        let filter = self.gallery_ui.sns.filter;
         let post_count = self
             .gen3_sns_catalog
             .as_ref()
             .and_then(|c| c.routes.get(self.gallery_ui.sns.route_index))
-            .map(|r| r.posts.len())
+            .map(|r| r.posts.iter().filter(|p| filter.matches(p, r)).count())
             .unwrap_or(0);
         if post_count == 0 {
             self.gallery_ui.sns.scroll_index = 0;
@@ -968,6 +1451,10 @@ impl VnPlayerCore {
             PlayerAction::ToggleUiHidden => {
                 self.gallery_ui.free_photo.hud_hidden = !self.gallery_ui.free_photo.hud_hidden;
                 self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            PlayerAction::SnapFreePhoto => {
+                self.request_free_photo_snap();
+                self.play_ui_sfx(UiSfxKind::Confirm, audio);
             }
             PlayerAction::CancelOrHideUi => {
                 if self.gallery_ui.free_photo.hud_hidden {
@@ -1009,7 +1496,8 @@ impl VnPlayerCore {
             0 => self.step_gen3_free_photo_costume(delta),
             1 => self.step_gen3_free_photo_stage(delta),
             2 => self.step_gen3_free_photo_motion(delta),
-            _ => self.step_gen3_free_photo_expression(delta),
+            3 => self.step_gen3_free_photo_expression(delta),
+            _ => self.step_gen3_free_photo_accessory(delta),
         }
     }
 
@@ -1018,10 +1506,10 @@ impl VnPlayerCore {
         hit_id: usize,
         audio: &mut impl AudioOutputBackend,
     ) {
-        use ogw_gfx::{
+        use ogw_gfx::hub_ui::{
             HIT_ACTION_A, HIT_ACTION_B, HIT_ACTION_C, HIT_ACTION_D, HIT_ACTION_E, HIT_ACTION_F,
             HIT_ACTION_G, HIT_ACTION_H, HIT_ACTION_I, HIT_ACTION_J, HIT_ACTION_K, HIT_ACTION_L,
-            HIT_ACTION_M, HIT_ACTION_N, HIT_ACTION_O,
+            HIT_ACTION_M, HIT_ACTION_N, HIT_ACTION_O, HIT_ACTION_P, HIT_ACTION_Q, HIT_ACTION_R,
         };
         match hit_id {
             HIT_ACTION_A => {
@@ -1100,6 +1588,20 @@ impl VnPlayerCore {
             HIT_ACTION_O => {
                 self.gallery_ui.free_photo.reset_camera();
                 self.play_ui_sfx(UiSfxKind::Confirm, audio);
+            }
+            HIT_ACTION_P => {
+                self.request_free_photo_snap();
+                self.play_ui_sfx(UiSfxKind::Confirm, audio);
+            }
+            HIT_ACTION_Q => {
+                self.gallery_ui.free_photo.focused_row = 4;
+                self.step_gen3_free_photo_accessory(-1);
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            HIT_ACTION_R => {
+                self.gallery_ui.free_photo.focused_row = 4;
+                self.step_gen3_free_photo_accessory(1);
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
             }
             _ => {}
         }
@@ -1204,7 +1706,12 @@ impl VnPlayerCore {
                             .and_then(|i| seg_textures.get(i).and_then(|o| o.clone()))
                             .or_else(|| default_tex.clone())
                     }));
-                    part_specs.push((&*part.mesh, None, PhyreRenderOptions::stage_opaque(), r_idx));
+                    part_specs.push((
+                        &*part.mesh,
+                        None,
+                        PhyreRenderOptions::stage_opaque().with_lighting_preset(fp.lighting_preset),
+                        r_idx,
+                    ));
                 }
             }
 
@@ -1224,7 +1731,8 @@ impl VnPlayerCore {
                             actor.yaw_rad,
                             actor.scale,
                         );
-                        let mut char_opts = PhyreRenderOptions::character();
+                        let mut char_opts = PhyreRenderOptions::character()
+                            .with_lighting_preset(fp.lighting_preset);
                         char_opts.model_matrix = actor_world;
                         for part in &bundle.parts {
                             let world_mats = match part.role {
@@ -1259,7 +1767,8 @@ impl VnPlayerCore {
                                 .get(acc_idx)
                                 .copied()
                                 .unwrap_or_else(ogw_gfx::mat4_identity);
-                            let mut acc_opts = PhyreRenderOptions::character();
+                            let mut acc_opts = PhyreRenderOptions::character()
+                                .with_lighting_preset(fp.lighting_preset);
                             acc_opts.model_matrix = mat4_mul(&acc_root, &actor_world);
                             for part in &acc.parts {
                                 let mesh_ptr = &*part.mesh;
@@ -1297,7 +1806,11 @@ impl VnPlayerCore {
             (fp.stage_bundle.is_some(), actor_3d)
         };
 
-        // 3. Emit transparent header (unless in Hide HUD photo mode) + Free Photo Studio HUD
+        // 3. Emit transparent header (unless in Hide HUD or snap capture mode) + Studio HUD
+        if self.free_photo_snap_requested {
+            self.choice_hit_rects = Vec::new();
+            return;
+        }
         let mut hits: Vec<UiHitRect> = if self.gallery_ui.free_photo.hud_hidden {
             Vec::new()
         } else {
@@ -1361,6 +1874,22 @@ impl VnPlayerCore {
             .unwrap_or("Bind Pose");
         let (expr_label, _) =
             FREE_PHOTO_EXPRESSIONS[fp.expression_index % FREE_PHOTO_EXPRESSIONS.len()];
+        let (accessory_label, accessory_count) = self
+            .gen3_free_photo_catalog
+            .as_ref()
+            .map(|c| {
+                let total = c.accessories.len() + 1;
+                let lbl = if fp.accessory_index == 0 {
+                    "None".to_string()
+                } else {
+                    c.accessories
+                        .get(fp.accessory_index - 1)
+                        .map(|a| a.label.clone())
+                        .unwrap_or_else(|| "None".to_string())
+                };
+                (lbl, total)
+            })
+            .unwrap_or_else(|| ("None".to_string(), 1));
 
         push_gen3_free_photo_ui(
             ui_quads,
@@ -1379,6 +1908,9 @@ impl VnPlayerCore {
                 expression_label: expr_label,
                 expression_index: fp.expression_index,
                 expression_count: FREE_PHOTO_EXPRESSIONS.len(),
+                accessory_label: &accessory_label,
+                accessory_index: fp.accessory_index.min(accessory_count.saturating_sub(1)),
+                accessory_count,
                 yaw_deg: fp.yaw_deg,
                 pitch_deg: fp.pitch_deg,
                 zoom_distance: fp.zoom_distance,
@@ -1427,6 +1959,8 @@ impl VnPlayerCore {
                 posts: &[],
                 scroll_index: 0,
                 total_posts_in_route: 0,
+                filter_index: self.gallery_ui.sns.filter.index(),
+                filter_counts: [0; 4],
                 schedule_summary: "No SNS catalog loaded",
                 event_badges: &[],
             };
@@ -1444,10 +1978,11 @@ impl VnPlayerCore {
             })
             .collect();
 
-        let (schedule_summary, event_badges, total_posts, posts_raw) = match active_route_opt {
+        let active_filter = self.gallery_ui.sns.filter;
+        let (schedule_summary, event_badges, filter_counts, posts_raw) = match active_route_opt {
             Some(ref route) => {
                 let sum = format!(
-                    "Schedule: {}  |  B-Events: {}  |  SA-Events: {}",
+                    "Sch:{}  B:{}  SA:{}",
                     route.schedule.len(),
                     route.b_event_triggers.len(),
                     route.sa_event_triggers.len()
@@ -1465,12 +2000,23 @@ impl VnPlayerCore {
                         ev.start_month, ev.start_day, ev.end_month, ev.end_day
                     ));
                 }
-                (sum, badges, route.posts.len(), route.posts.clone())
+                let counts = sns_filter_counts(route);
+                let filtered: Vec<SnsPostEntry> = filtered_sns_posts(route, active_filter)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                (sum, badges, counts, filtered)
             }
-            None => ("No route data".to_string(), Vec::new(), 0usize, Vec::new()),
+            None => (
+                "No route data".to_string(),
+                Vec::new(),
+                [0usize; 4],
+                Vec::new(),
+            ),
         };
+        let total_posts = posts_raw.len();
 
-        // Clamp scroll index to active route
+        // Clamp scroll index to filtered post list
         let scroll_idx = if total_posts == 0 {
             0
         } else {
@@ -1501,7 +2047,22 @@ impl VnPlayerCore {
                     match_sns_avatar_name(&avatar_names, &post.speaker_code, post.icon_expr_id)
                 {
                     if !self.gallery_ui.sns.avatar_cache.contains_key(&av_name) {
-                        let asset = self.runtime.host_mut().decode_seekmap_gim_asset(&av_name);
+                        let asset = self
+                            .runtime
+                            .host_mut()
+                            .decode_seekmap_gim_asset(&av_name)
+                            .or_else(|| {
+                                decode_gen3_sns_avatar_gim(
+                                    self.runtime.host_mut().vfs_mut(),
+                                    &av_name,
+                                )
+                                .map(|(path, gim)| {
+                                    ResolvedGimAsset {
+                                        path,
+                                        layers: Arc::new(vec![gim]),
+                                    }
+                                })
+                            });
                         self.gallery_ui
                             .sns
                             .avatar_cache
@@ -1514,11 +2075,53 @@ impl VnPlayerCore {
                         .and_then(|o| o.as_ref())
                         .and_then(|asset| {
                             asset.layers.first().map(|img| {
-                                let key = format!("sns_av#{}", asset.path);
-                                compositor.ensure_texture(
-                                    device, queue, &key, img.width, img.height, &img.rgba,
-                                );
-                                key
+                                if img.width >= 560 && img.height >= 224 {
+                                    let cell_req = post.icon_expr_id.saturating_sub(1) as usize;
+                                    let cache_key = (asset.path.clone(), cell_req);
+                                    if let Some(cached_cell) =
+                                        self.gallery_ui.sns.avatar_cell_cache.get(&cache_key)
+                                    {
+                                        let key = format!("sns_av#{}#{}", asset.path, cell_req);
+                                        compositor.ensure_texture(
+                                            device,
+                                            queue,
+                                            &key,
+                                            cached_cell.width,
+                                            cached_cell.height,
+                                            &cached_cell.rgba,
+                                        );
+                                        key
+                                    } else if let Some((_, cell)) =
+                                        crop_tweeticon_cell(img, post.icon_expr_id)
+                                    {
+                                        let key = format!("sns_av#{}#{}", asset.path, cell_req);
+                                        compositor.ensure_texture(
+                                            device,
+                                            queue,
+                                            &key,
+                                            cell.width,
+                                            cell.height,
+                                            &cell.rgba,
+                                        );
+                                        self.gallery_ui
+                                            .sns
+                                            .avatar_cell_cache
+                                            .insert(cache_key, cell);
+                                        key
+                                    } else {
+                                        let key = format!("sns_av#{}", asset.path);
+                                        compositor.ensure_texture(
+                                            device, queue, &key, img.width, img.height, &img.rgba,
+                                        );
+                                        key
+                                    }
+                                } else {
+                                    let key = format!("sns_av#{}", asset.path);
+                                    compositor.ensure_texture(
+                                        device, queue, &key, img.width, img.height, &img.rgba,
+                                    );
+                                    key
+                                }
                             })
                         })
                 } else {
@@ -1602,6 +2205,8 @@ impl VnPlayerCore {
                 posts: &card_views,
                 scroll_index: scroll_idx,
                 total_posts_in_route: total_posts,
+                filter_index: active_filter.index(),
+                filter_counts,
                 schedule_summary: &schedule_summary,
                 event_badges: &event_badges,
             },

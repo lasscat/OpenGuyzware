@@ -40,8 +40,9 @@ pub use hub_ui::{
     TitleMenuItemView, TitleScreenView, ToradoraClockView, HIT_ACTION_A, HIT_ACTION_B,
     HIT_ACTION_C, HIT_ACTION_D, HIT_ACTION_E, HIT_ACTION_F, HIT_ACTION_G, HIT_ACTION_H,
     HIT_ACTION_I, HIT_ACTION_J, HIT_ACTION_K, HIT_ACTION_L, HIT_ACTION_M, HIT_ACTION_N,
-    HIT_ACTION_O, HIT_ACTION_P, HIT_BACK, HIT_CONFIRM_CANCEL, HIT_CONFIRM_OK, HIT_DELETE_BASE,
-    HIT_SUBTAB_BASE, HIT_TAB_BASE, SETTINGS_SLIDER_W, SETTINGS_SLIDER_X,
+    HIT_ACTION_O, HIT_ACTION_P, HIT_ACTION_Q, HIT_ACTION_R, HIT_BACK, HIT_CONFIRM_CANCEL,
+    HIT_CONFIRM_OK, HIT_DELETE_BASE, HIT_SUBTAB_BASE, HIT_TAB_BASE, SETTINGS_SLIDER_W,
+    SETTINGS_SLIDER_X,
 };
 pub use image_io::{
     decode_image_rgba, decode_png_rgba, downscale_rgba_bilinear, encode_png_rgba, DecodedRgbaImage,
@@ -59,9 +60,9 @@ pub use phyre_common::{
 };
 pub use phyre_mesh::{
     build_synthetic_phyre_mesh, compose_phyre_scene_commands, decode_phyre_mesh, is_phyre_mesh,
-    phyre_model_matrix, sample_rgba_repeat, PhyreCamera, PhyreCameraParams, PhyreMaterialBinding,
-    PhyreMesh, PhyreNode, PhyreProjectedVertex, PhyreRenderOptions, PhyreScenePart, PhyreSkeleton,
-    PhyreSkinBoneRemap, PhyreSubmesh,
+    phyre_model_matrix, sample_rgba_repeat, PhyreCamera, PhyreCameraParams, PhyreLightingPreset,
+    PhyreMaterialBinding, PhyreMesh, PhyreNode, PhyreProjectedVertex, PhyreRenderOptions,
+    PhyreScenePart, PhyreSkeleton, PhyreSkinBoneRemap, PhyreSubmesh,
 };
 pub use phyre_tex::{
     build_synthetic_phyre_texture, decode_phyre_texture, decode_phyre_texture_as_gim,

@@ -8,7 +8,7 @@ use ogw_engine::{
     DiagnosticConfig, GalleryTab, NullAudioBackend, PendingConfirmAction, PlayerOverlayMode,
     RuntimeBlock, VnPlayerCore,
 };
-use ogw_gfx::{TransitionKind, HIT_TAB_BASE};
+use ogw_gfx::{PhyreLightingPreset, TransitionKind, HIT_TAB_BASE};
 use ogw_vfs::{EngineGeneration, MultiDiscMount};
 
 use crate::audit_cmd::HeadlessFrameCapturer;
@@ -30,13 +30,14 @@ pub(crate) enum UiOverlayTarget {
     Flowchart,
     Gallery,
     FreePhoto,
+    FreePhotoClean,
     Sns,
     Settings,
     Confirm,
 }
 
 impl UiOverlayTarget {
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::Title,
         Self::Dialogue,
         Self::Choice,
@@ -45,6 +46,7 @@ impl UiOverlayTarget {
         Self::Flowchart,
         Self::Gallery,
         Self::FreePhoto,
+        Self::FreePhotoClean,
         Self::Sns,
         Self::Settings,
         Self::Confirm,
@@ -60,11 +62,14 @@ impl UiOverlayTarget {
             "flowchart" => Ok(Self::Flowchart),
             "gallery" => Ok(Self::Gallery),
             "free-photo" | "free_photo" | "freephoto" | "ui_free_photo" => Ok(Self::FreePhoto),
+            "free-photo-clean" | "free_photo_clean" | "freephotoclean" | "ui_free_photo_clean" => {
+                Ok(Self::FreePhotoClean)
+            }
             "sns" | "sns-timeline" | "sns_timeline" | "ui_sns" => Ok(Self::Sns),
             "settings" => Ok(Self::Settings),
             "confirm" => Ok(Self::Confirm),
             other => Err(format!(
-                "unknown overlay {other:?}; expected one of: title,dialogue,choice,backlog,saveload,flowchart,gallery,free-photo,sns,settings,confirm"
+                "unknown overlay {other:?}; expected one of: title,dialogue,choice,backlog,saveload,flowchart,gallery,free-photo,free-photo-clean,sns,settings,confirm"
             )),
         }
     }
@@ -110,7 +115,7 @@ pub struct CaptureFramesArgs {
     /// Capture the full UI QA suite (`<DISC_ID>_UI_*.png`)
     #[arg(long)]
     pub ui_screens: bool,
-    /// Capture only the listed UI overlays (comma-separated: title,dialogue,choice,backlog,saveload,flowchart,gallery,free-photo,sns,settings,confirm)
+    /// Capture only the listed UI overlays (comma-separated: title,dialogue,choice,backlog,saveload,flowchart,gallery,free-photo,free-photo-clean,sns,settings,confirm)
     #[arg(long, value_delimiter = ',')]
     pub overlays: Vec<String>,
     /// Optional persistent save directory (defaults to an ephemeral temporary directory)
@@ -969,6 +974,9 @@ fn capture_ui_suite(
         if player.runtime.host().generation() == EngineGeneration::Gen3_0 {
             player.pending_confirm = None;
             player.open_gallery_tab(GalleryTab::FreePhoto, PlayerOverlayMode::InGame);
+            player.set_gen3_free_photo_hud_hidden(false);
+            player.set_gen3_free_photo_lighting(PhyreLightingPreset::Studio);
+            player.select_gen3_free_photo_accessory(0);
             for _ in 0..2 {
                 if let Err(err) = player.tick(0.05, audio) {
                     errors.push(format!("UI_FREE_PHOTO tick: {err}"));
@@ -987,6 +995,36 @@ fn capture_ui_suite(
             )?;
         } else {
             println!("Note: skipped UI_FREE_PHOTO — not a Gen 3.0 title.");
+        }
+    }
+
+    if targets.contains(&UiOverlayTarget::FreePhotoClean) {
+        if player.runtime.host().generation() == EngineGeneration::Gen3_0 {
+            player.pending_confirm = None;
+            player.open_gallery_tab(GalleryTab::FreePhoto, PlayerOverlayMode::TitleMenu);
+            player.set_gen3_free_photo_lighting(PhyreLightingPreset::WarmSunset);
+            if player.gen3_free_photo_accessory_count() > 0 {
+                player.select_gen3_free_photo_accessory(1);
+            }
+            player.set_gen3_free_photo_hud_hidden(true);
+            for _ in 0..3 {
+                if let Err(err) = player.tick(SETTLE_DT_SECS, audio) {
+                    errors.push(format!("UI_FREE_PHOTO_CLEAN tick: {err}"));
+                }
+            }
+            capture_and_record(
+                capturer,
+                player,
+                out_dir,
+                format!("{disc_id}_UI_FREE_PHOTO_CLEAN.png"),
+                "UI_FREE_PHOTO_CLEAN",
+                0,
+                "Gallery(FreePhotoClean)".to_string(),
+                rows,
+                errors,
+            )?;
+        } else {
+            println!("Note: skipped UI_FREE_PHOTO_CLEAN — not a Gen 3.0 title.");
         }
     }
 
@@ -1256,14 +1294,26 @@ mod tests {
 
     #[test]
     fn parses_gen3_extras_overlay_targets_and_all_list() {
-        assert_eq!(UiOverlayTarget::ALL.len(), 11);
+        assert_eq!(UiOverlayTarget::ALL.len(), 12);
         assert!(UiOverlayTarget::ALL.contains(&UiOverlayTarget::FreePhoto));
+        assert!(UiOverlayTarget::ALL.contains(&UiOverlayTarget::FreePhotoClean));
         assert!(UiOverlayTarget::ALL.contains(&UiOverlayTarget::Sns));
 
         for token in ["free-photo", "free_photo", "freephoto", "UI_FREE_PHOTO"] {
             assert_eq!(
                 UiOverlayTarget::parse_token(token).unwrap(),
                 UiOverlayTarget::FreePhoto
+            );
+        }
+        for token in [
+            "free-photo-clean",
+            "free_photo_clean",
+            "freephotoclean",
+            "UI_FREE_PHOTO_CLEAN",
+        ] {
+            assert_eq!(
+                UiOverlayTarget::parse_token(token).unwrap(),
+                UiOverlayTarget::FreePhotoClean
             );
         }
         for token in ["sns", "sns-timeline", "sns_timeline", "UI_SNS"] {
@@ -1275,11 +1325,16 @@ mod tests {
 
         let raw = vec![
             "Free-Photo, free_photo, FREEPHOTO".to_string(),
+            "free-photo-clean, FREE_PHOTO_CLEAN, freephotoclean".to_string(),
             "sns, SNS-Timeline, sns_timeline".to_string(),
         ];
         assert_eq!(
             UiOverlayTarget::parse_list(&raw).unwrap(),
-            vec![UiOverlayTarget::FreePhoto, UiOverlayTarget::Sns]
+            vec![
+                UiOverlayTarget::FreePhoto,
+                UiOverlayTarget::FreePhotoClean,
+                UiOverlayTarget::Sns
+            ]
         );
     }
 
@@ -1313,13 +1368,20 @@ mod tests {
             "game.iso",
             "--ui-screens",
             "--overlays",
-            "free-photo,sns",
+            "free-photo,free-photo-clean,sns",
         ]);
         assert!(extras_parsed.args.ui_screens);
-        assert_eq!(extras_parsed.args.overlays, vec!["free-photo", "sns"]);
+        assert_eq!(
+            extras_parsed.args.overlays,
+            vec!["free-photo", "free-photo-clean", "sns"]
+        );
         assert_eq!(
             UiOverlayTarget::parse_list(&extras_parsed.args.overlays).unwrap(),
-            vec![UiOverlayTarget::FreePhoto, UiOverlayTarget::Sns]
+            vec![
+                UiOverlayTarget::FreePhoto,
+                UiOverlayTarget::FreePhotoClean,
+                UiOverlayTarget::Sns
+            ]
         );
     }
 

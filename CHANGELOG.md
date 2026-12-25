@@ -6,21 +6,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-**Milestone 18**: Gen 3.0 Extras hub, desktop ending movie overlays, Android `.USM` cutscene playback parity, `ogw-script` modularization, visual QA targets, and Asset Leak Guard hardening.
+**Milestones 18–19**: Gen 3.0 Free Photo Studio v2, real SNS avatars & filter pills, 3D cel/half-Lambert shading, Android multi-touch & `.USM` parity, ending movie overlays, modularized crate layouts, visual QA targets, and Asset Leak Guard hardening.
 
 ### Added
-- **Gen 3.0 Extras Hub (`ogw-engine::player::gen3_extras`, `ogw-gfx::hub_ui`)**:
+- **Gen 3.0 Free Photo Studio v2 (`ogw-engine::player::gen3_extras`, `ogw-gfx::hub_ui`)**:
+  - Wired all **14 `free_view_acc.csv` accessories** (`model.dat/acc_*.dat` `+<bone>` meshes) into an interactive **ACCESSORY** row.
+  - Added smooth **pose cross-fading** (`begin_pose_crossfade` / `prev_body_pose` / `prev_hair_pose` / `blend_duration_secs`) when switching `.ags.phyre` motion clips.
+  - Added **SNAP PHOTO** (`HIT_ACTION_P` / `P` key) clean HUD-free PNG capture saved to `<save_dir>/photos/<disc_id>_<timestamp>.png` with toast feedback.
+  - Added interactive **`PhyreLightingPreset`** selection (`Studio`, `WarmSunset`, `CoolNight`, `Flat`).
+- **Real SNS Portrait Avatars & Filter Pills (`ogw-engine::player::gen3_extras`, `ogw-gfx::hub_ui`)**:
+  - Decodes real `character_icon.dat/tweeticon_00..19.dds.phyre` 5-column expression sprite sheets, cropping `110×110` cells per `icon_expr_id` (with GPDA and colored monogram fallbacks).
+  - Added interactive `All` / `Choices` / `Events` / `Photos` filter pills (`HIT_ACTION_C..=F`).
+- **3D Character & Stage Cel/Half-Lambert Shading (`ogw-gfx::phyre_mesh`, `compositor`)**:
+  - Propagated NaN-safe cofactor/inverse-transpose vertex normals, added anime half-Lambert diffuse + grazing Fresnel rim highlight for character meshes (`PhyreRenderOptions::character()`), preserved natural stage albedo (`stage_opaque()`), added `PhyreLightingPreset`, and sanitized compositor vertex colors.
+- **Android Multi-Touch Parity (`ogw-android::gesture`, `android_shell`)**:
+  - Added `TouchGesture::PinchZoom(f32)` and `TouchGesture::TwoFingerDrag { dx, dy }` with multi-pointer forwarding directly to `VnPlayerCore::handle_pointer_drag` / `handle_pinch_zoom` for Free Photo 3D orbit/pan/zoom and SNS timeline touch scrolling.
+- **Gen 3.0 Extras Hub (Milestone 18)**:
   - Interactive **Free Photo 3D Studio** (`GalleryTab::FreePhoto`): 46 costumes, 27 stages with `stage_allowed` filtering, `.ags.phyre` skeletal motion clips, facial expression presets, orbit/zoom/pan camera controls (mouse drag, wheel, pinch-zoom, keyboard, gamepad), auto-turntable, and Hide HUD photo mode.
   - Interactive **SNS Timeline Browser** (`GalleryTab::Sns`): 5 heroine routes (`csv01_kirino`..`csv05_manami`), speaker avatar icons, schedule/event badges, and multi-input scrolling.
 - **Desktop Gen 3.0 Ending Movie Overlays**: synchronized `ending_movie_script.dat/ending1..5.csv` keyframed Event CG overlay script playback locked to `.USM` playback PTS on `ogw-desktop`.
 - **Android `.USM` Cutscene Playback Parity (`ogw-android::movie`, `PmfMediaCodecPlayer.kt`)**:
   - Pure-Rust `UsmDemuxer` staging into the 24-byte `OGWV` container with `codec_id` metadata at bytes `[22..24]` (H.264, MPEG-2, MPEG-1, VP9) plus optional decoded PCM16 RIFF `.wav` audio (`active_movie.wav`).
   - Hardware `MediaCodec` video rendering on `SurfaceView` synchronized with `AudioTrack` PCM `.wav` playback and interactive pause/resume/skip controls.
-- **Visual QA Targets (`ogw-cli capture-frames`)**: added `UI_FREE_PHOTO` (`free-photo`) and `UI_SNS` (`sns`) overlay capture targets.
+- **Visual QA Targets (`ogw-cli capture-frames`)**: added `UI_FREE_PHOTO` (`free-photo`), `UI_FREE_PHOTO_CLEAN` (`free-photo-clean`, Hide HUD photo mode with active lighting & accessory), and `UI_SNS` (`sns`) overlay capture targets.
 
 ### Changed
-- **Modularized `ogw-script` internals**: split monolithic `vm.rs` and `obj.rs` into `crates/ogw-script/src/vm/{mod.rs,dispatch.rs,gen3.rs,expr.rs,tests.rs}` and `crates/ogw-script/src/obj/{mod.rs,parser.rs,disasm.rs,tests.rs}`.
-- **Synced documentation**: updated `README.md`, `docs/architecture.md`, and `docs/games/oreimo-happy-end.md` for Milestone 18 Gen 3.0 Extras, Android `.USM` parity, `ogw-script` layout, and new capture targets.
+- **Modularized crate layouts**:
+  - `ogw-engine`: `crates/ogw-engine/src/audit/{mod.rs,crawler.rs,rules.rs,report.rs,github.rs,tests.rs}` and `crates/ogw-engine/src/script_host/{mod.rs,tables.rs,resolve.rs,smoke.rs,tests.rs}`.
+  - `ogw-gfx`: `crates/ogw-gfx/src/hub_ui/{mod.rs,title.rs,save_load.rs,flowchart.rs,gallery.rs,gen3_extras.rs,settings.rs,tests.rs}`.
+  - `ogw-script` (Milestone 18): `crates/ogw-script/src/vm/{mod.rs,dispatch.rs,gen3.rs,expr.rs,tests.rs}` and `crates/ogw-script/src/obj/{mod.rs,parser.rs,disasm.rs,tests.rs}`.
+- **Synced documentation**: updated `README.md`, `docs/architecture.md`, and `docs/games/oreimo-happy-end.md` for Milestones 18–19 features, shading, multi-touch parity, modularized crate layouts, and visual QA capture targets.
 
 ### Security
 - **Asset Leak Guard hardening (`.github/workflows/asset-guard.yml`)**: added proprietary extensions (`.usm`, `.phyre`, `.gmo`, `.lbd`, `.ssb`, `.funi`, `.psp`) and magic headers (`CRID`, `PHYR`) to CI scanning.

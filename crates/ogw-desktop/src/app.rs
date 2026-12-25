@@ -935,7 +935,19 @@ impl ApplicationHandler for DesktopApp {
                         self.switch_mode(AppMode::Playable);
                     } else if self.mode == AppMode::Playable {
                         let diagnostic_key = matches!(code, KeyCode::F10 | KeyCode::F11);
-                        if (diagnostic_key && !key_ev.repeat) || (!diagnostic_key && !egui_wants_kb)
+                        let free_photo_snap = code == KeyCode::KeyP
+                            && !key_ev.repeat
+                            && !egui_wants_kb
+                            && self.vn.as_ref().is_some_and(|vn| {
+                                vn.core.overlay_mode == PlayerOverlayMode::Gallery
+                                    && vn.core.active_gallery_tab() == GalleryTab::FreePhoto
+                            });
+                        if free_photo_snap {
+                            if let Some(ref mut vn) = self.vn {
+                                vn.handle_action(PlayerAction::SnapFreePhoto, &mut self.audio);
+                            }
+                        } else if (diagnostic_key && !key_ev.repeat)
+                            || (!diagnostic_key && !egui_wants_kb)
                         {
                             self.handle_playable_key(code);
                         }

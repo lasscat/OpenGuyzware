@@ -43,6 +43,9 @@ pub struct Gen3StageCatalogEntry {
 pub struct Gen3AccessoryCatalogEntry {
     pub label: String,
     pub thumbnail_name: String,
+    /// Matched `RESOURCE.DAT/model.dat/acc_*.dat` bundle stem (without `.dat`), if resolved.
+    #[serde(default)]
+    pub bundle_stem: Option<String>,
 }
 
 /// Complete Free Photo / 3D Heroine & Stage Viewer catalog loaded from a Gen 3.0 disc.
@@ -125,6 +128,201 @@ fn read_resource_top_container(vfs: &mut MountedVfs, container_name: &str) -> Op
         })?
         .clone();
     vfs.read_seekmap_entry(&entry).ok()
+}
+
+/// Normalizes a `free_view_acc.csv` accessory entry's heroine hint from thumbnail/label.
+fn accessory_heroine_hint(thumb_low: &str, label: &str) -> Option<&'static str> {
+    if thumb_low.starts_with("kiri_") || label.contains("桐乃") {
+        Some("kirino")
+    } else if thumb_low.starts_with("kuro_") || label.contains("黒猫") || label.contains("瑠璃")
+    {
+        Some("kuroneko")
+    } else if thumb_low.starts_with("ayas_") || label.contains("あやせ") {
+        Some("ayase")
+    } else if thumb_low.starts_with("kana_") || label.contains("加奈子") {
+        Some("kanako")
+    } else if thumb_low.starts_with("mana_") || label.contains("麻奈実") {
+        Some("manami")
+    } else {
+        None
+    }
+}
+
+/// Maps a `free_view_acc.csv` thumbnail/label to matching `model.dat/acc_*` bundle keywords.
+fn accessory_bundle_keywords(thumb_low: &str, label: &str) -> &'static [&'static str] {
+    if thumb_low.contains("headphone") || label.contains("ヘッドフォン") {
+        &["headphone"]
+    } else if thumb_low.contains("incom") || label.contains("インカム") {
+        &["incom"]
+    } else if thumb_low.contains("sungrass") || label.contains("サングラス") {
+        &["swi_glasses", "glasses"]
+    } else if thumb_low.contains("megane") || label.contains("メガネ") {
+        &["acce_glasses", "glasses"]
+    } else if thumb_low.contains("hanakazari") || label.contains("花飾り") {
+        &["garland", "hanakazari"]
+    } else if thumb_low.contains("headband") || label.contains("カチューシャ") {
+        &["headband"]
+    } else if thumb_low.contains("stick") || thumb_low.contains("wand") {
+        &["stick", "wand"]
+    } else {
+        &[]
+    }
+}
+
+/// Resolves a `free_view_acc.csv` accessory entry to a `model.dat/acc_*.dat` stem present on disc,
+/// preferring `preferred_heroine` when provided for shared (`ALL_*`) accessories.
+pub fn match_gen3_accessory_bundle_stem(
+    thumbnail_name: &str,
+    label: &str,
+    preferred_heroine: Option<&str>,
+    available_acc_bundles: &[String],
+) -> Option<String> {
+    if available_acc_bundles.is_empty() {
+        return None;
+    }
+    let thumb_low = thumbnail_name
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches(".phyre")
+        .trim_end_matches(".dds")
+        .to_string();
+    let hero_hint = accessory_heroine_hint(&thumb_low, label).or(preferred_heroine);
+    let keywords = accessory_bundle_keywords(&thumb_low, label);
+    let is_shared = thumb_low.starts_with("all_") || label.starts_with("ALL");
+
+    // 1. Prefer exact heroine + keyword match.
+    if let Some(hero) = hero_hint {
+        let hero_prefix = format!("acc_{hero}_");
+        for kw in keywords {
+            if let Some(found) = available_acc_bundles.iter().find(|b| {
+                let bl = b.to_ascii_lowercase();
+                bl.starts_with(&hero_prefix) && bl.contains(kw)
+            }) {
+                return Some(found.clone());
+            }
+        }
+    }
+    // 2. For shared accessories (or when the active heroine lacks a dedicated bundle), match any
+    // bundle containing the accessory keyword.
+    if is_shared || preferred_heroine.is_some() || hero_hint.is_none() {
+        for kw in keywords {
+            if let Some(found) = available_acc_bundles
+                .iter()
+                .find(|b| b.to_ascii_lowercase().contains(kw))
+            {
+                return Some(found.clone());
+            }
+        }
+    }
+    // 3. Direct stem match fallback (for synthetic catalogs where thumbnail/label equals stem).
+    if let Some(found) = available_acc_bundles.iter().find(|b| {
+        let bl = b.to_ascii_lowercase();
+        bl == thumb_low || bl == format!("acc_{thumb_low}")
+    }) {
+        return Some(found.clone());
+    }
+    None
+}
+
+fn collect_gen3_acc_bundle_stems(vfs: &MountedVfs) -> Vec<String> {
+    let mut stems = Vec::new();
+    if let Some(map) = vfs.seekmap() {
+        for e in &map.entries {
+            if e.depth != 2 {
+                continue;
+            }
+            let p = e.path.to_ascii_lowercase();
+            if p.contains("model.dat/acc_") {
+                let norm = e.name.trim_end_matches(' ').to_ascii_lowercase();
+                let stem = norm.strip_suffix(".dat").unwrap_or(&norm).to_string();
+                if !stem.is_empty() && !stems.contains(&stem) {
+                    stems.push(stem);
+                }
+            }
+        }
+    }
+    stems.sort();
+    stems
+}
+
+fn collect_gpda_texture_names(raw: &[u8], filter_icons_only: bool) -> Vec<String> {
+    let Ok(gpda) = GpdaArchive::parse(raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in gpda.entries() {
+        let name = entry.name.trim();
+        let low = name.to_ascii_lowercase();
+        let is_tex = low.ends_with(".dds.phyre")
+            || low.ends_with(".tga.phyre")
+            || low.ends_with(".gim")
+            || low.ends_with(".gim.gz");
+        if is_tex && (!filter_icons_only || low.contains("icon") || low.contains("avatar")) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// Decodes a Gen 3.0 SNS avatar texture by filename or seekmap path, falling back to reading
+/// directly from `RESOURCE.DAT/character_icon.dat` or `RESOURCE.DAT/sns.dat` GPDA containers.
+pub fn decode_gen3_sns_avatar_gim(
+    vfs: &mut MountedVfs,
+    avatar_name: &str,
+) -> Option<(String, ogw_gfx::DecodedGim)> {
+    let target = avatar_name.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return None;
+    }
+    if let Some(entry) = vfs
+        .seekmap()
+        .and_then(|m| m.find_flexible(avatar_name))
+        .cloned()
+    {
+        if let Ok(raw) = vfs.read_seekmap_entry(&entry) {
+            if let Ok(dec) = ogw_vfs::maybe_gunzip(&raw) {
+                if let Ok(gim) = ogw_gfx::decode_phyre_texture_as_gim(&dec) {
+                    return Some((entry.path, gim));
+                }
+                if let Ok(gim) = ogw_gfx::decode_gim(&dec) {
+                    return Some((entry.path, gim));
+                }
+            }
+        }
+    }
+    for container in ["character_icon", "sns"] {
+        let Some(raw) = read_resource_top_container(vfs, container) else {
+            continue;
+        };
+        let Ok(gpda) = GpdaArchive::parse(&raw) else {
+            continue;
+        };
+        for (idx, entry) in gpda.entries().iter().enumerate() {
+            let e_low = entry.name.trim().to_ascii_lowercase();
+            let e_leaf = e_low.rsplit('/').next().unwrap_or(&e_low);
+            let t_leaf = target.rsplit('/').next().unwrap_or(&target);
+            if e_low == target || e_leaf == t_leaf {
+                let Ok(bytes) = gpda.entry_bytes(idx) else {
+                    continue;
+                };
+                if let Ok(dec) = ogw_vfs::maybe_gunzip(bytes) {
+                    if let Ok(gim) = ogw_gfx::decode_phyre_texture_as_gim(&dec) {
+                        return Some((
+                            format!("resource.dat/{container}.dat/{}", entry.name.trim()),
+                            gim,
+                        ));
+                    }
+                    if let Ok(gim) = ogw_gfx::decode_gim(&dec) {
+                        return Some((
+                            format!("resource.dat/{container}.dat/{}", entry.name.trim()),
+                            gim,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Loads the Gen 3.0 Free Photo / 3D Heroine & Stage Viewer catalog linking all 46 costumes,
@@ -313,13 +511,23 @@ pub fn load_gen3_free_photo_catalog(vfs: &mut MountedVfs) -> Result<Option<Gen3F
         });
     }
 
+    let acc_bundles = collect_gen3_acc_bundle_stems(vfs);
     let accessories = view_acc
         .map(|va| {
             va.entries
                 .into_iter()
-                .map(|e| Gen3AccessoryCatalogEntry {
-                    label: e.label,
-                    thumbnail_name: e.thumbnail,
+                .map(|e| {
+                    let bundle_stem = match_gen3_accessory_bundle_stem(
+                        &e.thumbnail,
+                        &e.label,
+                        None,
+                        &acc_bundles,
+                    );
+                    Gen3AccessoryCatalogEntry {
+                        label: e.label,
+                        thumbnail_name: e.thumbnail,
+                        bundle_stem,
+                    }
                 })
                 .collect()
         })
@@ -396,7 +604,7 @@ pub fn load_gen3_sns_catalog(vfs: &mut MountedVfs) -> Result<Option<Gen3SnsCatal
         }
     }
 
-    let avatar_names = vfs
+    let mut avatar_names = vfs
         .seekmap()
         .map(|map| {
             map.entries
@@ -405,10 +613,22 @@ pub fn load_gen3_sns_catalog(vfs: &mut MountedVfs) -> Result<Option<Gen3SnsCatal
                     e.child_count.is_none()
                         && e.path.to_ascii_lowercase().contains("character_icon")
                 })
-                .map(|e| e.name.clone())
+                .map(|e| e.name.trim().to_string())
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    if avatar_names.is_empty() {
+        if let Some(icon_raw) = read_resource_top_container(vfs, "character_icon") {
+            avatar_names.extend(collect_gpda_texture_names(&icon_raw, false));
+        }
+    }
+    if avatar_names.is_empty() {
+        if let Some(sns_raw) = read_resource_top_container(vfs, "sns") {
+            avatar_names.extend(collect_gpda_texture_names(&sns_raw, true));
+        }
+    }
+    avatar_names.sort();
+    avatar_names.dedup();
 
     Ok(Some(Gen3SnsCatalog {
         env,

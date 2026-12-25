@@ -6,7 +6,7 @@
 - **Known Game IDs**: `BLJS-10238` (Retail Disc — verified), `NPJB-00412` (PSN Digital)
 - **Engine Generation**: **Gen 3.0** *(first verified PS3 / PhyreEngine / `GPDA64BY` title)*
 - **Fingerprint Status**: **Verified**
-- **Implementation Status**: **Playable + Milestone 18 Extras & Mobile Parity** *(Interactive Free Photo 3D Studio, SNS Timeline Browser, Desktop Ending Movie Overlays, Android `.USM` playback parity, and `UI_FREE_PHOTO`/`UI_SNS` QA targets)*
+- **Implementation Status**: **Playable + Milestones 18–19 Extras, Shading & Mobile Parity** *(Free Photo Studio v2 w/ accessories, pose cross-fading, lighting & SNAP PHOTO; SNS real `tweeticon` avatars & filter pills; cel/half-Lambert 3D shading; Ending Movie Overlays; Android multi-touch & `.USM` playback parity; `UI_FREE_PHOTO`/`UI_FREE_PHOTO_CLEAN`/`UI_SNS` QA targets)*
 
 > **Clean-Room Scope:** This dossier records structural technical specifications, container formats, asset counts, and bytecode observations only. No copyrighted dialogue strings, media assets, or local filesystem paths are included.
 
@@ -110,22 +110,28 @@
 
 ---
 
-## Implemented Gen 3.0 Features & Platform Parity (Milestone 18)
+## Implemented Gen 3.0 Features & Platform Parity (Milestones 18–19)
 
-- **Free Photo 3D Studio (`GalleryTab::FreePhoto`)**:
+- **Free Photo Studio v2 (`GalleryTab::FreePhoto`)**:
   - Interactive PhyreEngine 3D studio exposing all **46** costumes and **27** stages with per-costume `stage_allowed` filtering.
-  - Live `.ags.phyre` skeletal **motion clip** switching and **facial expression** presets (mapped through `gen3_face_expr_alias`).
+  - Interactive **ACCESSORY** row wiring all **14 `free_view_acc.csv` accessories** (`model.dat/acc_*.dat` `+<bone>` meshes).
+  - Live `.ags.phyre` skeletal **motion clip** switching with smooth **pose cross-fading** (`begin_pose_crossfade` / `prev_body_pose` / `prev_hair_pose` / `blend_duration_secs`) and **facial expression** presets (mapped through `gen3_face_expr_alias`).
+  - **`PhyreLightingPreset`** selector (`Studio`, `WarmSunset`, `CoolNight`, `Flat`) and **SNAP PHOTO** (`HIT_ACTION_P` / `P` key) clean HUD-free PNG capture saved to `<save_dir>/photos/<disc_id>_<timestamp>.png` with toast feedback.
   - Smooth **orbit / zoom / pan** camera controls (left-drag orbit, middle/right-drag pan, wheel/pinch zoom, optional auto-turntable, keyboard & gamepad controls) and a **Hide HUD** photo mode.
 - **SNS Timeline Browser (`GalleryTab::Sns`)**:
   - Browses all **5** heroine routes (`csv01_kirino`..`csv05_manami`) sourced from `sns.dat` and `ENV/ENV_SNS.DAT`.
-  - Renders speaker **avatar icons** (`tweeticon_00..19`), **schedule/event tags** (`CHAT`, `PHOTO`, `BAD`, `TABLE`, `EVENT`), and supports **multi-input scrolling** (mouse wheel, drag, keyboard, touch, and gamepad).
+  - Renders real decoded `character_icon.dat/tweeticon_00..19.dds.phyre` 5-column expression sprite-sheet portraits (cropped `110×110` cells per `icon_expr_id`, with GPDA and colored monogram fallbacks).
+  - Interactive **`All` / `Choices` / `Events` / `Photos` filter pills** (`HIT_ACTION_C..=F`), **schedule/event tags** (`CHAT`, `PHOTO`, `BAD`, `TABLE`, `EVENT`), and **multi-input scrolling** (mouse wheel, drag, keyboard, touch, and gamepad).
+- **3D Character & Stage Cel/Half-Lambert Shading**:
+  - Propagates NaN-safe cofactor/inverse-transpose vertex normals, applies anime half-Lambert diffuse + grazing Fresnel rim highlight for character meshes (`PhyreRenderOptions::character()`), keeps stage shading natural and albedo-preserving (`stage_opaque()`), supports `PhyreLightingPreset` (`Studio`, `WarmSunset`, `CoolNight`, `Flat`), and sanitizes compositor vertex colors.
 - **Ending Movie Overlays (`ending1..5.csv`)**:
   - Desktop `.USM` ending movie playback synchronizes keyframed `ending_movie_script.dat/ending1..5.csv` Event CG overlays (`LAYER`, `ALPHA`, `POSITION`, `SCALE`, `ROTATE`) directly to `.USM` playback PTS.
-- **Android `.USM` Cutscene Playback Parity**:
+- **Android Multi-Touch & `.USM` Cutscene Playback Parity**:
+  - `ogw-android::gesture` adds `TouchGesture::PinchZoom(f32)` and `TouchGesture::TwoFingerDrag { dx, dy }`, forwarded through `android_shell.rs` to `VnPlayerCore::handle_pointer_drag` / `handle_pinch_zoom` for Free Photo 3D orbit/pan/zoom and SNS timeline touch scrolling.
   - `ogw-android::movie` demuxes CRI Sofdec2 `.USM` streams into framed `OGWV` video packets (carrying `codec_id` metadata at bytes `[22..24]` for H.264/MPEG-2/MPEG-1/VP9) plus decoded PCM16 `.wav` audio (`active_movie.wav`).
   - Native Kotlin `PmfMediaCodecPlayer` drives hardware `MediaCodec` video on `SurfaceView` synchronized with `AudioTrack` PCM `.wav` playback, including **pause / resume / skip** controls and graceful fallback card handling.
 - **Visual QA Capture Targets (`ogw-cli capture-frames`)**:
-  - Supports `ogw-cli capture-frames <iso> --overlays free-photo,sns` to capture headless `UI_FREE_PHOTO` and `UI_SNS` verification frames.
+  - Supports `ogw-cli capture-frames <iso> --overlays free-photo,free-photo-clean,sns` to capture headless `UI_FREE_PHOTO`, `UI_FREE_PHOTO_CLEAN` (Hide HUD photo mode with active lighting & accessory), and `UI_SNS` verification frames.
 
 ---
 
