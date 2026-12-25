@@ -1639,3 +1639,244 @@ fn silence_only_dialogue_detector_distinguishes_ellipsis_from_speech() {
     assert!(!is_silence_only_dialogue(&DialogueLine::parse("Hello...")));
     assert!(!is_silence_only_dialogue(&DialogueLine::parse("   ")));
 }
+
+#[test]
+fn drives_toradora_town_map_hub_trigger_save_return_preview_and_exit() {
+    let unique = format!(
+        "ogw_toradora_town_map_hub_{}_{}",
+        std::process::id(),
+        SaveSnapshot::now_unix()
+    );
+    let root = std::env::temp_dir().join(&unique);
+    let save_dir = std::env::temp_dir().join(format!("{unique}_saves"));
+    std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+    std::fs::write(
+        root.join("UMD_DATA.BIN"),
+        b"ULJS-00186|0000000000000000|0001|G             |",
+    )
+    .unwrap();
+    std::fs::write(root.join("PSP_GAME/USRDIR/bgm.afs"), b"AFS\0").unwrap();
+
+    let pack_i32 =
+        |vals: &[i32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let pack_u32 =
+        |vals: &[u32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+
+    let op202_black = pack_i32(&[0, 255, 255, 0, 0]);
+    let op1_guard_l255_eq_1 = pack_u32(&[1, 0, 255, 0, 2, 1]);
+    let op702_to_4 = pack_u32(&[4]);
+    let op702_to_6 = pack_u32(&[6]);
+    let op1101_disable_entry = utf16_prefixed("遷移時発生");
+    let mut op1102_spawn = utf16_prefixed("住宅街1");
+    op1102_spawn.extend_from_slice(&375i32.to_le_bytes());
+    op1102_spawn.extend_from_slice(&101i32.to_le_bytes());
+    let op1100_commit = pack_i32(&[0]);
+
+    let hub_obj = build_synthetic_obj(
+        "2009/03/23 00:00:00",
+        &[
+            (202, &op202_black),           // 0
+            (1, &op1_guard_l255_eq_1),     // 1
+            (702, &op702_to_4),            // 2
+            (702, &op702_to_6),            // 3
+            (1101, &op1101_disable_entry), // 4
+            (1102, &op1102_spawn),         // 5
+            (1100, &op1100_commit),        // 6 -> enters town-map hub!
+            (705, &[0; 4]),                // 7 (must NOT be executed when hub yields)
+        ],
+    );
+
+    let set_l255_1 = pack_u32(&[0, 255, 0, 1]);
+    let jmp_hub = pack_u32(&[0]);
+    let koh_obj = build_synthetic_obj("2009/03/23 00:00:00", &[(0, &set_l255_1), (703, &jmp_hub)]);
+
+    let mut ktm_msg = Vec::new();
+    ktm_msg.extend_from_slice(&(-1i16).to_le_bytes());
+    ktm_msg.extend_from_slice(&(-1i16).to_le_bytes());
+    ktm_msg.extend_from_slice(&utf16_prefixed("北村ルート"));
+    let ktm_obj = build_synthetic_obj("2009/03/23 00:00:00", &[(100, &ktm_msg), (705, &[0; 4])]);
+    let vp_bytes = build_synthetic_gpda(&[]);
+
+    let csv_text = "\
+ON,ZONE,住宅街1,GEO30G,\"ZONE30_AB,ZONE30_AF\",\"ZONE0,ZONE0\",\"ZONE0,ZONE0\",\"100,100\",\"0,0\",,,,,\r\n\
+ON,ZONE,住宅街2,GEO40G,\"ZONE40_AB,ZONE0\",\"ZONE0,ZONE0\",\"ZONE0,ZONE0\",\"200,100\",\"0,0\",,,,,\r\n\
+ON,EVENT,遷移時発生,\"住宅街1,300,22,480\",1,1,0,,,,,,\r\n\
+ON,EFFECT,SCENE,トリガー,,,,,,,,,\r\n\
+ON,EVENT,春田,\"住宅街1,180,140,48\",0,1,0,,,,,,\r\n\
+ON,EFFECT,EXIT,\"0011ktm0,0,0,0\",,,,,,,,,\r\n\
+ON,EVENT,能登,\"住宅街1,180,140,48\",0,1,0,,,,,,\r\n\
+ON,EVENT,北村,\"住宅街2,240,120,48\",0,1,0,,,,,,\r\n\
+ON,EFFECT,EXIT,\"0011ktm0,0,0,0\",,,,,,,,,\r\n\
+ON,EVENT,学校へ,\"住宅街1,80,80,48\",0,1,1,,,,,,\r\n\
+ON,EFFECT,JUMP,\"住宅街2,100,100,0\",,,,,,,,,\r\n\
+ON,SCENE,トリガー,住宅街1,\"竜児,0011koh0_R\",\"大河,0011koh0_T\",,,,,,,\r\n\
+ON,EFFECT,EXIT,\"0011koh0,0,0,0\",,,,,,,,,\r\n\
+ON,INIT,0,\"竜児,住宅街1,300,22,0\",\"大河\",,,,,,,,\r\n";
+    let (csv_sjis, _, _) = encoding_rs::SHIFT_JIS.encode(csv_text);
+
+    let map30_ab = build_synthetic_gim(16, 16);
+    let map30_af = build_synthetic_gim(16, 16);
+    let map40_ab = build_synthetic_gim(16, 16);
+
+    let mut archive = vec![0u8; 65536];
+    let mut cursor = 2048usize;
+    let mut put = |bytes: &[u8]| -> (usize, usize, u32) {
+        let off = cursor;
+        archive[off..off + bytes.len()].copy_from_slice(bytes);
+        cursor = (off + bytes.len() + 2047) & !2047;
+        (off, bytes.len(), crc32_mpeg2(bytes))
+    };
+    let (o_hub, l_hub, c_hub) = put(&hub_obj);
+    let (o_koh, l_koh, c_koh) = put(&koh_obj);
+    let (o_ktm, l_ktm, c_ktm) = put(&ktm_obj);
+    let (o_vp, l_vp, c_vp) = put(&vp_bytes);
+    let (o_csv, l_csv, c_csv) = put(csv_sjis.as_ref());
+    let (o_30b, l_30b, c_30b) = put(&map30_ab);
+    let (o_30f, l_30f, c_30f) = put(&map30_af);
+    let (o_40b, l_40b, c_40b) = put(&map40_ab);
+    std::fs::write(root.join("PSP_GAME/USRDIR/resource.dat"), &archive).unwrap();
+
+    let sm_text = format!(
+        "resource.dat 0 65536 0 0 2 \r\n\
+         \tact.dat 2048 4096 0 0 1 \r\n\
+         \t\tMP_TAIGA03.fmdl 2048 4 0 0 1 \r\n\
+         \tscript.dat 2048 63488 0 0 3 \r\n\
+         \t\t_0011AAA0.dat 2048 32768 0 0 1 \r\n\
+         \t\t\t_0011AAA0.dat 2048 32768 0 0 6 \r\n\
+         \t\t\t\t_0011AAA0.obj.gz {o_hub} {l_hub} {c_hub} \r\n\
+         \t\t\t\t_0011AAA0.dat.gz {o_vp} {l_vp} {c_vp} \r\n\
+         \t\t\t\t_0011AAA0.csv {o_csv} {l_csv} {c_csv} \r\n\
+         \t\t\t\tmap30_ab.gim {o_30b} {l_30b} {c_30b} \r\n\
+         \t\t\t\tmap30_af.gim {o_30f} {l_30f} {c_30f} \r\n\
+         \t\t\t\tmap40_ab.gim {o_40b} {l_40b} {c_40b} \r\n\
+         \t\t_0011KOH0.dat 34816 8192 0 0 1 \r\n\
+         \t\t\t_0011KOH0.dat 34816 8192 0 0 2 \r\n\
+         \t\t\t\t_0011KOH0.obj.gz {o_koh} {l_koh} {c_koh} \r\n\
+         \t\t\t\t_0011KOH0.dat.gz {o_vp} {l_vp} {c_vp} \r\n\
+         \t\t_0011KTM0.dat 43008 8192 0 0 1 \r\n\
+         \t\t\t_0011KTM0.dat 43008 8192 0 0 2 \r\n\
+         \t\t\t\t_0011KTM0.obj.gz {o_ktm} {l_ktm} {c_ktm} \r\n\
+         \t\t\t\t_0011KTM0.dat.gz {o_vp} {l_vp} {c_vp} \r\n"
+    );
+    let text_gpda = build_synthetic_gpda(&[
+        (
+            "scriptlist.txt.gz",
+            b"_0011AAA0\r\n_0011KOH0\r\n_0011KTM0\r\n",
+        ),
+        (
+            "scriptname.txt.gz",
+            b"_0011AAA0.txt\r\n_0011KOH0.txt\r\n_0011KTM0.txt\r\n",
+        ),
+    ]);
+    let z1: Vec<u8> = [3u32, 8, 2, 2]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let script_gpda = build_synthetic_gpda(&[
+        ("zz1.tmp", &z1),
+        ("zz2.tmp", &0u32.to_le_bytes()),
+        ("zz3.tmp", &0u32.to_le_bytes()),
+    ]);
+    let first_dat = build_synthetic_gpda(&[
+        ("seekmap.dat", sm_text.as_bytes()),
+        ("text.dat", &text_gpda),
+        ("script.dat", &script_gpda),
+    ]);
+    std::fs::write(root.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+
+    let vfs = MountedVfs::open(&root).unwrap();
+    assert_eq!(vfs.features().generation, EngineGeneration::Gen1_1);
+    let mut rt = SceneRuntime::open(vfs, Some("_0011AAA0")).unwrap();
+    rt.update(0.05).unwrap();
+
+    // 1. Entry after black SCREEN_FADE clears fade, mounts map30_ab + map30_af, enters TriggerScene (NOT halted).
+    assert_eq!(*rt.block(), RuntimeBlock::MapSelect);
+    assert_eq!(rt.vm().state().pc, 7);
+    assert_eq!(rt.state().screen_overlay.alpha, 0.0);
+    assert_eq!(
+        rt.state()
+            .layers
+            .get(&LayerSlot::Background)
+            .and_then(|l| l.asset_path.as_deref()),
+        Some("script_local/_0011aaa0/map30_ab")
+    );
+    assert_eq!(
+        rt.state()
+            .layers
+            .get(&LayerSlot::CutIn)
+            .and_then(|l| l.asset_path.as_deref()),
+        Some("script_local/_0011aaa0/map30_af")
+    );
+    let ms = rt.state().map_select.as_ref().unwrap();
+    let hub = ms.toradora_hub.as_ref().unwrap();
+    assert_eq!(hub.trigger_scene_title.as_deref(), Some("遷移時発生"));
+    assert_eq!(hub.trigger_scene_actors, "竜児・大河");
+    assert_eq!(rt.state().location_name.as_deref(), Some("住宅街1"));
+
+    // 2. SaveSnapshot JSON round-trip + restore_snapshot inside the hub preserves TriggerScene and layers.
+    let mgr = SaveManager::new(&save_dir);
+    let snap = rt.save_snapshot();
+    assert!(snap.toradora_map_state.is_some());
+    mgr.save_slot(0, &snap).unwrap();
+    let reloaded = mgr.load_slot(0).unwrap();
+    assert_eq!(reloaded, snap);
+    rt.restore_snapshot(reloaded).unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::MapSelect);
+    assert_eq!(rt.state().screen_overlay.alpha, 0.0);
+    assert_eq!(
+        rt.state()
+            .layers
+            .get(&LayerSlot::Background)
+            .and_then(|l| l.asset_path.as_deref()),
+        Some("script_local/_0011aaa0/map30_ab")
+    );
+    assert_eq!(
+        rt.state()
+            .map_select
+            .as_ref()
+            .and_then(|m| m.toradora_hub.as_ref())
+            .and_then(|h| h.trigger_scene_title.as_deref()),
+        Some("遷移時発生")
+    );
+
+    // 3. Completing entry scene -> _0011KOH0 sets L[255]=1 -> JMP_SCRIPT _0011AAA0 ->
+    //    OP 1101 suppresses 遷移時発生, OP 1102 overrides spawn -> Exploration mode with folded companion.
+    rt.advance().unwrap();
+    assert_eq!(rt.vm().get_var(ogw_script::VarScope::Local, 255), 1);
+    assert_eq!(*rt.block(), RuntimeBlock::MapSelect);
+    let ms = rt.state().map_select.as_ref().unwrap();
+    let hub = ms.toradora_hub.as_ref().unwrap();
+    assert!(hub.trigger_scene_title.is_none());
+    assert_eq!(ms.places.len(), 3);
+    assert_eq!(ms.places[0].place_name, "春田・能登");
+    assert_eq!(ms.places[1].place_name, "北村");
+    assert_eq!(ms.places[1].map_name, "住宅街2");
+    assert_eq!(ms.places[2].place_name, "学校へ");
+    assert!(ms.places[2].is_jump);
+
+    // 4. Moving selection to 北村 in 住宅街2 swaps Background to map40_ab and removes CutIn (ZONE0).
+    rt.move_choice_selection(1);
+    assert_eq!(rt.state().map_select.as_ref().map(|m| m.selected), Some(1));
+    assert_eq!(
+        rt.state()
+            .layers
+            .get(&LayerSlot::Background)
+            .and_then(|l| l.asset_path.as_deref()),
+        Some("script_local/_0011aaa0/map40_ab")
+    );
+    assert!(!rt.state().layers.contains_key(&LayerSlot::CutIn));
+    assert_eq!(rt.state().location_name.as_deref(), Some("住宅街2"));
+
+    // 5. Selecting 北村 exits cleanly to _0011KTM0.
+    rt.select_map_place(1).unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+    assert_eq!(
+        rt.state().dialogue.as_ref().unwrap().line.plain_text(),
+        "北村ルート"
+    );
+    assert!(rt.state().toradora_map.is_none());
+    assert!(rt.state().map_select.is_none());
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}

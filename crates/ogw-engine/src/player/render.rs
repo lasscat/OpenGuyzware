@@ -5,14 +5,14 @@ use ogw_gfx::{
     push_backlog_overlay_interactive, push_banner_ui, push_banner_ui_at, push_choice_menu_ui,
     push_confirm_dialog_ui, push_dialogue_box_ui_with_options, push_mobile_touch_hud_ui_with_inset,
     push_movie_handoff_ui, push_mp_topic_menu_ui, push_ois_choice_ui, push_ois_hit_indicator_ui,
-    push_oreimo_document_ui, push_panel_box, push_toradora_hud_ui, push_tsukkomi_hud,
-    push_visual_debug_bounds_ui, BacklogEntryView, BlendMode, CameraTransform, ChoiceButtonView,
-    ConfirmDialogView, DialogueBoxView, DrawCommand, InventoryItemView, MeshCommand,
-    MobileTouchHudView, MpTopicItemView, MpTopicMenuView, MpTopicOptionView, OisChoiceButtonView,
-    OreimoDocumentView, PhyreRenderOptions, PhyreScenePart, PhyreSubmesh, QuadCommand,
-    SceneCompositor, TextRenderOptions, TextureRef, ToradoraHudView, TownMapPinView,
-    TsukkomiHudView, ViewportRect, VisualDebugBoundsView, VisualDebugBox, VIRTUAL_HEIGHT,
-    VIRTUAL_WIDTH,
+    push_oreimo_document_ui, push_panel_box, push_toradora_hud_ui, push_toradora_map_select_ui,
+    push_tsukkomi_hud, push_visual_debug_bounds_ui, BacklogEntryView, BlendMode, CameraTransform,
+    ChoiceButtonView, ConfirmDialogView, DialogueBoxView, DrawCommand, InventoryItemView,
+    MeshCommand, MobileTouchHudView, MpTopicItemView, MpTopicMenuView, MpTopicOptionView,
+    OisChoiceButtonView, OreimoDocumentView, PhyreRenderOptions, PhyreScenePart, PhyreSubmesh,
+    QuadCommand, SceneCompositor, TextRenderOptions, TextureRef, ToradoraHudView,
+    ToradoraMapEventView, ToradoraMapSelectView, TownMapPinView, TsukkomiHudView, ViewportRect,
+    VisualDebugBoundsView, VisualDebugBox, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
 };
 use ogw_live2d::BlendMode as Live2dBlendMode;
 use ogw_motionportrait::FGEO2_SOLID_TEXTURE_KEY;
@@ -1130,7 +1130,11 @@ impl VnPlayerCore {
                         location_name: sos_hud_label.as_deref(),
                         inventory: &inv_views,
                         inventory_open: self.inventory_open,
-                        map_overlay_active: state.map_overlay_active,
+                        map_overlay_active: state.map_overlay_active
+                            && state
+                                .map_select
+                                .as_ref()
+                                .is_none_or(|m| m.toradora_hub.is_none()),
                         map_pins: &pin_views,
                         map_event_labels: &map_labels,
                     },
@@ -1337,32 +1341,66 @@ impl VnPlayerCore {
                     push_ois_choice_ui(ui_quads, &mut self.glyph_atlas, &btns, vp_scale);
             }
 
-            // Gen 2.0c (*Haganai Portable*) `OP 1005` interactive Map Select overlay.
+            // Gen 1.1 Toradora town-map hub / Gen 2.0c `OP 1005` / Gen 2.2 `OP 1003` Map Select overlay.
             if let Some(ref ms) = state.map_select {
-                let labels: Vec<String> = ms
-                    .places
-                    .iter()
-                    .map(|p| {
-                        if p.map_name.is_empty() {
-                            p.place_name.clone()
-                        } else {
-                            format!("{} — {} ({},{})", p.map_name, p.place_name, p.x, p.y)
-                        }
-                    })
-                    .collect();
-                let btns: Vec<ChoiceButtonView<'_>> = labels
-                    .iter()
-                    .enumerate()
-                    .map(|(i, lbl)| ChoiceButtonView {
-                        index: i,
-                        label: lbl.as_str(),
-                        visited: false,
-                        enabled: true,
-                        selected: ms.selected == i,
-                    })
-                    .collect();
-                self.choice_hit_rects =
-                    push_choice_menu_ui(ui_quads, &mut self.glyph_atlas, &btns, false, vp_scale);
+                if let Some(ref hub) = ms.toradora_hub {
+                    let events: Vec<ToradoraMapEventView<'_>> = ms
+                        .places
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| ToradoraMapEventView {
+                            index: i,
+                            zone: &p.map_name,
+                            label: &p.place_name,
+                            x: p.x,
+                            y: p.y,
+                            in_current_zone: p.map_name == hub.current_zone,
+                            is_jump: p.is_jump,
+                            selected: ms.selected == i,
+                        })
+                        .collect();
+                    self.choice_hit_rects = push_toradora_map_select_ui(
+                        ui_quads,
+                        &mut self.glyph_atlas,
+                        &ToradoraMapSelectView {
+                            current_zone: &hub.current_zone,
+                            trigger_scene_title: hub.trigger_scene_title.as_deref(),
+                            trigger_scene_actors: &hub.trigger_scene_actors,
+                            events: &events,
+                        },
+                        vp_scale,
+                    );
+                } else {
+                    let labels: Vec<String> = ms
+                        .places
+                        .iter()
+                        .map(|p| {
+                            if p.map_name.is_empty() {
+                                p.place_name.clone()
+                            } else {
+                                format!("{} — {} ({},{})", p.map_name, p.place_name, p.x, p.y)
+                            }
+                        })
+                        .collect();
+                    let btns: Vec<ChoiceButtonView<'_>> = labels
+                        .iter()
+                        .enumerate()
+                        .map(|(i, lbl)| ChoiceButtonView {
+                            index: i,
+                            label: lbl.as_str(),
+                            visited: false,
+                            enabled: true,
+                            selected: ms.selected == i,
+                        })
+                        .collect();
+                    self.choice_hit_rects = push_choice_menu_ui(
+                        ui_quads,
+                        &mut self.glyph_atlas,
+                        &btns,
+                        false,
+                        vp_scale,
+                    );
+                }
             }
 
             // Gen 2.0c (*Haganai Portable*) `OP 1010` Neighbor's Club `AAA` timed choice overlay.

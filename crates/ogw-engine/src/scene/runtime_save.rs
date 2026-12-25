@@ -11,6 +11,7 @@ use super::RuntimeBlock;
 use super::SceneRuntime;
 use super::SceneTransitionState;
 use super::ScreenOverlayState;
+use super::ToradoraTownMapState;
 use super::VisualLayerState;
 use crate::diagnostics::DiagnosticCategory as Category;
 use crate::fingerprint::Result;
@@ -33,6 +34,7 @@ use crate::save::SAVE_THUMB_WIDTH;
 use ogw_gfx::PhyreAnimEase;
 use ogw_script::LayerImageCmd;
 use ogw_script::LayerSlot;
+use ogw_script::TownMapCsv;
 use ogw_script::VmHost;
 use ogw_vfs::EngineGeneration;
 use std::collections::BTreeMap;
@@ -266,6 +268,15 @@ impl SceneRuntime {
             } else {
                 None
             },
+            toradora_map_state: self.host.state.toradora_map.as_ref().map(|m| {
+                let selected = self
+                    .host
+                    .state
+                    .map_select
+                    .as_ref()
+                    .map_or(0, |ms| ms.selected);
+                m.to_saved(selected)
+            }),
         }
     }
 
@@ -444,7 +455,7 @@ impl SceneRuntime {
                     }
                 }
             }
-        } else {
+        } else if snap.toradora_map_state.is_none() {
             for (layer, image_id) in snap.scene_layers {
                 let meta = snap.scene_layer_states.get(&layer);
                 let alpha_u8 = (meta.map_or(1.0, |m| m.alpha) * 255.0).round() as i32;
@@ -678,6 +689,27 @@ impl SceneRuntime {
         }
 
         self.block = RuntimeBlock::Ready;
+        if let Some(ref saved_map) = snap.toradora_map_state {
+            let script_id = self.vm.state().script_id;
+            if let Some((stem, obj_path)) = self
+                .host
+                .resolved_scripts()
+                .get(script_id)
+                .map(|r| (r.stem.clone(), r.obj_entry.path.clone()))
+            {
+                if let Some(csv_bytes) = self.host.assets.read_script_sibling_bytes(
+                    &mut self.host.vfs,
+                    &obj_path,
+                    &format!("{stem}.csv"),
+                )? {
+                    let csv = TownMapCsv::parse(&csv_bytes);
+                    self.host.state.toradora_map = Some(ToradoraTownMapState::from_saved(
+                        stem, obj_path, csv, saved_map,
+                    ));
+                    self.apply_toradora_map_presentation(saved_map.selected)?;
+                }
+            }
+        }
         // Re-step once if a pending branch was active so Choice/OisChoice UI re-populates.
         if self.vm.state().pending_branch.is_some() {
             self.step_until_blocked(4)?;

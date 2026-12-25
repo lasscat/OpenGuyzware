@@ -94,6 +94,9 @@ impl VmHost for SceneHost {
     }
 
     fn load_script(&mut self, script_id: usize) -> ogw_script::Result<IrScript> {
+        self.toradora_disabled_events.clear();
+        self.toradora_spawn_override = None;
+        self.pending_toradora_map_commit = false;
         self.state
             .visited_flowchart_nodes
             .insert(format!("SCRIPT_{script_id:03}"));
@@ -1429,18 +1432,31 @@ impl VmHost for SceneHost {
                         .insert(format!("HENNEKO_CHECKPOINT_{checkpoint_id:02}"));
                 }
             }
-            // OP 1100: MAP_COMMIT — activates Toradora town map pin display.
+            // OP 1100: MAP_COMMIT — enters Toradora interactive town-map hub (when `<stem>.csv` exists)
+            // or falls back to static town-map pin overlay.
             (1100, _) => {
+                if self.generation == EngineGeneration::Gen1_1 {
+                    self.pending_toradora_map_commit = true;
+                }
                 self.state.map_overlay_active = !self.state.map_pins.is_empty();
             }
-            // OP 1101: MAP_EVENT_LABEL — adds character/event marker on Toradora town map.
+            // OP 1101: MAP_EVENT_LABEL / MAP_DISABLE_EVENT — suppresses an event inside a Gen 1.1
+            // town-map hub CSV, or records a label on other generations.
             (1101, ObjOperands::SingleString { text, .. }) => {
-                if !text.is_empty() && !self.state.map_event_labels.contains(text) {
+                if self.generation == EngineGeneration::Gen1_1 {
+                    if !text.is_empty() {
+                        self.toradora_disabled_events.insert(text.clone());
+                    }
+                } else if !text.is_empty() && !self.state.map_event_labels.contains(text) {
                     self.state.map_event_labels.push(text.clone());
                 }
             }
-            // OP 1102: MAP_PIN — places a Toradora town map location pin `(name, x, y)`.
+            // OP 1102: MAP_PIN — places a Toradora town map location pin `(name, x, y)` and
+            // overrides the initial hub spawn zone/coordinates on Gen 1.1.
             (1102, ObjOperands::MapLocation { name, x, y }) => {
+                if self.generation == EngineGeneration::Gen1_1 {
+                    self.toradora_spawn_override = Some((name.clone(), *x, *y));
+                }
                 if !self
                     .state
                     .map_pins

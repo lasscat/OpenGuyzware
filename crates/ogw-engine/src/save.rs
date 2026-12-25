@@ -199,6 +199,55 @@ pub struct TownMapPin {
     pub y: i32,
 }
 
+/// Serializable effect entry inside an active Gen 1.1 town-map cutscene prompt.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum SavedToradoraMapEffect {
+    Exit {
+        script_stem: String,
+    },
+    Scene {
+        scene_name: String,
+    },
+    EventToggle {
+        event_name: String,
+        enabled: bool,
+    },
+    Jump {
+        zone: String,
+        x: i32,
+        y: i32,
+        facing_deg: i32,
+    },
+}
+
+/// Serializable active trigger-scene prompt inside a Gen 1.1 town-map hub.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedToradoraActiveScene {
+    pub event_name: String,
+    pub scene_name: String,
+    pub zone: String,
+    pub actors_label: String,
+    pub x: i32,
+    pub y: i32,
+    pub remaining_ms: u32,
+    #[serde(default)]
+    pub queued_effects: Vec<SavedToradoraMapEffect>,
+}
+
+/// Serializable live Gen 1.1 town-map hub state for deterministic JSON save round-trips.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedToradoraMapState {
+    pub current_zone: String,
+    pub player_x: i32,
+    pub player_y: i32,
+    #[serde(default)]
+    pub event_enabled: Vec<(String, bool)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_scene: Option<SavedToradoraActiveScene>,
+    #[serde(default)]
+    pub selected: usize,
+}
+
 /// Toradora inventory item acquired via `OP 904` (`ITEM_EVENT`) backed by `ItemList.csv.gz`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InventoryItem {
@@ -654,6 +703,9 @@ pub struct SaveSnapshot {
     /// `CpkSsb` (*Toaru Ensemble*) Day/Hour/Route tag, scenario IDs, actors, and route flags.
     #[serde(default)]
     pub toaru_state: Option<ToaruSubsystemState>,
+    /// Gen 1.1 (*Toradora! Portable!*) live town-map hub state while paused in `MapSelect`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toradora_map_state: Option<SavedToradoraMapState>,
 }
 
 impl SaveSnapshot {
@@ -1132,6 +1184,7 @@ mod tests {
             henneko_state: None,
             anohana_state: None,
             toaru_state: None,
+            toradora_map_state: None,
         };
 
         mgr.save_slot(1, &snap).unwrap();
@@ -1245,6 +1298,7 @@ mod tests {
             henneko_state: None,
             anohana_state: None,
             toaru_state: None,
+            toradora_map_state: None,
         };
 
         // Pass an oversized 320x180 RGBA buffer to verify automatic 160x90 downscaling
@@ -1368,6 +1422,7 @@ mod tests {
             henneko_state: Some(henneko),
             anohana_state: Some(anohana),
             toaru_state: Some(toaru),
+            toradora_map_state: None,
         };
 
         let json = snap.to_json().unwrap();

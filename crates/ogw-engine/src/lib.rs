@@ -93,18 +93,19 @@ pub use save::{
     HaganaiKeywordRecord, HaganaiSubsystemState, HennekoSubsystemState, InventoryItem,
     OokamiSubsystemState, OreimoDocumentKind, OreimoDocumentPopup, SaveManager, SaveSlotInfo,
     SaveSnapshot, SavedGen3ActorState, SavedGen3ChatPanelState, SavedGen3State, SavedLayerState,
-    Sos2State, SosState, SystemSave, ToaruSubsystemState, TownMapPin, SAVE_THUMB_HEIGHT,
-    SAVE_THUMB_WIDTH,
+    SavedToradoraActiveScene, SavedToradoraMapEffect, SavedToradoraMapState, Sos2State, SosState,
+    SystemSave, ToaruSubsystemState, TownMapPin, SAVE_THUMB_HEIGHT, SAVE_THUMB_WIDTH,
 };
 pub use scene::{
     character_key_for_mp_bundle, count_visible_chars, decode_fade_rgb, gen3_face_expr_alias,
     gen3_motion_name_alias, gen3_stage_bundle_for_name, haganai_speaker_name, toaru_speaker_name,
-    AaaChoicePresentation, AssetResolutionStats, AudioCue, CameraState, ChoiceItemView,
-    ChoicePresentation, ColorGradingState, DialoguePresentation, EvaluatedGen3ActorRig,
-    Gen3ActorState, Gen3ChatPanelState, Gen3SubsystemState, HaganaiKeywordToast, Live2dHitResult,
-    MapSelectPlaceView, MapSelectPresentation, MovieHandoff, MpTopicPresentation,
-    OisChoiceItemView, OisChoicePresentation, RuntimeBlock, SceneHost, SceneRuntime, SceneState,
-    SceneTransitionState, ScreenOverlayState, TopicMenuDispatch, TsukkomiPresentation,
+    AaaChoicePresentation, ActiveTownMapScene, AssetResolutionStats, AudioCue, CameraState,
+    ChoiceItemView, ChoicePresentation, ColorGradingState, DialoguePresentation,
+    EvaluatedGen3ActorRig, Gen3ActorState, Gen3ChatPanelState, Gen3SubsystemState,
+    HaganaiKeywordToast, Live2dHitResult, MapSelectPlaceView, MapSelectPresentation, MovieHandoff,
+    MpTopicPresentation, OisChoiceItemView, OisChoicePresentation, RuntimeBlock, SceneHost,
+    SceneRuntime, SceneState, SceneTransitionState, ScreenOverlayState, TopicMenuDispatch,
+    ToradoraMapAction, ToradoraMapSelectMeta, ToradoraTownMapState, TsukkomiPresentation,
     VisualLayerState,
 };
 pub use script_host::{

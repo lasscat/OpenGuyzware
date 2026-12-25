@@ -54,8 +54,9 @@ pub use text::{
     ItemListTable, LoadScriptImageEntry, LoadScriptImageTable, ModelCsv, ModelCsvEntry,
     MultiDiscSaveMetadata, OokamiActpedia, OokamiActpediaLayout, OokamiActpediaLinks,
     OokamiActpediaMap, OokamiAlbumList, PlaceNameEntry, PlaceNameTable, SaveMetadata, SceneListCsv,
-    SceneListEntry, ScriptList, ScriptListEntry, SeList, Utf16Table, Utf8Table, VlFlagEntry,
-    VlFlagTable,
+    SceneListEntry, ScriptList, ScriptListEntry, SeList, TownMapChara, TownMapCsv, TownMapEffect,
+    TownMapEvent, TownMapEventActor, TownMapInit, TownMapScene, TownMapZone, TownMapZoneLink,
+    Utf16Table, Utf8Table, VlFlagEntry, VlFlagTable,
 };
 pub use vm::{
     AaaChoiceEntry, CallFrame, Gen3Event, Gen3RouteUiConfirm, LayerImageCmd, PendingBranch,

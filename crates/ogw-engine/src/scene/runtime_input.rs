@@ -380,8 +380,11 @@ impl SceneRuntime {
         self.step_until_blocked(256)
     }
 
-    /// Resolves an active Gen 2.0c `OP 1005` or Gen 2.2 `OP 1003` Map Select prompt by picking visible destination index.
+    /// Resolves an active Gen 1.1 town-map hub, Gen 2.0c `OP 1005`, or Gen 2.2 `OP 1003` Map Select prompt.
     pub fn select_map_place(&mut self, visible_index: usize) -> Result<()> {
+        if self.host.state.toradora_map.is_some() {
+            return self.select_toradora_map_place(visible_index);
+        }
         let selected = self
             .host
             .state
@@ -474,6 +477,7 @@ impl SceneRuntime {
             if total > 0 {
                 let next = (ms.selected as isize + delta).rem_euclid(total as isize) as usize;
                 ms.selected = next;
+                self.sync_toradora_map_preview_zone();
             }
         } else if let Some(ref mut aaa) = self.host.state.aaa_choice {
             let total = aaa.options.len();

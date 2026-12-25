@@ -136,6 +136,165 @@ impl SceneAssetResolver {
         Ok(Some(asset))
     }
 
+    /// Reads a companion file (e.g. `_0011AAA0.csv` or `map30_ab.gim`) stored alongside a
+    /// script's `.obj(.gz)` inside its `<stem>.dat` container, searching the seekmap first
+    /// (exact parent dir, then one level up inside the same `<stem>.dat`) and falling back
+    /// to nested GPDA extraction when the bundle is not expanded in the seekmap.
+    pub fn read_script_sibling_bytes(
+        &mut self,
+        vfs: &mut MountedVfs,
+        obj_path: &str,
+        filename_ci: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        let norm_obj = obj_path.replace('\\', "/");
+        let Some((parent_dir, obj_leaf)) = norm_obj.rsplit_once('/') else {
+            return Ok(None);
+        };
+        let grandparent_dir = parent_dir.rsplit_once('/').map(|(gp, _)| gp).filter(|gp| {
+            let gp_low = gp.to_ascii_lowercase();
+            gp_low != "script.dat"
+                && !gp_low.ends_with("/script.dat")
+                && gp_low != "script"
+                && !gp_low.ends_with("/script")
+        });
+        let parent_dir_low = parent_dir.to_ascii_lowercase();
+        let parent_prefix_low = format!("{parent_dir_low}/");
+        let grandparent_prefix_low =
+            grandparent_dir.map(|gp| format!("{}/", gp.to_ascii_lowercase()));
+        let want_gz = format!("{filename_ci}.gz");
+        let name_matches = |name: &str| {
+            name.eq_ignore_ascii_case(filename_ci) || name.eq_ignore_ascii_case(&want_gz)
+        };
+
+        // 1. Seekmap lookup: prefer exact parent directory, then any descendant nested inside
+        //    `parent_dir/` (Gen 1.1 `*AAA0.dat/<stem>.dat/<stem>.dat/<stem>.csv` & `MAP*.gim`),
+        //    then sibling/descendant inside the same script `.dat` grandparent container.
+        let found_entry = vfs.seekmap().and_then(|map| {
+            let mut descendant_match: Option<SeekmapEntry> = None;
+            let mut gp_match: Option<SeekmapEntry> = None;
+            for entry in &map.entries {
+                if entry.child_count.is_some() || !name_matches(&entry.name) {
+                    continue;
+                }
+                let entry_norm = entry.path.replace('\\', "/");
+                let Some((entry_parent, _)) = entry_norm.rsplit_once('/') else {
+                    continue;
+                };
+                let entry_parent_low = entry_parent.to_ascii_lowercase();
+                if entry_parent_low == parent_dir_low {
+                    return Some(entry.clone());
+                }
+                if descendant_match.is_none() && entry_parent_low.starts_with(&parent_prefix_low) {
+                    descendant_match = Some(entry.clone());
+                } else if gp_match.is_none()
+                    && grandparent_dir.is_some_and(|gp| entry_parent.eq_ignore_ascii_case(gp))
+                    || (gp_match.is_none()
+                        && grandparent_prefix_low
+                            .as_ref()
+                            .is_some_and(|gpp| entry_parent_low.starts_with(gpp)))
+                {
+                    gp_match = Some(entry.clone());
+                }
+            }
+            descendant_match.or(gp_match)
+        });
+        if let Some(entry) = found_entry {
+            return Ok(Some(vfs.read_seekmap_entry_decompressed(&entry)?));
+        }
+
+        // 2. Fallback: unexpanded script `.dat` bundle parsed directly as a (possibly nested) GPDA.
+        let stem_low = obj_leaf
+            .to_ascii_lowercase()
+            .trim_end_matches(".gz")
+            .trim_end_matches(".obj")
+            .trim_end_matches(".dat")
+            .to_string();
+        let bundle_entry = self
+            .gen3_script_dat_by_stem
+            .get(&stem_low)
+            .or_else(|| {
+                self.gen3_script_dat_by_stem
+                    .get(stem_low.trim_start_matches('_'))
+            })
+            .cloned();
+        if let Some(entry) = bundle_entry {
+            let raw = vfs.read_seekmap_entry(&entry)?;
+            let dec = maybe_gunzip(&raw)?;
+            if GpdaArchive::is_gpda(&dec) {
+                let outer = GpdaArchive::parse(&dec)?;
+                for (idx, sub) in outer.entries().iter().enumerate() {
+                    if name_matches(&sub.name) {
+                        return Ok(Some(maybe_gunzip(outer.entry_bytes(idx)?)?.into_owned()));
+                    }
+                }
+                for (idx, sub) in outer.entries().iter().enumerate() {
+                    let sub_low = sub.name.to_ascii_lowercase();
+                    if sub_low.ends_with(".dat") && !sub_low.ends_with(".gz") {
+                        let inner_raw = outer.entry_bytes(idx)?;
+                        if GpdaArchive::is_gpda(inner_raw) {
+                            let inner = GpdaArchive::parse(inner_raw)?;
+                            for (iidx, isub) in inner.entries().iter().enumerate() {
+                                if name_matches(&isub.name) {
+                                    return Ok(Some(
+                                        maybe_gunzip(inner.entry_bytes(iidx)?)?.into_owned(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves and caches a script-local `.gim` asset (such as Gen 1.1 town-map `map*_*b`/`*f`
+    /// artwork packed inside the hub script's `.dat`), falling back to global seekmap lookup.
+    pub fn resolve_script_local_gim(
+        &mut self,
+        vfs: &mut MountedVfs,
+        obj_path: &str,
+        script_stem: &str,
+        gim_stem: &str,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        let gim_low = gim_stem.trim().to_ascii_lowercase();
+        let stem_low = script_stem.trim().to_ascii_lowercase();
+        if gim_low.is_empty() {
+            return Ok(None);
+        }
+        let cache_key = format!("script_local/{stem_low}/{gim_low}");
+        if let Some(cached) = self.loose_gim_cache.get(&cache_key) {
+            return Ok(Some(cached.clone()));
+        }
+        if let Some(bytes) =
+            self.read_script_sibling_bytes(vfs, obj_path, &format!("{gim_low}.gim"))?
+        {
+            let layers = decode_gim_or_bundle(&cache_key, &bytes)?;
+            let asset = ResolvedGimAsset {
+                path: cache_key.clone(),
+                layers: Arc::new(layers),
+            };
+            self.loose_gim_cache.insert(cache_key, asset.clone());
+            return Ok(Some(asset));
+        }
+        let global_entry = self
+            .seekmap_gim_by_stem
+            .get(&gim_low)
+            .or_else(|| self.rig_gim_by_stem.get(&gim_low))
+            .cloned();
+        if let Some(entry) = global_entry {
+            let raw = vfs.read_seekmap_entry(&entry)?;
+            let layers = decode_gim_or_bundle(&entry.path, &raw)?;
+            let asset = ResolvedGimAsset {
+                path: entry.path,
+                layers: Arc::new(layers),
+            };
+            self.loose_gim_cache.insert(cache_key, asset.clone());
+            return Ok(Some(asset));
+        }
+        Ok(None)
+    }
+
     /// Looks up the seekmap entry for a `(LayerSlot, image_id)` pair across Gen 1.1–2.1.
     pub fn locate_layer_entry(
         &self,

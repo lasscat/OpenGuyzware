@@ -142,6 +142,9 @@ impl SceneHost {
             pending_local_writes: Vec::new(),
             pending_gen11_clock_end: false,
             gen11_clock_tried: HashMap::new(),
+            toradora_disabled_events: std::collections::HashSet::new(),
+            toradora_spawn_override: None,
+            pending_toradora_map_commit: false,
             state: SceneState::default(),
             verify_audio_headers: false,
             diagnostics: RuntimeDiagnostics::new(config),
@@ -228,6 +231,18 @@ impl SceneHost {
             .find(query)
             .or_else(|| self.tables.script_list.find(cleaned))?;
         self.resolved_scripts.get(entry.script_id)
+    }
+
+    /// Resolves a script stem tolerating optional leading `_` (e.g. `"0011koh0"` -> `"_0011KOH0"`).
+    pub fn find_script_flexible(&self, stem: &str) -> Option<usize> {
+        let trimmed = stem.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.find_script(trimmed)
+            .or_else(|| self.find_script(&format!("_{trimmed}")))
+            .or_else(|| trimmed.strip_prefix('_').and_then(|s| self.find_script(s)))
+            .map(|r| r.script_id)
     }
 
     pub fn entry_script_id(&self) -> usize {
@@ -715,6 +730,13 @@ impl SceneHost {
         self.pending_local_writes.clear();
         self.pending_gen11_clock_end = false;
         self.gen11_clock_tried.clear();
+        self.toradora_disabled_events.clear();
+        self.toradora_spawn_override = None;
+        self.pending_toradora_map_commit = false;
+    }
+
+    pub(super) fn take_pending_toradora_map_commit(&mut self) -> bool {
+        std::mem::take(&mut self.pending_toradora_map_commit)
     }
 
     pub(super) fn take_pending_loose_voice_lip_sync(&mut self) -> Option<VoicePackEntry> {

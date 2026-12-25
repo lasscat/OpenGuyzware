@@ -304,16 +304,26 @@ impl VnPlayerCore {
                     return;
                 }
                 if let Some(hit) = self.choice_hit_rects.iter().find(|r| r.contains(vx, vy)) {
+                    let mut preview_changed = false;
                     if let Some(ref mut ch) = self.runtime.host_mut().state.choice {
                         ch.selected = hit.index;
                     } else if let Some(ref mut ois) = self.runtime.host_mut().state.ois_choice {
                         ois.selected = hit.index;
+                    } else if let Some(ref mut ms) = self.runtime.host_mut().state.map_select {
+                        let clamped = hit.index.min(ms.places.len().saturating_sub(1));
+                        if ms.selected != clamped {
+                            ms.selected = clamped;
+                            preview_changed = true;
+                        }
                     } else if let Some(ref mut mp) = self.runtime.host_mut().state.mp_topic_menu {
                         if mp.expanded_topic.is_some() {
                             mp.selected_option = hit.index;
                         } else {
                             mp.selected_topic = hit.index;
                         }
+                    }
+                    if preview_changed {
+                        self.runtime.sync_toradora_map_preview_zone();
                     }
                 }
             }

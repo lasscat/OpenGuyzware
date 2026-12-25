@@ -478,3 +478,204 @@ fn visual_debug_bounds_emits_color_coded_wireframes_clamped_to_canvas() {
         assert!(q.uv[0] < q.uv[2] && q.uv[1] < q.uv[3]);
     }
 }
+
+#[test]
+fn toradora_map_select_trigger_scene_passes_layout_lint() {
+    use crate::frame_qa::lint_ui_layout;
+
+    let mut atlas = GlyphAtlas::new(JapaneseFont::fallback());
+    let mut quads = Vec::new();
+    let events = [ToradoraMapEventView {
+        index: 0,
+        zone: "駅前",
+        label: "大河との遭遇イベントがとても長い名前",
+        x: 470,
+        y: 10,
+        in_current_zone: true,
+        is_jump: false,
+        selected: true,
+    }];
+    let hits = push_toradora_map_select_ui(
+        &mut quads,
+        &mut atlas,
+        &ToradoraMapSelectView {
+            current_zone: "駅前",
+            trigger_scene_title: Some("放課後の待ち合わせ"),
+            trigger_scene_actors: "竜児 / 大河",
+            events: &events,
+        },
+        2.0,
+    );
+
+    assert!(!quads.is_empty());
+    assert_eq!(
+        hits,
+        vec![UiHitRect {
+            index: 0,
+            rect: [44.0, 208.0, 392.0, 52.0],
+        }]
+    );
+    let flags = lint_ui_layout(&quads, &hits);
+    assert!(flags.is_empty(), "unexpected QA flags: {flags:?}");
+
+    // Also verify trigger scene without events or actors passes cleanly.
+    let mut quads_empty = Vec::new();
+    let hits_empty = push_toradora_map_select_ui(
+        &mut quads_empty,
+        &mut atlas,
+        &ToradoraMapSelectView {
+            current_zone: "",
+            trigger_scene_title: Some("イントロイベント"),
+            trigger_scene_actors: "",
+            events: &[],
+        },
+        2.0,
+    );
+    assert_eq!(hits_empty.len(), 1);
+    let empty_flags = lint_ui_layout(&quads_empty, &hits_empty);
+    assert!(
+        empty_flags.is_empty(),
+        "unexpected QA flags: {empty_flags:?}"
+    );
+}
+
+#[test]
+fn toradora_map_select_exploration_modes_pass_layout_lint() {
+    use crate::frame_qa::lint_ui_layout;
+
+    let mut atlas = GlyphAtlas::new(JapaneseFont::fallback());
+
+    // 1 event
+    let one_event = [ToradoraMapEventView {
+        index: 0,
+        zone: "学校",
+        label: "教室へ行く",
+        x: 120,
+        y: 160,
+        in_current_zone: true,
+        is_jump: false,
+        selected: true,
+    }];
+    let mut q1 = Vec::new();
+    let h1 = push_toradora_map_select_ui(
+        &mut q1,
+        &mut atlas,
+        &ToradoraMapSelectView {
+            current_zone: "学校",
+            trigger_scene_title: None,
+            trigger_scene_actors: "",
+            events: &one_event,
+        },
+        2.0,
+    );
+    assert_eq!(h1.len(), 2, "expected 1 card hit + 1 disjoint pin hit");
+    let f1 = lint_ui_layout(&q1, &h1);
+    assert!(f1.is_empty(), "1-event QA flags: {f1:?}");
+
+    // 5 events including co-located pins in the same zone and out-of-bounds CSV coordinates
+    let five_events = [
+        ToradoraMapEventView {
+            index: 0,
+            zone: "商店街",
+            label: "大河",
+            x: 160,
+            y: 140,
+            in_current_zone: true,
+            is_jump: false,
+            selected: false,
+        },
+        ToradoraMapEventView {
+            index: 1,
+            zone: "商店街",
+            label: "みのりん",
+            x: 160,
+            y: 140,
+            in_current_zone: true,
+            is_jump: false,
+            selected: true,
+        },
+        ToradoraMapEventView {
+            index: 2,
+            zone: "商店街",
+            label: "駅前へ移動",
+            x: 475,
+            y: 270,
+            in_current_zone: true,
+            is_jump: true,
+            selected: false,
+        },
+        ToradoraMapEventView {
+            index: 3,
+            zone: "住宅街",
+            label: "北村",
+            x: -20,
+            y: 0,
+            in_current_zone: true,
+            is_jump: false,
+            selected: false,
+        },
+        ToradoraMapEventView {
+            index: 4,
+            zone: "",
+            label: "別の場所のイベント",
+            x: 240,
+            y: 120,
+            in_current_zone: false,
+            is_jump: true,
+            selected: false,
+        },
+    ];
+    let mut q5 = Vec::new();
+    let h5 = push_toradora_map_select_ui(
+        &mut q5,
+        &mut atlas,
+        &ToradoraMapSelectView {
+            current_zone: "商店街",
+            trigger_scene_title: None,
+            trigger_scene_actors: "",
+            events: &five_events,
+        },
+        2.0,
+    );
+    // 5 cards + 3 disjoint pins (indices 1, 2, 3; co-located pin 0 is skipped to avoid overlap).
+    assert_eq!(h5.len(), 8);
+    assert!(h5.iter().filter(|h| h.index == 1).count() == 2);
+    assert!(h5.iter().filter(|h| h.index == 0).count() == 1);
+    let f5 = lint_ui_layout(&q5, &h5);
+    assert!(f5.is_empty(), "5-event QA flags: {f5:?}");
+
+    // 9 events (paginated > 6, selected on page 2)
+    let nine_events: Vec<ToradoraMapEventView<'_>> = (0..9)
+        .map(|i| ToradoraMapEventView {
+            index: i,
+            zone: if i % 2 == 0 { "大橋" } else { "学校" },
+            label: "とても長いテスト用の目的地イベントラベル名",
+            x: 40 + (i as i32 * 45) % 400,
+            y: 110 + (i as i32 * 25) % 120,
+            in_current_zone: i % 3 == 0,
+            is_jump: i == 8,
+            selected: i == 7,
+        })
+        .collect();
+    let mut q9 = Vec::new();
+    let h9 = push_toradora_map_select_ui(
+        &mut q9,
+        &mut atlas,
+        &ToradoraMapSelectView {
+            current_zone: "大橋",
+            trigger_scene_title: None,
+            trigger_scene_actors: "",
+            events: &nine_events,
+        },
+        2.0,
+    );
+    // Page 2 shows indices 6, 7, 8 (3 cards) plus any disjoint in-current-zone pins.
+    let card_hits: Vec<_> = h9.iter().filter(|h| h.rect[1] >= 198.0).collect();
+    assert_eq!(card_hits.len(), 3);
+    assert_eq!(
+        card_hits.iter().map(|h| h.index).collect::<Vec<_>>(),
+        vec![6, 7, 8]
+    );
+    let f9 = lint_ui_layout(&q9, &h9);
+    assert!(f9.is_empty(), "9-event QA flags: {f9:?}");
+}

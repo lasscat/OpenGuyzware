@@ -379,10 +379,18 @@ pub enum AudioCue {
     StopVoice,
 }
 
-/// Single visible destination pin inside a Gen 2.0c `OP 1005` or Gen 2.2 `OP 1003` Map Select prompt.
+/// Metadata enabling the specialized Gen 1.1 (*Toradora! Portable!*) town-map hub UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToradoraMapSelectMeta {
+    pub current_zone: String,
+    pub trigger_scene_title: Option<String>,
+    pub trigger_scene_actors: String,
+}
+
+/// Single visible destination pin inside a Gen 2.0c `OP 1005`, Gen 2.2 `OP 1003`, or Gen 1.1 town-map hub.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapSelectPlaceView {
-    /// Original 0-based `SET_PLACE` index in `map*.csv` (or entry index in Gen 2.2 `OP 1003`).
+    /// Original 0-based `SET_PLACE` index in `map*.csv` (or entry index in Gen 2.2 `OP 1003` / hub CSV).
     pub raw_index: usize,
     pub map_name: String,
     pub place_name: String,
@@ -391,19 +399,24 @@ pub struct MapSelectPlaceView {
     pub script_stem: String,
     pub chara_image: String,
     pub scale: f32,
-    /// Populated on Gen 2.2 (*Henneko*) `OP 1003` where targets are numeric script IDs.
+    /// Populated on Gen 2.2 (*Henneko*) `OP 1003` and Gen 1.1 town-map hubs with resolved target script IDs.
     pub target_script_id: Option<usize>,
     /// Populated on Gen 2.2 (*Henneko*) `OP 1003` (`sharing_data.csv` `data_id`).
     pub place_id: Option<i32>,
+    /// Populated on Gen 1.1 (*Toradora! Portable!*) town-map hubs (`TownMapEvent::name`).
+    pub event_key: Option<String>,
+    /// `true` for Gen 1.1 zone-transition (`JUMP`-only) pins so exploration prioritizes story events.
+    pub is_jump: bool,
 }
 
-/// Active Gen 2.0c `OP 1005` interactive destination map selection overlay.
+/// Active Gen 2.0c `OP 1005`, Gen 2.2 `OP 1003`, or Gen 1.1 town-map selection overlay.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapSelectPresentation {
     pub map_id: String,
     pub hide_flags: Vec<u32>,
     pub places: Vec<MapSelectPlaceView>,
     pub selected: usize,
+    pub toradora_hub: Option<ToradoraMapSelectMeta>,
 }
 
 /// Active Gen 2.0c `OP 1010` Neighbor's Club `AAA` real-time choice prompt.

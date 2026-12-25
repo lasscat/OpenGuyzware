@@ -16,9 +16,10 @@ pub use self::dialogue::{
 pub use self::overlays::{
     push_backlog_overlay_interactive, push_backlog_overlay_ui, push_banner_ui, push_banner_ui_at,
     push_mobile_touch_hud_ui, push_mobile_touch_hud_ui_with_inset, push_movie_handoff_ui,
-    push_mp_topic_menu_ui, push_oreimo_document_ui, push_toradora_hud_ui, BacklogEntryView,
-    BacklogLineView, InventoryItemView, MobileTouchHudView, MpTopicItemView, MpTopicMenuView,
-    MpTopicOptionView, OreimoDocumentView, ToradoraHudView, TouchHudButton, TouchHudHitRect,
+    push_mp_topic_menu_ui, push_oreimo_document_ui, push_toradora_hud_ui,
+    push_toradora_map_select_ui, BacklogEntryView, BacklogLineView, InventoryItemView,
+    MobileTouchHudView, MpTopicItemView, MpTopicMenuView, MpTopicOptionView, OreimoDocumentView,
+    ToradoraHudView, ToradoraMapEventView, ToradoraMapSelectView, TouchHudButton, TouchHudHitRect,
     TownMapPinView,
 };
 

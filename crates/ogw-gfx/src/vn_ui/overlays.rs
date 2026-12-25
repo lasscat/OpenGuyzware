@@ -66,6 +66,30 @@ pub struct ToradoraHudView<'a> {
     pub map_event_labels: &'a [&'a str],
 }
 
+/// Single interactive event pin / destination entry in a Gen 1.1 town-map hub.
+#[derive(Debug, Clone, Copy)]
+pub struct ToradoraMapEventView<'a> {
+    pub index: usize,
+    pub zone: &'a str,
+    pub label: &'a str,
+    /// PSP 480×272 Y-up coordinate from the hub CSV.
+    pub x: i32,
+    pub y: i32,
+    pub in_current_zone: bool,
+    pub is_jump: bool,
+    pub selected: bool,
+}
+
+/// Interactive Gen 1.1 town-map overlay presentation rendered over the zone's `MAP*_*B`/`*F` artwork.
+#[derive(Debug, Clone, Copy)]
+pub struct ToradoraMapSelectView<'a> {
+    pub current_zone: &'a str,
+    /// When `Some`, displays a focused in-map trigger/cutscene prompt instead of the free-roam picker.
+    pub trigger_scene_title: Option<&'a str>,
+    pub trigger_scene_actors: &'a str,
+    pub events: &'a [ToradoraMapEventView<'a>],
+}
+
 /// View model for Oreimo `OP 1600` (clue/chat) and `OP 1700` (mail/BBS) document popups.
 pub struct OreimoDocumentView<'a> {
     pub is_mail_bbs: bool,
@@ -817,6 +841,424 @@ pub fn push_toradora_hud_ui(
             }
         }
     }
+}
+
+fn rects_overlap_padded(a: [f32; 4], b: [f32; 4], pad: f32) -> bool {
+    let ax0 = a[0] - pad;
+    let ay0 = a[1] - pad;
+    let ax1 = a[0] + a[2] + pad;
+    let ay1 = a[1] + a[3] + pad;
+    let bx0 = b[0];
+    let by0 = b[1];
+    let bx1 = b[0] + b[2];
+    let by1 = b[1] + b[3];
+    ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_toradora_map_pin(
+    out: &mut Vec<QuadCommand>,
+    atlas: &mut GlyphAtlas,
+    rect: [f32; 4],
+    label: &str,
+    font_size: f32,
+    viewport_scale: f32,
+    fill: [f32; 4],
+    border: [f32; 4],
+    icon_bg: [f32; 4],
+    icon_fg: [f32; 4],
+    text_col: [f32; 4],
+    shadow_alpha: f32,
+) {
+    let [px, py, _pin_w, pin_h] = rect;
+    push_panel_box(out, rect, fill, border, 0.9, shadow_alpha, true);
+
+    // Subtle pointer stem anchoring the badge to the street coordinate.
+    let stem_x = px + 6.0;
+    let stem_y = py + pin_h + 0.9;
+    if stem_y + 3.5 <= VIRTUAL_HEIGHT {
+        out.push(QuadCommand::solid_hud([stem_x, stem_y, 3.0, 3.5], border));
+    }
+
+    // `!` accent icon box.
+    let icon_w = 11.0;
+    let icon_h = (pin_h - 4.0).max(8.0);
+    let icon_x = px + 2.0;
+    let icon_y = py + 2.0;
+    out.push(QuadCommand::solid_hud(
+        [icon_x, icon_y, icon_w, icon_h],
+        icon_bg,
+    ));
+    let bang_w = atlas.measure_plain_width("!", 7.8, viewport_scale);
+    atlas.push_plain_text(
+        out,
+        "!",
+        icon_x + (icon_w - bang_w) * 0.5,
+        icon_y + 1.4,
+        7.8,
+        viewport_scale,
+        icon_fg,
+        false,
+    );
+
+    atlas.push_plain_text(
+        out,
+        label,
+        icon_x + icon_w + 4.0,
+        py + 3.8,
+        font_size,
+        viewport_scale,
+        text_col,
+        true,
+    );
+}
+
+/// Emits an interactive Gen 1.1 Toradora town-map overlay over the zone's `MAP*_*B`/`*F` artwork.
+///
+/// In trigger-scene mode (`view.trigger_scene_title` is `Some`), renders a highlighted in-world
+/// marker pin (when `view.events.first()` is present) and a focused bottom cutscene prompt panel.
+/// In exploration mode, renders a paginated 2×3 destination selector bar at the bottom of the
+/// virtual `480×272` canvas plus clickable in-world street marker pins for events in the current
+/// zone whose bounds do not overlap any existing hit rectangle.
+pub fn push_toradora_map_select_ui(
+    out: &mut Vec<QuadCommand>,
+    atlas: &mut GlyphAtlas,
+    view: &ToradoraMapSelectView<'_>,
+    viewport_scale: f32,
+) -> Vec<UiHitRect> {
+    let warm_fill = [0.08, 0.06, 0.05, 0.90];
+    let warm_border = [0.95, 0.72, 0.36, 0.92];
+    let warm_header = [0.98, 0.80, 0.44, 0.96];
+    let warm_gold = [1.0, 0.88, 0.52, 1.0];
+
+    if let Some(title) = view.trigger_scene_title {
+        // Focused in-world marker pin for the triggered event (visual only; no hit rect).
+        if let Some(ev) = view.events.first() {
+            let font_size = 7.4;
+            let label_fit = atlas.truncate_plain_text(ev.label, 62.0, font_size, viewport_scale);
+            let tw = atlas.measure_plain_width(&label_fit, font_size, viewport_scale);
+            let pin_w = (2.0 + 11.0 + 4.0 + tw + 6.0).clamp(38.0, 90.0);
+            let pin_h = 16.0;
+            let px = (ev.x as f32).clamp(16.0, VIRTUAL_WIDTH - 96.0);
+            let py = (271.0 - ev.y as f32).clamp(30.0, 178.0);
+            push_toradora_map_pin(
+                out,
+                atlas,
+                [px, py, pin_w, pin_h],
+                &label_fit,
+                font_size,
+                viewport_scale,
+                [0.24, 0.14, 0.06, 0.96],
+                [1.0, 0.82, 0.34, 0.98],
+                [0.98, 0.68, 0.20, 1.0],
+                [0.12, 0.06, 0.02, 1.0],
+                [1.0, 0.98, 0.90, 1.0],
+                0.24,
+            );
+        }
+
+        // Sleek bottom event prompt panel.
+        let panel = [44.0, 208.0, 392.0, 52.0];
+        push_panel_box(out, panel, warm_fill, warm_border, 1.0, 0.30, true);
+        out.push(QuadCommand::solid_hud(
+            [panel[0], panel[1], 3.0, panel[3]],
+            [0.98, 0.70, 0.28, 0.95],
+        ));
+
+        let header_raw = if !view.current_zone.is_empty() {
+            format!("マップイベント  |  {}", view.current_zone)
+        } else if !title.is_empty() {
+            title.to_string()
+        } else {
+            "マップイベント".to_string()
+        };
+        let header_fit =
+            atlas.truncate_plain_text(&header_raw, panel[2] - 24.0, 8.0, viewport_scale);
+        atlas.push_plain_text(
+            out,
+            &header_fit,
+            panel[0] + 10.0,
+            panel[1] + 5.0,
+            8.0,
+            viewport_scale,
+            warm_header,
+            true,
+        );
+
+        out.push(QuadCommand::solid_hud(
+            [panel[0] + 10.0, panel[1] + 17.5, panel[2] - 20.0, 0.6],
+            [0.95, 0.72, 0.36, 0.32],
+        ));
+
+        let detail_raw = if !view.trigger_scene_actors.is_empty() {
+            format!("{title}  ({})", view.trigger_scene_actors)
+        } else {
+            title.to_string()
+        };
+        let detail_fit =
+            atlas.truncate_plain_text(&detail_raw, panel[2] - 24.0, 8.8, viewport_scale);
+        atlas.push_plain_text(
+            out,
+            &detail_fit,
+            panel[0] + 10.0,
+            panel[1] + 21.5,
+            8.8,
+            viewport_scale,
+            [1.0, 0.96, 0.88, 1.0],
+            true,
+        );
+
+        let prompt = "クリック / Enter で進む ▶";
+        let prompt_w = atlas.measure_plain_width(prompt, 7.4, viewport_scale);
+        atlas.push_plain_text(
+            out,
+            prompt,
+            panel[0] + panel[2] - 10.0 - prompt_w,
+            panel[1] + 37.0,
+            7.4,
+            viewport_scale,
+            warm_gold,
+            true,
+        );
+
+        return vec![UiHitRect {
+            index: 0,
+            rect: panel,
+        }];
+    }
+
+    // Exploration mode: bottom destination selector bar.
+    let panel = [10.0, 198.0, 460.0, 66.0];
+    push_panel_box(out, panel, warm_fill, warm_border, 1.0, 0.30, true);
+
+    let per_page = 6usize;
+    let selected_pos = view.events.iter().position(|e| e.selected).unwrap_or(0);
+    let page = selected_pos / per_page;
+    let total_pages = view.events.len().div_ceil(per_page);
+
+    let right_reserved = if view.events.len() > per_page {
+        let page_label = format!("{}/{}", page + 1, total_pages);
+        let pw = atlas.measure_plain_width(&page_label, 7.2, viewport_scale);
+        atlas.push_plain_text(
+            out,
+            &page_label,
+            panel[0] + panel[2] - 10.0 - pw,
+            201.0,
+            7.2,
+            viewport_scale,
+            warm_gold,
+            true,
+        );
+        pw + 12.0
+    } else {
+        0.0
+    };
+
+    let title_bar = "町マップ移動  [↑↓←→: 場所切替 / Enter・クリック: 決定]";
+    let title_fit = atlas.truncate_plain_text(
+        title_bar,
+        panel[2] - 20.0 - right_reserved,
+        7.2,
+        viewport_scale,
+    );
+    atlas.push_plain_text(
+        out,
+        &title_fit,
+        18.0,
+        201.0,
+        7.2,
+        viewport_scale,
+        warm_header,
+        true,
+    );
+
+    out.push(QuadCommand::solid_hud(
+        [panel[0] + 6.0, 212.5, panel[2] - 12.0, 0.6],
+        [0.95, 0.72, 0.36, 0.28],
+    ));
+
+    let mut hits = Vec::new();
+    if view.events.is_empty() {
+        let empty = "(移動先のイベントはありません)";
+        let ew = atlas.measure_plain_width(empty, 8.0, viewport_scale);
+        atlas.push_plain_text(
+            out,
+            empty,
+            panel[0] + (panel[2] - ew) * 0.5,
+            232.0,
+            8.0,
+            viewport_scale,
+            [0.82, 0.76, 0.68, 0.85],
+            true,
+        );
+        return hits;
+    }
+
+    let start = page * per_page;
+    let end = (start + per_page).min(view.events.len());
+    let col_w = 144.0;
+    let gap_x = 6.0;
+    let x0 = 18.0;
+    let row_h = 20.0;
+    let gap_y = 4.0;
+    let y0 = 216.0;
+
+    for (slot, ev) in view.events[start..end].iter().enumerate() {
+        let col = slot % 3;
+        let row = slot / 3;
+        let cx = x0 + col as f32 * (col_w + gap_x);
+        let cy = y0 + row as f32 * (row_h + gap_y);
+        let card_rect = [cx, cy, col_w, row_h];
+
+        let (card_fill, card_border, text_col) = if ev.selected {
+            (
+                [0.30, 0.17, 0.08, 0.96],
+                [1.0, 0.78, 0.34, 1.0],
+                [1.0, 0.98, 0.92, 1.0],
+            )
+        } else if ev.is_jump {
+            (
+                [0.09, 0.12, 0.15, 0.86],
+                [0.42, 0.70, 0.88, 0.72],
+                [0.88, 0.94, 0.98, 0.94],
+            )
+        } else {
+            (
+                [0.12, 0.09, 0.08, 0.86],
+                [0.64, 0.48, 0.34, 0.68],
+                [0.92, 0.88, 0.82, 0.94],
+            )
+        };
+
+        push_panel_box(
+            out,
+            card_rect,
+            card_fill,
+            card_border,
+            0.8,
+            0.0,
+            ev.selected,
+        );
+        if ev.selected {
+            out.push(QuadCommand::solid_hud(
+                [cx, cy, 3.0, row_h],
+                [1.0, 0.74, 0.24, 1.0],
+            ));
+        } else if ev.is_jump {
+            out.push(QuadCommand::solid_hud(
+                [cx, cy, 2.0, row_h],
+                [0.42, 0.76, 0.96, 0.85],
+            ));
+        }
+
+        let card_label_raw = if ev.zone.is_empty() {
+            ev.label.to_string()
+        } else {
+            format!("[{}] {}", ev.zone, ev.label)
+        };
+        let card_label_fit =
+            atlas.truncate_plain_text(&card_label_raw, col_w - 12.0, 7.6, viewport_scale);
+        atlas.push_plain_text(
+            out,
+            &card_label_fit,
+            cx + 6.5,
+            cy + 5.6,
+            7.6,
+            viewport_scale,
+            text_col,
+            ev.selected,
+        );
+
+        hits.push(UiHitRect {
+            index: ev.index,
+            rect: card_rect,
+        });
+    }
+
+    // In-world street marker pins for events in the current zone.
+    let pin_font = 7.4;
+    let pin_h = 16.0;
+    let mut pins: Vec<(&ToradoraMapEventView<'_>, [f32; 4], String)> = Vec::new();
+    for ev in view.events.iter().filter(|e| e.in_current_zone) {
+        let label_fit = atlas.truncate_plain_text(ev.label, 82.0, pin_font, viewport_scale);
+        let tw = atlas.measure_plain_width(&label_fit, pin_font, viewport_scale);
+        let pin_w = (2.0 + 11.0 + 4.0 + tw + 6.0).clamp(38.0, 108.0);
+        let px = (ev.x as f32).clamp(12.0, VIRTUAL_WIDTH - pin_w - 12.0);
+        let py = (271.0 - ev.y as f32).clamp(28.0, 174.0);
+        pins.push((ev, [px, py, pin_w, pin_h], label_fit));
+    }
+
+    // Draw unselected pins first, then selected pins so highlighted pins stay cleanly on top.
+    for pass_selected in [false, true] {
+        for (ev, pin_rect, label_fit) in &pins {
+            if ev.selected != pass_selected {
+                continue;
+            }
+            let (fill, border, icon_bg, icon_fg, text_col, shadow_alpha) = if ev.selected {
+                (
+                    [0.24, 0.14, 0.06, 0.96],
+                    [1.0, 0.84, 0.34, 1.0],
+                    [1.0, 0.72, 0.18, 1.0],
+                    [0.12, 0.06, 0.02, 1.0],
+                    [1.0, 0.98, 0.90, 1.0],
+                    0.26,
+                )
+            } else if ev.is_jump {
+                (
+                    [0.06, 0.14, 0.20, 0.92],
+                    [0.42, 0.80, 0.98, 0.94],
+                    [0.32, 0.72, 0.94, 0.96],
+                    [0.04, 0.10, 0.16, 1.0],
+                    [0.88, 0.96, 1.0, 0.96],
+                    0.20,
+                )
+            } else {
+                (
+                    [0.16, 0.08, 0.07, 0.90],
+                    [0.94, 0.56, 0.36, 0.92],
+                    [0.92, 0.48, 0.28, 0.96],
+                    [1.0, 0.96, 0.90, 1.0],
+                    [1.0, 0.94, 0.88, 0.95],
+                    0.20,
+                )
+            };
+            push_toradora_map_pin(
+                out,
+                atlas,
+                *pin_rect,
+                label_fit,
+                pin_font,
+                viewport_scale,
+                fill,
+                border,
+                icon_bg,
+                icon_fg,
+                text_col,
+                shadow_alpha,
+            );
+        }
+    }
+
+    // Register clickable pin hit rects only when disjoint (with 2px padding) from existing hits.
+    // Selected pins get hit-test priority when co-located with unselected pins.
+    for pass_selected in [true, false] {
+        for (ev, pin_rect, _) in &pins {
+            if ev.selected != pass_selected {
+                continue;
+            }
+            if !hits
+                .iter()
+                .any(|existing| rects_overlap_padded(*pin_rect, existing.rect, 2.0))
+            {
+                hits.push(UiHitRect {
+                    index: ev.index,
+                    rect: *pin_rect,
+                });
+            }
+        }
+    }
+
+    hits
 }
 
 /// Emits Oreimo's `OP 1600` (Clue/Chat log) and `OP 1700` (Email/BBS article) popup overlay.

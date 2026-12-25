@@ -9,6 +9,7 @@ mod presentation;
 mod runtime;
 mod runtime_input;
 mod runtime_save;
+pub mod toradora_map;
 
 #[cfg(test)]
 mod tests;
@@ -32,8 +33,10 @@ pub use presentation::{
     AaaChoicePresentation, AssetResolutionStats, AudioCue, ChoiceItemView, ChoicePresentation,
     DialoguePresentation, HaganaiKeywordToast, Live2dHitResult, MapSelectPlaceView,
     MapSelectPresentation, MovieHandoff, MpTopicPresentation, OisChoiceItemView,
-    OisChoicePresentation, RuntimeBlock, TopicMenuDispatch, TsukkomiPresentation,
+    OisChoicePresentation, RuntimeBlock, TopicMenuDispatch, ToradoraMapSelectMeta,
+    TsukkomiPresentation,
 };
+pub use toradora_map::{ActiveTownMapScene, ToradoraMapAction, ToradoraTownMapState};
 
 use crate::assets::SceneAssetResolver;
 use crate::diagnostics::RuntimeDiagnostics;
@@ -72,6 +75,7 @@ use ogw_vfs::MountedVfs;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -117,8 +121,10 @@ pub struct SceneState {
     pub toaru: ToaruSubsystemState,
     /// Gen 3.0 PS3 (*Oreimo Happy End*) 3D PhyreEngine actors, camera, and 2D slot tables.
     pub gen3: Gen3SubsystemState,
-    /// Active Gen 2.0c `OP 1005` interactive destination map overlay.
+    /// Active Gen 2.0c `OP 1005`, Gen 2.2 `OP 1003`, or Gen 1.1 town-map hub overlay.
     pub map_select: Option<MapSelectPresentation>,
+    /// Active Gen 1.1 (*Toradora! Portable!*) `_<stem>.csv` town-map hub state machine.
+    pub toradora_map: Option<toradora_map::ToradoraTownMapState>,
     /// Active Gen 2.0c `OP 1010` Neighbor's Club `AAA` timed choice overlay.
     pub aaa_choice: Option<AaaChoicePresentation>,
     /// Active transient toast banner for `OP 1004` keyword unlocks.
@@ -191,6 +197,7 @@ impl Default for SceneState {
             toaru: ToaruSubsystemState::default(),
             gen3: Gen3SubsystemState::default(),
             map_select: None,
+            toradora_map: None,
             aaa_choice: None,
             keyword_toast: None,
             unlocked_cgs: BTreeSet::new(),
@@ -233,6 +240,7 @@ impl SceneState {
     /// Clears transient overlays, banners, topic menus, prompts, and restores dialogue window visibility.
     pub fn reset_transient_overlays(&mut self) {
         self.map_select = None;
+        self.toradora_map = None;
         self.aaa_choice = None;
         self.keyword_toast = None;
         self.banner_text = None;
@@ -326,6 +334,9 @@ pub struct SceneHost {
     pending_local_writes: Vec<(u32, i32)>,
     pending_gen11_clock_end: bool,
     gen11_clock_tried: HashMap<(usize, usize), Vec<i32>>,
+    toradora_disabled_events: HashSet<String>,
+    toradora_spawn_override: Option<(String, i32, i32)>,
+    pending_toradora_map_commit: bool,
     pub state: SceneState,
     /// When true, verifies CRI audio headers on every BGM/SE/Voice cue (used by `ogw-cli scene-smoke`).
     pub verify_audio_headers: bool,

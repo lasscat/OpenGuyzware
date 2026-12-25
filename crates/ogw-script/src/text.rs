@@ -1789,6 +1789,490 @@ impl EnvExtraTheater {
     }
 }
 
+// --- Gen 1.1 Town-Map Hub Definition CSV Parser (`_<stem>.csv`) ---
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TownMapZoneLink {
+    pub dest_zone: String,
+    pub spawn_x: i32,
+    pub spawn_y: i32,
+    pub facing_deg: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TownMapZone {
+    pub name: String,
+    pub geo_id: String,
+    pub day_bg: String,
+    pub day_fg: String,
+    pub evening_bg: String,
+    pub evening_fg: String,
+    pub night_bg: String,
+    pub night_fg: String,
+    pub map_pos: (i32, i32),
+    pub map_inner_pos: (i32, i32),
+    /// `[left, right, down, up]` adjacent zone links.
+    pub links: [Option<TownMapZoneLink>; 4],
+}
+
+impl TownMapZone {
+    /// Selects `(bg, fg)` for `time_of_day` (0 = day, 1 = evening, 2 = night).
+    /// If the selected bg is empty or `"ZONE0"` (case-insensitive), falls back
+    /// to the first slot among day/evening/night with a valid bg.
+    pub fn bg_fg_for_time(&self, time_of_day: u8) -> (&str, &str) {
+        let is_valid = |bg: &str| {
+            let t = bg.trim();
+            !t.is_empty() && !t.eq_ignore_ascii_case("ZONE0")
+        };
+        let slots = [
+            (self.day_bg.as_str(), self.day_fg.as_str()),
+            (self.evening_bg.as_str(), self.evening_fg.as_str()),
+            (self.night_bg.as_str(), self.night_fg.as_str()),
+        ];
+        let primary = slots.get(time_of_day as usize).copied().unwrap_or(slots[0]);
+        if is_valid(primary.0) {
+            return primary;
+        }
+        slots
+            .iter()
+            .copied()
+            .find(|(bg, _)| is_valid(bg))
+            .unwrap_or(primary)
+    }
+
+    /// Converts a zone image identifier (e.g. `"ZONE30_AB"`) into a lowercase
+    /// GIM asset stem (e.g. `Some("map30_ab")`), returning `None` for empty
+    /// strings or `"ZONE0"` (case-insensitive).
+    pub fn zone_image_to_gim_stem(zone_img: &str) -> Option<String> {
+        let trimmed = zone_img.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("ZONE0") {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("zone") {
+            Some(format!("map{rest}"))
+        } else {
+            Some(lower)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TownMapChara {
+    pub name: String,
+    pub data_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TownMapEventActor {
+    pub chara_name: String,
+    pub motion: String,
+    pub x: i32,
+    pub y: i32,
+    pub facing_deg: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TownMapEffect {
+    Exit {
+        script_stem: String,
+    },
+    Scene {
+        scene_name: String,
+    },
+    EventToggle {
+        event_name: String,
+        enabled: bool,
+    },
+    Jump {
+        zone: String,
+        x: i32,
+        y: i32,
+        facing_deg: i32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TownMapEvent {
+    pub name: String,
+    pub zone: String,
+    pub x: i32,
+    pub y: i32,
+    pub radius: i32,
+    pub auto_trigger: bool,
+    pub initial_enabled: bool,
+    pub persistent: bool,
+    pub image: String,
+    pub actor: Option<TownMapEventActor>,
+    pub effects: Vec<TownMapEffect>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TownMapScene {
+    pub name: String,
+    pub zone: String,
+    pub actors: Vec<(String, String)>,
+    pub effects: Vec<TownMapEffect>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TownMapInit {
+    pub time_of_day: u8,
+    pub player_chara: String,
+    pub zone: String,
+    pub x: i32,
+    pub y: i32,
+    pub facing_deg: i32,
+    pub followers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TownMapCsv {
+    pub zones: Vec<TownMapZone>,
+    pub charas: Vec<TownMapChara>,
+    pub events: Vec<TownMapEvent>,
+    pub scenes: Vec<TownMapScene>,
+    pub init: Option<TownMapInit>,
+}
+
+#[derive(Clone, Copy)]
+enum TownMapEffectTarget {
+    Event(usize),
+    Scene(usize),
+}
+
+fn decode_shift_jis_or_utf8(bytes: &[u8]) -> String {
+    if let Some(stripped) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return decode_utf8(stripped);
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_owned();
+    }
+    decode_shift_jis(bytes)
+}
+
+fn parse_rfc4180_row(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_quotes = false;
+    let mut at_field_start = true;
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else if at_field_start && ch == '"' {
+            in_quotes = true;
+            at_field_start = false;
+        } else if ch == ',' {
+            fields.push(std::mem::take(&mut cur));
+            at_field_start = true;
+        } else {
+            cur.push(ch);
+            at_field_start = false;
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
+fn town_col(cols: &[String], idx: usize) -> &str {
+    cols.get(idx).map(|s| s.trim()).unwrap_or("")
+}
+
+fn parse_town_i32(s: Option<&str>) -> i32 {
+    s.and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0)
+}
+
+fn parse_town_bool(s: &str) -> bool {
+    s.trim().parse::<i32>().unwrap_or(0) != 0
+}
+
+fn parse_town_pair_str(s: &str) -> (String, String) {
+    match s.split_once(',') {
+        Some((a, b)) => (a.trim().to_string(), b.trim().to_string()),
+        None => (s.trim().to_string(), String::new()),
+    }
+}
+
+fn parse_town_pair_i32(s: &str) -> (i32, i32) {
+    let mut it = s.split(',');
+    (parse_town_i32(it.next()), parse_town_i32(it.next()))
+}
+
+fn parse_town_zone_link(s: &str) -> Option<TownMapZoneLink> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut it = trimmed.split(',');
+    let dest_zone = it.next().unwrap_or("").trim();
+    if dest_zone.is_empty() {
+        return None;
+    }
+    Some(TownMapZoneLink {
+        dest_zone: dest_zone.to_string(),
+        spawn_x: parse_town_i32(it.next()),
+        spawn_y: parse_town_i32(it.next()),
+        facing_deg: parse_town_i32(it.next()),
+    })
+}
+
+fn parse_town_event_actor(s: &str) -> Option<TownMapEventActor> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut it = trimmed.split(',');
+    let chara_name = it.next().unwrap_or("").trim();
+    if chara_name.is_empty() {
+        return None;
+    }
+    Some(TownMapEventActor {
+        chara_name: chara_name.to_string(),
+        motion: it.next().unwrap_or("").trim().to_string(),
+        x: parse_town_i32(it.next()),
+        y: parse_town_i32(it.next()),
+        facing_deg: parse_town_i32(it.next()),
+    })
+}
+
+impl TownMapCsv {
+    /// Parses a Shift-JIS (CP932) or UTF-8 RFC-4180 Gen 1.1 town-map hub CSV (`_<stem>.csv`).
+    pub fn parse(raw: &[u8]) -> Self {
+        let text = decode_shift_jis_or_utf8(raw);
+        let mut zones = Vec::new();
+        let mut charas = Vec::new();
+        let mut events: Vec<TownMapEvent> = Vec::new();
+        let mut scenes: Vec<TownMapScene> = Vec::new();
+        let mut init = None;
+        let mut last_target: Option<TownMapEffectTarget> = None;
+
+        for line in text.lines() {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() {
+                continue;
+            }
+            let cols = parse_rfc4180_row(line);
+            if !town_col(&cols, 0).eq_ignore_ascii_case("ON") {
+                continue;
+            }
+            let record_type = town_col(&cols, 1);
+            if record_type.is_empty() {
+                continue;
+            }
+            match record_type.to_ascii_uppercase().as_str() {
+                "ZONE" => {
+                    let name = town_col(&cols, 2);
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let (day_bg, day_fg) = parse_town_pair_str(town_col(&cols, 4));
+                    let (evening_bg, evening_fg) = parse_town_pair_str(town_col(&cols, 5));
+                    let (night_bg, night_fg) = parse_town_pair_str(town_col(&cols, 6));
+                    zones.push(TownMapZone {
+                        name: name.to_string(),
+                        geo_id: town_col(&cols, 3).to_string(),
+                        day_bg,
+                        day_fg,
+                        evening_bg,
+                        evening_fg,
+                        night_bg,
+                        night_fg,
+                        map_pos: parse_town_pair_i32(town_col(&cols, 7)),
+                        map_inner_pos: parse_town_pair_i32(town_col(&cols, 8)),
+                        links: [
+                            parse_town_zone_link(town_col(&cols, 9)),
+                            parse_town_zone_link(town_col(&cols, 10)),
+                            parse_town_zone_link(town_col(&cols, 11)),
+                            parse_town_zone_link(town_col(&cols, 12)),
+                        ],
+                    });
+                }
+                "CHARA" => {
+                    let name = town_col(&cols, 2);
+                    if name.is_empty() {
+                        continue;
+                    }
+                    charas.push(TownMapChara {
+                        name: name.to_string(),
+                        data_name: town_col(&cols, 3).to_string(),
+                    });
+                }
+                "EVENT" => {
+                    let name = town_col(&cols, 2);
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let mut loc = town_col(&cols, 3).split(',');
+                    let zone = loc.next().unwrap_or("").trim().to_string();
+                    let x = parse_town_i32(loc.next());
+                    let y = parse_town_i32(loc.next());
+                    let radius = parse_town_i32(loc.next());
+                    let idx = events.len();
+                    events.push(TownMapEvent {
+                        name: name.to_string(),
+                        zone,
+                        x,
+                        y,
+                        radius,
+                        auto_trigger: parse_town_bool(town_col(&cols, 4)),
+                        initial_enabled: parse_town_bool(town_col(&cols, 5)),
+                        persistent: parse_town_bool(town_col(&cols, 6)),
+                        image: town_col(&cols, 7).to_string(),
+                        actor: parse_town_event_actor(town_col(&cols, 8)),
+                        effects: Vec::new(),
+                    });
+                    last_target = Some(TownMapEffectTarget::Event(idx));
+                }
+                "SCENE" => {
+                    let name = town_col(&cols, 2);
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let mut actors = Vec::new();
+                    for field in cols.iter().skip(4) {
+                        let trimmed = field.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Some((chara, motion)) = trimmed.split_once(',') {
+                            let chara = chara.trim();
+                            let motion = motion.trim();
+                            if !chara.is_empty() {
+                                actors.push((chara.to_string(), motion.to_string()));
+                            }
+                        }
+                    }
+                    let idx = scenes.len();
+                    scenes.push(TownMapScene {
+                        name: name.to_string(),
+                        zone: town_col(&cols, 3).to_string(),
+                        actors,
+                        effects: Vec::new(),
+                    });
+                    last_target = Some(TownMapEffectTarget::Scene(idx));
+                }
+                "EFFECT" => {
+                    let kind = town_col(&cols, 2).to_ascii_uppercase();
+                    let param = town_col(&cols, 3);
+                    let effect = match kind.as_str() {
+                        "EXIT" => {
+                            let stem = param.split(',').next().unwrap_or("").trim();
+                            if stem.is_empty() {
+                                None
+                            } else {
+                                Some(TownMapEffect::Exit {
+                                    script_stem: stem.to_string(),
+                                })
+                            }
+                        }
+                        "SCENE" => {
+                            let scene_name = param.trim();
+                            if scene_name.is_empty() {
+                                None
+                            } else {
+                                Some(TownMapEffect::Scene {
+                                    scene_name: scene_name.to_string(),
+                                })
+                            }
+                        }
+                        "EVENT" => {
+                            let mut it = param.split(',');
+                            let event_name = it.next().unwrap_or("").trim();
+                            if event_name.is_empty() {
+                                None
+                            } else {
+                                let enabled = parse_town_bool(it.next().unwrap_or("0"));
+                                Some(TownMapEffect::EventToggle {
+                                    event_name: event_name.to_string(),
+                                    enabled,
+                                })
+                            }
+                        }
+                        "JUMP" => {
+                            let mut it = param.split(',');
+                            let zone = it.next().unwrap_or("").trim();
+                            if zone.is_empty() {
+                                None
+                            } else {
+                                Some(TownMapEffect::Jump {
+                                    zone: zone.to_string(),
+                                    x: parse_town_i32(it.next()),
+                                    y: parse_town_i32(it.next()),
+                                    facing_deg: parse_town_i32(it.next()),
+                                })
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(effect) = effect {
+                        match last_target {
+                            Some(TownMapEffectTarget::Event(idx)) => {
+                                events[idx].effects.push(effect);
+                            }
+                            Some(TownMapEffectTarget::Scene(idx)) => {
+                                scenes[idx].effects.push(effect);
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                "INIT" => {
+                    let time_of_day = town_col(&cols, 2).parse::<u8>().unwrap_or(0);
+                    let mut p = town_col(&cols, 3).split(',');
+                    let player_chara = p.next().unwrap_or("").trim().to_string();
+                    let zone = p.next().unwrap_or("").trim().to_string();
+                    let x = parse_town_i32(p.next());
+                    let y = parse_town_i32(p.next());
+                    let facing_deg = parse_town_i32(p.next());
+                    let followers = town_col(&cols, 4)
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    init = Some(TownMapInit {
+                        time_of_day,
+                        player_chara,
+                        zone,
+                        x,
+                        y,
+                        facing_deg,
+                        followers,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        Self {
+            zones,
+            charas,
+            events,
+            scenes,
+            init,
+        }
+    }
+
+    pub fn zone(&self, name: &str) -> Option<&TownMapZone> {
+        self.zones.iter().find(|z| z.name == name)
+    }
+
+    pub fn scene(&self, name: &str) -> Option<&TownMapScene> {
+        self.scenes.iter().find(|s| s.name == name)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2072,5 +2556,209 @@ mod tests {
         assert_eq!(theater.entries[0].title, "オープニング");
         assert_eq!(theater.entries[0].thumbnail, "th_op.dds.phyre");
         assert_eq!(theater.entries[1].filename, "ed.usm");
+    }
+
+    #[test]
+    fn parses_town_map_csv_shift_jis_and_utf8() {
+        let csv_text = "\
+,コメント行,説明,,,,,,,,,,,\r\n\
+ON,,,,,,,,,,,,\r\n\
+on,ZONE,郊外,GEO10G,\"ZONE10_AB,ZONE10_AF\",\"ZONE0,ZONE0\",\"ZONE0,ZONE0\",\"380,8\",\"75,20\",,,\"学校閉,440,135,290\",\r\n\
+ON,ZONE,夜のみ,GEO20G,\"ZONE0,ZONE0\",\"ZONE0,ZONE0\",\"ZONE20_CB,ZONE20_CF\",\"10,20\",\"30,40\",\"郊外,100,200,90\",,,\r\n\
+ON,ZONE,空背景,GEO00G,\"ZONE0,ZONE0\",\"\",\"ZONE0,ZONE0\",\"0,0\",\"0,0\",,,,\r\n\
+ON,CHARA,さくら,Sakura00,,,,,,,,,\r\n\
+ON,EFFECT,EXIT,\"ignored_orphan,0,0,0\",,,,,,,,,\r\n\
+ON,EVENT,遷移時発生,\"住宅街1,300,22,480\",1,1,0,,,,,,\r\n\
+ON,EFFECT,SCENE,トリガー,,,,,,,,,\r\n\
+ON,EVENT,北村,\"住宅街1,300,22,48\",0,1,0,,\"北村,0011ktm0,300,22,0\",,,,\r\n\
+ON,EFFECT,EVENT,\"0035tig0_3,1\",,,,,,,,,\r\n\
+ON,EFFECT,JUMP,\"学校内1,240,80,75\",,,,,,,,,\r\n\
+ON,EVENT,学校内へ,\"学校開,260,60,48\",0,1,1,EVENT2A,,,,,\r\n\
+ON,SCENE,トリガー,住宅街1,\"竜児,0011koh0_R\",\"幸太,0011koh0_K\",,,,,,,\r\n\
+ON,EFFECT,EXIT,\"0011koh0,0,0,0\",,,,,,,,,\r\n\
+ON,EFFECT,EVENT,\"flag_off,0\",,,,,,,,,\r\n\
+ON,INIT,0,\"竜児,住宅街1,375,101,0\",\"大河,亜美\",,,,,,,,\r\n\
+OFF,CHARA,無効キャラ,Disabled00,,,,,,,,,\r\n\
+ON,CHARA,\"引用\"\"名\",Quote00,,,,,,,,,\r\n";
+
+        let (sjis_bytes, _, _) = SHIFT_JIS.encode(csv_text);
+        let parsed_sjis = TownMapCsv::parse(&sjis_bytes);
+        let parsed_utf8 = TownMapCsv::parse(csv_text.as_bytes());
+        assert_eq!(parsed_sjis, parsed_utf8);
+
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(csv_text.as_bytes());
+        assert_eq!(TownMapCsv::parse(&utf8_bom), parsed_utf8);
+
+        let map = parsed_sjis;
+        assert_eq!(map.zones.len(), 3);
+        let z0 = map.zone("郊外").unwrap();
+        assert_eq!(z0.geo_id, "GEO10G");
+        assert_eq!(z0.day_bg, "ZONE10_AB");
+        assert_eq!(z0.day_fg, "ZONE10_AF");
+        assert_eq!(z0.evening_bg, "ZONE0");
+        assert_eq!(z0.map_pos, (380, 8));
+        assert_eq!(z0.map_inner_pos, (75, 20));
+        assert_eq!(
+            z0.links,
+            [
+                None,
+                None,
+                Some(TownMapZoneLink {
+                    dest_zone: "学校閉".into(),
+                    spawn_x: 440,
+                    spawn_y: 135,
+                    facing_deg: 290,
+                }),
+                None,
+            ]
+        );
+        // bg_fg_for_time fallback checks
+        assert_eq!(z0.bg_fg_for_time(0), ("ZONE10_AB", "ZONE10_AF"));
+        assert_eq!(z0.bg_fg_for_time(1), ("ZONE10_AB", "ZONE10_AF"));
+        assert_eq!(z0.bg_fg_for_time(2), ("ZONE10_AB", "ZONE10_AF"));
+
+        let z1 = map.zone("夜のみ").unwrap();
+        assert_eq!(z1.bg_fg_for_time(0), ("ZONE20_CB", "ZONE20_CF"));
+        assert_eq!(z1.bg_fg_for_time(1), ("ZONE20_CB", "ZONE20_CF"));
+        assert_eq!(z1.bg_fg_for_time(2), ("ZONE20_CB", "ZONE20_CF"));
+        assert_eq!(
+            z1.links[0],
+            Some(TownMapZoneLink {
+                dest_zone: "郊外".into(),
+                spawn_x: 100,
+                spawn_y: 200,
+                facing_deg: 90,
+            })
+        );
+
+        let z2 = map.zone("空背景").unwrap();
+        assert_eq!(z2.bg_fg_for_time(1), ("", ""));
+
+        assert_eq!(
+            TownMapZone::zone_image_to_gim_stem("ZONE30_AB"),
+            Some("map30_ab".into())
+        );
+        assert_eq!(
+            TownMapZone::zone_image_to_gim_stem(" zone10_af "),
+            Some("map10_af".into())
+        );
+        assert_eq!(TownMapZone::zone_image_to_gim_stem("ZONE0"), None);
+        assert_eq!(TownMapZone::zone_image_to_gim_stem("zone0"), None);
+        assert_eq!(TownMapZone::zone_image_to_gim_stem("   "), None);
+        assert_eq!(
+            TownMapZone::zone_image_to_gim_stem("CUSTOM_BG"),
+            Some("custom_bg".into())
+        );
+
+        // Chara entries (ignores OFF row, unescapes RFC-4180 quotes)
+        assert_eq!(
+            map.charas,
+            vec![
+                TownMapChara {
+                    name: "さくら".into(),
+                    data_name: "Sakura00".into(),
+                },
+                TownMapChara {
+                    name: "引用\"名".into(),
+                    data_name: "Quote00".into(),
+                },
+            ]
+        );
+
+        // Event entries & EFFECT attachment
+        assert_eq!(map.events.len(), 3);
+        let ev0 = &map.events[0];
+        assert_eq!(ev0.name, "遷移時発生");
+        assert_eq!(ev0.zone, "住宅街1");
+        assert_eq!((ev0.x, ev0.y, ev0.radius), (300, 22, 480));
+        assert!(ev0.auto_trigger);
+        assert!(ev0.initial_enabled);
+        assert!(!ev0.persistent);
+        assert!(ev0.image.is_empty());
+        assert_eq!(ev0.actor, None);
+        assert_eq!(
+            ev0.effects,
+            vec![TownMapEffect::Scene {
+                scene_name: "トリガー".into(),
+            }]
+        );
+
+        let ev1 = &map.events[1];
+        assert_eq!(ev1.name, "北村");
+        assert!(!ev1.auto_trigger);
+        assert!(ev1.initial_enabled);
+        assert!(!ev1.persistent);
+        assert_eq!(
+            ev1.actor,
+            Some(TownMapEventActor {
+                chara_name: "北村".into(),
+                motion: "0011ktm0".into(),
+                x: 300,
+                y: 22,
+                facing_deg: 0,
+            })
+        );
+        assert_eq!(
+            ev1.effects,
+            vec![
+                TownMapEffect::EventToggle {
+                    event_name: "0035tig0_3".into(),
+                    enabled: true,
+                },
+                TownMapEffect::Jump {
+                    zone: "学校内1".into(),
+                    x: 240,
+                    y: 80,
+                    facing_deg: 75,
+                },
+            ]
+        );
+
+        let ev2 = &map.events[2];
+        assert_eq!(ev2.name, "学校内へ");
+        assert!(ev2.persistent);
+        assert_eq!(ev2.image, "EVENT2A");
+        assert!(ev2.effects.is_empty());
+
+        // Scene entry & EFFECT attachment
+        assert_eq!(map.scenes.len(), 1);
+        let sc = map.scene("トリガー").unwrap();
+        assert_eq!(sc.zone, "住宅街1");
+        assert_eq!(
+            sc.actors,
+            vec![
+                ("竜児".into(), "0011koh0_R".into()),
+                ("幸太".into(), "0011koh0_K".into()),
+            ]
+        );
+        assert_eq!(
+            sc.effects,
+            vec![
+                TownMapEffect::Exit {
+                    script_stem: "0011koh0".into(),
+                },
+                TownMapEffect::EventToggle {
+                    event_name: "flag_off".into(),
+                    enabled: false,
+                },
+            ]
+        );
+        assert!(map.scene("存在しない").is_none());
+        assert!(map.zone("存在しない").is_none());
+
+        // Init entry
+        assert_eq!(
+            map.init,
+            Some(TownMapInit {
+                time_of_day: 0,
+                player_chara: "竜児".into(),
+                zone: "住宅街1".into(),
+                x: 375,
+                y: 101,
+                facing_deg: 0,
+                followers: vec!["大河".into(), "亜美".into()],
+            })
+        );
     }
 }

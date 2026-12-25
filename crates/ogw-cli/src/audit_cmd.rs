@@ -314,7 +314,10 @@ fn run_pixel_qa_on_frame(
     let mut active_hits = Vec::new();
     if matches!(
         player.runtime.block(),
-        RuntimeBlock::Choice | RuntimeBlock::OisChoice | RuntimeBlock::AaaChoice
+        RuntimeBlock::Choice
+            | RuntimeBlock::OisChoice
+            | RuntimeBlock::MapSelect
+            | RuntimeBlock::AaaChoice
     ) {
         active_hits.extend_from_slice(&player.choice_hit_rects);
     }

@@ -20,7 +20,10 @@ use super::SceneRuntime;
 use super::SceneState;
 use super::SceneTransitionState;
 use super::ScreenOverlayState;
+use super::ToradoraMapAction;
+use super::ToradoraTownMapState;
 use super::TsukkomiPresentation;
+use super::VisualLayerState;
 use super::MAX_BACKLOG_ENTRIES;
 use crate::diagnostics::DiagnosticCategory as Category;
 use crate::diagnostics::DiagnosticConfig;
@@ -39,8 +42,11 @@ use crate::save::SosState;
 use crate::save::SystemSave;
 use crate::save::ToaruSubsystemState;
 use crate::settings::UserSettings;
+use ogw_script::LayerImageCmd;
+use ogw_script::LayerSlot;
 use ogw_script::OisChoiceOption;
 use ogw_script::ScriptVm;
+use ogw_script::TownMapCsv;
 use ogw_script::VmHost;
 use ogw_script::VmYield;
 use ogw_vfs::format_disc_id;
@@ -783,12 +789,42 @@ impl SceneRuntime {
                     self.resolve_aaa_timeout()?;
                 }
             }
+            RuntimeBlock::MapSelect => {
+                let should_complete = if let Some(sc) = self
+                    .host
+                    .state
+                    .toradora_map
+                    .as_mut()
+                    .and_then(|m| m.active_scene.as_mut())
+                {
+                    sc.remaining_secs = (sc.remaining_secs - dt).max(0.0);
+                    sc.remaining_secs <= 0.0
+                } else {
+                    false
+                };
+                if should_complete {
+                    let action = self
+                        .host
+                        .state
+                        .toradora_map
+                        .as_mut()
+                        .map(|m| m.complete_active_scene())
+                        .unwrap_or(ToradoraMapAction::StayInHub);
+                    match action {
+                        ToradoraMapAction::ExitToScript(stem) => {
+                            self.exit_toradora_map_to_script(&stem)?;
+                        }
+                        ToradoraMapAction::StayInHub => {
+                            self.apply_toradora_map_presentation(0)?;
+                        }
+                    }
+                }
+            }
             RuntimeBlock::Ready
             | RuntimeBlock::Choice
             | RuntimeBlock::OisChoice
             | RuntimeBlock::MpTopicMenu
             | RuntimeBlock::DocumentPopup
-            | RuntimeBlock::MapSelect
             | RuntimeBlock::Movie
             | RuntimeBlock::Halted => {}
         }
@@ -840,6 +876,11 @@ impl SceneRuntime {
                             self.block = RuntimeBlock::MpTopicMenu;
                             return Ok(());
                         }
+                    }
+                    if self.host.take_pending_toradora_map_commit()
+                        && self.try_enter_toradora_map_hub()?
+                    {
+                        return Ok(());
                     }
                     if self.host.take_pending_document_yield() {
                         self.block = RuntimeBlock::DocumentPopup;
@@ -1161,6 +1202,8 @@ impl SceneRuntime {
                                     scale: p.scale,
                                     target_script_id: None,
                                     place_id: None,
+                                    event_key: None,
+                                    is_jump: false,
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -1170,6 +1213,7 @@ impl SceneRuntime {
                         hide_flags,
                         places,
                         selected: 0,
+                        toradora_hub: None,
                     });
                     self.block = RuntimeBlock::MapSelect;
                     return Ok(());
@@ -1211,6 +1255,8 @@ impl SceneRuntime {
                                 scale: 1.0,
                                 target_script_id: (target_sid >= 0).then_some(target_sid as usize),
                                 place_id: Some(place_id),
+                                event_key: None,
+                                is_jump: false,
                             }
                         })
                         .collect();
@@ -1224,6 +1270,7 @@ impl SceneRuntime {
                         hide_flags: Vec::new(),
                         places,
                         selected: 0,
+                        toradora_hub: None,
                     });
                     self.block = RuntimeBlock::MapSelect;
                     return Ok(());
@@ -1278,5 +1325,224 @@ impl SceneRuntime {
             }
         }
         Ok(())
+    }
+
+    /// Enters a Gen 1.1 (*Toradora! Portable!*) interactive town-map hub when the current
+    /// script ships a companion `_<stem>.csv` beside its `.obj(.gz)`. Returns `Ok(false)`
+    /// when no hub CSV exists so non-hub `OP 1100` pin overlays remain untouched.
+    pub(super) fn try_enter_toradora_map_hub(&mut self) -> Result<bool> {
+        let script_id = self.vm.state().script_id;
+        let Some((stem, obj_path)) = self
+            .host
+            .resolved_scripts()
+            .get(script_id)
+            .map(|r| (r.stem.clone(), r.obj_entry.path.clone()))
+        else {
+            return Ok(false);
+        };
+        let Some(csv_bytes) = self.host.assets.read_script_sibling_bytes(
+            &mut self.host.vfs,
+            &obj_path,
+            &format!("{stem}.csv"),
+        )?
+        else {
+            return Ok(false);
+        };
+        let csv = TownMapCsv::parse(&csv_bytes);
+        let map_state = ToradoraTownMapState::new(
+            stem,
+            obj_path,
+            csv,
+            &self.host.toradora_disabled_events,
+            self.host.toradora_spawn_override.as_ref(),
+        );
+        self.host.state.toradora_map = Some(map_state);
+        self.apply_toradora_map_presentation(0)?;
+        Ok(true)
+    }
+
+    /// Reloads the `MAP*_*B` background (`LayerSlot::Background`) and `MAP*_*F` foreground
+    /// (`LayerSlot::CutIn`) GIM layers and `location_name` for `zone` inside an active hub.
+    pub(super) fn refresh_toradora_map_zone_layers(&mut self, zone: &str) {
+        let Some((obj_path, script_stem, bg_stem, fg_stem)) =
+            self.host.state.toradora_map.as_ref().map(|m| {
+                let (bg, fg) = m.zone_gim_stems(zone);
+                (m.obj_path.clone(), m.script_stem.clone(), bg, fg)
+            })
+        else {
+            return;
+        };
+        let apply_slot = |host: &mut SceneHost, slot: LayerSlot, gim_stem: Option<String>| {
+            let Some(stem) = gim_stem else {
+                host.state.layers.remove(&slot);
+                return;
+            };
+            let asset = host
+                .assets
+                .resolve_script_local_gim(&mut host.vfs, &obj_path, &script_stem, &stem)
+                .ok()
+                .flatten();
+            if let Some(resolved) = asset {
+                let cmd = LayerImageCmd {
+                    layer: slot,
+                    image_id: 0,
+                    alpha_from: 255,
+                    alpha_to: 255,
+                    duration_ms: 0,
+                    mode: 0,
+                    scale_pct: 100,
+                };
+                host.state
+                    .layers
+                    .insert(slot, VisualLayerState::from_cmd(&cmd, Some(resolved)));
+            } else {
+                host.state.layers.remove(&slot);
+            }
+        };
+        apply_slot(&mut self.host, LayerSlot::Background, bg_stem);
+        apply_slot(&mut self.host, LayerSlot::CutIn, fg_stem);
+        self.host.state.location_name = (!zone.is_empty()).then(|| zone.to_string());
+    }
+
+    /// Synchronizes scene layers, clears fades/portraits/dialogue, rebuilds `map_select`, and
+    /// blocks in `RuntimeBlock::MapSelect` for the active Gen 1.1 town-map hub.
+    pub(super) fn apply_toradora_map_presentation(&mut self, selected_hint: usize) -> Result<()> {
+        let Some(map) = self.host.state.toradora_map.as_ref() else {
+            return Ok(());
+        };
+        let current_zone = map.current_zone.clone();
+        let tables = &self.host.tables;
+        let resolved = &self.host.resolved_scripts;
+        let pres = map.build_map_select_presentation(selected_hint, |stem| {
+            let trimmed = stem.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let find = |q: &str| {
+                let cleaned = q
+                    .trim()
+                    .strip_suffix(".dat")
+                    .or_else(|| q.trim().strip_suffix(".DAT"))
+                    .unwrap_or(q.trim());
+                let entry = tables
+                    .script_list
+                    .find(q)
+                    .or_else(|| tables.script_list.find(cleaned))?;
+                resolved.get(entry.script_id).map(|r| r.script_id)
+            };
+            find(trimmed)
+                .or_else(|| find(&format!("_{trimmed}")))
+                .or_else(|| trimmed.strip_prefix('_').and_then(find))
+        });
+
+        self.host.state.layers.clear();
+        self.host.state.portraits.clear();
+        self.host.state.motion_portrait = None;
+        self.host.state.dialogue = None;
+        self.host.state.map_overlay_active = false;
+        self.host.state.screen_overlay = ScreenOverlayState::default();
+        self.host.state.scene_transition = SceneTransitionState::default();
+        self.refresh_toradora_map_zone_layers(&current_zone);
+        self.host.state.map_select = Some(pres);
+        self.block = RuntimeBlock::MapSelect;
+        Ok(())
+    }
+
+    /// Updates the previewed zone artwork when moving selection across zones during exploration.
+    pub fn sync_toradora_map_preview_zone(&mut self) {
+        let Some(target_zone) = self
+            .host
+            .state
+            .toradora_map
+            .as_ref()
+            .filter(|m| m.active_scene.is_none())
+            .and_then(|m| {
+                let ms = self.host.state.map_select.as_ref()?;
+                let place = ms.places.get(ms.selected)?;
+                if !place.map_name.is_empty() && place.map_name != m.current_zone {
+                    Some(place.map_name.clone())
+                } else {
+                    None
+                }
+            })
+        else {
+            return;
+        };
+        if let Some(ref mut map) = self.host.state.toradora_map {
+            map.current_zone = target_zone.clone();
+        }
+        if let Some(ref mut ms) = self.host.state.map_select {
+            if let Some(ref mut hub) = ms.toradora_hub {
+                hub.current_zone = target_zone.clone();
+            }
+        }
+        self.refresh_toradora_map_zone_layers(&target_zone);
+    }
+
+    /// Exits an active Gen 1.1 town-map hub into `script_stem`, preserving `local_vars`,
+    /// `calendar_date`, `inventory`, `backlog`, `auto_mode`, and `skip_read_mode`.
+    pub(super) fn exit_toradora_map_to_script(&mut self, script_stem: &str) -> Result<()> {
+        let Some(target_sid) = self.host.find_script_flexible(script_stem) else {
+            self.host.diagnostics.emit(
+                Severity::Error,
+                Category::Vm,
+                "invalid_script",
+                format!("Town map exit script {script_stem:?} not found"),
+            );
+            return Ok(());
+        };
+        self.host.state.layers.clear();
+        self.host.state.portraits.clear();
+        self.host.state.motion_portrait = None;
+        self.host.state.dialogue = None;
+        self.host.state.toradora_map = None;
+        self.host.state.map_select = None;
+        self.host.state.map_overlay_active = false;
+        self.host.state.map_pins.clear();
+        self.host.state.screen_overlay = ScreenOverlayState::default();
+        self.host.state.scene_transition = SceneTransitionState::default();
+        self.host.reset_pending_flags();
+        self.vm.start_script(&mut self.host, target_sid)?;
+        self.block = RuntimeBlock::Ready;
+        self.step_until_blocked(256)
+    }
+
+    /// Handles player selection / advance inside an active Gen 1.1 town-map hub.
+    pub(super) fn select_toradora_map_place(&mut self, visible_index: usize) -> Result<()> {
+        let in_active_scene = self
+            .host
+            .state
+            .toradora_map
+            .as_ref()
+            .is_some_and(|m| m.active_scene.is_some());
+        let action = if in_active_scene {
+            self.host
+                .state
+                .toradora_map
+                .as_mut()
+                .map(|m| m.complete_active_scene())
+                .unwrap_or(ToradoraMapAction::StayInHub)
+        } else {
+            let Some(event_key) = self
+                .host
+                .state
+                .map_select
+                .as_ref()
+                .and_then(|m| m.places.get(visible_index))
+                .and_then(|p| p.event_key.clone())
+            else {
+                return Ok(());
+            };
+            self.host
+                .state
+                .toradora_map
+                .as_mut()
+                .map(|m| m.trigger_event(&event_key))
+                .unwrap_or(ToradoraMapAction::StayInHub)
+        };
+        match action {
+            ToradoraMapAction::ExitToScript(stem) => self.exit_toradora_map_to_script(&stem),
+            ToradoraMapAction::StayInHub => self.apply_toradora_map_presentation(0),
+        }
     }
 }
