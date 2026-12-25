@@ -598,7 +598,9 @@ impl SceneAssetResolver {
                 zmap,
                 change_list,
                 texture_keys,
-                eyes_behind_face: false,
+                // Gen 1.1 `MP_*.dat` `face.gim` textures cut transparent eye sockets (verified 14/14
+                // unique bundles), so the eye sclera/iris/reflect stack must draw behind `face_zmap`.
+                eyes_behind_face: true,
             },
             decoded_textures,
         ))

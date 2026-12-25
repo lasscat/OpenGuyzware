@@ -293,6 +293,11 @@ pub trait VmHost {
         None
     }
 
+    /// Called on script jumps (`JumpScript` / `JumpScriptByName`) prior to loading the target
+    /// script, letting hosts clear transient per-script visual state without disturbing
+    /// `CallScript` / `Return` call frames.
+    fn on_script_jump(&mut self, _target_script_id: usize) {}
+
     fn on_dialogue(
         &mut self,
         _script_id: usize,

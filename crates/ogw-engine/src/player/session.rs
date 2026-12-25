@@ -415,6 +415,12 @@ impl VnPlayerCore {
                     .set_voice_playback_active(audio.is_voice_playing());
                 self.runtime.update(dt).map_err(|e| e.to_string())?;
                 self.dispatch_audio(audio);
+                if *self.runtime.block() == RuntimeBlock::Halted {
+                    let state = self.runtime.state();
+                    if !state.screen_overlay.is_fading() && state.banner_remaining_secs <= 0.0 {
+                        self.enter_title_screen(audio);
+                    }
+                }
             }
             PlayerOverlayMode::Gallery => match self.gallery_ui.tab {
                 GalleryTab::ToradoraExtras => match self.gallery_ui.toradora_tab {

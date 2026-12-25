@@ -4,6 +4,7 @@ use super::debug::inspector_text;
 use super::*;
 use crate::compositor::{QuadCommand, TextureRef, VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
 use crate::text::{GlyphAtlas, JapaneseFont};
+use crate::{lint_ui_layout, TextRenderOptions};
 
 #[test]
 fn inspector_keeps_recent_rows_in_hud_bounds_at_multiple_scales() {
@@ -174,6 +175,8 @@ fn builds_dialogue_choice_tsukkomi_and_backlog_quads() {
             ],
             expanded_topic_title: None,
             options: &[],
+            header_y: None,
+            max_bottom_y: None,
         },
         2.0,
     );
@@ -404,7 +407,7 @@ fn visual_debug_bounds_emits_color_coded_wireframes_clamped_to_canvas() {
             touch_hud_hits: &touch_hits,
             actor_bounds: &actors,
             qa_flags: &qa_flags,
-            show_dialogue_guides: true,
+            dialogue_guide_rects: Some(([12.0, 188.0, 456.0, 76.0], [16.0, 170.0, 130.0, 16.0])),
         },
         2.0,
     );
@@ -418,7 +421,7 @@ fn visual_debug_bounds_emits_color_coded_wireframes_clamped_to_canvas() {
             touch_hud_hits: &[],
             actor_bounds: &[],
             qa_flags: &[],
-            show_dialogue_guides: false,
+            dialogue_guide_rects: None,
         },
         1.0,
     );
@@ -435,7 +438,7 @@ fn visual_debug_bounds_emits_color_coded_wireframes_clamped_to_canvas() {
             touch_hud_hits: &[],
             actor_bounds: &[],
             qa_flags: &[],
-            show_dialogue_guides: true,
+            dialogue_guide_rects: Some(([4.0, 170.0, 472.0, 98.0], [18.0, 176.5, 112.0, 15.0])),
         },
         1.0,
     );
@@ -1086,6 +1089,8 @@ fn assert_all_vn_ui_screens_clean_for_style(
             topics: &topics,
             expanded_topic_title: None,
             options: &[],
+            header_y: None,
+            max_bottom_y: None,
         },
         2.0,
         style,
@@ -1101,6 +1106,8 @@ fn assert_all_vn_ui_screens_clean_for_style(
             topics: &topics,
             expanded_topic_title: Some("話題Ａ"),
             options: &opts,
+            header_y: None,
+            max_bottom_y: None,
         },
         2.0,
         style,
@@ -1473,4 +1480,220 @@ fn legacy_vn_ui_emits_expected_native_sprites_and_animates_wait_cursor() {
                 && q.color == skin.palette.notice_text),
         "expected dialogue glyphs using palette notice_text"
     );
+}
+
+#[test]
+fn mp_topic_menu_and_choices_clear_date_hud_and_dialogue_box() {
+    use crate::ui_skin::{
+        slice_from_pixels, NineSliceInsets, UiDialogueLayout, UiPaletteTokens, UiRenderStyle,
+        UiSkinSet,
+    };
+
+    let mut atlas = GlyphAtlas::new(JapaneseFont::fallback());
+    let bar_insets = NineSliceInsets {
+        left: 16.0,
+        top: 6.0,
+        right: 18.0,
+        bottom: 6.0,
+    };
+    let mut gen11_pal = UiPaletteTokens::warm_parchment_default();
+    gen11_pal.dialogue_text = [0.98, 0.96, 0.90, 1.0];
+    gen11_pal.dialogue_shadow = Some([0.05, 0.02, 0.01, 0.85]);
+    gen11_pal.notice_text = [0.99, 0.94, 0.72, 1.0];
+    let skin = UiSkinSet {
+        skin_id: "gen1_1_test".into(),
+        palette: gen11_pal,
+        dialogue_layout: UiDialogueLayout {
+            box_rect: [4.0, 170.0, 472.0, 98.0],
+            nameplate_integrated: true,
+            nameplate_rect: [18.0, 176.5, 112.0, 15.0],
+            text_padding: [18.0, 25.0, 20.0, 16.0],
+            wait_cursor_pos: [440.0, 244.0],
+            wait_cursor_size: [14.0, 9.0],
+            status_row_pos: [452.0, 195.0],
+            window_face_rect: [16.0, 188.0, 68.0, 68.0],
+        },
+        toradora_topic_on: Some(
+            slice_from_pixels("topic_on", 403, 36, [0, 0, 403, 36], false)
+                .with_nine_slice(bar_insets),
+        ),
+        toradora_topic_off: Some(
+            slice_from_pixels("topic_off", 403, 36, [0, 0, 403, 36], false)
+                .with_nine_slice(bar_insets),
+        ),
+        ..Default::default()
+    };
+
+    let topics: Vec<MpTopicItemView<'_>> = (0..6)
+        .map(|i| MpTopicItemView {
+            index: i,
+            title: match i {
+                0 => "Option 1",
+                1 => "Option 2",
+                2 => "Option 3",
+                3 => "Option 4",
+                4 => "Option 5",
+                _ => "Option 6",
+            },
+            selected: i == 0,
+        })
+        .collect();
+    let line = DialogueLine::parse("Notice text");
+    let dlg_view = DialogueBoxView {
+        speaker: None,
+        line: &line,
+        revealed_chars: 11,
+        typewriter_complete: true,
+        is_notice: true,
+        already_read: false,
+        window_alpha: 1.0,
+        auto_mode: false,
+        skip_read_mode: false,
+        voice_mouth_open: 0.0,
+        text_left_inset: 0.0,
+    };
+
+    for (label, style, dlg_top) in [
+        ("legacy", UiRenderStyle::legacy(Some(&skin)), 170.0_f32),
+        ("modern", UiRenderStyle::modern(), 170.0_f32),
+    ] {
+        let mut hud_quads = Vec::new();
+        push_toradora_hud_ui_styled(
+            &mut hud_quads,
+            &mut atlas,
+            &ToradoraHudView {
+                calendar_date: Some((0, 1, 1)),
+                location_name: None,
+                inventory: &[],
+                inventory_open: false,
+                map_overlay_active: false,
+                map_pins: &[],
+                map_event_labels: &[],
+            },
+            2.0,
+            &style,
+        );
+        let date_bottom = hud_quads
+            .iter()
+            .filter(|q| {
+                matches!(q.texture, TextureRef::SolidWhite)
+                    && q.rect[2] >= 40.0
+                    && q.rect[3] >= 15.0
+            })
+            .map(|q| q.rect[1] + q.rect[3])
+            .fold(0.0_f32, f32::max);
+
+        let mut dlg_quads = Vec::new();
+        push_dialogue_box_ui_styled(
+            &mut dlg_quads,
+            &mut atlas,
+            &dlg_view,
+            2.0,
+            0.0,
+            TextRenderOptions::default(),
+            &style,
+        );
+        if label == "legacy" {
+            let has_bright_notice = dlg_quads.iter().any(|q| {
+                matches!(q.texture, TextureRef::GlyphAtlas)
+                    && 0.2126 * q.color[0] + 0.7152 * q.color[1] + 0.0722 * q.color[2] >= 0.85
+            });
+            assert!(
+                has_bright_notice,
+                "expected high-contrast notice glyphs in legacy dialogue box"
+            );
+        }
+
+        let mut mp_quads = Vec::new();
+        let hits = push_mp_topic_menu_ui_styled(
+            &mut mp_quads,
+            &mut atlas,
+            &MpTopicMenuView {
+                emotion_label: "哀①",
+                topics: &topics,
+                expanded_topic_title: None,
+                options: &[],
+                header_y: None,
+                max_bottom_y: Some(dlg_top - 4.0),
+            },
+            2.0,
+            &style,
+        );
+        assert_eq!(hits.len(), 6, "{label} expected 6 hits");
+        assert!(
+            lint_ui_layout(&mp_quads, &hits).is_empty(),
+            "{label} mp_quads should pass lint_ui_layout"
+        );
+
+        let header_top = mp_quads
+            .iter()
+            .filter(|q| {
+                matches!(q.texture, TextureRef::SolidWhite)
+                    && q.rect[2] >= 180.0
+                    && q.rect[3] >= 15.0
+            })
+            .map(|q| q.rect[1])
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            header_top >= date_bottom + 4.0 - 1e-4,
+            "{label} topic header ({header_top}) overlapped date HUD ({date_bottom})"
+        );
+        for hit in &hits {
+            assert!(
+                hit.rect[1] >= header_top + 16.0,
+                "{label} hit #{0} ({1}) overlapped topic header ({header_top})",
+                hit.index,
+                hit.rect[1]
+            );
+            assert!(
+                hit.rect[1] + hit.rect[3] <= dlg_top - 4.0 + 1e-4,
+                "{label} hit #{0} bottom ({1}) failed 4px clearance above dialogue ({dlg_top})",
+                hit.index,
+                hit.rect[1] + hit.rect[3]
+            );
+        }
+
+        if label == "legacy" {
+            // Confirm 9-slice vertical borders were downscaled below raw 6px insets.
+            let min_bar_edge_h = mp_quads
+                .iter()
+                .filter(|q| matches!(&q.texture, TextureRef::Cached(k) if k == "topic_on"))
+                .map(|q| q.rect[3])
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                min_bar_edge_h < 4.0,
+                "expected downscaled 9-slice border height < 4.0, got {min_bar_edge_h}"
+            );
+        }
+    }
+
+    // Gen 1.1 legacy 5-choice menu also clears box_rect.y = 170.0 by >= 4px.
+    let btns: Vec<ChoiceButtonView<'_>> = (0..5)
+        .map(|i| ChoiceButtonView {
+            index: i,
+            label: "Choice",
+            visited: false,
+            enabled: true,
+            selected: i == 0,
+        })
+        .collect();
+    let mut choice_quads = Vec::new();
+    let choice_hits = push_choice_menu_ui_styled(
+        &mut choice_quads,
+        &mut atlas,
+        &btns,
+        false,
+        2.0,
+        &UiRenderStyle::legacy(Some(&skin)),
+    );
+    assert_eq!(choice_hits.len(), 5);
+    assert!(lint_ui_layout(&choice_quads, &choice_hits).is_empty());
+    for hit in &choice_hits {
+        assert!(
+            hit.rect[1] + hit.rect[3] <= 166.0 + 1e-4,
+            "legacy 5-choice hit #{} bottom ({}) grazed dialogue box at 170.0",
+            hit.index,
+            hit.rect[1] + hit.rect[3]
+        );
+    }
 }

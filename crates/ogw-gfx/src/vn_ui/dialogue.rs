@@ -837,10 +837,19 @@ fn push_choice_menu_legacy(
     let count = buttons.len();
     let compact = count > 4;
     let btn_w = if is_debug_menu { 344.0 } else { 316.0 };
-    let btn_h = if count > 5 { 21.0 } else { 27.0 };
-    let gap = if count > 5 { 4.0 } else { 6.0 };
-    let total_h = count as f32 * btn_h + (count.saturating_sub(1)) as f32 * gap;
-    let start_y = ((180.0 - total_h) * 0.5).max(16.0);
+    let mut btn_h = if count > 5 { 21.0 } else { 27.0 };
+    let mut gap = if count > 5 { 4.0 } else { 6.0 };
+    let max_bottom = (skin.dialogue_layout.box_rect[1] - 4.0).clamp(60.0, VIRTUAL_HEIGHT - 16.0);
+    let mut total_h = count as f32 * btn_h + (count.saturating_sub(1)) as f32 * gap;
+    let mut start_y = ((180.0 - total_h) * 0.5).max(16.0);
+    if start_y + total_h > max_bottom {
+        let avail_h = (max_bottom - 16.0).max(14.0);
+        let gaps = count.saturating_sub(1) as f32;
+        gap = gap.min(4.0);
+        btn_h = ((avail_h - gaps * gap) / count.max(1) as f32).clamp(14.0, btn_h);
+        total_h = count as f32 * btn_h + gaps * gap;
+        start_y = ((max_bottom - total_h) * 0.5).max(16.0);
+    }
     let start_x = (VIRTUAL_WIDTH - btn_w) * 0.5;
 
     let mut hit_rects = Vec::with_capacity(count);

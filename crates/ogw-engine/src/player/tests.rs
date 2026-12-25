@@ -7,7 +7,7 @@ use ogw_vfs::{build_synthetic_gpda, crc32_mpeg2, MultiDiscMount};
 
 use super::render::format_generation_label;
 use super::*;
-use crate::scene::AudioCue;
+use crate::scene::{AudioCue, RuntimeBlock};
 
 fn utf16_prefixed(s: &str) -> Vec<u8> {
     let units: Vec<u16> = s.encode_utf16().collect();
@@ -1471,6 +1471,239 @@ fn legacy_vs_modern_ui_mode_defaults_settings_row_14_and_persists() {
     core.set_modern_ui(false);
     assert!(!core.is_modern_ui());
     assert!(!core.save_manager.load_or_default_settings().modern_ui);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn build_single_script_player_disc(root: &Path, insns: &[(u16, &[u8])]) {
+    std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+    std::fs::create_dir_all(root.join("PSP_GAME/INSDIR")).unwrap();
+    std::fs::write(
+        root.join("UMD_DATA.BIN"),
+        b"NPJH-50568|0000000000000000|0001|G             |",
+    )
+    .unwrap();
+    std::fs::write(root.join("PSP_GAME/USRDIR/bgm.awb"), b"AFS2").unwrap();
+
+    let obj0 = build_synthetic_obj("2012/01/01 00:00:00", insns);
+    let mut archive = vec![0u8; 16384];
+    archive[2048..2048 + obj0.len()].copy_from_slice(&obj0);
+    std::fs::write(root.join("PSP_GAME/INSDIR/RES.DAT"), &archive).unwrap();
+
+    let sm = format!(
+        "res.dat 0 16384 0 0 1 \r\n\
+         \tscript 2048 8192 0 0 1 \r\n\
+         \t\tAASTARTPOINT 2048 4096 0 0 1 \r\n\
+         \t\t\t000 2048 4096 0 0 1 \r\n\
+         \t\t\t\t000scriptAASTARTPOINT.obj.gz 2048 {} {} \r\n",
+        obj0.len(),
+        crc32_mpeg2(&obj0),
+    );
+    let sm_gpda = build_synthetic_gpda(&[("res.map.gz", sm.as_bytes())]);
+    let text_gpda = build_synthetic_gpda(&[("scriptname.txt", b"AASTARTPOINT.txt\r\n")]);
+    let mut z1 = Vec::new();
+    z1.extend_from_slice(&1u32.to_le_bytes());
+    z1.extend_from_slice(&(insns.len() as u32).to_le_bytes());
+    let z2 = 0u32.to_le_bytes().to_vec();
+    let z3 = 0u32.to_le_bytes().to_vec();
+    let script_gpda = build_synthetic_gpda(&[("zz1.tmp", &z1), ("zz2.tmp", &z2), ("zz3.tmp", &z3)]);
+    let first_dat = build_synthetic_gpda(&[
+        ("seekmap", &sm_gpda),
+        ("text", &text_gpda),
+        ("script", &script_gpda),
+    ]);
+    std::fs::write(root.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+}
+
+fn synthetic_ending_insns() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let cal: Vec<u8> = [0i32, 1, 1, 0, 0, 0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let banner = utf16_prefixed("Bonus unlocked");
+    let set_g34: Vec<u8> = [1i32, 34, 0, 1]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let fade_black: Vec<u8> = [0i32, 0, 255, 1000, 7, 0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    (cal, banner, set_g34, fade_black)
+}
+
+#[test]
+fn halted_ending_waits_for_fade_and_banner_then_returns_to_title_and_persists_globals() {
+    let base = std::env::temp_dir().join(format!(
+        "ogw_halted_ending_auto_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let disc = base.join("disc");
+    let save_dir = base.join("saves");
+    let (cal, banner, set_g34, fade_black) = synthetic_ending_insns();
+    build_single_script_player_disc(
+        &disc,
+        &[
+            (1004, &cal),
+            (302, &banner),
+            (0, &set_g34),
+            (202, &fade_black),
+            (705, &[0; 4]),
+        ],
+    );
+
+    let mount = MultiDiscMount::open_discs(&[disc], &[], false).unwrap();
+    let mut core = VnPlayerCore::open(mount, None, Some(&save_dir), false).unwrap();
+    let mut audio = NullAudioBackend::default();
+
+    // First tick runs through OP 1004, OP 302, OP 0, OP 202, and OP 705 -> Halted.
+    core.tick(0.1, &mut audio).unwrap();
+    assert_eq!(*core.runtime.block(), RuntimeBlock::Halted);
+    assert_eq!(core.overlay_mode, PlayerOverlayMode::InGame);
+    assert_eq!(core.runtime.state().calendar_date, Some((0, 1, 1)));
+    assert!(core.runtime.state().screen_overlay.is_fading());
+    assert!(core.runtime.state().banner_remaining_secs > 0.0);
+
+    // After 1.2s the 1000ms fade has finished, but the 4s unlock banner is still visible.
+    for _ in 0..12 {
+        core.tick(0.1, &mut audio).unwrap();
+    }
+    assert_eq!(core.overlay_mode, PlayerOverlayMode::InGame);
+    assert!(!core.runtime.state().screen_overlay.is_fading());
+    assert!(core.runtime.state().banner_remaining_secs > 0.0);
+
+    // Ticking past the remaining banner duration auto-transitions to TitleMenu and persists G[34]=1.
+    for _ in 0..30 {
+        core.tick(0.1, &mut audio).unwrap();
+    }
+    assert_eq!(core.overlay_mode, PlayerOverlayMode::TitleMenu);
+    assert_eq!(core.system_save.global_vars.get(&34), Some(&1));
+    let series_id = core.runtime.logical_series_id().to_string();
+    let persisted = core
+        .save_manager
+        .load_or_init_system_save(&series_id)
+        .unwrap();
+    assert_eq!(persisted.global_vars.get(&34), Some(&1));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn advance_while_halted_skips_fade_and_banner_to_title_and_persists_system_save() {
+    let base = std::env::temp_dir().join(format!(
+        "ogw_halted_ending_skip_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let disc = base.join("disc");
+    let save_dir = base.join("saves");
+    let (cal, banner, set_g34, fade_black) = synthetic_ending_insns();
+    build_single_script_player_disc(
+        &disc,
+        &[
+            (1004, &cal),
+            (302, &banner),
+            (0, &set_g34),
+            (202, &fade_black),
+            (705, &[0; 4]),
+        ],
+    );
+
+    let mount = MultiDiscMount::open_discs(&[disc], &[], false).unwrap();
+    let mut core = VnPlayerCore::open(mount, None, Some(&save_dir), false).unwrap();
+    let mut audio = NullAudioBackend::default();
+
+    core.tick(0.1, &mut audio).unwrap();
+    assert_eq!(*core.runtime.block(), RuntimeBlock::Halted);
+    assert_eq!(core.overlay_mode, PlayerOverlayMode::InGame);
+    assert!(core.runtime.state().screen_overlay.is_fading());
+    assert!(core.runtime.state().banner_remaining_secs > 0.0);
+
+    core.handle_action(PlayerAction::Advance, &mut audio);
+    assert_eq!(core.overlay_mode, PlayerOverlayMode::TitleMenu);
+    assert_eq!(core.system_save.global_vars.get(&34), Some(&1));
+    let series_id = core.runtime.logical_series_id().to_string();
+    let persisted = core
+        .save_manager
+        .load_or_init_system_save(&series_id)
+        .unwrap();
+    assert_eq!(persisted.global_vars.get(&34), Some(&1));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn halted_eof_wait_script_returns_to_title_and_resets_gen3_chat_state() {
+    use crate::scene::Gen3ChatPanelState;
+
+    let base = std::env::temp_dir().join(format!(
+        "ogw_halted_eof_wait_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let disc = base.join("disc");
+    let save_dir = base.join("saves");
+    let wait_1ms = 1u32.to_le_bytes();
+    build_single_script_player_disc(&disc, &[(704, &wait_1ms)]);
+
+    let mount = MultiDiscMount::open_discs(&[disc], &[], false).unwrap();
+    let mut core = VnPlayerCore::open(mount, None, Some(&save_dir), false).unwrap();
+    let mut audio = NullAudioBackend::default();
+
+    {
+        let g3 = &mut core.runtime.host_mut().state.gen3;
+        g3.chat_mode = true;
+        g3.chat_bg_slot = Some(Gen3ChatPanelState {
+            slot: 99,
+            visible: true,
+            image_id: 1,
+            center_x_1280: 640.0,
+            center_y_1280: 360.0,
+            native_w: 640.0,
+            native_h: 360.0,
+            scale_pct: 100.0,
+            alpha: 1.0,
+            texture_path: Some("bg.gim".into()),
+            texture: None,
+        });
+        g3.chat_portrait_slot = Some(Gen3ChatPanelState {
+            slot: 0,
+            visible: true,
+            image_id: 2,
+            center_x_1280: 640.0,
+            center_y_1280: 360.0,
+            native_w: 320.0,
+            native_h: 360.0,
+            scale_pct: 100.0,
+            alpha: 1.0,
+            texture_path: Some("ch.gim".into()),
+            texture: None,
+        });
+        g3.window_face_path = Some("face.gim".into());
+    }
+
+    // Tick 1 executes OP 704 (1ms wait); tick 2 expires the wait, hits EOF -> Halted, and returns to TitleMenu.
+    core.tick(0.016, &mut audio).unwrap();
+    assert_eq!(core.overlay_mode, PlayerOverlayMode::InGame);
+    core.tick(0.016, &mut audio).unwrap();
+    assert_eq!(*core.runtime.block(), RuntimeBlock::Halted);
+    assert_eq!(core.overlay_mode, PlayerOverlayMode::TitleMenu);
+    let g3 = &core.runtime.state().gen3;
+    assert!(!g3.chat_mode);
+    assert!(g3.chat_bg_slot.is_none());
+    assert!(g3.chat_portrait_slot.is_none());
+    assert!(g3.window_face_path.is_none());
+    assert!(g3.window_face_texture.is_none());
 
     let _ = std::fs::remove_dir_all(&base);
 }

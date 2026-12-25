@@ -43,6 +43,12 @@ pub struct MpTopicMenuView<'a> {
     pub topics: &'a [MpTopicItemView<'a>],
     pub expanded_topic_title: Option<&'a str>,
     pub options: &'a [MpTopicOptionView<'a>],
+    /// Optional top Y coordinate for the topic header banner (e.g. clearing top HUD / touch bar).
+    /// Defaults to `26.0` (4px below the `y=6..22` date/location plate).
+    pub header_y: Option<f32>,
+    /// Optional maximum bottom Y coordinate for the choice list (e.g. `dialogue_box_top - 4.0`
+    /// when a dialogue window is open). Defaults to `VIRTUAL_HEIGHT - 10.0`.
+    pub max_bottom_y: Option<f32>,
 }
 
 /// Town map pin view (`OP 1102`).
@@ -867,6 +873,39 @@ pub fn push_mp_topic_menu_ui(
     push_mp_topic_menu_ui_styled(out, atlas, view, viewport_scale, &UiRenderStyle::modern())
 }
 
+fn mp_topic_layout_bounds(view: &MpTopicMenuView<'_>) -> (f32, f32, f32, f32) {
+    let header_h = 16.0;
+    let header_y = view
+        .header_y
+        .unwrap_or(26.0)
+        .clamp(2.0, VIRTUAL_HEIGHT - 44.0);
+    let start_y = header_y + header_h + 3.0;
+    let max_bottom_y = view
+        .max_bottom_y
+        .unwrap_or(VIRTUAL_HEIGHT - 10.0)
+        .clamp(start_y + 16.0, VIRTUAL_HEIGHT - 4.0);
+    (header_y, header_h, start_y, max_bottom_y)
+}
+
+fn mp_topic_list_metrics(
+    count: usize,
+    base_h: f32,
+    preferred_gap: f32,
+    start_y: f32,
+    max_bottom_y: f32,
+) -> (f32, f32, f32) {
+    let max_list_h = (max_bottom_y - start_y).max(12.0);
+    let gaps = count.saturating_sub(1) as f32;
+    let gap = if count > 1 && count as f32 * base_h + gaps * preferred_gap > max_list_h {
+        2.0
+    } else {
+        preferred_gap
+    };
+    let btn_h = base_h.min(((max_list_h - gaps * gap) / count.max(1) as f32).max(12.0));
+    let font_size = if btn_h < 20.0 { 8.4 } else { 9.0 };
+    (btn_h, gap, font_size)
+}
+
 /// Emits Toradora's MotionPortrait topic & intensity menu using the active [`UiRenderStyle`].
 pub fn push_mp_topic_menu_ui_styled(
     out: &mut Vec<QuadCommand>,
@@ -881,11 +920,10 @@ pub fn push_mp_topic_menu_ui_styled(
     let mut hits = Vec::new();
     let is_option_stage = view.expanded_topic_title.is_some() && !view.options.is_empty();
 
-    // Header badge showing live `mptable.dat` emotion level
+    // Header badge showing live `mptable.dat` emotion level (placed cleanly below top HUD bar)
     let header_w = 212.0;
-    let header_h = 18.0;
     let header_x = 12.0;
-    let header_y = 14.0;
+    let (header_y, header_h, start_y, max_bottom_y) = mp_topic_layout_bounds(view);
     push_panel_box(
         out,
         [header_x, header_y, header_w, header_h],
@@ -900,25 +938,26 @@ pub fn push_mp_topic_menu_ui_styled(
     } else {
         format!("会話トピック選択  [感情: {}]", view.emotion_label)
     };
-    let title_fit = atlas.truncate_plain_text(&title_str, header_w - 14.0, 8.4, viewport_scale);
+    let header_font = 8.2;
+    let title_fit =
+        atlas.truncate_plain_text(&title_str, header_w - 14.0, header_font, viewport_scale);
     atlas.push_plain_text(
         out,
         &title_fit,
         header_x + 8.0,
-        header_y + 4.0,
-        8.4,
+        header_y + (header_h - header_font) * 0.44,
+        header_font,
         viewport_scale,
         [1.0, 0.94, 0.78, 1.0],
         true,
     );
 
+    let start_x = 12.0;
     if is_option_stage {
         // Intensity / approach options submenu
         let btn_w = 236.0;
-        let btn_h = 24.0;
-        let gap = 5.0;
-        let start_x = 12.0;
-        let start_y = 38.0;
+        let (btn_h, gap, font_size) =
+            mp_topic_list_metrics(view.options.len(), 24.0, 5.0, start_y, max_bottom_y);
 
         for (row, opt) in view.options.iter().enumerate() {
             let y = start_y + row as f32 * (btn_h + gap);
@@ -942,25 +981,24 @@ pub fn push_mp_topic_menu_ui_styled(
             };
             push_panel_box(out, rect, bg, border, 1.0, 0.22, true);
             let label = format!("{}. {}", row + 1, opt.label);
-            let fit = atlas.truncate_plain_text(&label, btn_w - 18.0, 9.0, viewport_scale);
+            let fit = atlas.truncate_plain_text(&label, btn_w - 18.0, font_size, viewport_scale);
             atlas.push_plain_text(
                 out,
                 &fit,
                 start_x + 9.0,
-                y + 6.5,
-                9.0,
+                y + (btn_h - font_size) * 0.45,
+                font_size,
                 viewport_scale,
                 text_col,
                 true,
             );
         }
-    } else {
+    } else if !view.topics.is_empty() {
         // Topic slot selector cards (left side, leaving MotionPortrait bust clearly visible on right)
         let btn_w = 200.0;
-        let btn_h = if view.topics.len() > 5 { 20.0 } else { 23.0 };
-        let gap = 4.0;
-        let start_x = 12.0;
-        let start_y = 38.0;
+        let base_h = if view.topics.len() > 5 { 20.0 } else { 23.0 };
+        let (btn_h, gap, font_size) =
+            mp_topic_list_metrics(view.topics.len(), base_h, 4.0, start_y, max_bottom_y);
 
         for (row, topic) in view.topics.iter().enumerate() {
             let y = start_y + row as f32 * (btn_h + gap);
@@ -984,13 +1022,13 @@ pub fn push_mp_topic_menu_ui_styled(
             };
             push_panel_box(out, rect, bg, border, 1.0, 0.22, true);
             let label = format!("{}. {}", row + 1, topic.title);
-            let fit = atlas.truncate_plain_text(&label, btn_w - 18.0, 9.0, viewport_scale);
+            let fit = atlas.truncate_plain_text(&label, btn_w - 18.0, font_size, viewport_scale);
             atlas.push_plain_text(
                 out,
                 &fit,
                 start_x + 9.0,
-                y + (btn_h - 9.0) * 0.45,
-                9.0,
+                y + (btn_h - font_size) * 0.45,
+                font_size,
                 viewport_scale,
                 text_col,
                 true,
@@ -1012,9 +1050,8 @@ fn push_mp_topic_menu_legacy(
     let is_option_stage = view.expanded_topic_title.is_some() && !view.options.is_empty();
 
     let header_w = 212.0;
-    let header_h = 18.0;
     let header_x = 12.0;
-    let header_y = 14.0;
+    let (header_y, header_h, start_y, max_bottom_y) = mp_topic_layout_bounds(view);
     push_skinned_panel_box(
         out,
         [header_x, header_y, header_w, header_h],
@@ -1031,30 +1068,28 @@ fn push_mp_topic_menu_legacy(
     } else {
         format!("会話トピック選択  [感情: {}]", view.emotion_label)
     };
-    let title_fit = atlas.truncate_plain_text(&title_str, header_w - 14.0, 8.4, viewport_scale);
+    let header_font = 8.2;
+    let title_fit =
+        atlas.truncate_plain_text(&title_str, header_w - 14.0, header_font, viewport_scale);
     atlas.push_plain_text_styled(
         out,
         &title_fit,
         header_x + 8.0,
-        header_y + 4.0,
-        8.4,
+        header_y + (header_h - header_font) * 0.44,
+        header_font,
         viewport_scale,
         pal.header_text,
         pal.header_shadow,
     );
 
     let start_x = 12.0;
-    let start_y = 38.0;
-    let gap = 4.0;
-    let max_list_h = VIRTUAL_HEIGHT - start_y - 10.0;
     let fallback_shadow = if pal.is_light_surface { 0.14 } else { 0.22 };
 
     if is_option_stage {
         let count = view.options.len();
         let btn_w = 236.0;
-        let base_h: f32 = 24.0;
-        let btn_h = base_h
-            .min(((max_list_h - (count.saturating_sub(1)) as f32 * gap) / count as f32).max(16.0));
+        let (btn_h, gap, font_size) =
+            mp_topic_list_metrics(count, 24.0, 4.0, start_y, max_bottom_y);
         for (row, opt) in view.options.iter().enumerate() {
             let y = start_y + row as f32 * (btn_h + gap);
             let rect = [start_x, y, btn_w, btn_h];
@@ -1088,13 +1123,13 @@ fn push_mp_topic_menu_legacy(
                 true,
             );
             let label = format!("{}. {}", row + 1, opt.label);
-            let fit = atlas.truncate_plain_text(&label, btn_w - 18.0, 9.0, viewport_scale);
+            let fit = atlas.truncate_plain_text(&label, btn_w - 18.0, font_size, viewport_scale);
             atlas.push_plain_text_styled(
                 out,
                 &fit,
                 start_x + 9.0,
-                y + (btn_h - 9.0) * 0.45,
-                9.0,
+                y + (btn_h - font_size) * 0.45,
+                font_size,
                 viewport_scale,
                 text_col,
                 pal.choice_shadow,
@@ -1104,8 +1139,8 @@ fn push_mp_topic_menu_legacy(
         let count = view.topics.len();
         let btn_w = 200.0;
         let base_h: f32 = if count > 5 { 20.0 } else { 23.0 };
-        let btn_h = base_h
-            .min(((max_list_h - (count.saturating_sub(1)) as f32 * gap) / count as f32).max(16.0));
+        let (btn_h, gap, font_size) =
+            mp_topic_list_metrics(count, base_h, 4.0, start_y, max_bottom_y);
         for (row, topic) in view.topics.iter().enumerate() {
             let y = start_y + row as f32 * (btn_h + gap);
             let rect = [start_x, y, btn_w, btn_h];
@@ -1139,13 +1174,13 @@ fn push_mp_topic_menu_legacy(
                 true,
             );
             let label = format!("{}. {}", row + 1, topic.title);
-            let fit = atlas.truncate_plain_text(&label, btn_w - 18.0, 9.0, viewport_scale);
+            let fit = atlas.truncate_plain_text(&label, btn_w - 18.0, font_size, viewport_scale);
             atlas.push_plain_text_styled(
                 out,
                 &fit,
                 start_x + 9.0,
-                y + (btn_h - 9.0) * 0.45,
-                9.0,
+                y + (btn_h - font_size) * 0.45,
+                font_size,
                 viewport_scale,
                 text_col,
                 pal.choice_shadow,

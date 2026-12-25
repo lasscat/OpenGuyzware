@@ -677,3 +677,228 @@ fn reset_transient_overlays_restores_window_and_clears_banners() {
     assert!(st.window_open);
     assert!((st.window_alpha - 1.0).abs() < 1e-5);
 }
+
+#[test]
+fn gen3_chat_mode_routing_and_script_jump_cleanup() {
+    use ogw_gfx::build_synthetic_phyre_texture;
+    use ogw_script::{build_synthetic_obj, IrOp, IrScript, ScriptVm};
+    use ogw_vfs::build_synthetic_gpda64;
+
+    let dir = std::env::temp_dir().join(format!(
+        "ogw_gen3_chat_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let usrdir = dir.join("PS3_GAME/USRDIR");
+    std::fs::create_dir_all(&usrdir).unwrap();
+    std::fs::write(dir.join("PS3_DISC.SFB"), b"BLJS-10238\0").unwrap();
+    std::fs::create_dir_all(usrdir.join("ENV")).unwrap();
+    std::fs::create_dir_all(usrdir.join("MOVIE")).unwrap();
+
+    let tex = |rgb: [u8; 4]| {
+        build_synthetic_phyre_texture(
+            4,
+            4,
+            ogw_gfx::CELL_GCM_TEXTURE_A8R8G8B8_LINEAR,
+            0x0000_aa93,
+            16,
+            "ARGB8",
+            &rgb.repeat(16),
+        )
+    };
+    let script_bg =
+        build_synthetic_gpda64(&[("BG_000.dds.phyre", &tex([0x10, 0x20, 0x30, 0xff]), 0)]);
+    let script_chat_bg =
+        build_synthetic_gpda64(&[("CH_BG000.dds.phyre", &tex([0x40, 0x50, 0x60, 0xff]), 0)]);
+    let script_char = build_synthetic_gpda64(&[
+        ("CH_KYO_01.dds.phyre", &tex([0xaa, 0xbb, 0xcc, 0xff]), 0),
+        ("CH_KIR_01.dds.phyre", &tex([0xff, 0xaa, 0x55, 0xff]), 0),
+    ]);
+    let dummy_obj = build_synthetic_obj("2013/08/01 00:00:00", &[]);
+    let dummy_vp = ogw_vfs::build_synthetic_gpda(&[]);
+    let s0_bundle = build_synthetic_gpda64(&[
+        ("CHAT0.obj.gz", &dummy_obj, 0),
+        ("CHAT0.dat.gz", &dummy_vp, 0),
+        ("CHAT0.dat", &dummy_vp, 0),
+    ]);
+    let s1_bundle = build_synthetic_gpda64(&[
+        ("ADV1.obj.gz", &dummy_obj, 0),
+        ("ADV1.dat.gz", &dummy_vp, 0),
+        ("ADV1.dat", &dummy_vp, 0),
+    ]);
+    let script_dat =
+        build_synthetic_gpda64(&[("CHAT0.dat", &s0_bundle, 0), ("ADV1.dat", &s1_bundle, 0)]);
+    let resource_dat = build_synthetic_gpda64(&[
+        ("script_bg.dat", &script_bg, 0),
+        ("script_chat_bg.dat", &script_chat_bg, 0),
+        ("script_character.dat", &script_char, 0),
+        ("script.dat", &script_dat, 0),
+    ]);
+    std::fs::write(usrdir.join("RESOURCE.DAT"), &resource_dat).unwrap();
+
+    let res_gpda = GpdaArchive::parse(&resource_dat).unwrap();
+    let mut sm_lines = vec![format!("RESOURCE.DAT 0 {} 0 0 4", resource_dat.len())];
+    for (i, e) in res_gpda.entries().iter().enumerate() {
+        let child_bytes = res_gpda.entry_bytes(i).unwrap();
+        let child_gpda = GpdaArchive::parse(child_bytes).unwrap();
+        sm_lines.push(format!(
+            "\t{} {} {} 0 0 {}",
+            e.name,
+            e.offset,
+            e.size,
+            child_gpda.entries().len()
+        ));
+        for ce in child_gpda.entries() {
+            sm_lines.push(format!(
+                "\t\t{} {} {} 0",
+                ce.name,
+                e.offset + ce.offset,
+                ce.size
+            ));
+        }
+    }
+    let sm_str = sm_lines.join("\r\n") + "\r\n";
+
+    let first_script = build_synthetic_gpda64(&[
+        ("zz1.tmp", &[0u8; 4], 0),
+        ("zz2.tmp", &[0u8; 4], 0),
+        ("zz3.tmp", &[0u8; 4], 0),
+    ]);
+    let first_text = build_synthetic_gpda64(&[("scriptname.txt", b"CHAT0\r\nADV1\r\n", 0)]);
+    let seekmap_gpda = build_synthetic_gpda64(&[("res.map", sm_str.as_bytes(), 0)]);
+    let first_dat = build_synthetic_gpda64(&[
+        ("seekmap", &seekmap_gpda, 0),
+        ("script.dat", &first_script, 0),
+        ("text.dat", &first_text, 0),
+    ]);
+    std::fs::write(usrdir.join("FIRST.DAT"), &first_dat).unwrap();
+
+    let mut host = SceneHost::open(MountedVfs::open(&dir).unwrap()).unwrap();
+
+    // Enter Chat-ADV mode via OP 500 slot 99, bind slot 0, then swap to slot 1 via OP 508/506.
+    host.state
+        .portraits
+        .insert(5, crate::portrait::StaticSpritePortrait::new(5));
+    host.on_gen3_event(&Gen3Event::Portrait {
+        opcode: 500,
+        slot_expr: "99".into(),
+        img_expr: None,
+        var_expr: None,
+        params: vec![-1, 300, 535, 0],
+    });
+    assert!(host.state.gen3.chat_mode);
+    assert!(host.state.portraits.is_empty());
+
+    // OP 507 on slot 0 in chat mode resolves from script_chat_bg (not script_character).
+    host.on_gen3_event(&Gen3Event::Portrait {
+        opcode: 507,
+        slot_expr: "0".into(),
+        img_expr: Some("0".into()),
+        var_expr: None,
+        params: vec![],
+    });
+    assert!(host
+        .state
+        .gen3
+        .chat_bg_slot
+        .as_ref()
+        .is_some_and(|p| p.visible && p.image_id == 0));
+    assert!(host
+        .state
+        .gen3
+        .chat_portrait_slot
+        .as_ref()
+        .is_none_or(|p| !p.visible));
+
+    host.on_gen3_event(&Gen3Event::Portrait {
+        opcode: 500,
+        slot_expr: "0".into(),
+        img_expr: None,
+        var_expr: None,
+        params: vec![0, 980, 520, 0, 0],
+    });
+    assert_eq!(host.state.gen3.chat_portrait_slot.as_ref().unwrap().slot, 0);
+
+    // OP 508/506 on slot 1 updates chat_portrait_slot instead of spawning state.portraits[1].
+    host.on_gen3_event(&Gen3Event::Portrait {
+        opcode: 508,
+        slot_expr: "1".into(),
+        img_expr: None,
+        var_expr: Some("?L350".into()),
+        params: vec![1],
+    });
+    host.on_gen3_event(&Gen3Event::Portrait {
+        opcode: 506,
+        slot_expr: "1".into(),
+        img_expr: None,
+        var_expr: None,
+        params: vec![1, 0, 0, 0, 0],
+    });
+    assert!(!host.state.portraits.contains_key(&1));
+    let ch = host.state.gen3.chat_portrait_slot.as_ref().unwrap();
+    assert!(ch.visible);
+    assert_eq!(ch.slot, 1);
+    assert_eq!(ch.image_id, 1);
+
+    // OP 1012 disabling inactive slot 0 must not hide active slot 1.
+    host.on_gen3_event(&Gen3Event::ActorCmd {
+        opcode: 1012,
+        actor: "0".into(),
+        secondary: None,
+        mode: Some(0),
+        floats: vec![],
+        ints: vec![0, 0],
+        labels: vec![],
+    });
+    assert!(host.state.gen3.chat_portrait_slot.as_ref().unwrap().visible);
+
+    // OP 703 JumpScript clears Chat-ADV state and stale portraits via VmHost::on_script_jump.
+    let mut vm = ScriptVm::new(None, None);
+    let jump_ir = IrScript {
+        script_id: Some(0),
+        name: Some("CHAT0".into()),
+        generation: EngineGeneration::Gen3_0,
+        compile_timestamp: "2013/08/01 00:00:00".into(),
+        instructions: vec![ogw_script::IrInstruction {
+            source_index: 0,
+            opcode: 703,
+            op: IrOp::JumpScript {
+                target_script_id: 1,
+            },
+        }],
+    };
+    host.ir_cache.insert(0, jump_ir);
+    host.state
+        .portraits
+        .insert(5, crate::portrait::StaticSpritePortrait::new(5));
+    vm.start_script(&mut host, 0).unwrap();
+    let _ = vm.step(&mut host).unwrap();
+    assert!(!host.state.gen3.chat_mode);
+    assert!(host.state.gen3.chat_bg_slot.is_none());
+    assert!(host.state.gen3.chat_portrait_slot.is_none());
+    assert!(host.state.gen3.window_face_path.is_none());
+    assert!(host.state.portraits.is_empty());
+
+    // Defensively exiting chat_mode on OP 206 full-screen BG works even without a script jump.
+    host.on_gen3_event(&Gen3Event::Portrait {
+        opcode: 500,
+        slot_expr: "99".into(),
+        img_expr: None,
+        var_expr: None,
+        params: vec![-1, 300, 535, 0],
+    });
+    assert!(host.state.gen3.chat_mode);
+    host.on_gen3_event(&Gen3Event::BgOffset {
+        expr_id: "0".into(),
+        mode: 0,
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    });
+    assert!(!host.state.gen3.chat_mode);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

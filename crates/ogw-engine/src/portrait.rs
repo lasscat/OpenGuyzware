@@ -1431,28 +1431,31 @@ impl MotionPortraitActor {
             self.instance.evaluate_meshes()
         };
 
-        if let Some((ref prop_name, ref geo)) = self.stage_prop {
-            if self.instance.visible && self.instance.alpha > 0.001 {
-                let (vp, yaw, dist) = if self.prefer_3d_rig {
-                    if let Some((ref rig, _)) = self.companion_rig_3d {
-                        (rig.viewport, rig.camera.orbit_yaw_deg, rig.camera.distance)
+        let rendering_3d_rig = (self.prefer_3d_rig && self.companion_rig_3d.is_some())
+            || matches!(
+                self.instance.source(),
+                ogw_motionportrait::MotionPortraitSource::SkinnedRig3d { .. }
+            );
+        if rendering_3d_rig {
+            if let Some((ref prop_name, ref geo)) = self.stage_prop {
+                if self.instance.visible && self.instance.alpha > 0.001 {
+                    let active_rig = if self.prefer_3d_rig {
+                        self.companion_rig_3d
+                            .as_ref()
+                            .map(|(rig, _)| rig)
+                            .unwrap_or(&self.instance)
                     } else {
-                        (
-                            self.instance.viewport,
-                            self.instance.camera.orbit_yaw_deg,
-                            self.instance.camera.distance,
-                        )
+                        &self.instance
+                    };
+                    let prop_mesh = geo.build_stage_prop_mesh(
+                        prop_name,
+                        active_rig.viewport,
+                        active_rig.camera.orbit_yaw_deg,
+                        active_rig.camera.distance,
+                    );
+                    if !prop_mesh.indices.is_empty() {
+                        meshes.push(prop_mesh);
                     }
-                } else {
-                    (
-                        [40.0, 0.0, 400.0, 272.0],
-                        self.instance.head_pose[1] * 14.0,
-                        self.instance.camera.distance.max(2.6),
-                    )
-                };
-                let prop_mesh = geo.build_stage_prop_mesh(prop_name, vp, yaw, dist);
-                if !prop_mesh.indices.is_empty() {
-                    meshes.push(prop_mesh);
                 }
             }
         }
@@ -1831,5 +1834,77 @@ mod tests {
         let mut restored = MotionPortraitActor::from_mp_bundle(0, None, bundle, HashMap::new());
         restored.apply_saved_state(&saved);
         assert_eq!(restored.to_saved(), saved);
+    }
+
+    #[test]
+    fn stage_prop_renders_only_for_3d_rig_not_25d_portrait() {
+        let segs = [
+            ogw_motionportrait::Fgeo2Segment {
+                x0: 0,
+                y0: 10,
+                x1: 200,
+                y1: 10,
+            },
+            ogw_motionportrait::Fgeo2Segment {
+                x0: 200,
+                y0: 10,
+                x1: 480,
+                y1: 64,
+            },
+        ];
+        let geo = Arc::new(
+            Fgeo2Geometry::parse(&ogw_motionportrait::build_synthetic_fgeo2(&segs)).unwrap(),
+        );
+
+        let face = Arc::new(
+            ogw_motionportrait::ItomFaceData::parse(&ogw_motionportrait::build_synthetic_itom())
+                .unwrap(),
+        );
+        let zmap = Arc::new(
+            ogw_motionportrait::ZmapDepthGrid::parse(&ogw_motionportrait::build_synthetic_zmap())
+                .unwrap(),
+        );
+        let bundle = MpBundleAssets {
+            bundle_name: "MP_TEST".into(),
+            face,
+            zmap,
+            change_list: Arc::new(ogw_motionportrait::MpChangeList::default()),
+            texture_keys: [("face.gim".into(), "mp/face.gim".into())]
+                .into_iter()
+                .collect(),
+            eyes_behind_face: true,
+        };
+        let mut actor_25d = MotionPortraitActor::from_mp_bundle(0, None, bundle, HashMap::new());
+        actor_25d.set_stage_prop("stage".into(), Arc::clone(&geo));
+        let meshes_25d = actor_25d.evaluate_meshes_virtual();
+        assert!(
+            !meshes_25d
+                .iter()
+                .any(|m| m.texture_key == ogw_motionportrait::FGEO2_SOLID_TEXTURE_KEY),
+            "2.5D portraits must not emit .fgeo2 stage prop geometry"
+        );
+
+        let skl = Arc::new(
+            ogw_motionportrait::FsklSkeleton::parse(&ogw_motionportrait::build_synthetic_fskl())
+                .unwrap(),
+        );
+        let mdl = Arc::new(
+            ogw_motionportrait::FmdlModel::parse(&ogw_motionportrait::build_synthetic_fmdl(
+                "tex", "Face",
+            ))
+            .unwrap(),
+        );
+        let part = ogw_motionportrait::RigPart::new("face".into(), mdl, "tex".into(), 0);
+        let rig_inst = MotionPortraitInstance::from_rig(skl, vec![part]);
+        let mut actor_3d =
+            MotionPortraitActor::from_3d_rig(0, "RIG_TEST".into(), rig_inst, HashMap::new());
+        actor_3d.set_stage_prop("stage".into(), geo);
+        let meshes_3d = actor_3d.evaluate_meshes_virtual();
+        assert!(
+            meshes_3d
+                .iter()
+                .any(|m| m.texture_key == ogw_motionportrait::FGEO2_SOLID_TEXTURE_KEY),
+            "3D rigs should keep emitting .fgeo2 stage prop geometry"
+        );
     }
 }

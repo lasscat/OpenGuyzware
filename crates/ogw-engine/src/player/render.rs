@@ -26,7 +26,8 @@ use super::{
 use crate::assets::Gen3PhyrePartRole;
 use crate::save::OreimoDocumentKind;
 use crate::scene::{
-    background_layer_slots, foreground_layer_slots, layer_renders_behind_portraits, layer_source_uv,
+    background_layer_slots, foreground_layer_slots, layer_renders_behind_portraits,
+    layer_source_uv, RuntimeBlock,
 };
 
 impl VnPlayerCore {
@@ -274,8 +275,22 @@ impl VnPlayerCore {
             // Lint live UI geometry BEFORE pushing the wireframe overlay so debug quads do not lint themselves.
             let qa_flags = lint_ui_layout(&ui_quads, &all_ui_hits);
             self.last_visual_qa_flag_codes = qa_flags.iter().map(|f| f.code.clone()).collect();
-            let show_dialogue_guides =
-                self.overlay_mode == PlayerOverlayMode::InGame && !self.runtime.ui_hidden;
+            let dialogue_guide_rects = if self.overlay_mode == PlayerOverlayMode::InGame
+                && !self.runtime.ui_hidden
+                && self.runtime.state().dialogue.is_some()
+                && (self.runtime.state().window_open || self.runtime.state().window_alpha > 0.01)
+            {
+                if let Some(skin) = ui_style.active_legacy_skin() {
+                    Some((
+                        skin.dialogue_layout.box_rect,
+                        skin.dialogue_layout.nameplate_rect,
+                    ))
+                } else {
+                    Some(([12.0, 188.0, 456.0, 76.0], [16.0, 170.0, 130.0, 16.0]))
+                }
+            } else {
+                None
+            };
             push_visual_debug_bounds_ui(
                 &mut ui_quads,
                 &mut self.glyph_atlas,
@@ -284,7 +299,7 @@ impl VnPlayerCore {
                     touch_hud_hits: &self.hud_hit_rects,
                     actor_bounds: &actor_bounds,
                     qa_flags: &qa_flags,
-                    show_dialogue_guides,
+                    dialogue_guide_rects,
                 },
                 vp.scale,
             );
@@ -491,11 +506,36 @@ impl VnPlayerCore {
             {
                 let state = self.runtime.state();
                 if gen3_chat_mode {
-                    // Clean themed backdrop behind 2D Chat-ADV panels (`DSCH_*`/`GMINISCH_*`/`IMINIACH_*`/`JMINIBCH_*`).
-                    commands.push(DrawCommand::Quad(QuadCommand::solid_hud(
-                        [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
-                        [0.06, 0.07, 0.13, 1.0],
-                    )));
+                    // Render native pastel gingham Chat-ADV wallpaper when available, falling back
+                    // to a dark backdrop in Modern UI or if the disc lacks `chat_1..5.dds.phyre`.
+                    let chat_bg_slice =
+                        ui_render_style_for(&self.settings, self.resolved_ui_skin.as_ref())
+                            .active_legacy_skin()
+                            .and_then(|skin| {
+                                let idx = state
+                                    .gen3
+                                    .chat_portrait_slot
+                                    .as_ref()
+                                    .map(|p| (p.slot as usize).saturating_sub(1).min(4))
+                                    .unwrap_or(0);
+                                skin.gen3_chat_backdrops[idx].as_ref().or_else(|| {
+                                    skin.gen3_chat_backdrops.iter().find_map(|s| s.as_ref())
+                                })
+                            });
+                    if let Some(slice) = chat_bg_slice {
+                        let mut quad = QuadCommand::textured_hud(
+                            slice.tex_key.clone(),
+                            [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
+                            [1.0, 1.0, 1.0, 1.0],
+                        );
+                        quad.uv = slice.uv;
+                        commands.push(DrawCommand::Quad(quad));
+                    } else {
+                        commands.push(DrawCommand::Quad(QuadCommand::solid_hud(
+                            [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
+                            [0.06, 0.07, 0.13, 1.0],
+                        )));
+                    }
                     let dlg_top = if state.window_open && state.dialogue.is_some() {
                         184.0f32
                     } else {
@@ -521,15 +561,6 @@ impl VnPlayerCore {
                                     if rect[1] + rect[3] > dlg_top {
                                         rect[1] = (dlg_top - rect[3]).max(8.0);
                                     }
-                                    commands.push(DrawCommand::Quad(QuadCommand::solid_hud(
-                                        [
-                                            rect[0] - 2.0,
-                                            rect[1] - 2.0,
-                                            rect[2] + 4.0,
-                                            rect[3] + 4.0,
-                                        ],
-                                        [0.92, 0.94, 1.0, 0.25 * bg_panel.alpha],
-                                    )));
                                     let mut quad = QuadCommand::textured_world(
                                         key,
                                         rect,
@@ -948,7 +979,7 @@ impl VnPlayerCore {
                 if !portrait.visible || portrait.alpha <= 0.001 {
                     continue;
                 }
-                if gen3_chat_mode && matches!(portrait.slot, 0 | 99) {
+                if gen3_chat_mode {
                     continue;
                 }
                 if self.debug_overlay_visible {
@@ -1184,11 +1215,12 @@ impl VnPlayerCore {
                     .manpu_id
                     .map(|manpu_id| format!("Manpu #{manpu_id}"))
             };
-            if state.calendar_date.is_some()
-                || sos_hud_label.is_some()
-                || !inv_views.is_empty()
-                || self.inventory_open
-                || (state.map_overlay_active && !pin_views.is_empty())
+            if *self.runtime.block() != RuntimeBlock::Halted
+                && (state.calendar_date.is_some()
+                    || sos_hud_label.is_some()
+                    || !inv_views.is_empty()
+                    || self.inventory_open
+                    || (state.map_overlay_active && !pin_views.is_empty()))
             {
                 push_toradora_hud_ui_styled(
                     ui_quads,
@@ -1581,6 +1613,36 @@ impl VnPlayerCore {
                     } else {
                         (None, Vec::new())
                     };
+                let has_top_hud = state.calendar_date.is_some()
+                    || sos_hud_label.is_some()
+                    || !inv_views.is_empty();
+                let header_y = if self.show_touch_hud {
+                    let top_inset_virtual =
+                        (self.touch_hud_top_inset_px.max(0.0) / vp_scale.max(0.5)).clamp(0.0, 28.0);
+                    Some(25.0 + top_inset_virtual)
+                } else if has_top_hud {
+                    Some(26.0)
+                } else {
+                    Some(14.0)
+                };
+                let dlg_visible =
+                    state.dialogue.is_some() && (state.window_open || state.window_alpha > 0.01);
+                let max_bottom_y = if dlg_visible {
+                    let dlg_top = ui_style
+                        .active_legacy_skin()
+                        .map(|s| {
+                            if s.dialogue_layout.nameplate_integrated {
+                                s.dialogue_layout.box_rect[1]
+                            } else {
+                                s.dialogue_layout.box_rect[1]
+                                    .min(s.dialogue_layout.nameplate_rect[1])
+                            }
+                        })
+                        .unwrap_or(170.0);
+                    Some(dlg_top - 4.0)
+                } else {
+                    None
+                };
                 self.choice_hit_rects = push_mp_topic_menu_ui_styled(
                     ui_quads,
                     &mut self.glyph_atlas,
@@ -1589,6 +1651,8 @@ impl VnPlayerCore {
                         topics: &topic_views,
                         expanded_topic_title: expanded_title,
                         options: &opt_views,
+                        header_y,
+                        max_bottom_y,
                     },
                     vp_scale,
                     &ui_style,

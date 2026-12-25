@@ -1024,8 +1024,10 @@ impl MotionPortraitInstance {
                     order += 1;
                 }
             }
-            // Layer 1: Body layers (shoulders / torso)
-            for fname in &p.layer_files[1] {
+            // Layer 1: Body layer (shoulders / torso). Presets may list multiple alternate
+            // full-body arm poses in slot 1, so draw only the primary variant and honor the
+            // ITOM vertical center so the neck joins beneath the chin and extends off-screen.
+            if let Some(fname) = p.layer_files[1].first() {
                 if let Some(tk) = lookup_tex(fname) {
                     let lt = bundle.face.layer_transforms.get(1);
                     let center = lt.map(|t| t.center).unwrap_or([0.5, 0.5]);
@@ -1034,7 +1036,7 @@ impl MotionPortraitInstance {
                         &mut meshes,
                         fname,
                         tk,
-                        [center[0], 0.5],
+                        center,
                         [scale[0].max(0.85), scale[1].max(0.85)],
                         -0.12,
                         &body_rot,
@@ -1051,24 +1053,26 @@ impl MotionPortraitInstance {
         // opaque white sclera with eyelid shading, so it MUST draw behind the iris texture.
         let blink_open = (1.0 - self.blink_closed()).clamp(0.05, 1.0);
         let push_eyes = |meshes: &mut Vec<RenderMesh>, order: &mut i32, z_bias: f32| {
-            // In MotionPortrait v1 (`eyes_behind_face`), `leye*.gim` / `reye*.gim` are authored
-            // in viewer-left / viewer-right screen orientation (`x < 0.5` / `x > 0.5`), opposite
-            // the anatomical `ITOM` contour/anchor order.
-            let (leye_center, reye_center) = if bundle.eyes_behind_face {
+            // In `ITOM` v1 bundles, `leye*.gim` / `reye*.gim` are authored in viewer-left /
+            // viewer-right screen orientation (`x < 0.5` / `x > 0.5`), opposite the anatomical
+            // `ITOM` contour/anchor order. `ITOM` v2 bundles author them in anatomical order
+            // matching `contour[1]` (viewer-right) and `contour[2]` (viewer-left).
+            let (leye_anchor, reye_anchor) = if bundle.face.version == 1 {
                 (
-                    bundle.face.right_eye_center(),
-                    bundle.face.left_eye_center(),
+                    (bundle.face.right_eye_center(), bundle.face.contours.get(2)),
+                    (bundle.face.left_eye_center(), bundle.face.contours.get(1)),
                 )
             } else {
                 (
-                    bundle.face.left_eye_center(),
-                    bundle.face.right_eye_center(),
+                    (bundle.face.left_eye_center(), bundle.face.contours.get(1)),
+                    (bundle.face.right_eye_center(), bundle.face.contours.get(2)),
                 )
             };
             let eye_specs = [
                 (
                     "leye",
-                    leye_center,
+                    leye_anchor.0,
+                    leye_anchor.1,
                     [
                         self.gaze[0].clamp(-0.15, 0.15),
                         self.gaze[1].clamp(-0.1, 0.1),
@@ -1082,7 +1086,8 @@ impl MotionPortraitInstance {
                 ),
                 (
                     "reye",
-                    reye_center,
+                    reye_anchor.0,
+                    reye_anchor.1,
                     [
                         self.gaze[2].clamp(-0.15, 0.15),
                         self.gaze[3].clamp(-0.1, 0.1),
@@ -1095,12 +1100,20 @@ impl MotionPortraitInstance {
                     ],
                 ),
             ];
-            for (label, center, g_off, files) in eye_specs {
+            for (label, center, contour_opt, g_off, files) in eye_specs {
                 let z_eye = bundle.zmap.sample_face_z(center[0], 1.0 - center[1]) + z_bias;
-                // In MotionPortrait v1 (`eyes_behind_face`), `face.gim` cuts transparent eye
-                // sockets into a 512×512 canvas while eye textures are 128×128 (native 1:1 texel
-                // ratio = 0.25). Keep the base eye background (`fi == 0`) unshrunk and fully
-                // opaque so background pixels never bleed through the cutout socket during blinks.
+                // Clip socket-backed eye layers to the expanded ITOM eye-socket contour (1.25×
+                // covers 100% of every eye cutout while preventing padded sclera rectangles from
+                // peeking past narrow cheeks/temples on `face.gim`).
+                let clip_poly = if bundle.eyes_behind_face {
+                    contour_opt.and_then(|ct| build_eye_clip_polygon(&ct.points, 1.25))
+                } else {
+                    None
+                };
+                // When `eyes_behind_face` is enabled, `face.gim` cuts transparent eye sockets into
+                // a 512×512 canvas while eye textures are 128×128 (native 1:1 texel ratio = 0.25).
+                // Keep the base eye background (`fi == 0`) unshrunk and fully opaque so background
+                // pixels never bleed through the cutout socket during blinks.
                 let base_scale = if bundle.eyes_behind_face { 0.25 } else { 0.14 };
                 for (fi, fname) in files.iter().enumerate() {
                     if let Some(tk) = lookup_tex(fname) {
@@ -1117,18 +1130,61 @@ impl MotionPortraitInstance {
                                 self.alpha * blink_open.sqrt(),
                             )
                         };
-                        push_layer_quad(
-                            meshes,
-                            &format!("{label}_{fi}"),
-                            tk,
-                            c,
-                            scale,
-                            z_eye,
-                            &head_rot,
-                            opacity,
-                            *order,
-                        );
-                        *order += 1;
+                        if let Some(ref poly) = clip_poly {
+                            let hw = scale[0] * 0.5;
+                            let hh = scale[1] * 0.5;
+                            let quad = [
+                                ([c[0] - hw, c[1] + hh], [0.0, 0.0]),
+                                ([c[0] + hw, c[1] + hh], [1.0, 0.0]),
+                                ([c[0] + hw, c[1] - hh], [1.0, 1.0]),
+                                ([c[0] - hw, c[1] - hh], [0.0, 1.0]),
+                            ];
+                            let clipped = clip_eye_quad_to_polygon(quad, poly);
+                            if clipped.len() >= 3 {
+                                let mut positions = Vec::with_capacity(clipped.len());
+                                let mut depths = Vec::with_capacity(clipped.len());
+                                let mut uvs = Vec::with_capacity(clipped.len());
+                                for (p_yup, uv) in clipped {
+                                    let v_top = 1.0 - p_yup[1];
+                                    let z = bundle.zmap.sample_face_z(p_yup[0], v_top) + z_bias;
+                                    let (p2, d) = project_mp_point(p_yup[0], v_top, z, &head_rot);
+                                    positions.push(p2);
+                                    depths.push(d);
+                                    uvs.push(uv);
+                                }
+                                let mut indices = Vec::with_capacity((positions.len() - 2) * 3);
+                                for k in 1..(positions.len() as u16 - 1) {
+                                    indices.extend_from_slice(&[0, k, k + 1]);
+                                }
+                                meshes.push(RenderMesh {
+                                    name: format!("{label}_{fi}"),
+                                    texture_key: tk,
+                                    positions,
+                                    depths,
+                                    uvs,
+                                    indices,
+                                    draw_order: *order,
+                                    opacity,
+                                    cull_backface: false,
+                                    depth_test: false,
+                                    depth_write: false,
+                                });
+                                *order += 1;
+                            }
+                        } else {
+                            push_layer_quad(
+                                meshes,
+                                &format!("{label}_{fi}"),
+                                tk,
+                                c,
+                                scale,
+                                z_eye,
+                                &head_rot,
+                                opacity,
+                                *order,
+                            );
+                            *order += 1;
+                        }
                     }
                 }
             }
@@ -1327,6 +1383,112 @@ fn apply_fmot_sample(
     }
 }
 
+/// Builds a CCW convex clipping polygon around an eye-socket contour expanded by `expand_scale`
+/// around its centroid. Returns `None` if the contour is degenerate or non-convex.
+fn build_eye_clip_polygon(points: &[[f32; 2]], expand_scale: f32) -> Option<Vec<[f32; 2]>> {
+    if points.len() < 3 || !points.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
+        return None;
+    }
+    let n = points.len() as f32;
+    let cx = points.iter().map(|p| p[0]).sum::<f32>() / n;
+    let cy = points.iter().map(|p| p[1]).sum::<f32>() / n;
+    let mut poly: Vec<[f32; 2]> = points
+        .iter()
+        .map(|p| {
+            [
+                cx + (p[0] - cx) * expand_scale,
+                cy + (p[1] - cy) * expand_scale,
+            ]
+        })
+        .collect();
+
+    let mut area2 = 0.0f32;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    if area2.abs() < 1e-6 {
+        return None;
+    }
+    if area2 < 0.0 {
+        poly.reverse();
+    }
+
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        let c = poly[(i + 2) % poly.len()];
+        let cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+        if cross < -1e-6 {
+            return None;
+        }
+    }
+    Some(poly)
+}
+
+/// Clips a textured quad (`(pos_yup, uv)`) against a CCW convex polygon using Sutherland-Hodgman,
+/// linearly interpolating UVs so every output vertex stays within the socket and `[0, 1]` UV space.
+fn clip_eye_quad_to_polygon(
+    quad: [([f32; 2], [f32; 2]); 4],
+    clip_poly: &[[f32; 2]],
+) -> Vec<([f32; 2], [f32; 2])> {
+    let edge_side = |a: [f32; 2], b: [f32; 2], p: [f32; 2]| -> f32 {
+        (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+    };
+    let intersect = |p0: ([f32; 2], [f32; 2]),
+                     p1: ([f32; 2], [f32; 2]),
+                     d0: f32,
+                     d1: f32|
+     -> ([f32; 2], [f32; 2]) {
+        let denom = d0 - d1;
+        let t = if denom.abs() > 1e-8 {
+            (d0 / denom).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (
+            [
+                p0.0[0] + (p1.0[0] - p0.0[0]) * t,
+                p0.0[1] + (p1.0[1] - p0.0[1]) * t,
+            ],
+            [
+                p0.1[0] + (p1.1[0] - p0.1[0]) * t,
+                p0.1[1] + (p1.1[1] - p0.1[1]) * t,
+            ],
+        )
+    };
+
+    let mut output: Vec<([f32; 2], [f32; 2])> = quad.to_vec();
+    for i in 0..clip_poly.len() {
+        let a = clip_poly[i];
+        let b = clip_poly[(i + 1) % clip_poly.len()];
+        let input = std::mem::take(&mut output);
+        if input.is_empty() {
+            break;
+        }
+        let mut prev = *input.last().unwrap();
+        let mut prev_side = edge_side(a, b, prev.0);
+        let mut prev_in = prev_side >= -1e-6;
+        for curr in input {
+            let curr_side = edge_side(a, b, curr.0);
+            let curr_in = curr_side >= -1e-6;
+            if curr_in {
+                if !prev_in {
+                    output.push(intersect(prev, curr, prev_side, curr_side));
+                }
+                output.push(curr);
+            } else if prev_in {
+                output.push(intersect(prev, curr, prev_side, curr_side));
+            }
+            prev = curr;
+            prev_side = curr_side;
+            prev_in = curr_in;
+        }
+    }
+    output
+}
+
 fn smoothstep(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
@@ -1490,9 +1652,16 @@ mod tests {
             "v1 eye stack must draw behind face cutout"
         );
         // Native 128/512 scale and unshrunk base eye backing even when closed/blinking
+        let mut v1_raw = vec![0u8; crate::itom::ITOM_V1_FILE_SIZE];
+        v1_raw[0..4].copy_from_slice(crate::itom::ITOM_MAGIC);
+        v1_raw[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
+        for (i, v) in [0.616f32, 0.511, 0.426, 0.512].iter().enumerate() {
+            let o = 0x1278 + i * 4;
+            v1_raw[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
         let mut blinking = MotionPortraitInstance::from_mp_bundle(MpBundleAssets {
             bundle_name: "MPV1_TEST".into(),
-            face: Arc::new(ItomFaceData::parse(&build_synthetic_itom()).unwrap()),
+            face: Arc::new(ItomFaceData::parse(&v1_raw).unwrap()),
             zmap: Arc::new(ZmapDepthGrid::parse(&build_synthetic_zmap()).unwrap()),
             change_list: Arc::new(MpChangeList::default()),
             texture_keys: [
@@ -1520,10 +1689,158 @@ mod tests {
         );
         assert!((bs.opacity - 1.0).abs() < 1e-4);
         assert!(bi.opacity < 0.35, "pupil fades/shrinks on blink");
-        // Verify viewer-left `leye` maps to the smaller X eye anchor when `eyes_behind_face` is set
+        // Verify viewer-left `leye` maps to the smaller X eye anchor for ITOM v1
         let mid_x = (bs.positions[0][0] + bs.positions[1][0]) * 0.5;
         let vp_mid = blinking.viewport[0] + blinking.viewport[2] * 0.5;
         assert!(mid_x < vp_mid, "v1 leye must sit on viewer-left side");
+    }
+
+    #[test]
+    fn itom_v2_eyes_behind_face_keeps_anatomical_anchors_and_body_center_y() {
+        let mut face = ItomFaceData::parse(&build_synthetic_itom()).unwrap();
+        // Match realistic Gen 1.1 body layer vertical offset (below canvas center 0.5)
+        face.layer_transforms[1].center = [0.494, 0.277];
+        let zmap = Arc::new(ZmapDepthGrid::parse(&build_synthetic_zmap()).unwrap());
+        let cl_txt = "backhair.gim,,,,\r\nbody04.gim,body05.gim,,,\r\n,,,,\r\n,,,,\r\n,,,,\r\n,,,,\r\n,,,,\r\n,,,,\r\n,,,,\r\n";
+        let change_list = Arc::new(MpChangeList::parse(cl_txt.as_bytes()).unwrap());
+        let texture_keys = [
+            ("face.gim", "mp/face.gim"),
+            ("backhair.gim", "mp/backhair.gim"),
+            ("body04.gim", "mp/body04.gim"),
+            ("body05.gim", "mp/body05.gim"),
+            ("leye_shadow.gim", "mp/leye_shadow.gim"),
+            ("leye.gim", "mp/leye.gim"),
+            ("reye_shadow.gim", "mp/reye_shadow.gim"),
+            ("reye.gim", "mp/reye.gim"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+
+        let mut inst = MotionPortraitInstance::from_mp_bundle(MpBundleAssets {
+            bundle_name: "MPV2_TEST".into(),
+            face: Arc::new(face),
+            zmap,
+            change_list,
+            texture_keys,
+            eyes_behind_face: true,
+        });
+        inst.set_viewport(40.0, -88.0, 400.0, 400.0);
+        inst.camera.orbit_pitch_deg = 0.0;
+        inst.camera.orbit_yaw_deg = 0.0;
+        inst.set_sway_scale(0.0, 0.0);
+        let meshes = inst.evaluate_meshes();
+
+        let idx = |key: &str| {
+            meshes
+                .iter()
+                .position(|m| m.texture_key == key)
+                .unwrap_or_else(|| panic!("missing mesh {key}"))
+        };
+        let leye_s = idx("mp/leye_shadow.gim");
+        let leye_i = idx("mp/leye.gim");
+        let reye_s = idx("mp/reye_shadow.gim");
+        let face_i = idx("mp/face.gim");
+        assert!(leye_s < leye_i && leye_i < face_i);
+        assert!(reye_s < face_i);
+
+        // ITOM v2 uses unswapped anatomical anchors: leye on viewer-right, reye on viewer-left
+        let vp_mid_x = inst.viewport[0] + inst.viewport[2] * 0.5;
+        let leye_mid_x = (meshes[leye_s].positions[0][0] + meshes[leye_s].positions[1][0]) * 0.5;
+        let reye_mid_x = (meshes[reye_s].positions[0][0] + meshes[reye_s].positions[1][0]) * 0.5;
+        assert!(
+            leye_mid_x > vp_mid_x,
+            "v2 leye must sit on viewer-right (contour[1])"
+        );
+        assert!(
+            reye_mid_x < vp_mid_x,
+            "v2 reye must sit on viewer-left (contour[2])"
+        );
+
+        // Native 128/512 scale = 0.25 of 400px viewport (~100px wide)
+        let leye_w = (meshes[leye_s].positions[1][0] - meshes[leye_s].positions[0][0]).abs();
+        assert!(
+            (leye_w - 100.0).abs() < 8.0,
+            "expected native ~100px eye quad width, got {leye_w}"
+        );
+
+        // Only the primary body variant draws in slot 1 (no stacked alternate pose)
+        assert!(meshes.iter().any(|m| m.texture_key == "mp/body04.gim"));
+        assert!(!meshes.iter().any(|m| m.texture_key == "mp/body05.gim"));
+
+        // Body center Y honors ITOM layer_transforms[1].center[1] = 0.277 (well below 0.5)
+        let body = meshes
+            .iter()
+            .find(|m| m.texture_key == "mp/body04.gim")
+            .unwrap();
+        let body_mid_y = (body.positions[0][1] + body.positions[2][1]) * 0.5;
+        let canvas_mid_y = inst.viewport[1] + inst.viewport[3] * 0.5;
+        assert!(
+            body_mid_y > canvas_mid_y + 70.0,
+            "body must sit at ITOM center_y=0.277 (mid_y={body_mid_y}, canvas_mid={canvas_mid_y})"
+        );
+    }
+
+    #[test]
+    fn clips_eyes_behind_face_to_expanded_socket_contour() {
+        let mut face = ItomFaceData::parse(&build_synthetic_itom()).unwrap();
+        // Realistic CW 6-vertex socket contour matching ITOM v2 eye polygons
+        face.contours[1].points = vec![
+            [0.540, 0.600],
+            [0.557, 0.624],
+            [0.597, 0.628],
+            [0.618, 0.603],
+            [0.596, 0.562],
+            [0.555, 0.564],
+        ];
+        // Also test CCW contour on contour[2]
+        face.contours[2].points = vec![
+            [0.444, 0.600],
+            [0.427, 0.564],
+            [0.386, 0.562],
+            [0.369, 0.603],
+            [0.389, 0.628],
+            [0.428, 0.624],
+        ];
+        let mut inst = MotionPortraitInstance::from_mp_bundle(MpBundleAssets {
+            bundle_name: "MPV2_CLIP".into(),
+            face: Arc::new(face),
+            zmap: Arc::new(ZmapDepthGrid::parse(&build_synthetic_zmap()).unwrap()),
+            change_list: Arc::new(MpChangeList::default()),
+            texture_keys: [
+                ("face.gim", "mp/face.gim"),
+                ("leye_shadow.gim", "mp/leye_shadow.gim"),
+                ("reye_shadow.gim", "mp/reye_shadow.gim"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+            eyes_behind_face: true,
+        });
+        inst.set_viewport(40.0, -88.0, 400.0, 400.0);
+        inst.camera.orbit_pitch_deg = 0.0;
+        inst.camera.orbit_yaw_deg = 0.0;
+        inst.set_sway_scale(0.0, 0.0);
+        let meshes = inst.evaluate_meshes();
+        for key in ["mp/leye_shadow.gim", "mp/reye_shadow.gim"] {
+            let m = meshes.iter().find(|m| m.texture_key == key).unwrap();
+            assert!(m.positions.len() >= 5, "{key} should be clipped polygon");
+            assert_eq!(m.indices.len() % 3, 0);
+            let xs: Vec<f32> = m.positions.iter().map(|p| p[0]).collect();
+            let width = xs.iter().copied().fold(f32::MIN, f32::max)
+                - xs.iter().copied().fold(f32::MAX, f32::min);
+            // Expanded contour width is ~0.098 (~40px), much narrower than unclipped 0.25 (~100px)
+            assert!(
+                width < 60.0,
+                "{key} must be clipped well inside cheek boundary (got {width}px)"
+            );
+            assert!(
+                m.uvs
+                    .iter()
+                    .all(|uv| (0.0..=1.0).contains(&uv[0]) && (0.0..=1.0).contains(&uv[1])),
+                "{key} clipped UVs must stay within [0, 1]"
+            );
+        }
     }
 
     #[test]

@@ -197,7 +197,9 @@ pub struct VisualDebugBoundsView<'a> {
     pub touch_hud_hits: &'a [TouchHudHitRect],
     pub actor_bounds: &'a [VisualDebugBox],
     pub qa_flags: &'a [crate::frame_qa::VisualQaFlag],
-    pub show_dialogue_guides: bool,
+    /// Optional active `(dialogue_box_rect, nameplate_rect)` guide wireframes matching the
+    /// live Legacy/Modern dialogue layout; `None` when no dialogue box is visible.
+    pub dialogue_guide_rects: Option<([f32; 4], [f32; 4])>,
 }
 
 fn touch_hud_button_label(button: TouchHudButton) -> &'static str {
@@ -304,12 +306,12 @@ pub fn push_visual_debug_bounds_ui(
     const RED: [f32; 4] = [1.0, 0.22, 0.24, 0.98];
     const RED_FILL: [f32; 4] = [1.0, 0.22, 0.24, 0.16];
 
-    // 1. Green: virtual 480×272 safe-area border, title-safe margin, and dialogue guides.
+    // 1. Green: virtual 480×272 safe-area border, title-safe margin, and active dialogue guides.
     push_border_frame(out, [1.0, 1.0, 478.0, 270.0], 0.75, GREEN);
     push_border_frame(out, [12.0, 12.0, 456.0, 248.0], 0.5, GREEN_INNER);
-    if view.show_dialogue_guides {
-        push_border_frame(out, [12.0, 188.0, 456.0, 76.0], 0.65, GREEN);
-        push_border_frame(out, [16.0, 170.0, 130.0, 16.0], 0.55, GREEN);
+    if let Some((box_rect, nameplate_rect)) = view.dialogue_guide_rects {
+        push_border_frame(out, box_rect, 0.65, GREEN);
+        push_border_frame(out, nameplate_rect, 0.55, GREEN);
     }
 
     // 2. Amber: active 2D portrait / Live2D / MotionPortrait / 3D actor bounding boxes.

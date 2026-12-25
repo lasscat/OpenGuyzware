@@ -155,10 +155,46 @@ impl SceneHost {
         }
     }
 
+    fn clear_gen3_chat_mode(&mut self) {
+        if self.state.gen3.chat_mode {
+            self.state.gen3.chat_mode = false;
+            if let Some(ref mut p) = self.state.gen3.chat_bg_slot {
+                p.visible = false;
+            }
+            if let Some(ref mut p) = self.state.gen3.chat_portrait_slot {
+                p.visible = false;
+            }
+        }
+    }
+
+    fn apply_gen3_chat_character(&mut self, slot: u16, id: i32) {
+        if id >= 0 {
+            self.state.gen3.slot_sprites.insert(slot, id as usize);
+            self.apply_gen3_chat_panel_image(slot, id, "script_character");
+            self.apply_gen3_window_face_for_sprite(id as usize);
+            if let Some(p) = self.state.portraits.get_mut(&slot) {
+                p.show(0, 0, 0);
+            }
+        } else if self
+            .state
+            .gen3
+            .chat_portrait_slot
+            .as_ref()
+            .is_some_and(|p| p.slot == slot)
+        {
+            if let Some(ref mut p) = self.state.gen3.chat_portrait_slot {
+                p.visible = false;
+            }
+        }
+    }
+
     fn apply_gen3_bg_image(&mut self, mut cmd: LayerImageCmd) {
         if cmd.image_id < 0 {
             self.state.layers.remove(&cmd.layer);
             return;
+        }
+        if cmd.layer == LayerSlot::Background {
+            self.clear_gen3_chat_mode();
         }
         let idx = cmd.image_id as usize;
         // Skip placeholder ERROR.dds.phyre (index 194 on BLJS-10238).
@@ -228,6 +264,9 @@ impl SceneHost {
             panel.visible = false;
             panel.image_id = img_idx;
             return;
+        }
+        if !is_bg {
+            panel.slot = slot;
         }
         panel.image_id = img_idx;
         if let Ok(Some(asset)) =
@@ -422,19 +461,20 @@ impl SceneHost {
                 if let Some(idx_i32) = Self::gen3_parse_i32_expr(expr_id) {
                     if idx_i32 >= 0 {
                         let idx = idx_i32 as usize;
+                        let is_error = self
+                            .assets
+                            .gen3_container_entry_name("script_bg", idx)
+                            .is_some_and(|name| name.to_ascii_lowercase().contains("error"));
+                        if is_error {
+                            return;
+                        }
+                        self.clear_gen3_chat_mode();
                         let already_loaded = self
                             .state
                             .layers
                             .get(&LayerSlot::Background)
                             .is_some_and(|l| l.image_id == idx_i32 && l.textures.is_some());
                         if !already_loaded {
-                            if let Some(name) =
-                                self.assets.gen3_container_entry_name("script_bg", idx)
-                            {
-                                if name.to_ascii_lowercase().contains("error") {
-                                    return;
-                                }
-                            }
                             if let Ok(Some(asset)) = self.assets.resolve_gen3_container_image(
                                 &mut self.vfs,
                                 "script_bg",
@@ -547,6 +587,7 @@ impl SceneHost {
                             .or_else(|| self.state.gen3.slot_sprites.get(&slot).map(|&i| i as i32));
                         if slot == 99 {
                             self.state.gen3.chat_mode = true;
+                            self.state.portraits.clear();
                             let (cx, cy) = match (params.get(1), params.get(2)) {
                                 (Some(&px), Some(&py)) => (px as f32, py as f32),
                                 _ => (300.0, 535.0),
@@ -575,14 +616,14 @@ impl SceneHost {
                             }
                             return;
                         }
-                        if self.state.gen3.chat_mode && slot == 0 {
+                        if self.state.gen3.chat_mode {
                             let (cx, cy) = match (params.get(1), params.get(2)) {
                                 (Some(&px), Some(&py)) => (px as f32, py as f32),
                                 _ => (980.0, 520.0),
                             };
                             let panel = self.state.gen3.chat_portrait_slot.get_or_insert(
                                 Gen3ChatPanelState {
-                                    slot: 0,
+                                    slot,
                                     visible: false,
                                     image_id: -1,
                                     center_x_1280: cx,
@@ -595,16 +636,11 @@ impl SceneHost {
                                     texture: None,
                                 },
                             );
+                            panel.slot = slot;
                             panel.center_x_1280 = cx;
                             panel.center_y_1280 = cy;
                             if let Some(id) = resolved_img {
-                                if id >= 0 {
-                                    self.state.gen3.slot_sprites.insert(0, id as usize);
-                                    self.apply_gen3_chat_panel_image(0, id, "script_character");
-                                    self.apply_gen3_window_face_for_sprite(id as usize);
-                                } else {
-                                    panel.visible = false;
-                                }
+                                self.apply_gen3_chat_character(slot, id);
                             }
                             return;
                         }
@@ -640,14 +676,19 @@ impl SceneHost {
                     503 => {
                         if let Some(&pct) = params.first() {
                             if pct > 0 {
-                                if self.state.gen3.chat_mode && slot == 99 {
-                                    if let Some(ref mut p) = self.state.gen3.chat_bg_slot {
-                                        p.scale_pct = pct as f32;
+                                if self.state.gen3.chat_mode {
+                                    if slot == 99 {
+                                        if let Some(ref mut p) = self.state.gen3.chat_bg_slot {
+                                            p.scale_pct = pct as f32;
+                                        }
+                                    } else if let Some(ref mut p) =
+                                        self.state.gen3.chat_portrait_slot
+                                    {
+                                        if p.slot == slot {
+                                            p.scale_pct = pct as f32;
+                                        }
                                     }
-                                } else if self.state.gen3.chat_mode && slot == 0 {
-                                    if let Some(ref mut p) = self.state.gen3.chat_portrait_slot {
-                                        p.scale_pct = pct as f32;
-                                    }
+                                    return;
                                 }
                                 let portrait = self
                                     .state
@@ -664,15 +705,11 @@ impl SceneHost {
                             .copied()
                             .or_else(|| img_expr.as_deref().and_then(Self::gen3_parse_i32_expr));
                         if let Some(id) = resolved_img {
-                            if self.state.gen3.chat_mode && slot == 99 {
-                                self.apply_gen3_chat_panel_image(99, id, "script_chat_bg");
-                            } else if self.state.gen3.chat_mode && slot == 0 {
-                                if id >= 0 {
-                                    self.state.gen3.slot_sprites.insert(0, id as usize);
-                                    self.apply_gen3_chat_panel_image(0, id, "script_character");
-                                    self.apply_gen3_window_face_for_sprite(id as usize);
-                                } else if let Some(ref mut p) = self.state.gen3.chat_portrait_slot {
-                                    p.visible = false;
+                            if self.state.gen3.chat_mode {
+                                if slot == 99 {
+                                    self.apply_gen3_chat_panel_image(99, id, "script_chat_bg");
+                                } else {
+                                    self.apply_gen3_chat_character(slot, id);
                                 }
                             } else if id >= 0 {
                                 self.apply_gen3_portrait_sprite(slot, id as usize);
@@ -697,32 +734,23 @@ impl SceneHost {
                             img_expr.as_deref().and_then(Self::gen3_parse_i32_expr)
                         {
                             if self.state.gen3.chat_mode {
-                                if raw_slot == Some(99) || slot == 99 {
+                                if img_idx >= 0 {
+                                    // Inside Gen 3.0 Chat-ADV scripts (`JMINIBCH_*`, `DSCH_*`),
+                                    // `OP 507` assigns `script_chat_bg` IDs even when `slot != 99`.
                                     self.apply_gen3_chat_panel_image(99, img_idx, "script_chat_bg");
-                                } else if raw_slot == Some(0) || slot == 0 {
-                                    if img_idx >= 0 {
-                                        self.state.gen3.slot_sprites.insert(0, img_idx as usize);
-                                        self.apply_gen3_chat_panel_image(
-                                            0,
-                                            img_idx,
-                                            "script_character",
-                                        );
-                                        self.apply_gen3_window_face_for_sprite(img_idx as usize);
-                                    } else if let Some(ref mut p) =
-                                        self.state.gen3.chat_portrait_slot
-                                    {
+                                } else if raw_slot == Some(99) || slot == 99 {
+                                    if let Some(ref mut p) = self.state.gen3.chat_bg_slot {
                                         p.visible = false;
                                     }
-                                } else if img_idx < 0 {
+                                } else {
                                     if let Some(ref mut p) = self.state.gen3.chat_portrait_slot {
-                                        p.visible = false;
+                                        if p.slot == slot {
+                                            p.visible = false;
+                                        }
                                     }
                                     if let Some(p) = self.state.portraits.get_mut(&slot) {
                                         p.show(0, 0, 0);
                                     }
-                                } else {
-                                    // Non-99/non-0 OP 507 inside chat mode drives the active chat BG panel.
-                                    self.apply_gen3_chat_panel_image(99, img_idx, "script_chat_bg");
                                 }
                             } else if img_idx < 0 {
                                 if let Some(p) = self.state.portraits.get_mut(&slot) {
@@ -748,16 +776,19 @@ impl SceneHost {
                     510 => {
                         if let Some(&alpha) = params.first() {
                             let a = alpha.clamp(0, 255) as u32;
-                            if self.state.gen3.chat_mode && slot == 99 {
-                                if let Some(ref mut p) = self.state.gen3.chat_bg_slot {
-                                    p.alpha = a as f32 / 255.0;
-                                    p.visible = a > 0;
+                            if self.state.gen3.chat_mode {
+                                if slot == 99 {
+                                    if let Some(ref mut p) = self.state.gen3.chat_bg_slot {
+                                        p.alpha = a as f32 / 255.0;
+                                        p.visible = a > 0;
+                                    }
+                                } else if let Some(ref mut p) = self.state.gen3.chat_portrait_slot {
+                                    if p.slot == slot {
+                                        p.alpha = a as f32 / 255.0;
+                                        p.visible = a > 0;
+                                    }
                                 }
-                            } else if self.state.gen3.chat_mode && slot == 0 {
-                                if let Some(ref mut p) = self.state.gen3.chat_portrait_slot {
-                                    p.alpha = a as f32 / 255.0;
-                                    p.visible = a > 0;
-                                }
+                                return;
                             }
                             if let Some(p) = self.state.portraits.get_mut(&slot) {
                                 p.show(a, a, 0);
@@ -805,6 +836,7 @@ impl SceneHost {
                             self.state.gen3.stage_bundle_name = None;
                             self.state.gen3.stage_bundle = None;
                         } else {
+                            self.clear_gen3_chat_mode();
                             let bundle_stem =
                                 gen3_stage_bundle_for_name(trimmed).map(str::to_string);
                             self.state.gen3.stage_name = Some(trimmed.to_string());
@@ -833,13 +865,15 @@ impl SceneHost {
                         if let Some(p) = self.state.portraits.get_mut(&slot) {
                             p.show(0, 0, 0);
                         }
-                        if self.state.gen3.chat_mode && slot == 0 {
-                            if let Some(ref mut p) = self.state.gen3.chat_portrait_slot {
-                                p.visible = false;
-                            }
-                        } else if self.state.gen3.chat_mode && slot == 99 {
-                            if let Some(ref mut p) = self.state.gen3.chat_bg_slot {
-                                p.visible = false;
+                        if self.state.gen3.chat_mode {
+                            if slot == 99 {
+                                if let Some(ref mut p) = self.state.gen3.chat_bg_slot {
+                                    p.visible = false;
+                                }
+                            } else if let Some(ref mut p) = self.state.gen3.chat_portrait_slot {
+                                if p.slot == slot {
+                                    p.visible = false;
+                                }
                             }
                         }
                     }
@@ -966,6 +1000,10 @@ impl SceneHost {
                         }
                         _ => {}
                     }
+                }
+
+                if matches!(*opcode, 1004 | 1025) {
+                    self.clear_gen3_chat_mode();
                 }
 
                 if matches!(*opcode, 1004 | 1022 | 1025) {

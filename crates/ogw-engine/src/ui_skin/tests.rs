@@ -170,3 +170,30 @@ fn builder_invokes_custom_upscaler_and_scales_uv_preserving_logical_size() {
     assert!((s1.uv[2] - (99.5 / 200.0)).abs() < 1e-6);
     assert!((s2.uv[1] - (50.5 / 100.0)).abs() < 1e-6);
 }
+
+#[test]
+fn gen1_1_palette_keeps_notice_and_dialogue_text_high_contrast() {
+    let pal = super::gen1_1::palette();
+    let luma = |c: [f32; 4]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    assert!(
+        luma(pal.dialogue_text) >= 0.90,
+        "expected bright dialogue_text, got {:?}",
+        pal.dialogue_text
+    );
+    assert!(
+        luma(pal.notice_text) >= 0.85,
+        "expected bright notice_text for OP 104 lines, got {:?}",
+        pal.notice_text
+    );
+    assert!(
+        luma(pal.nameplate_text) >= 0.90,
+        "expected bright nameplate_text, got {:?}",
+        pal.nameplate_text
+    );
+    assert!(
+        luma(pal.choice_text) >= 0.90,
+        "expected bright choice_text, got {:?}",
+        pal.choice_text
+    );
+    assert!(pal.dialogue_shadow.is_some());
+}

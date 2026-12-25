@@ -593,6 +593,13 @@ impl VnPlayerCore {
         self.runtime.host_mut().state.active_bgm_label = [None, None];
         self.runtime.host_mut().state.last_se_label = None;
         self.runtime.host_mut().state.active_voice_label = None;
+        if *self.runtime.block() == crate::scene::RuntimeBlock::Halted {
+            self.runtime
+                .host_mut()
+                .state
+                .gen3
+                .reset_transient_for_script();
+        }
         self.reset_player_transient_visual_state();
         self.toast_message = None;
         self.overlay_mode = PlayerOverlayMode::TitleMenu;

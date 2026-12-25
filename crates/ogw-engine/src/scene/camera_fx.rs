@@ -180,6 +180,10 @@ impl ScreenOverlayState {
         self.alpha = if duration_ms == 0 { to } else { from };
     }
 
+    pub fn is_fading(&self) -> bool {
+        self.alpha_duration > 0.0
+    }
+
     pub fn update(&mut self, dt_seconds: f32) {
         if self.alpha_duration > 0.0 {
             self.alpha_elapsed += dt_seconds.max(0.0);

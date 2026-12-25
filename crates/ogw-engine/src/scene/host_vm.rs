@@ -248,6 +248,17 @@ impl VmHost for SceneHost {
         id
     }
 
+    fn on_script_jump(&mut self, _target_script_id: usize) {
+        if self.generation == EngineGeneration::Gen3_0 {
+            self.state.portraits.clear();
+            self.state.gen3.chat_mode = false;
+            self.state.gen3.chat_bg_slot = None;
+            self.state.gen3.chat_portrait_slot = None;
+            self.state.gen3.window_face_path = None;
+            self.state.gen3.window_face_texture = None;
+        }
+    }
+
     fn on_clear_message(&mut self) {
         self.state.dialogue = None;
     }

@@ -39,7 +39,9 @@ impl VnPlayerCore {
             PlayerAction::OpenTitleMenu => {
                 self.play_ui_sfx(UiSfxKind::Confirm, audio);
                 if self.overlay_mode == PlayerOverlayMode::TitleMenu {
-                    self.overlay_mode = PlayerOverlayMode::InGame;
+                    if *self.runtime.block() != RuntimeBlock::Halted {
+                        self.overlay_mode = PlayerOverlayMode::InGame;
+                    }
                 } else {
                     self.enter_title_screen(audio);
                 }
@@ -105,6 +107,11 @@ impl VnPlayerCore {
                     self.gallery_ui.return_to_movie_theater = false;
                     self.overlay_mode = PlayerOverlayMode::Gallery;
                     self.gallery_ui.tab = GalleryTab::Movies;
+                    return;
+                }
+                if *self.runtime.block() == RuntimeBlock::Halted {
+                    self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                    self.enter_title_screen(audio);
                     return;
                 }
                 let _ = self.runtime.advance();

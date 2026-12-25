@@ -265,6 +265,7 @@ impl ScriptVm {
                 }
             }
             IrOp::JumpScript { target_script_id } => {
+                host.on_script_jump(target_script_id);
                 let next_script = host.load_script(target_script_id)?;
                 self.state.script_id = target_script_id;
                 self.state.pc = 0;
@@ -274,6 +275,7 @@ impl ScriptVm {
             }
             IrOp::JumpScriptByName { script_name } => {
                 if let Some(target_script_id) = host.resolve_script_name(&script_name) {
+                    host.on_script_jump(target_script_id);
                     let next_script = host.load_script(target_script_id)?;
                     self.state.script_id = target_script_id;
                     self.state.pc = 0;

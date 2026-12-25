@@ -18,7 +18,7 @@ use super::{load_first_sharing, load_seekmap_by_stem, UiSkinBuilder};
 ///
 /// Intentionally omits `sg_notice` (cat head icon), `sg_warn` (exclamation icon), and
 /// `sg_frame_i_*` (tiny comic pointer icon) from panel/window slots to prevent stretched icons.
-pub(crate) fn build(host: &mut SceneHost, builder: &mut UiSkinBuilder<'_>) -> UiSkinSet {
+pub(crate) fn palette() -> UiPaletteTokens {
     let mut palette = UiPaletteTokens::warm_parchment_default();
     // Empirically verified on `ULJS-00186`: `sg_window` interior (`rgba(0,0,0,89)`), tab
     // (`rgba(39,38,2,106)`), `sg_frame_a3_off`/`no` (`rgba(0,0,0,89)`), and `sg_frame_a3_on`
@@ -26,6 +26,7 @@ pub(crate) fn build(host: &mut SceneHost, builder: &mut UiSkinBuilder<'_>) -> Ui
     // typography with dark shadow matches the original PSP presentation and ensures high contrast.
     palette.dialogue_text = [0.98, 0.96, 0.90, 1.0];
     palette.dialogue_shadow = Some([0.05, 0.02, 0.01, 0.85]);
+    palette.notice_text = [0.99, 0.94, 0.72, 1.0];
     palette.nameplate_text = [0.99, 0.95, 0.82, 1.0];
     palette.nameplate_shadow = Some([0.06, 0.02, 0.01, 0.88]);
     palette.choice_text = [0.97, 0.95, 0.90, 1.0];
@@ -33,6 +34,11 @@ pub(crate) fn build(host: &mut SceneHost, builder: &mut UiSkinBuilder<'_>) -> Ui
     palette.choice_visited_text = [0.84, 0.82, 0.76, 0.92];
     palette.choice_disabled_text = [0.70, 0.68, 0.64, 0.80];
     palette.choice_shadow = Some([0.06, 0.02, 0.01, 0.80]);
+    palette
+}
+
+pub(crate) fn build(host: &mut SceneHost, builder: &mut UiSkinBuilder<'_>) -> UiSkinSet {
+    let palette = palette();
 
     let dialogue_layout = UiDialogueLayout {
         // Aspect matches trimmed `471×107` window (`tab_end=130, tab_top_y=10, body_top_y=23,

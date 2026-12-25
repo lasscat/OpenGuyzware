@@ -374,6 +374,7 @@ pub struct UiSkinSet {
     pub scrollbar_thumb: Option<UiSpriteSlice>,
     pub cursor_sprite: Option<UiSpriteSlice>,
     pub gen3_sns_banners: [Option<UiSpriteSlice>; 5],
+    pub gen3_chat_backdrops: [Option<UiSpriteSlice>; 5],
 }
 
 impl UiSkinSet {
@@ -592,6 +593,12 @@ pub fn push_nine_slice(
         let k = rh / (dt + db);
         dt *= k;
         db *= k;
+    } else if rh < src_h {
+        // Proportionally scale vertical border thickness when shrinking tall frames into compact
+        // buttons so top/bottom strokes do not crowd label text.
+        let scale_y = (rh / src_h).clamp(0.45, 1.0);
+        dt = st * scale_y;
+        db = sb * scale_y;
     }
 
     let [u0, v0, u1, v1] = slice.uv;
@@ -793,6 +800,60 @@ mod tests {
         }
         // Horizontal corners meet cleanly without overlapping
         assert!(((tiny[0].rect[0] + tiny[0].rect[2]) - tiny[1].rect[0]).abs() < 1e-5);
+    }
+
+    #[test]
+    fn push_nine_slice_scales_vertical_insets_when_downscaled() {
+        let slice = slice_from_pixels("bar", 403, 36, [0, 0, 403, 36], false).with_nine_slice(
+            NineSliceInsets {
+                left: 16.0,
+                top: 6.0,
+                right: 18.0,
+                bottom: 6.0,
+            },
+        );
+
+        // Native height preserves exact 1:1 vertical insets.
+        let mut native = Vec::new();
+        push_nine_slice(
+            &mut native,
+            [12.0, 40.0, 200.0, 36.0],
+            &slice,
+            slice.nine_slice.unwrap(),
+            1.0,
+        );
+        assert_eq!(native.len(), 9);
+        assert!((native[0].rect[3] - 6.0).abs() < 1e-5);
+        assert!((native[8].rect[3] - 6.0).abs() < 1e-5);
+        assert!((native[4].rect[3] - 24.0).abs() < 1e-5);
+
+        // Compact 18px button scales vertical insets by 18/36 = 0.5 -> dt=db=3.0, interior=12.0.
+        let mut compact = Vec::new();
+        push_nine_slice(
+            &mut compact,
+            [12.0, 45.0, 200.0, 18.0],
+            &slice,
+            slice.nine_slice.unwrap(),
+            1.0,
+        );
+        assert_eq!(compact.len(), 9);
+        assert!((compact[0].rect[3] - 3.0).abs() < 1e-5);
+        assert!((compact[8].rect[3] - 3.0).abs() < 1e-5);
+        assert!((compact[4].rect[3] - 12.0).abs() < 1e-5);
+
+        // Very short button clamps scale_y at 0.45 -> dt=db=2.7 instead of collapsing borders.
+        let mut short = Vec::new();
+        push_nine_slice(
+            &mut short,
+            [12.0, 45.0, 200.0, 14.0],
+            &slice,
+            slice.nine_slice.unwrap(),
+            1.0,
+        );
+        assert_eq!(short.len(), 9);
+        assert!((short[0].rect[3] - 2.7).abs() < 1e-5);
+        assert!((short[8].rect[3] - 2.7).abs() < 1e-5);
+        assert!((short[4].rect[3] - 8.6).abs() < 1e-5);
     }
 
     #[test]
