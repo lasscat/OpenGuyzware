@@ -1,7 +1,72 @@
 use ogw_script::DialogueLine;
 
 use crate::compositor::{QuadCommand, VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
-use crate::text::GlyphAtlas;
+use crate::text::{GlyphAtlas, TextRenderOptions};
+
+/// Draws a clean 4-edge perimeter border frame around `rect` without filling the interior,
+/// preventing double-composited border bleed-through under translucent panels.
+pub fn push_border_frame(
+    out: &mut Vec<QuadCommand>,
+    rect: [f32; 4],
+    thickness: f32,
+    color: [f32; 4],
+) {
+    let t = thickness.max(0.25);
+    let [x, y, w, h] = rect;
+    if w <= 0.0 || h <= 0.0 || color[3] <= 0.001 {
+        return;
+    }
+    // Top and bottom span across corners; left and right fill between them (zero corner overlap).
+    out.push(QuadCommand::solid_hud(
+        [x - t, y - t, w + t * 2.0, t],
+        color,
+    ));
+    out.push(QuadCommand::solid_hud(
+        [x - t, y + h, w + t * 2.0, t],
+        color,
+    ));
+    out.push(QuadCommand::solid_hud([x - t, y, t, h], color));
+    out.push(QuadCommand::solid_hud([x + w, y, t, h], color));
+}
+
+/// Draws a translucent UI panel with an optional non-overlapping drop shadow (right/bottom edge
+/// strips), clean 4-edge perimeter border, and optional subtle top specular highlight strip.
+#[allow(clippy::too_many_arguments)]
+pub fn push_panel_box(
+    out: &mut Vec<QuadCommand>,
+    rect: [f32; 4],
+    fill: [f32; 4],
+    border: [f32; 4],
+    border_thickness: f32,
+    shadow_alpha: f32,
+    top_highlight: bool,
+) {
+    let [x, y, w, h] = rect;
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    if shadow_alpha > 0.005 {
+        let s = 2.0;
+        let sc = [0.0, 0.0, 0.0, shadow_alpha.clamp(0.0, 1.0)];
+        // Right and bottom exterior drop-shadow strips avoid darkening translucent panel fill.
+        out.push(QuadCommand::solid_hud(
+            [x + w + border_thickness, y + s, s, h + border_thickness],
+            sc,
+        ));
+        out.push(QuadCommand::solid_hud(
+            [x + s, y + h + border_thickness, w, s],
+            sc,
+        ));
+    }
+    out.push(QuadCommand::solid_hud(rect, fill));
+    if top_highlight && h > 4.0 {
+        out.push(QuadCommand::solid_hud(
+            [x, y, w, 1.0],
+            [1.0, 1.0, 1.0, 0.14 * fill[3].clamp(0.0, 1.0)],
+        ));
+    }
+    push_border_frame(out, rect, border_thickness, border);
+}
 
 /// Interactive hit-test rectangle in virtual `480×272` coordinates for mouse hover/click.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -63,6 +128,15 @@ pub struct BacklogLineView<'a> {
     pub speaker: Option<&'a str>,
     pub line: &'a DialogueLine,
     pub voiced: bool,
+}
+
+/// Interactive backlog entry view supporting clickable voiced replay and active playback state.
+pub struct BacklogEntryView<'a> {
+    pub entry_index: usize,
+    pub speaker: Option<&'a str>,
+    pub line: &'a DialogueLine,
+    pub voiced: bool,
+    pub is_playing: bool,
 }
 
 /// Single Toradora `OP 803` MotionPortrait conversation topic view.
@@ -340,13 +414,33 @@ pub fn push_debug_inspector_ui(
 }
 
 /// Emits crisp HiDPI dialogue box, speaker nameplate, ruby-formatted dialogue text, and status badges
-/// in virtual `480×272` PSP space.
+/// in virtual `480×272` PSP space using default [`TextRenderOptions`].
 pub fn push_dialogue_box_ui(
     out: &mut Vec<QuadCommand>,
     atlas: &mut GlyphAtlas,
     view: &DialogueBoxView<'_>,
     viewport_scale: f32,
     blink_phase: f32,
+) {
+    push_dialogue_box_ui_with_options(
+        out,
+        atlas,
+        view,
+        viewport_scale,
+        blink_phase,
+        TextRenderOptions::default(),
+    );
+}
+
+/// Emits crisp HiDPI dialogue box, speaker nameplate, ruby-formatted dialogue text, and status badges
+/// with configurable [`TextRenderOptions`] (ruby toggle/scale, font scale, line height).
+pub fn push_dialogue_box_ui_with_options(
+    out: &mut Vec<QuadCommand>,
+    atlas: &mut GlyphAtlas,
+    view: &DialogueBoxView<'_>,
+    viewport_scale: f32,
+    blink_phase: f32,
+    options: TextRenderOptions,
 ) {
     let alpha = view.window_alpha.clamp(0.0, 1.0);
     if alpha <= 0.01 {
@@ -358,13 +452,12 @@ pub fn push_dialogue_box_ui(
     let box_w = VIRTUAL_WIDTH - 24.0;
     let box_h = 76.0;
 
-    // Outer subtle glow border + dark translucent VN panel
     let border_col = if view.is_notice {
-        [0.95, 0.78, 0.32, 0.85 * alpha]
+        [0.95, 0.78, 0.32, 0.88 * alpha]
     } else if view.already_read {
-        [0.42, 0.72, 0.96, 0.75 * alpha]
+        [0.44, 0.76, 0.98, 0.80 * alpha]
     } else {
-        [0.72, 0.82, 0.96, 0.78 * alpha]
+        [0.70, 0.82, 0.96, 0.80 * alpha]
     };
     let bg_col = if view.is_notice {
         [0.14, 0.11, 0.05, 0.88 * alpha]
@@ -372,39 +465,47 @@ pub fn push_dialogue_box_ui(
         [0.05, 0.07, 0.13, 0.84 * alpha]
     };
 
-    out.push(QuadCommand::solid_hud(
-        [box_x - 1.0, box_y - 1.0, box_w + 2.0, box_h + 2.0],
+    push_panel_box(
+        out,
+        [box_x, box_y, box_w, box_h],
+        bg_col,
         border_col,
-    ));
-    out.push(QuadCommand::solid_hud([box_x, box_y, box_w, box_h], bg_col));
-    // Subtle top accent bar
+        1.0,
+        0.32 * alpha,
+        true,
+    );
+    // Subtle top accent bar inside dialogue panel
     out.push(QuadCommand::solid_hud(
         [box_x, box_y, box_w, 1.5],
-        [border_col[0], border_col[1], border_col[2], 0.9 * alpha],
+        [border_col[0], border_col[1], border_col[2], 0.92 * alpha],
     ));
 
-    // Speaker nameplate pill above the dialogue box
+    // Speaker nameplate pill above the dialogue box (left-aligned, truncated cleanly)
+    let pill_h = 16.5;
+    let pill_y = box_y - pill_h - 1.5;
     if let Some(speaker) = view.speaker {
-        let name_size = 10.5;
-        let text_w = atlas.measure_plain_width(speaker, name_size, viewport_scale);
-        let pill_w = (text_w + 20.0).clamp(58.0, 220.0);
-        let pill_h = 18.0;
+        let name_size = 10.0;
+        let max_pill_w = 220.0;
+        let label =
+            atlas.truncate_plain_text(speaker, max_pill_w - 20.0, name_size, viewport_scale);
+        let text_w = atlas.measure_plain_width(&label, name_size, viewport_scale);
+        let pill_w = (text_w + 20.0).clamp(58.0, max_pill_w);
         let pill_x = box_x + 4.0;
-        let pill_y = box_y - pill_h - 2.0;
 
-        out.push(QuadCommand::solid_hud(
-            [pill_x - 1.0, pill_y - 1.0, pill_w + 2.0, pill_h + 2.0],
-            border_col,
-        ));
-        out.push(QuadCommand::solid_hud(
+        push_panel_box(
+            out,
             [pill_x, pill_y, pill_w, pill_h],
-            [0.09, 0.13, 0.24, 0.92 * alpha],
-        ));
+            [0.07, 0.11, 0.20, 0.92 * alpha],
+            border_col,
+            1.0,
+            0.26 * alpha,
+            true,
+        );
         atlas.push_plain_text(
             out,
-            speaker,
+            &label,
             pill_x + 10.0,
-            pill_y + 3.0,
+            pill_y + 2.8,
             name_size,
             viewport_scale,
             [1.0, 0.96, 0.84, alpha],
@@ -412,22 +513,29 @@ pub fn push_dialogue_box_ui(
         );
     }
 
-    // Status pills (top-right inside dialogue box): AUTO / SKIP / READ / VOICE
-    let mut badge_x = box_x + box_w - 6.0;
-    let badge_y = box_y + 4.0;
-    let badge_size = 7.2;
+    // Status pills (AUTO / SKIP / 既読 / voice meter) sit cleanly ABOVE the dialogue box,
+    // right-aligned on the nameplate row so they NEVER overlap line 1 of dialogue text.
+    let mut badge_x = box_x + box_w - 4.0;
+    let badge_h = 12.0;
+    let badge_y = box_y - badge_h - 2.0;
+    let badge_size = 7.0;
     let mut push_badge = |label: &str, col: [f32; 4]| {
-        let w = atlas.measure_plain_width(label, badge_size, viewport_scale) + 8.0;
+        let w = atlas.measure_plain_width(label, badge_size, viewport_scale) + 9.0;
         badge_x -= w + 3.0;
-        out.push(QuadCommand::solid_hud(
-            [badge_x, badge_y, w, 10.5],
-            [col[0] * 0.28, col[1] * 0.28, col[2] * 0.28, 0.85 * alpha],
-        ));
+        push_panel_box(
+            out,
+            [badge_x, badge_y, w, badge_h],
+            [col[0] * 0.20, col[1] * 0.20, col[2] * 0.20, 0.90 * alpha],
+            [col[0], col[1], col[2], 0.78 * alpha],
+            0.7,
+            0.22 * alpha,
+            false,
+        );
         atlas.push_plain_text(
             out,
             label,
-            badge_x + 4.0,
-            badge_y + 1.4,
+            badge_x + 4.5,
+            badge_y + 2.1,
             badge_size,
             viewport_scale,
             [col[0], col[1], col[2], alpha],
@@ -446,29 +554,57 @@ pub fn push_dialogue_box_ui(
     }
     if view.voice_mouth_open > 0.05 {
         let bar_w = (view.voice_mouth_open.clamp(0.0, 1.0) * 18.0).max(2.0);
-        badge_x -= 24.0;
+        badge_x -= 25.0;
+        push_panel_box(
+            out,
+            [badge_x, badge_y + 3.0, 21.0, 6.0],
+            [0.08, 0.14, 0.24, 0.88 * alpha],
+            [0.45, 0.86, 0.96, 0.68 * alpha],
+            0.6,
+            0.0,
+            false,
+        );
         out.push(QuadCommand::solid_hud(
-            [badge_x, badge_y + 3.0, 20.0, 4.5],
-            [0.15, 0.22, 0.34, 0.8 * alpha],
-        ));
-        out.push(QuadCommand::solid_hud(
-            [badge_x + 1.0, badge_y + 4.0, bar_w, 2.5],
+            [badge_x + 1.5, badge_y + 4.5, bar_w, 3.0],
             [0.45, 0.92, 0.98, 0.95 * alpha],
         ));
     }
 
-    // Rich dialogue text with ruby/furigana, line breaks, emphasis, and typewriter reveal
+    // Subtle framed portrait inset for Gen 3.0 window_face bust
     let left_inset = view.text_left_inset.max(0.0);
+    if left_inset > 4.0 {
+        let frame_rect = [
+            box_x + 5.0,
+            box_y + 5.0,
+            (left_inset - 2.0).max(8.0),
+            box_h - 10.0,
+        ];
+        push_panel_box(
+            out,
+            frame_rect,
+            [0.03, 0.05, 0.10, 0.45 * alpha],
+            [border_col[0], border_col[1], border_col[2], 0.42 * alpha],
+            0.7,
+            0.0,
+            false,
+        );
+        out.push(QuadCommand::solid_hud(
+            [box_x + left_inset + 6.0, box_y + 7.0, 1.0, box_h - 14.0],
+            [border_col[0], border_col[1], border_col[2], 0.35 * alpha],
+        ));
+    }
+
+    // Rich dialogue text with ruby/furigana, line breaks, kinsoku wrapping, and typewriter reveal
     let text_x = box_x + 12.0 + left_inset;
-    let text_y = box_y + 10.0;
-    let max_text_w = (box_w - 26.0 - left_inset).max(60.0);
+    let text_y = box_y + 11.0;
+    let max_text_w = (box_w - 28.0 - left_inset).max(60.0);
     let text_color = if view.is_notice {
         [1.0, 0.95, 0.75, alpha]
     } else {
         [0.98, 0.99, 1.0, alpha]
     };
 
-    atlas.push_dialogue_line(
+    atlas.push_dialogue_line_with_options(
         out,
         view.line,
         text_x,
@@ -478,19 +614,21 @@ pub fn push_dialogue_box_ui(
         viewport_scale,
         text_color,
         Some(view.revealed_chars),
+        options,
     );
 
-    // Blinking advance prompt indicator in bottom-right corner once typewriter completes
+    // Smooth animated bounce + alpha pulse on advance prompt once typewriter completes
     if view.typewriter_complete {
-        let pulse = 0.45 + 0.55 * (blink_phase * 5.0).sin().abs();
+        let bounce_y = (blink_phase * 4.2).sin() * 1.4;
+        let pulse = 0.48 + 0.52 * (blink_phase * 4.2).cos().abs();
         atlas.push_plain_text(
             out,
             "▼",
             box_x + box_w - 15.0,
-            box_y + box_h - 14.0,
+            box_y + box_h - 14.5 + bounce_y,
             8.5,
             viewport_scale,
-            [0.75, 0.92, 1.0, pulse * alpha],
+            [0.70, 0.92, 1.0, pulse * alpha],
             true,
         );
     }
@@ -512,15 +650,15 @@ pub fn push_choice_menu_ui(
     // Subtle dim backdrop so choices read cleanly over bright artwork
     out.push(QuadCommand::solid_hud(
         [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
-        [0.02, 0.03, 0.06, 0.38],
+        [0.02, 0.03, 0.06, 0.42],
     ));
 
     let count = buttons.len();
-    let btn_w = if is_debug_menu { 340.0 } else { 310.0 };
+    let btn_w = if is_debug_menu { 344.0 } else { 316.0 };
     let btn_h = if count > 5 { 21.0 } else { 25.0 };
     let gap = if count > 5 { 4.0 } else { 6.0 };
     let total_h = count as f32 * btn_h + (count.saturating_sub(1)) as f32 * gap;
-    let start_y = ((184.0 - total_h) * 0.5).max(16.0);
+    let start_y = ((180.0 - total_h) * 0.5).max(16.0);
     let start_x = (VIRTUAL_WIDTH - btn_w) * 0.5;
 
     let mut hit_rects = Vec::with_capacity(count);
@@ -534,47 +672,77 @@ pub fn push_choice_menu_ui(
 
         let (bg, border, text_col) = if !btn.enabled {
             (
-                [0.08, 0.09, 0.12, 0.55],
-                [0.35, 0.38, 0.44, 0.45],
-                [0.55, 0.58, 0.62, 0.65],
+                [0.07, 0.08, 0.12, 0.60],
+                [0.34, 0.38, 0.44, 0.48],
+                [0.54, 0.58, 0.64, 0.68],
             )
         } else if btn.selected {
             (
-                [0.14, 0.25, 0.44, 0.94],
-                [0.55, 0.85, 1.0, 0.98],
+                [0.14, 0.27, 0.46, 0.94],
+                [0.56, 0.88, 1.0, 0.98],
                 [1.0, 1.0, 1.0, 1.0],
             )
         } else if btn.visited {
             (
-                [0.08, 0.10, 0.16, 0.82],
-                [0.45, 0.55, 0.68, 0.65],
-                [0.68, 0.76, 0.84, 0.85],
+                [0.07, 0.10, 0.16, 0.84],
+                [0.44, 0.55, 0.70, 0.68],
+                [0.72, 0.80, 0.88, 0.90],
             )
         } else {
             (
-                [0.07, 0.10, 0.18, 0.88],
-                [0.58, 0.68, 0.85, 0.80],
+                [0.06, 0.09, 0.17, 0.88],
+                [0.58, 0.70, 0.86, 0.82],
                 [0.95, 0.97, 1.0, 0.98],
             )
         };
 
-        out.push(QuadCommand::solid_hud(
-            [start_x - 1.0, y - 1.0, btn_w + 2.0, btn_h + 2.0],
-            border,
-        ));
-        out.push(QuadCommand::solid_hud(rect, bg));
+        push_panel_box(out, rect, bg, border, 1.0, 0.26, true);
+        if btn.selected && btn.enabled {
+            out.push(QuadCommand::solid_hud(
+                [start_x, y, 3.0, btn_h],
+                [0.52, 0.92, 1.0, 1.0],
+            ));
+        }
 
-        let prefix = format!("{}. ", row + 1);
-        let full_label = if btn.visited {
-            format!("{prefix}{}  [済]", btn.label)
+        // Right-aligned [済] pill badge when already visited (never concatenated inline)
+        let badge_reserve = if btn.visited {
+            let bw = 22.0;
+            let bh = 12.0;
+            let bx = start_x + btn_w - bw - 6.0;
+            let by = y + (btn_h - bh) * 0.5;
+            push_panel_box(
+                out,
+                [bx, by, bw, bh],
+                [0.10, 0.20, 0.30, 0.90],
+                [0.50, 0.78, 0.98, 0.82],
+                0.7,
+                0.0,
+                false,
+            );
+            atlas.push_plain_text(
+                out,
+                "済",
+                bx + 7.2,
+                by + 2.0,
+                7.2,
+                viewport_scale,
+                [0.68, 0.88, 1.0, 0.96],
+                false,
+            );
+            bw + 12.0
         } else {
-            format!("{prefix}{}", btn.label)
+            8.0
         };
-        let font_size = if count > 5 { 9.5 } else { 10.5 };
+
+        let font_size = if count > 5 { 9.2 } else { 10.2 };
+        let prefix = format!("{}. ", row + 1);
+        let raw_label = format!("{prefix}{}", btn.label);
+        let max_lbl_w = (btn_w - 18.0 - badge_reserve).max(40.0);
+        let fitted = atlas.truncate_plain_text(&raw_label, max_lbl_w, font_size, viewport_scale);
         let ty = y + (btn_h - font_size) * 0.45;
         atlas.push_plain_text(
             out,
-            &full_label,
+            &fitted,
             start_x + 12.0,
             ty,
             font_size,
@@ -618,11 +786,7 @@ pub fn push_ois_choice_ui(
         } else {
             ([0.12, 0.10, 0.22, 0.88], [0.88, 0.48, 0.72, 0.85])
         };
-        out.push(QuadCommand::solid_hud(
-            [x - 1.0, y - 1.0, card_w + 2.0, card_h + 2.0],
-            border,
-        ));
-        out.push(QuadCommand::solid_hud(rect, bg));
+        push_panel_box(out, rect, bg, border, 1.0, 0.24, true);
         let label = if opt.visited {
             format!("O.I.S. #{} [済]", opt.icon_id)
         } else {
@@ -710,7 +874,7 @@ pub fn push_tsukkomi_hud(
     ));
 }
 
-/// Emits a sleek top chapter or system unlock banner.
+/// Emits a sleek, compact top chapter or system unlock ribbon.
 pub fn push_banner_ui(
     out: &mut Vec<QuadCommand>,
     atlas: &mut GlyphAtlas,
@@ -718,30 +882,65 @@ pub fn push_banner_ui(
     alpha: f32,
     viewport_scale: f32,
 ) {
+    push_banner_ui_at(out, atlas, text, alpha, None, 5.0, viewport_scale);
+}
+
+/// Emits a sleek, compact chapter or system unlock ribbon at an optional left edge (`None` =
+/// horizontally centered) and explicit virtual `y` position.
+#[allow(clippy::too_many_arguments)]
+pub fn push_banner_ui_at(
+    out: &mut Vec<QuadCommand>,
+    atlas: &mut GlyphAtlas,
+    text: &str,
+    alpha: f32,
+    left_x: Option<f32>,
+    y: f32,
+    viewport_scale: f32,
+) {
     let a = alpha.clamp(0.0, 1.0);
     if a <= 0.01 || text.is_empty() {
         return;
     }
-    let font_size = 10.5;
-    let tw = atlas.measure_plain_width(text, font_size, viewport_scale);
-    let w = (tw + 28.0).clamp(110.0, VIRTUAL_WIDTH - 32.0);
-    let h = 21.0;
-    let x = (VIRTUAL_WIDTH - w) * 0.5;
-    let y = 10.0;
+    let font_size = 9.0;
+    let max_text_w = match left_x {
+        Some(lx) => (VIRTUAL_WIDTH - lx - 38.0).max(64.0),
+        None => VIRTUAL_WIDTH - 64.0,
+    };
+    let fitted = atlas.truncate_plain_text(text, max_text_w, font_size, viewport_scale);
+    let tw = atlas.measure_plain_width(&fitted, font_size, viewport_scale);
+    let max_w = match left_x {
+        Some(lx) => (VIRTUAL_WIDTH - lx - 12.0).max(96.0),
+        None => VIRTUAL_WIDTH - 32.0,
+    };
+    let w = (tw + 26.0).clamp(96.0, max_w);
+    let h = 16.5;
+    let x = match left_x {
+        Some(lx) => lx,
+        None => (VIRTUAL_WIDTH - w) * 0.5,
+    };
 
+    push_panel_box(
+        out,
+        [x, y, w, h],
+        [0.04, 0.07, 0.14, 0.86 * a],
+        [0.64, 0.82, 1.0, 0.72 * a],
+        0.8,
+        0.22 * a,
+        true,
+    );
     out.push(QuadCommand::solid_hud(
-        [x - 1.0, y - 1.0, w + 2.0, h + 2.0],
-        [0.75, 0.85, 1.0, 0.7 * a],
+        [x, y, 2.5, h],
+        [0.54, 0.86, 1.0, 0.90 * a],
     ));
     out.push(QuadCommand::solid_hud(
-        [x, y, w, h],
-        [0.05, 0.08, 0.16, 0.86 * a],
+        [x + w - 2.5, y, 2.5, h],
+        [0.54, 0.86, 1.0, 0.90 * a],
     ));
     atlas.push_plain_text(
         out,
-        text,
+        &fitted,
         x + (w - tw) * 0.5,
-        y + 4.5,
+        y + 3.5,
         font_size,
         viewport_scale,
         [1.0, 0.98, 0.92, a],
@@ -749,7 +948,7 @@ pub fn push_banner_ui(
     );
 }
 
-/// Emits the PMF cutscene handoff card when `OP 706` (`MOVIE_PLAY`) triggers.
+/// Emits the cutscene playback overlay card when a movie trigger fires without an active video decoder.
 pub fn push_movie_handoff_ui(
     out: &mut Vec<QuadCommand>,
     atlas: &mut GlyphAtlas,
@@ -759,18 +958,22 @@ pub fn push_movie_handoff_ui(
 ) {
     out.push(QuadCommand::solid_hud(
         [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
-        [0.02, 0.03, 0.05, 0.92],
+        [0.02, 0.03, 0.05, 0.90],
     ));
     let card = [70.0, 86.0, 340.0, 96.0];
-    out.push(QuadCommand::solid_hud(
-        [card[0] - 1.0, card[1] - 1.0, card[2] + 2.0, card[3] + 2.0],
-        [0.55, 0.78, 1.0, 0.85],
-    ));
-    out.push(QuadCommand::solid_hud(card, [0.06, 0.09, 0.16, 0.96]));
+    push_panel_box(
+        out,
+        card,
+        [0.05, 0.08, 0.15, 0.95],
+        [0.52, 0.78, 1.0, 0.86],
+        1.0,
+        0.38,
+        true,
+    );
 
     atlas.push_plain_text(
         out,
-        "PMF Cutscene Handoff",
+        "Cutscene Playback",
         card[0] + 18.0,
         card[1] + 14.0,
         12.0,
@@ -778,34 +981,35 @@ pub fn push_movie_handoff_ui(
         [0.65, 0.88, 1.0, 1.0],
         true,
     );
+    let fitted_name = atlas.truncate_plain_text(filename, card[2] - 36.0, 10.5, viewport_scale);
     atlas.push_plain_text(
         out,
-        filename,
+        &fitted_name,
         card[0] + 18.0,
         card[1] + 38.0,
-        11.0,
+        10.5,
         viewport_scale,
         [1.0, 1.0, 1.0, 1.0],
         true,
     );
     let hint = if skippable {
-        "Press Space / Enter / Click to continue (skippable)"
+        "Press Space / Enter / Click to skip cutscene"
     } else {
-        "Press Space / Enter / Click to continue past cutscene"
+        "Press Space / Enter / Click to continue"
     };
     atlas.push_plain_text(
         out,
         hint,
         card[0] + 18.0,
         card[1] + 66.0,
-        8.8,
+        8.6,
         viewport_scale,
         [0.78, 0.84, 0.92, 0.92],
         true,
     );
 }
 
-/// Emits the full-viewport scrollable dialogue backlog overlay.
+/// Emits the full-viewport scrollable dialogue backlog overlay (non-interactive wrapper).
 pub fn push_backlog_overlay_ui(
     out: &mut Vec<QuadCommand>,
     atlas: &mut GlyphAtlas,
@@ -813,6 +1017,39 @@ pub fn push_backlog_overlay_ui(
     scroll_from_bottom: usize,
     viewport_scale: f32,
 ) {
+    let wrapped: Vec<BacklogEntryView<'_>> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| BacklogEntryView {
+            entry_index: i,
+            speaker: e.speaker,
+            line: e.line,
+            voiced: e.voiced,
+            is_playing: false,
+        })
+        .collect();
+    let _ = push_backlog_overlay_interactive(
+        out,
+        atlas,
+        &wrapped,
+        scroll_from_bottom,
+        viewport_scale,
+        false,
+    );
+}
+
+/// Emits the interactive scrollable dialogue backlog overlay with speaker pills,
+/// voiced replay badges, active playback highlight, scrollbar track + thumb, and
+/// touch/desktop-aware header hint. Returns clickable [`UiHitRect`]s for voiced rows
+/// where `index == entry_index`.
+pub fn push_backlog_overlay_interactive(
+    out: &mut Vec<QuadCommand>,
+    atlas: &mut GlyphAtlas,
+    entries: &[BacklogEntryView<'_>],
+    scroll_from_bottom: usize,
+    viewport_scale: f32,
+    touch_mode: bool,
+) -> Vec<UiHitRect> {
     out.push(QuadCommand::solid_hud(
         [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
         [0.03, 0.04, 0.08, 0.92],
@@ -821,19 +1058,32 @@ pub fn push_backlog_overlay_ui(
     // Header bar
     out.push(QuadCommand::solid_hud(
         [0.0, 0.0, VIRTUAL_WIDTH, 22.0],
-        [0.08, 0.12, 0.22, 0.96],
+        [0.07, 0.11, 0.21, 0.96],
     ));
+    out.push(QuadCommand::solid_hud(
+        [0.0, 22.0, VIRTUAL_WIDTH, 1.0],
+        [0.48, 0.76, 1.0, 0.72],
+    ));
+    let hint = if touch_mode {
+        format!(
+            "BACKLOG ({})  —  Tap ♪ to replay  |  Swipe: Scroll  |  Back: Close",
+            entries.len()
+        )
+    } else {
+        format!(
+            "BACKLOG ({})  —  Click ♪ to replay  |  Wheel/Arrows: Scroll  |  B/Esc: Close",
+            entries.len()
+        )
+    };
+    let fitted_hint = atlas.truncate_plain_text(&hint, VIRTUAL_WIDTH - 20.0, 8.0, viewport_scale);
     atlas.push_plain_text(
         out,
-        &format!(
-            "BACKLOG ({} lines)  —  Up/Down/Wheel: Scroll  |  B / Esc: Close",
-            entries.len()
-        ),
+        &fitted_hint,
         12.0,
-        5.5,
-        8.5,
+        5.8,
+        8.0,
         viewport_scale,
-        [0.75, 0.88, 1.0, 1.0],
+        [0.78, 0.90, 1.0, 1.0],
         true,
     );
 
@@ -845,10 +1095,10 @@ pub fn push_backlog_overlay_ui(
             128.0,
             10.5,
             viewport_scale,
-            [0.7, 0.75, 0.82, 0.85],
+            [0.72, 0.76, 0.84, 0.86],
             true,
         );
-        return;
+        return Vec::new();
     }
 
     let visible_slots = 5usize;
@@ -857,42 +1107,128 @@ pub fn push_backlog_overlay_ui(
     let end = entries.len().saturating_sub(clamped_scroll);
     let start = end.saturating_sub(visible_slots);
 
-    let mut y = 28.0;
-    let row_h = 46.0;
+    let row_x = 10.0;
+    let row_w = VIRTUAL_WIDTH - 28.0;
+    let row_h = 43.0;
+    let row_gap = 4.0;
+    let list_top = 28.0;
+    let mut y = list_top;
+    let mut hits = Vec::new();
+
     for item in &entries[start..end] {
-        out.push(QuadCommand::solid_hud(
-            [12.0, y, VIRTUAL_WIDTH - 24.0, row_h - 4.0],
-            [0.07, 0.10, 0.18, 0.86],
-        ));
-        let spk = item.speaker.unwrap_or("—");
-        let spk_label = if item.voiced {
-            format!("♪ {spk}")
+        let rect = [row_x, y, row_w, row_h];
+        let (fill, border) = if item.is_playing {
+            ([0.11, 0.24, 0.34, 0.94], [0.46, 0.92, 1.0, 0.96])
+        } else if item.voiced {
+            ([0.07, 0.11, 0.20, 0.88], [0.42, 0.62, 0.84, 0.74])
         } else {
-            spk.to_string()
+            ([0.06, 0.09, 0.16, 0.84], [0.32, 0.42, 0.58, 0.58])
         };
+        push_panel_box(out, rect, fill, border, 0.8, 0.18, true);
+
+        if item.voiced {
+            hits.push(UiHitRect {
+                index: item.entry_index,
+                rect,
+            });
+            // Voiced replay pill badge (right-aligned in row header)
+            let (badge_lbl, b_fill, b_border, b_col) = if item.is_playing {
+                (
+                    "♪ PLAYING",
+                    [0.14, 0.34, 0.46, 0.96],
+                    [0.52, 0.94, 1.0, 1.0],
+                    [0.92, 1.0, 1.0, 1.0],
+                )
+            } else {
+                (
+                    "▶ ♪ VOICE",
+                    [0.09, 0.16, 0.28, 0.92],
+                    [0.48, 0.74, 0.96, 0.82],
+                    [0.74, 0.90, 1.0, 0.96],
+                )
+            };
+            let bw = atlas.measure_plain_width(badge_lbl, 6.8, viewport_scale) + 10.0;
+            let bx = row_x + row_w - bw - 6.0;
+            let by = y + 3.0;
+            push_panel_box(out, [bx, by, bw, 11.5], b_fill, b_border, 0.7, 0.0, false);
+            atlas.push_plain_text(
+                out,
+                badge_lbl,
+                bx + 5.0,
+                by + 2.0,
+                6.8,
+                viewport_scale,
+                b_col,
+                false,
+            );
+        }
+
+        // Speaker pill badge (left-aligned in row header)
+        let spk = item.speaker.unwrap_or("—");
+        let spk_max_w = if item.voiced { 200.0 } else { 260.0 };
+        let spk_fit = atlas.truncate_plain_text(spk, spk_max_w, 7.6, viewport_scale);
+        let spk_w = (atlas.measure_plain_width(&spk_fit, 7.6, viewport_scale) + 10.0).max(28.0);
+        push_panel_box(
+            out,
+            [row_x + 5.0, y + 3.0, spk_w, 11.5],
+            [0.14, 0.12, 0.06, 0.86],
+            [0.88, 0.74, 0.42, 0.65],
+            0.6,
+            0.0,
+            false,
+        );
         atlas.push_plain_text(
             out,
-            &spk_label,
-            18.0,
-            y + 3.0,
-            8.5,
+            &spk_fit,
+            row_x + 10.0,
+            y + 4.8,
+            7.6,
             viewport_scale,
             [1.0, 0.92, 0.65, 1.0],
-            true,
+            false,
         );
-        atlas.push_dialogue_line(
+
+        atlas.push_dialogue_line_with_options(
             out,
             item.line,
-            18.0,
-            y + 13.0,
-            VIRTUAL_WIDTH - 40.0,
-            9.2,
+            row_x + 8.0,
+            y + 16.5,
+            row_w - 16.0,
+            8.8,
             viewport_scale,
             [0.94, 0.96, 1.0, 0.96],
             None,
+            TextRenderOptions {
+                show_ruby: true,
+                ruby_scale: 0.46,
+                line_height_mult: 1.15,
+                font_scale: 1.0,
+            },
         );
-        y += row_h;
+        y += row_h + row_gap;
     }
+
+    // Scrollbar track & thumb on right edge when history exceeds 1 page
+    if entries.len() > visible_slots {
+        let track_x = VIRTUAL_WIDTH - 10.0;
+        let track_y = list_top;
+        let track_w = 4.0;
+        let track_h = visible_slots as f32 * (row_h + row_gap) - row_gap;
+        out.push(QuadCommand::solid_hud(
+            [track_x, track_y, track_w, track_h],
+            [0.12, 0.16, 0.24, 0.85],
+        ));
+        let ratio = visible_slots as f32 / entries.len() as f32;
+        let thumb_h = (track_h * ratio).clamp(16.0, track_h);
+        let top_frac = start as f32 / max_scroll.max(1) as f32;
+        let thumb_y = track_y + top_frac * (track_h - thumb_h);
+        out.push(QuadCommand::solid_hud(
+            [track_x, thumb_y, track_w, thumb_h],
+            [0.52, 0.82, 1.0, 0.92],
+        ));
+    }
+
+    hits
 }
 
 /// Emits Toradora's interactive `OP 803` MotionPortrait topic & intensity selection menu
@@ -911,30 +1247,27 @@ pub fn push_mp_topic_menu_ui(
     let header_h = 18.0;
     let header_x = 12.0;
     let header_y = 14.0;
-    out.push(QuadCommand::solid_hud(
-        [
-            header_x - 1.0,
-            header_y - 1.0,
-            header_w + 2.0,
-            header_h + 2.0,
-        ],
-        [0.96, 0.68, 0.34, 0.92],
-    ));
-    out.push(QuadCommand::solid_hud(
+    push_panel_box(
+        out,
         [header_x, header_y, header_w, header_h],
         [0.14, 0.08, 0.05, 0.90],
-    ));
+        [0.96, 0.68, 0.34, 0.92],
+        1.0,
+        0.24,
+        true,
+    );
     let title_str = if let Some(topic) = view.expanded_topic_title {
         format!("話題: {topic}  [感情: {}]", view.emotion_label)
     } else {
         format!("会話トピック選択  [感情: {}]", view.emotion_label)
     };
+    let title_fit = atlas.truncate_plain_text(&title_str, header_w - 14.0, 8.4, viewport_scale);
     atlas.push_plain_text(
         out,
-        &title_str,
+        &title_fit,
         header_x + 8.0,
         header_y + 4.0,
-        8.6,
+        8.4,
         viewport_scale,
         [1.0, 0.94, 0.78, 1.0],
         true,
@@ -968,18 +1301,15 @@ pub fn push_mp_topic_menu_ui(
                     [0.92, 0.90, 0.86, 0.95],
                 )
             };
-            out.push(QuadCommand::solid_hud(
-                [start_x - 1.0, y - 1.0, btn_w + 2.0, btn_h + 2.0],
-                border,
-            ));
-            out.push(QuadCommand::solid_hud(rect, bg));
+            push_panel_box(out, rect, bg, border, 1.0, 0.22, true);
             let label = format!("{}. {}", row + 1, opt.label);
+            let fit = atlas.truncate_plain_text(&label, btn_w - 18.0, 9.0, viewport_scale);
             atlas.push_plain_text(
                 out,
-                &label,
+                &fit,
                 start_x + 9.0,
                 y + 6.5,
-                9.2,
+                9.0,
                 viewport_scale,
                 text_col,
                 true,
@@ -1013,18 +1343,15 @@ pub fn push_mp_topic_menu_ui(
                     [0.92, 0.90, 0.88, 0.94],
                 )
             };
-            out.push(QuadCommand::solid_hud(
-                [start_x - 1.0, y - 1.0, btn_w + 2.0, btn_h + 2.0],
-                border,
-            ));
-            out.push(QuadCommand::solid_hud(rect, bg));
+            push_panel_box(out, rect, bg, border, 1.0, 0.22, true);
             let label = format!("{}. {}", row + 1, topic.title);
+            let fit = atlas.truncate_plain_text(&label, btn_w - 18.0, 9.0, viewport_scale);
             atlas.push_plain_text(
                 out,
-                &label,
+                &fit,
                 start_x + 9.0,
                 y + (btn_h - 9.0) * 0.45,
-                9.2,
+                9.0,
                 viewport_scale,
                 text_col,
                 true,
@@ -1055,21 +1382,23 @@ pub fn push_toradora_hud_ui(
         }
     }
     if !parts.is_empty() {
-        let label = parts.join("  |  ");
         let font_size = 8.4;
+        let raw_label = parts.join("  |  ");
+        let label = atlas.truncate_plain_text(&raw_label, 234.0, font_size, viewport_scale);
         let tw = atlas.measure_plain_width(&label, font_size, viewport_scale);
         let w = (tw + 16.0).clamp(64.0, 250.0);
         let h = 16.0;
         let x = 8.0;
         let y = 6.0;
-        out.push(QuadCommand::solid_hud(
-            [x - 1.0, y - 1.0, w + 2.0, h + 2.0],
-            [0.95, 0.72, 0.36, 0.85],
-        ));
-        out.push(QuadCommand::solid_hud(
+        push_panel_box(
+            out,
             [x, y, w, h],
             [0.10, 0.07, 0.05, 0.84],
-        ));
+            [0.95, 0.72, 0.36, 0.85],
+            0.9,
+            0.20,
+            true,
+        );
         atlas.push_plain_text(
             out,
             &label,
@@ -1091,14 +1420,15 @@ pub fn push_toradora_hud_ui(
         let h = 15.0;
         let x = VIRTUAL_WIDTH - w - 8.0;
         let y = 6.0;
-        out.push(QuadCommand::solid_hud(
-            [x - 1.0, y - 1.0, w + 2.0, h + 2.0],
-            [0.52, 0.86, 0.68, 0.84],
-        ));
-        out.push(QuadCommand::solid_hud(
+        push_panel_box(
+            out,
             [x, y, w, h],
             [0.05, 0.12, 0.10, 0.86],
-        ));
+            [0.52, 0.86, 0.68, 0.84],
+            0.9,
+            0.20,
+            true,
+        );
         atlas.push_plain_text(
             out,
             &inv_label,
@@ -1116,20 +1446,22 @@ pub fn push_toradora_hud_ui(
         for pin in view.map_pins {
             let px = (pin.x as f32).clamp(10.0, VIRTUAL_WIDTH - 90.0);
             let py = (pin.y as f32).clamp(24.0, VIRTUAL_HEIGHT - 44.0);
-            let tw = atlas.measure_plain_width(pin.name, 7.8, viewport_scale);
+            let fit_name = atlas.truncate_plain_text(pin.name, 96.0, 7.8, viewport_scale);
+            let tw = atlas.measure_plain_width(&fit_name, 7.8, viewport_scale);
             let w = (tw + 14.0).clamp(44.0, 110.0);
             let h = 14.5;
-            out.push(QuadCommand::solid_hud(
-                [px - 1.0, py - 1.0, w + 2.0, h + 2.0],
-                [1.0, 0.56, 0.34, 0.94],
-            ));
-            out.push(QuadCommand::solid_hud(
+            push_panel_box(
+                out,
                 [px, py, w, h],
                 [0.14, 0.06, 0.08, 0.88],
-            ));
+                [1.0, 0.56, 0.34, 0.94],
+                0.9,
+                0.20,
+                false,
+            );
             atlas.push_plain_text(
                 out,
-                pin.name,
+                &fit_name,
                 px + 7.0,
                 py + 2.8,
                 7.8,
@@ -1139,7 +1471,9 @@ pub fn push_toradora_hud_ui(
             );
         }
         if !view.map_event_labels.is_empty() {
-            let ev_text = format!("イベント: {}", view.map_event_labels.join(" / "));
+            let ev_raw = format!("イベント: {}", view.map_event_labels.join(" / "));
+            let ev_text =
+                atlas.truncate_plain_text(&ev_raw, VIRTUAL_WIDTH - 24.0, 8.2, viewport_scale);
             atlas.push_plain_text(
                 out,
                 &ev_text,
@@ -1156,16 +1490,15 @@ pub fn push_toradora_hud_ui(
     // 4. Expanded Inventory drawer overlay (`ItemList.csv.gz`)
     if view.inventory_open {
         let panel = [36.0, 28.0, VIRTUAL_WIDTH - 72.0, 152.0];
-        out.push(QuadCommand::solid_hud(
-            [
-                panel[0] - 1.0,
-                panel[1] - 1.0,
-                panel[2] + 2.0,
-                panel[3] + 2.0,
-            ],
+        push_panel_box(
+            out,
+            panel,
+            [0.04, 0.08, 0.09, 0.93],
             [0.52, 0.86, 0.68, 0.92],
-        ));
-        out.push(QuadCommand::solid_hud(panel, [0.04, 0.08, 0.09, 0.93]));
+            1.0,
+            0.34,
+            true,
+        );
         atlas.push_plain_text(
             out,
             &format!(
@@ -1193,13 +1526,20 @@ pub fn push_toradora_hud_ui(
         } else {
             let mut y = panel[1] + 24.0;
             for item in view.inventory.iter().take(4) {
-                out.push(QuadCommand::solid_hud(
-                    [panel[0] + 8.0, y, panel[2] - 16.0, 28.0],
+                push_panel_box(
+                    out,
+                    [panel[0] + 8.0, y, panel[2] - 22.0, 28.0],
                     [0.08, 0.14, 0.16, 0.88],
-                ));
+                    [0.36, 0.64, 0.54, 0.52],
+                    0.6,
+                    0.0,
+                    false,
+                );
+                let name_fit =
+                    atlas.truncate_plain_text(item.name, panel[2] - 34.0, 8.6, viewport_scale);
                 atlas.push_plain_text(
                     out,
-                    item.name,
+                    &name_fit,
                     panel[0] + 14.0,
                     y + 3.0,
                     8.6,
@@ -1208,10 +1548,11 @@ pub fn push_toradora_hud_ui(
                     true,
                 );
                 let desc_clean = item.description.replace('＿', " ");
-                let desc_trunc: String = desc_clean.chars().take(46).collect();
+                let desc_fit =
+                    atlas.truncate_plain_text(&desc_clean, panel[2] - 34.0, 7.6, viewport_scale);
                 atlas.push_plain_text(
                     out,
-                    &desc_trunc,
+                    &desc_fit,
                     panel[0] + 14.0,
                     y + 14.5,
                     7.6,
@@ -1220,6 +1561,20 @@ pub fn push_toradora_hud_ui(
                     false,
                 );
                 y += 31.0;
+            }
+            if view.inventory.len() > 4 {
+                let track_h = 121.0;
+                let tx = panel[0] + panel[2] - 9.0;
+                let ty = panel[1] + 24.0;
+                out.push(QuadCommand::solid_hud(
+                    [tx, ty, 3.5, track_h],
+                    [0.10, 0.18, 0.20, 0.85],
+                ));
+                let thumb_h = (track_h * (4.0 / view.inventory.len() as f32)).max(14.0);
+                out.push(QuadCommand::solid_hud(
+                    [tx, ty, 3.5, thumb_h],
+                    [0.52, 0.88, 0.70, 0.90],
+                ));
             }
         }
     }
@@ -1256,23 +1611,29 @@ pub fn push_oreimo_document_ui(
         )
     };
 
-    out.push(QuadCommand::solid_hud(
-        [card[0] - 1.5, card[1] - 1.5, card[2] + 3.0, card[3] + 3.0],
+    push_panel_box(
+        out,
+        card,
+        [0.05, 0.06, 0.11, 0.94],
         border_col,
-    ));
-    out.push(QuadCommand::solid_hud(card, [0.05, 0.06, 0.11, 0.94]));
+        1.2,
+        0.36,
+        true,
+    );
     out.push(QuadCommand::solid_hud(
         [card[0], card[1], card[2], 22.0],
         header_bg,
     ));
 
     let header_title = view.title.unwrap_or(default_header);
+    let fitted_header =
+        atlas.truncate_plain_text(header_title, card[2] - 20.0, 9.4, viewport_scale);
     atlas.push_plain_text(
         out,
-        header_title,
+        &fitted_header,
         card[0] + 10.0,
         card[1] + 5.5,
-        9.6,
+        9.4,
         viewport_scale,
         title_col,
         true,
@@ -1285,9 +1646,10 @@ pub fn push_oreimo_document_ui(
             view.author.unwrap_or("—"),
             view.date.unwrap_or("—")
         );
+        let fitted_meta = atlas.truncate_plain_text(&meta, card[2] - 20.0, 7.8, viewport_scale);
         atlas.push_plain_text(
             out,
-            &meta,
+            &fitted_meta,
             card[0] + 10.0,
             body_y,
             7.8,
@@ -1304,7 +1666,7 @@ pub fn push_oreimo_document_ui(
 
     // Show the most recent lines that fit cleanly inside the popup card
     let max_body_y = card[1] + card[3] - 20.0;
-    let max_w = card[2] - 22.0;
+    let max_w = card[2] - 26.0;
     let skip_old = view.lines.len().saturating_sub(6);
     for raw_line in &view.lines[skip_old..] {
         if body_y >= max_body_y {
@@ -1323,6 +1685,21 @@ pub fn push_oreimo_document_ui(
             None,
         );
         body_y += used_h.max(13.0) + 3.0;
+    }
+
+    if view.lines.len() > 6 {
+        let track_x = card[0] + card[2] - 8.0;
+        let track_y = card[1] + 26.0;
+        let track_h = card[3] - 46.0;
+        out.push(QuadCommand::solid_hud(
+            [track_x, track_y, 3.0, track_h],
+            [0.12, 0.16, 0.24, 0.82],
+        ));
+        let thumb_h = (track_h * (6.0 / view.lines.len() as f32)).clamp(14.0, track_h);
+        out.push(QuadCommand::solid_hud(
+            [track_x, track_y + (track_h - thumb_h), 3.0, thumb_h],
+            [border_col[0], border_col[1], border_col[2], 0.88],
+        ));
     }
 
     let pulse = 0.45 + 0.55 * (blink_phase * 5.0).sin().abs();
@@ -1355,14 +1732,15 @@ pub fn push_ois_hit_indicator_ui(
     let w = (tw + 14.0).clamp(80.0, 200.0);
     let x = (VIRTUAL_WIDTH - w) * 0.5;
     let y = 34.0;
-    out.push(QuadCommand::solid_hud(
-        [x - 1.0, y - 1.0, w + 2.0, 16.0],
-        [1.0, 0.52, 0.80, 0.85 * a],
-    ));
-    out.push(QuadCommand::solid_hud(
+    push_panel_box(
+        out,
         [x, y, w, 14.0],
         [0.16, 0.06, 0.16, 0.86 * a],
-    ));
+        [1.0, 0.52, 0.80, 0.85 * a],
+        0.9,
+        0.18 * a,
+        false,
+    );
     atlas.push_plain_text(
         out,
         &text,
@@ -1376,13 +1754,24 @@ pub fn push_ois_hit_indicator_ui(
 }
 
 /// Emits a slim touch-friendly HUD bar across the top edge of the virtual `480×272` canvas
-/// (Auto, Skip-Read, Backlog, Q.Save, Q.Load, Hide UI, and optional Disc Switch), returning
+/// (Menu, Auto, Skip-Read, Backlog, Q.Save, Q.Load, Hide UI, and optional Disc Switch), returning
 /// interactive virtual `480×272` hit-test rectangles.
 pub fn push_mobile_touch_hud_ui(
     out: &mut Vec<QuadCommand>,
     atlas: &mut GlyphAtlas,
     view: &MobileTouchHudView<'_>,
     viewport_scale: f32,
+) -> Vec<TouchHudHitRect> {
+    push_mobile_touch_hud_ui_with_inset(out, atlas, view, viewport_scale, 0.0)
+}
+
+/// Emits the slim touch-friendly HUD bar with an explicit top safe-area inset in physical pixels.
+pub fn push_mobile_touch_hud_ui_with_inset(
+    out: &mut Vec<QuadCommand>,
+    atlas: &mut GlyphAtlas,
+    view: &MobileTouchHudView<'_>,
+    viewport_scale: f32,
+    top_inset_px: f32,
 ) -> Vec<TouchHudHitRect> {
     let mut items: Vec<(TouchHudButton, String, bool)> = vec![
         (TouchHudButton::Menu, "MENU".into(), false),
@@ -1401,21 +1790,21 @@ pub fn push_mobile_touch_hud_ui(
         items.push((TouchHudButton::SwitchDisc, label, false));
     }
 
-    let bar_h = 16.0;
-    let gap = 3.0;
-    let pad_x = 4.0;
+    let bar_h = 17.5;
+    let gap = 3.5;
+    let pad_x = 5.0;
     let font_size = 7.0;
 
-    // Right-aligned compact pills so they don't collide with Toradora's top-left location badge
     let widths: Vec<f32> = items
         .iter()
         .map(|(_, lbl, _)| {
-            (atlas.measure_plain_width(lbl, font_size, viewport_scale) + 10.0).max(32.0)
+            (atlas.measure_plain_width(lbl, font_size, viewport_scale) + 12.0).max(34.0)
         })
         .collect();
     let total_w: f32 = widths.iter().sum::<f32>() + (items.len().saturating_sub(1) as f32) * gap;
     let mut x = (VIRTUAL_WIDTH - pad_x - total_w).max(4.0);
-    let y = 4.0;
+    let safe_y = (top_inset_px.max(0.0) / viewport_scale.max(0.5)).clamp(0.0, 28.0);
+    let y = 4.0 + safe_y;
 
     let mut hits = Vec::with_capacity(items.len());
     for ((btn, label, active), w) in items.into_iter().zip(widths) {
@@ -1423,28 +1812,30 @@ pub fn push_mobile_touch_hud_ui(
         hits.push(TouchHudHitRect { button: btn, rect });
         let (bg, border, text_col) = if active {
             (
-                [0.14, 0.34, 0.46, 0.90],
-                [0.48, 0.90, 1.0, 0.95],
+                [0.14, 0.34, 0.48, 0.92],
+                [0.50, 0.92, 1.0, 0.98],
                 [1.0, 1.0, 1.0, 1.0],
             )
         } else {
             (
-                [0.05, 0.08, 0.14, 0.78],
-                [0.52, 0.62, 0.78, 0.68],
-                [0.88, 0.92, 0.98, 0.95],
+                [0.05, 0.08, 0.14, 0.80],
+                [0.52, 0.64, 0.80, 0.72],
+                [0.90, 0.94, 1.0, 0.96],
             )
         };
-        out.push(QuadCommand::solid_hud(
-            [x - 0.5, y - 0.5, w + 1.0, bar_h + 1.0],
-            border,
-        ));
-        out.push(QuadCommand::solid_hud(rect, bg));
+        push_panel_box(out, rect, bg, border, 0.7, 0.18, active);
+        if active {
+            out.push(QuadCommand::solid_hud(
+                [x + 3.0, y + bar_h - 1.6, w - 6.0, 1.2],
+                [0.52, 0.94, 1.0, 1.0],
+            ));
+        }
         let tw = atlas.measure_plain_width(&label, font_size, viewport_scale);
         atlas.push_plain_text(
             out,
             &label,
             x + (w - tw) * 0.5,
-            y + 4.0,
+            y + 4.8,
             font_size,
             viewport_scale,
             text_col,
@@ -1690,5 +2081,133 @@ mod tests {
         assert_eq!(hud_hits[0].button, TouchHudButton::Menu);
         assert_eq!(hud_hits[1].button, TouchHudButton::Auto);
         assert_eq!(hud_hits[7].button, TouchHudButton::SwitchDisc);
+    }
+
+    #[test]
+    fn dialogue_status_badges_sit_above_box_and_never_overlap_text() {
+        let mut atlas = GlyphAtlas::new(JapaneseFont::fallback());
+        let line = DialogueLine::parse("長い台詞をテストするためのテキスト行です。");
+        let mut quads = Vec::new();
+        push_dialogue_box_ui(
+            &mut quads,
+            &mut atlas,
+            &DialogueBoxView {
+                speaker: Some("非常に長いキャラクター名のテスト用スピーカーネームプレート"),
+                line: &line,
+                revealed_chars: 100,
+                typewriter_complete: true,
+                is_notice: false,
+                already_read: true,
+                window_alpha: 1.0,
+                auto_mode: true,
+                skip_read_mode: true,
+                voice_mouth_open: 0.8,
+                text_left_inset: 64.0,
+            },
+            2.0,
+            0.3,
+        );
+
+        let glyph_ys: Vec<f32> = quads
+            .iter()
+            .filter(|q| matches!(q.texture, TextureRef::GlyphAtlas))
+            .map(|q| q.rect[1])
+            .collect();
+        // Badges & speaker nameplate live strictly above box_y (188.0), while body text starts >= 198.0
+        let any_in_danger_zone = quads.iter().any(|q| {
+            matches!(q.texture, TextureRef::GlyphAtlas) && q.rect[1] >= 186.5 && q.rect[1] < 197.0
+        });
+        assert!(
+            !any_in_danger_zone,
+            "glyph collided between box top and line 1"
+        );
+        assert!(
+            glyph_ys.iter().any(|&y| y < 186.0),
+            "expected badges/nameplate above box_y"
+        );
+        // With text_left_inset = 64.0, dialogue text must start past box_x + 12 + 64 = 88.0
+        let body_glyphs: Vec<&QuadCommand> = quads
+            .iter()
+            .filter(|q| {
+                matches!(q.texture, TextureRef::GlyphAtlas)
+                    && q.rect[1] >= 197.0
+                    && q.rect[0] < 440.0
+            })
+            .collect();
+        assert!(!body_glyphs.is_empty());
+        assert!(body_glyphs.iter().all(|q| q.rect[0] >= 86.0));
+    }
+
+    #[test]
+    fn interactive_backlog_returns_hit_rects_only_for_voiced_rows() {
+        let mut atlas = GlyphAtlas::new(JapaneseFont::fallback());
+        let l1 = DialogueLine::parse("台詞1");
+        let l2 = DialogueLine::parse("台詞2");
+        let l3 = DialogueLine::parse("台詞3");
+        let mut quads = Vec::new();
+        let hits = push_backlog_overlay_interactive(
+            &mut quads,
+            &mut atlas,
+            &[
+                BacklogEntryView {
+                    entry_index: 10,
+                    speaker: Some("A"),
+                    line: &l1,
+                    voiced: true,
+                    is_playing: false,
+                },
+                BacklogEntryView {
+                    entry_index: 11,
+                    speaker: None,
+                    line: &l2,
+                    voiced: false,
+                    is_playing: false,
+                },
+                BacklogEntryView {
+                    entry_index: 12,
+                    speaker: Some("B"),
+                    line: &l3,
+                    voiced: true,
+                    is_playing: true,
+                },
+            ],
+            0,
+            2.0,
+            true,
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].index, 10);
+        assert_eq!(hits[1].index, 12);
+        assert!(hits[0].contains(hits[0].rect[0] + 10.0, hits[0].rect[1] + 10.0));
+    }
+
+    #[test]
+    fn banner_ui_at_positions_left_aligned_below_touch_hud() {
+        let mut atlas = GlyphAtlas::new(JapaneseFont::fallback());
+        let mut centered = Vec::new();
+        push_banner_ui(&mut centered, &mut atlas, "Chapter 1", 1.0, 2.0);
+        let c_glyph = centered
+            .iter()
+            .find(|q| matches!(q.texture, TextureRef::GlyphAtlas))
+            .unwrap();
+        assert!(c_glyph.rect[0] > 100.0);
+        assert!((c_glyph.rect[1] - 8.5).abs() < 1.5);
+
+        let mut offset = Vec::new();
+        push_banner_ui_at(
+            &mut offset,
+            &mut atlas,
+            "Chapter 1",
+            1.0,
+            Some(8.0),
+            25.0,
+            2.0,
+        );
+        let o_glyph = offset
+            .iter()
+            .find(|q| matches!(q.texture, TextureRef::GlyphAtlas))
+            .unwrap();
+        assert!(o_glyph.rect[0] >= 8.0 && o_glyph.rect[0] < 80.0);
+        assert!((o_glyph.rect[1] - 28.5).abs() < 1.5);
     }
 }

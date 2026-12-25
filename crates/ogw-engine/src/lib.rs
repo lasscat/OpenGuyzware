@@ -56,8 +56,9 @@ pub use gen3_catalog::{
     Gen3SnsRouteCatalog, Gen3StageCatalogEntry,
 };
 pub use player::{
-    dispatch_audio_cues, AudioOutputBackend, GalleryTab, NullAudioBackend, PlayerAction,
-    PlayerOverlayMode, TitleMenuItem, ToradoraExtraTab, VnPlayerCore,
+    dispatch_audio_cues, AudioOutputBackend, GalleryTab, NullAudioBackend, PendingConfirmAction,
+    PlayerAction, PlayerOverlayMode, TitleMenuItem, ToradoraExtraTab, VnPlayerCore,
+    SAVE_SLOT_COUNT, SAVE_TOTAL_ROWS,
 };
 pub use portrait::{
     ComposedPortraitSprite, ExpressionFrameLayers, Live2dPortraitActor, MotionPortraitActor,
@@ -69,11 +70,13 @@ pub use profile::{
     PSP_VIRTUAL_HEIGHT, PSP_VIRTUAL_WIDTH,
 };
 pub use save::{
-    build_dialogue_preview, format_play_time, AnohanaSubsystemState, BacklogEntry,
-    HaganaiAaaBubbleState, HaganaiAaaSlotBinding, HaganaiKeywordRecord, HaganaiSubsystemState,
-    HennekoSubsystemState, InventoryItem, OokamiSubsystemState, OreimoDocumentKind,
-    OreimoDocumentPopup, SaveManager, SaveSlotInfo, SaveSnapshot, Sos2State, SosState, SystemSave,
-    ToaruSubsystemState, TownMapPin, SAVE_THUMB_HEIGHT, SAVE_THUMB_WIDTH,
+    build_dialogue_preview, build_dialogue_preview_clean, format_play_time, format_saved_timestamp,
+    AnohanaSubsystemState, BacklogEntry, HaganaiAaaBubbleState, HaganaiAaaSlotBinding,
+    HaganaiKeywordRecord, HaganaiSubsystemState, HennekoSubsystemState, InventoryItem,
+    OokamiSubsystemState, OreimoDocumentKind, OreimoDocumentPopup, SaveManager, SaveSlotInfo,
+    SaveSnapshot, SavedGen3ActorState, SavedGen3ChatPanelState, SavedGen3State, SavedLayerState,
+    Sos2State, SosState, SystemSave, ToaruSubsystemState, TownMapPin, SAVE_THUMB_HEIGHT,
+    SAVE_THUMB_WIDTH,
 };
 pub use scene::{
     character_key_for_mp_bundle, count_visible_chars, decode_fade_rgb, gen3_face_expr_alias,

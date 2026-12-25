@@ -3194,9 +3194,9 @@ impl SceneAssetResolver {
         &self.first_dat_sharing_names
     }
 
-    /// Resolves the best real Title Screen backdrop GIM from `image_title` (e.g. `tt_bgak.gim.gz`,
-    /// `tt_bgka.gim.gz`, `tt_bg.gim.gz`, `image_block_title.dat/title_chara.gim.gz`, `image_music.dat/ABG01.gim.gz`)
-    /// or `first.dat/logo` fallback.
+    /// Resolves the best real Title Screen backdrop GIM from `image_title` (e.g. `id_bg.gim.gz`,
+    /// `image_music.dat/ABG01.gim.gz`, `tt_bgka.gim.gz`) or landscape opaque `first.dat/logo` fallback.
+    /// Excludes minigame/block-breaker containers, portrait/narrow UI sprites, and alpha masks.
     pub fn resolve_title_backdrop(
         &mut self,
         vfs: &mut MountedVfs,
@@ -3299,55 +3299,69 @@ impl SceneAssetResolver {
         }
 
         let preferred_names = [
-            "tt_bgak.gim.gz",
+            "id_bg.gim.gz",
+            "abg01.gim.gz",
             "tt_bgka.gim.gz",
             "tt_bgro.gim.gz",
             "tt_bgky1.gim.gz",
+            "tt_bgak.gim.gz",
             "tt_bg.gim.gz",
             "et_bg.gim.gz",
-            "title_chara.gim.gz",
-            "abg01.gim.gz",
         ];
-        let found_entry: Option<SeekmapEntry> = vfs.seekmap().and_then(|map| {
-            preferred_names
-                .iter()
-                .find_map(|want| {
-                    map.leaf_entries()
-                        .find(|e| e.name.eq_ignore_ascii_case(want))
-                        .cloned()
-                })
-                .or_else(|| {
-                    // Gen 2.0b fallback: first `.gim`/`.gim.gz` inside any `title` container
-                    map.leaf_entries()
-                        .find(|e| {
-                            let pl = e.path.to_ascii_lowercase();
-                            let nl = e.name.to_ascii_lowercase();
-                            pl.contains("title")
-                                && (nl.ends_with(".gim") || nl.ends_with(".gim.gz"))
-                        })
-                        .cloned()
-                })
-        });
-        if let Some(entry) = found_entry {
-            let raw = vfs.read_seekmap_entry(&entry)?;
-            let layers = decode_gim_or_bundle(&entry.path, &raw)?;
-            return Ok(Some(ResolvedGimAsset {
-                path: entry.path,
-                layers: Arc::new(layers),
-            }));
+        let mut candidate_entries: Vec<SeekmapEntry> = Vec::new();
+        if let Some(map) = vfs.seekmap() {
+            for want in preferred_names {
+                if let Some(e) = map
+                    .leaf_entries()
+                    .find(|e| {
+                        let pl = e.path.to_ascii_lowercase();
+                        e.name.eq_ignore_ascii_case(want) && !is_excluded_title_backdrop_path(&pl)
+                    })
+                    .cloned()
+                {
+                    candidate_entries.push(e);
+                }
+            }
+            for e in map.leaf_entries() {
+                let pl = e.path.to_ascii_lowercase();
+                let nl = e.name.to_ascii_lowercase();
+                if pl.contains("title")
+                    && (nl.ends_with(".gim") || nl.ends_with(".gim.gz"))
+                    && !is_excluded_title_backdrop_path(&pl)
+                    && !is_excluded_title_backdrop_name(&nl)
+                    && !candidate_entries.iter().any(|c| c.path == e.path)
+                {
+                    candidate_entries.push(e.clone());
+                }
+            }
         }
-        // Fallback: first GIM in `first.dat/logo`
+        for entry in candidate_entries {
+            if let Ok(raw) = vfs.read_seekmap_entry(&entry) {
+                if let Ok(layers) = decode_gim_or_bundle(&entry.path, &raw) {
+                    if layers.first().is_some_and(is_valid_title_backdrop_image) {
+                        return Ok(Some(ResolvedGimAsset {
+                            path: entry.path,
+                            layers: Arc::new(layers),
+                        }));
+                    }
+                }
+            }
+        }
+        // Fallback: first landscape opaque GIM in `first.dat/logo`
         if let Ok(first) = vfs.first_dat() {
             if let Ok(logo) = first.open_nested("logo") {
                 for (i, e) in logo.entries().iter().enumerate() {
                     let low = e.name.to_ascii_lowercase();
                     if low.ends_with(".gim") || low.ends_with(".gim.gz") {
                         let raw = logo.entry_bytes(i)?.to_vec();
-                        let layers = decode_gim_or_bundle(&e.name, &raw)?;
-                        return Ok(Some(ResolvedGimAsset {
-                            path: format!("first.dat/logo/{}", e.name),
-                            layers: Arc::new(layers),
-                        }));
+                        if let Ok(layers) = decode_gim_or_bundle(&e.name, &raw) {
+                            if layers.first().is_some_and(is_valid_title_backdrop_image) {
+                                return Ok(Some(ResolvedGimAsset {
+                                    path: format!("first.dat/logo/{}", e.name),
+                                    layers: Arc::new(layers),
+                                }));
+                            }
+                        }
                     }
                 }
             }
@@ -3381,7 +3395,7 @@ impl SceneAssetResolver {
             if let Some(entry) = found_title_logo {
                 if let Ok(raw) = vfs.read_seekmap_entry(&entry) {
                     if let Ok(layers) = decode_gim_or_bundle(&entry.name, &raw) {
-                        if !layers.is_empty() {
+                        if layers.first().is_some_and(is_valid_title_logo_image) {
                             return Ok(Some(ResolvedGimAsset {
                                 path: entry.path,
                                 layers: Arc::new(layers),
@@ -3395,29 +3409,40 @@ impl SceneAssetResolver {
             return Ok(None);
         }
         let preferred_seekmap = ["sg_title_logo.gim.gz", "logo.gim.gz"];
-        let found_entry: Option<SeekmapEntry> = vfs.seekmap().and_then(|map| {
-            preferred_seekmap.iter().find_map(|want| {
-                map.leaf_entries()
-                    .find(|e| {
-                        e.name.eq_ignore_ascii_case(want)
-                            && e.path.to_ascii_lowercase().contains("title")
-                    })
-                    .cloned()
-            })
-        });
-        if let Some(entry) = found_entry {
-            let raw = vfs.read_seekmap_entry(&entry)?;
-            let layers = decode_gim_or_bundle(&entry.path, &raw)?;
-            return Ok(Some(ResolvedGimAsset {
-                path: entry.path,
-                layers: Arc::new(layers),
-            }));
+        let mut candidate_entries: Vec<SeekmapEntry> = Vec::new();
+        if let Some(map) = vfs.seekmap() {
+            for want in preferred_seekmap {
+                for entry in map.leaf_entries() {
+                    let pl = entry.path.to_ascii_lowercase();
+                    if entry.name.eq_ignore_ascii_case(want)
+                        && pl.contains("title")
+                        && !is_excluded_title_logo_path(&pl)
+                        && !candidate_entries.iter().any(|c| c.path == entry.path)
+                    {
+                        candidate_entries.push(entry.clone());
+                    }
+                }
+            }
+        }
+        for entry in candidate_entries {
+            if let Ok(raw) = vfs.read_seekmap_entry(&entry) {
+                if let Ok(layers) = decode_gim_or_bundle(&entry.path, &raw) {
+                    if layers.first().is_some_and(is_valid_title_logo_image) {
+                        return Ok(Some(ResolvedGimAsset {
+                            path: entry.path,
+                            layers: Arc::new(layers),
+                        }));
+                    }
+                }
+            }
         }
         if let Some(img) = self.load_ui_atlas(vfs, "sg_logo")? {
-            return Ok(Some(ResolvedGimAsset {
-                path: "first.dat/image_sharing/sg_logo".into(),
-                layers: Arc::new(vec![(*img).clone()]),
-            }));
+            if is_valid_title_logo_image(&img) {
+                return Ok(Some(ResolvedGimAsset {
+                    path: "first.dat/image_sharing/sg_logo".into(),
+                    layers: Arc::new(vec![(*img).clone()]),
+                }));
+            }
         }
         if let Ok(first) = vfs.first_dat() {
             if let Ok(logo) = first.open_nested("logo") {
@@ -3427,11 +3452,14 @@ impl SceneAssetResolver {
                         && (low.ends_with(".gim") || low.ends_with(".gim.gz"))
                     {
                         let raw = logo.entry_bytes(i)?.to_vec();
-                        let layers = decode_gim_or_bundle(&e.name, &raw)?;
-                        return Ok(Some(ResolvedGimAsset {
-                            path: format!("first.dat/logo/{}", e.name),
-                            layers: Arc::new(layers),
-                        }));
+                        if let Ok(layers) = decode_gim_or_bundle(&e.name, &raw) {
+                            if layers.first().is_some_and(is_valid_title_logo_image) {
+                                return Ok(Some(ResolvedGimAsset {
+                                    path: format!("first.dat/logo/{}", e.name),
+                                    layers: Arc::new(layers),
+                                }));
+                            }
+                        }
                     }
                 }
             }
@@ -4700,6 +4728,99 @@ fn decode_bank_entry_cached(
     }))
 }
 
+fn is_excluded_title_backdrop_path(path_lower: &str) -> bool {
+    path_lower.contains("image_block")
+        || path_lower.contains("block_title")
+        || path_lower.contains("minigame")
+        || path_lower.contains("/logo/")
+}
+
+fn is_excluded_title_logo_path(path_lower: &str) -> bool {
+    path_lower.contains("image_block")
+        || path_lower.contains("block_title")
+        || path_lower.contains("minigame")
+}
+
+fn is_valid_title_logo_image(img: &DecodedGim) -> bool {
+    if img.width == 0 || img.height == 0 {
+        return false;
+    }
+    if img.height > img.width && img.height as f32 > img.width as f32 * 1.15 {
+        return false;
+    }
+    let total = (img.width as usize).saturating_mul(img.height as usize);
+    if total == 0 || img.rgba.len() < total * 4 {
+        return false;
+    }
+    // Reject opaque full-rectangle splash cards (require meaningful alpha transparency).
+    let opaque = img
+        .rgba
+        .chunks_exact(4)
+        .take(total)
+        .filter(|px| px[3] >= 220)
+        .count();
+    opaque.saturating_mul(100) / total < 96
+}
+
+fn is_excluded_title_backdrop_name(name_lower: &str) -> bool {
+    const EXCLUDED_SUBSTRS: &[&str] = &[
+        "logo",
+        "cursor",
+        "cursol",
+        "icon",
+        "slider",
+        "thumb",
+        "help",
+        "menu",
+        "button",
+        "pointer",
+        "bar.",
+        "line.",
+        "star.",
+        "plus.",
+        "select",
+        "copyright",
+        "chara",
+        "empty",
+        "blank",
+        "focus",
+        "item",
+        "window",
+        "disc",
+        "new.",
+        "page.",
+        "start.",
+        "go.",
+        "scg",
+        "ex_",
+    ];
+    EXCLUDED_SUBSTRS.iter().any(|s| name_lower.contains(s))
+}
+
+fn is_valid_title_backdrop_image(img: &DecodedGim) -> bool {
+    if img.width < 320 || img.height < 180 || img.width < img.height {
+        return false;
+    }
+    let total = (img.width as usize).saturating_mul(img.height as usize);
+    if total == 0 || img.rgba.len() < total * 4 {
+        return false;
+    }
+    let mut opaque = 0usize;
+    let mut pure_white = 0usize;
+    for px in img.rgba.chunks_exact(4).take(total) {
+        if px[3] >= 220 {
+            opaque += 1;
+            if px[0] >= 245 && px[1] >= 245 && px[2] >= 245 {
+                pure_white += 1;
+            }
+        }
+    }
+    let opaque_ratio = opaque as f32 / total as f32;
+    let white_ratio = pure_white as f32 / total as f32;
+    // Reject alpha-mask overlays (<75% opaque) and blank/nearly-white cutout canvases (>80% pure white).
+    opaque_ratio >= 0.75 && white_ratio <= 0.80
+}
+
 #[allow(dead_code)]
 fn inspect_bank_entry(
     vfs: &MountedVfs,
@@ -5271,5 +5392,117 @@ mod ano_tests {
         assert_eq!(resolve_cached_awb_index(&entries, &cue_to_idx, 10), Some(0));
         assert_eq!(resolve_cached_awb_index(&entries, &cue_to_idx, 1), Some(1));
         assert_eq!(resolve_cached_awb_index(&entries, &cue_to_idx, 99), None);
+    }
+
+    #[test]
+    fn title_backdrop_filters_reject_minigames_masks_and_portrait_sprites() {
+        assert!(is_excluded_title_backdrop_path(
+            "resource.dat/image_block.dat/image_block_title.dat/title_chara.gim.gz"
+        ));
+        assert!(!is_excluded_title_backdrop_path(
+            "res.dat/image_title/image_title/id_bg.gim.gz"
+        ));
+        assert!(is_excluded_title_backdrop_name("sg_title_logo.gim.gz"));
+        assert!(is_excluded_title_backdrop_name("ex_thu_01.gim.gz"));
+        assert!(!is_excluded_title_backdrop_name("id_bg.gim.gz"));
+
+        let portrait = DecodedGim {
+            width: 128,
+            height: 256,
+            rgba: vec![255; 128 * 256 * 4],
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        assert!(!is_valid_title_backdrop_image(&portrait));
+
+        let mask = DecodedGim {
+            width: 512,
+            height: 272,
+            rgba: vec![0; 512 * 272 * 4],
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        assert!(!is_valid_title_backdrop_image(&mask));
+
+        let mut landscape = DecodedGim {
+            width: 512,
+            height: 272,
+            rgba: vec![255; 512 * 272 * 4],
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        // Give it a dark sky color so it isn't mostly flat white.
+        for px in landscape.rgba.as_chunks_mut::<4>().0 {
+            *px = [64, 140, 220, 255];
+        }
+        assert!(is_valid_title_backdrop_image(&landscape));
+    }
+
+    #[test]
+    fn title_logo_filters_reject_minigame_and_vertical_sprites() {
+        assert!(is_excluded_title_logo_path(
+            "resource.dat/image_block.dat/image_block_title.dat/logo.gim.gz"
+        ));
+        assert!(is_excluded_title_logo_path(
+            "resource.dat/minigame/title/logo.gim.gz"
+        ));
+        assert!(!is_excluded_title_logo_path(
+            "res.dat/image_title/sg_title_logo.gim.gz"
+        ));
+
+        let make_logo_rgba = |w: u32, h: u32, fill_ratio_pct: usize| -> Vec<u8> {
+            let total = (w as usize) * (h as usize);
+            let opaque_count = total * fill_ratio_pct / 100;
+            let mut rgba = vec![0u8; total * 4];
+            for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+                if i < opaque_count {
+                    px.copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+            rgba
+        };
+
+        let vertical = DecodedGim {
+            width: 128,
+            height: 256,
+            rgba: make_logo_rgba(128, 256, 35),
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        assert!(!is_valid_title_logo_image(&vertical));
+
+        let opaque_splash = DecodedGim {
+            width: 480,
+            height: 272,
+            rgba: make_logo_rgba(480, 272, 100),
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        assert!(!is_valid_title_logo_image(&opaque_splash));
+
+        let horizontal = DecodedGim {
+            width: 320,
+            height: 120,
+            rgba: make_logo_rgba(320, 120, 35),
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        assert!(is_valid_title_logo_image(&horizontal));
+
+        let near_square = DecodedGim {
+            width: 100,
+            height: 110,
+            rgba: make_logo_rgba(100, 110, 50),
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        assert!(is_valid_title_logo_image(&near_square));
     }
 }

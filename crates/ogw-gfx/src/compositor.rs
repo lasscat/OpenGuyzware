@@ -772,10 +772,14 @@ fn fs_post(in: PostVertexOut) -> @location(0) vec4<f32> {
         rgb = rgb * factor;
     }
 
-    // Full-screen flash blend (`OP 203`)
+    // Full-screen flash blend (`OP 203`) with smooth S-curve easing and soft non-clipping lift
     let flash_a = clamp(u_post.flash_rgba.a, 0.0, 1.0);
     if (flash_a > 0.001) {
-        rgb = clamp(mix(rgb, u_post.flash_rgba.rgb, flash_a) + u_post.flash_rgba.rgb * (flash_a * 0.2), vec3<f32>(0.0), vec3<f32>(1.0));
+        let eased = flash_a * flash_a * (3.0 - 2.0 * flash_a);
+        let flash_rgb = clamp(u_post.flash_rgba.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        let blended = mix(rgb, flash_rgb, eased);
+        let soft_lift = (1.0 - blended) * flash_rgb * (eased * (1.0 - eased) * 0.6);
+        rgb = clamp(blended + soft_lift, vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
     return vec4<f32>(rgb, 1.0);
@@ -1524,6 +1528,12 @@ impl SceneCompositor {
         self.has_rendered_scene_rt = false;
     }
 
+    /// Invalidates the cached previous-scene transition snapshot so jumps, save loads,
+    /// or returns to the title screen never wipe or crossfade from a stale prior scene.
+    pub fn invalidate_transition_snapshot(&mut self) {
+        self.has_rendered_scene_rt = false;
+    }
+
     /// Uploads or updates the dynamic HiDPI glyph atlas texture.
     pub fn update_glyph_atlas(
         &mut self,
@@ -1611,7 +1621,15 @@ impl SceneCompositor {
     ) {
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
-        let steps = build_render_steps(viewport, camera, commands, &mut vertices, &mut indices);
+        let srgb_ui = self.surface_format.is_srgb();
+        let steps = build_render_steps(
+            viewport,
+            camera,
+            commands,
+            srgb_ui,
+            &mut vertices,
+            &mut indices,
+        );
         self.upload_geometry(device, queue, &vertices, &indices);
 
         let surf_w = viewport.surface_width.round().max(1.0) as u32;
@@ -1685,10 +1703,12 @@ impl SceneCompositor {
         // Upload both scene + UI geometry into one shared VBO/IBO so buffer writes never alias
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
+        let srgb_ui = self.surface_format.is_srgb();
         let scene_steps = build_render_steps(
             viewport,
             camera,
             scene_commands,
+            srgb_ui,
             &mut vertices,
             &mut indices,
         );
@@ -1696,12 +1716,21 @@ impl SceneCompositor {
             viewport,
             CameraTransform::default(),
             ui_commands,
+            srgb_ui,
             &mut vertices,
             &mut indices,
         );
         self.upload_geometry(device, queue, &vertices, &indices);
 
-        let uniforms = post_effect.to_uniforms();
+        let mut uniforms = post_effect.to_uniforms();
+        if srgb_ui {
+            uniforms.transition_color[0] = srgb_to_linear(uniforms.transition_color[0]);
+            uniforms.transition_color[1] = srgb_to_linear(uniforms.transition_color[1]);
+            uniforms.transition_color[2] = srgb_to_linear(uniforms.transition_color[2]);
+            uniforms.flash_rgba[0] = srgb_to_linear(uniforms.flash_rgba[0]);
+            uniforms.flash_rgba[1] = srgb_to_linear(uniforms.flash_rgba[1]);
+            uniforms.flash_rgba[2] = srgb_to_linear(uniforms.flash_rgba[2]);
+        }
         queue.write_buffer(&self.post_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
         self.ensure_depth_target(device, surf_w, surf_h);
@@ -2150,6 +2179,172 @@ impl SceneCompositor {
             crop_w, crop_h, &rgba, dst_w, dst_h,
         ))
     }
+
+    /// Captures a post-effect, pre-UI scene thumbnail by running the fullscreen post-effect
+    /// pass into a temporary offscreen target without mutating compositor render targets or
+    /// pass state. Returns `RGBA8888` bytes of size `dst_w * dst_h * 4`.
+    pub fn capture_post_effect_thumbnail_rgba(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Option<Vec<u8>> {
+        if !self.has_rendered_scene_rt || dst_w == 0 || dst_h == 0 {
+            return None;
+        }
+        let rt = self.scene_rt.as_ref()?;
+        let post_bg = self.post_bind_group.as_ref()?;
+        let is_bgra = matches!(
+            self.surface_format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let is_rgba = matches!(
+            self.surface_format,
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb
+        );
+        if !is_bgra && !is_rgba {
+            return None;
+        }
+
+        // Render up to 2× target resolution (capped by scene_rt) for crisp bilinear downscaling.
+        let render_w = dst_w.saturating_mul(2).clamp(1, rt.width.max(1));
+        let render_h = dst_h.saturating_mul(2).clamp(1, rt.height.max(1));
+        let temp_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ogw-gfx-post-thumb-rt"),
+            size: wgpu::Extent3d {
+                width: render_w,
+                height: render_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.surface_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let temp_view = temp_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let unpadded_bpr = render_w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let buf_size = u64::from(padded_bpr) * u64::from(render_h);
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ogw-gfx-post-thumb-readback"),
+            size: buf_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ogw-gfx-post-thumb-encoder"),
+        });
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ogw-gfx-post-thumb-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &temp_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+            rpass.set_pipeline(&self.pipeline_post);
+            rpass.set_bind_group(0, post_bg, &[]);
+            rpass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &temp_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(render_h),
+                },
+            },
+            wgpu::Extent3d {
+                width: render_w,
+                height: render_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        if rx.recv().ok()?.is_err() {
+            return None;
+        }
+
+        let mapped = slice.get_mapped_range();
+        let mut rgba = vec![0u8; (render_w as usize) * (render_h as usize) * 4];
+        for y in 0..render_h as usize {
+            let src_row =
+                &mapped[y * padded_bpr as usize..y * padded_bpr as usize + unpadded_bpr as usize];
+            let dst_row = &mut rgba[y * unpadded_bpr as usize..(y + 1) * unpadded_bpr as usize];
+            if is_bgra {
+                for (s, d) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = s[3];
+                }
+            } else {
+                dst_row.copy_from_slice(src_row);
+            }
+        }
+        drop(mapped);
+        staging.unmap();
+
+        if render_w == dst_w && render_h == dst_h {
+            Some(rgba)
+        } else {
+            Some(crate::image_io::downscale_rgba_bilinear(
+                render_w, render_h, &rgba, dst_w, dst_h,
+            ))
+        }
+    }
+}
+
+/// Converts a single sRGB channel (`0.0..=1.0`) to linear light space.
+pub fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Converts an sRGB RGBA color to linear RGB while preserving straight alpha unchanged.
+pub fn srgb_to_linear_rgba(color: [f32; 4]) -> [f32; 4] {
+    [
+        srgb_to_linear(color[0]),
+        srgb_to_linear(color[1]),
+        srgb_to_linear(color[2]),
+        color[3],
+    ]
 }
 
 fn compute_scissor_rect(viewport: ViewportRect, surf_w: u32, surf_h: u32) -> [u32; 4] {
@@ -2168,6 +2363,7 @@ fn build_render_steps(
     viewport: ViewportRect,
     camera: CameraTransform,
     commands: &[DrawCommand],
+    srgb_ui_colors: bool,
     vertices: &mut Vec<CompositorVertex>,
     indices: &mut Vec<u32>,
 ) -> Vec<RenderStep> {
@@ -2189,6 +2385,7 @@ fn build_render_steps(
                         viewport,
                         camera,
                         inner,
+                        srgb_ui_colors,
                         vertices,
                         indices,
                         &mut current_batches,
@@ -2200,6 +2397,7 @@ fn build_render_steps(
                     viewport,
                     camera,
                     inner,
+                    srgb_ui_colors,
                     vertices,
                     indices,
                     &mut child_batches,
@@ -2258,6 +2456,7 @@ fn build_render_steps(
                     viewport,
                     camera,
                     other,
+                    srgb_ui_colors,
                     vertices,
                     indices,
                     &mut current_batches,
@@ -2285,6 +2484,7 @@ fn build_indexed_batches(
         viewport,
         camera,
         commands,
+        false,
         &mut vertices,
         &mut indices,
         &mut batches,
@@ -2296,12 +2496,21 @@ fn append_indexed_commands(
     viewport: ViewportRect,
     camera: CameraTransform,
     commands: &[DrawCommand],
+    srgb_ui_colors: bool,
     vertices: &mut Vec<CompositorVertex>,
     indices: &mut Vec<u32>,
     batches: &mut Vec<DrawBatch>,
 ) {
     for cmd in commands {
-        append_single_command(viewport, camera, cmd, vertices, indices, batches);
+        append_single_command(
+            viewport,
+            camera,
+            cmd,
+            srgb_ui_colors,
+            vertices,
+            indices,
+            batches,
+        );
     }
 }
 
@@ -2309,6 +2518,7 @@ fn append_single_command(
     viewport: ViewportRect,
     camera: CameraTransform,
     cmd: &DrawCommand,
+    srgb_ui_colors: bool,
     vertices: &mut Vec<CompositorVertex>,
     indices: &mut Vec<u32>,
     batches: &mut Vec<DrawBatch>,
@@ -2329,7 +2539,16 @@ fn append_single_command(
             let p3 = viewport.virtual_to_ndc(r[0], r[1] + r[3]);
 
             let [u0, v0, u1, v1] = q.uv;
-            let c = q.color;
+            // Convert sRGB-authored solid/text UI quad colors to linear when targeting an
+            // sRGB surface so hardware linear→sRGB encoding reproduces exact authored colors
+            // without shifting game artwork textures (`TextureRef::Cached`).
+            let c = if srgb_ui_colors
+                && matches!(q.texture, TextureRef::SolidWhite | TextureRef::GlyphAtlas)
+            {
+                srgb_to_linear_rgba(q.color)
+            } else {
+                q.color
+            };
             let base_v = vertices.len() as u32;
             let idx_start = indices.len() as u32;
             vertices.extend_from_slice(&[
@@ -2547,7 +2766,15 @@ fn append_single_command(
         }
         DrawCommand::AlphaGroup { commands, alpha } => {
             if *alpha > 0.0005 {
-                append_indexed_commands(viewport, camera, commands, vertices, indices, batches);
+                append_indexed_commands(
+                    viewport,
+                    camera,
+                    commands,
+                    srgb_ui_colors,
+                    vertices,
+                    indices,
+                    batches,
+                );
             }
         }
     }
@@ -2929,7 +3156,7 @@ mod tests {
         ];
         let mut verts = Vec::new();
         let mut idxs = Vec::new();
-        let steps = build_render_steps(vp, cam, &fading_cmds, &mut verts, &mut idxs);
+        let steps = build_render_steps(vp, cam, &fading_cmds, false, &mut verts, &mut idxs);
         assert_eq!(steps.len(), 3);
         assert!(matches!(steps[0], RenderStep::Batches(_)));
         match &steps[1] {
@@ -2958,7 +3185,7 @@ mod tests {
         ];
         let mut o_verts = Vec::new();
         let mut o_idxs = Vec::new();
-        let o_steps = build_render_steps(vp, cam, &opaque_cmds, &mut o_verts, &mut o_idxs);
+        let o_steps = build_render_steps(vp, cam, &opaque_cmds, false, &mut o_verts, &mut o_idxs);
         assert_eq!(o_steps.len(), 1);
         assert!(matches!(o_steps[0], RenderStep::Batches(ref bs) if bs.len() == 4));
     }
@@ -3010,5 +3237,50 @@ mod tests {
         assert!((verts[9].alpha_threshold - 0.2).abs() < 1e-5);
         assert!((verts[0].color[0] - 0.8).abs() < 1e-5);
         assert!((verts[2].color[0] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn converts_srgb_ui_colors_to_linear_without_shifting_cached_textures() {
+        assert_eq!(srgb_to_linear(0.0), 0.0);
+        assert_eq!(srgb_to_linear(1.0), 1.0);
+        // Dark navy panel [0.05, 0.07, 0.13, 0.84] must map far below 0.05 linear
+        let navy = srgb_to_linear_rgba([0.05, 0.07, 0.13, 0.84]);
+        assert!((navy[0] - 0.00387).abs() < 0.0005, "got {:?}", navy);
+        assert!((navy[1] - 0.00605).abs() < 0.0005, "got {:?}", navy);
+        assert!((navy[2] - 0.01521).abs() < 0.0005, "got {:?}", navy);
+        assert_eq!(navy[3], 0.84);
+        // Mid-grey sRGB 0.5 -> ~0.214 linear
+        assert!((srgb_to_linear(0.5) - 0.21404).abs() < 0.0005);
+
+        // Linear region <= 0.04045
+        assert!((srgb_to_linear(0.04045) - (0.04045 / 12.92)).abs() < 1e-5);
+
+        // Verify compositor converts SolidWhite and GlyphAtlas only when srgb_ui_colors=true,
+        // leaving TextureRef::Cached untouched!
+        let vp = ViewportRect::fit_aspect(960, 544);
+        let cam = CameraTransform::default();
+        let cmds = vec![
+            DrawCommand::Quad(QuadCommand::solid_hud(
+                [0.0, 0.0, 100.0, 50.0],
+                [0.05, 0.07, 0.13, 0.84],
+            )),
+            DrawCommand::Quad(QuadCommand::glyph(
+                [10.0, 10.0, 12.0, 12.0],
+                [0.0, 0.0, 0.5, 0.5],
+                [0.5, 0.5, 0.5, 0.9],
+            )),
+            DrawCommand::Quad(QuadCommand::textured_world(
+                "bg0",
+                [0.0, 0.0, 480.0, 272.0],
+                [0.5, 0.6, 0.7, 1.0],
+            )),
+        ];
+        let mut verts = Vec::new();
+        let mut idxs = Vec::new();
+        let _ = build_render_steps(vp, cam, &cmds, true, &mut verts, &mut idxs);
+        assert!((verts[0].color[0] - navy[0]).abs() < 1e-5);
+        assert!((verts[4].color[0] - srgb_to_linear(0.5)).abs() < 1e-5);
+        assert_eq!(verts[4].color[3], 0.9);
+        assert_eq!(verts[8].color, [0.5, 0.6, 0.7, 1.0]);
     }
 }

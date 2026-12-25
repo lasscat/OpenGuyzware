@@ -6,6 +6,104 @@ use ogw_audio::{AudioInfo, DecodedAudio, LoopPoints};
 use ogw_engine::AudioOutputBackend;
 use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 
+const MAX_CONCURRENT_SE_SINKS: usize = 16;
+
+/// Smooth ease-in/out gain ramp used for BGM fade-in, fade-out, crossfade, and SE fade-out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GainRamp {
+    current: f32,
+    start: f32,
+    target: f32,
+    elapsed: f32,
+    duration: f32,
+    active: bool,
+}
+
+impl GainRamp {
+    fn immediate(value: f32) -> Self {
+        let v = value.clamp(0.0, 1.0);
+        Self {
+            current: v,
+            start: v,
+            target: v,
+            elapsed: 0.0,
+            duration: 0.0,
+            active: false,
+        }
+    }
+
+    fn fade(from: f32, to: f32, duration_ms: u32) -> Self {
+        let f = from.clamp(0.0, 1.0);
+        let t = to.clamp(0.0, 1.0);
+        if duration_ms == 0 || (f - t).abs() <= f32::EPSILON {
+            return Self::immediate(t);
+        }
+        Self {
+            current: f,
+            start: f,
+            target: t,
+            elapsed: 0.0,
+            duration: (duration_ms as f32) / 1000.0,
+            active: true,
+        }
+    }
+
+    fn advance(&mut self, dt_seconds: f32) -> f32 {
+        if !self.active {
+            return self.current;
+        }
+        let dt = dt_seconds.max(0.0);
+        self.elapsed = (self.elapsed + dt).min(self.duration);
+        let u = (self.elapsed / self.duration).clamp(0.0, 1.0);
+        // Cubic smoothstep for pop-free musical gain transitions.
+        let eased = u * u * (3.0 - 2.0 * u);
+        self.current = (self.start + (self.target - self.start) * eased).clamp(0.0, 1.0);
+        if self.elapsed >= self.duration {
+            self.current = self.target;
+            self.active = false;
+        }
+        self.current
+    }
+
+    fn value(&self) -> f32 {
+        self.current
+    }
+
+    fn is_finished(&self) -> bool {
+        !self.active
+    }
+}
+
+struct FadingOutBgmSink {
+    sink: Sink,
+    base_vol: f32,
+    fade: GainRamp,
+}
+
+struct SeSink {
+    sink: Sink,
+    base_vol: f32,
+    fade: GainRamp,
+    stop_when_faded: bool,
+}
+
+fn pick_se_eviction_index<T>(
+    items: &[T],
+    is_fading: impl Fn(&T) -> bool,
+    gain: impl Fn(&T) -> f32,
+) -> Option<usize> {
+    if items.is_empty() {
+        return None;
+    }
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| is_fading(item))
+        .min_by(|(_, a), (_, b)| gain(a).total_cmp(&gain(b)))
+        .map(|(i, _)| i)
+        .or(Some(0))
+}
+
 /// Shared playback telemetry updated atomically from the audio callback thread.
 struct PlaybackTelemetry {
     current_frame: AtomicU64,
@@ -121,10 +219,14 @@ pub struct AudioPlayer {
     bgm_telemetry: [Arc<PlaybackTelemetry>; 2],
     bgm_info: [Option<AudioInfo>; 2],
     bgm_base_volumes: [f32; 2],
-    se_sinks: Vec<(Sink, f32)>,
+    bgm_fades: [GainRamp; 2],
+    bgm_stop_on_fade_complete: [bool; 2],
+    fading_out_bgm_sinks: Vec<FadingOutBgmSink>,
+    se_sinks: Vec<SeSink>,
     voice_sink: Option<Sink>,
     voice_telemetry: Arc<PlaybackTelemetry>,
     voice_info: Option<AudioInfo>,
+    voice_base_volume: f32,
     voice_rms_envelope: Vec<f32>,
     movie_sink: Option<Sink>,
     movie_telemetry: Arc<PlaybackTelemetry>,
@@ -163,10 +265,14 @@ impl AudioPlayer {
                 bgm_telemetry,
                 bgm_info: [None, None],
                 bgm_base_volumes: [1.0, 1.0],
+                bgm_fades: [GainRamp::immediate(1.0), GainRamp::immediate(1.0)],
+                bgm_stop_on_fade_complete: [false, false],
+                fading_out_bgm_sinks: Vec::new(),
                 se_sinks: Vec::new(),
                 voice_sink: None,
                 voice_telemetry,
                 voice_info: None,
+                voice_base_volume: 1.0,
                 voice_rms_envelope: Vec::new(),
                 movie_sink: None,
                 movie_telemetry,
@@ -190,10 +296,14 @@ impl AudioPlayer {
                 bgm_telemetry,
                 bgm_info: [None, None],
                 bgm_base_volumes: [1.0, 1.0],
+                bgm_fades: [GainRamp::immediate(1.0), GainRamp::immediate(1.0)],
+                bgm_stop_on_fade_complete: [false, false],
+                fading_out_bgm_sinks: Vec::new(),
                 se_sinks: Vec::new(),
                 voice_sink: None,
                 voice_telemetry,
                 voice_info: None,
+                voice_base_volume: 1.0,
                 voice_rms_envelope: Vec::new(),
                 movie_sink: None,
                 movie_telemetry,
@@ -262,17 +372,25 @@ impl AudioPlayer {
         }
         for i in 0..2 {
             if let Some(ref sink) = self.bgm_sinks[i] {
-                sink.set_volume(
-                    (self.bgm_base_volumes[i] * self.bgm_volume * self.master_volume)
-                        .clamp(0.0, 1.5),
-                );
+                let gain = self.bgm_base_volumes[i]
+                    * self.bgm_fades[i].value()
+                    * self.bgm_volume
+                    * self.master_volume;
+                sink.set_volume(gain.clamp(0.0, 1.5));
             }
         }
-        for (sink, base_vol) in &self.se_sinks {
-            sink.set_volume((*base_vol * self.se_volume * self.master_volume).clamp(0.0, 1.5));
+        for fading in &self.fading_out_bgm_sinks {
+            let gain = fading.base_vol * fading.fade.value() * self.bgm_volume * self.master_volume;
+            fading.sink.set_volume(gain.clamp(0.0, 1.5));
+        }
+        for se in &self.se_sinks {
+            let gain = se.base_vol * se.fade.value() * self.se_volume * self.master_volume;
+            se.sink.set_volume(gain.clamp(0.0, 1.5));
         }
         if let Some(ref sink) = self.voice_sink {
-            sink.set_volume((self.voice_volume * self.master_volume).clamp(0.0, 1.5));
+            sink.set_volume(
+                (self.voice_base_volume * self.voice_volume * self.master_volume).clamp(0.0, 1.5),
+            );
         }
         if let Some(ref sink) = self.movie_sink {
             sink.set_volume((self.master_volume * self.bgm_volume).clamp(0.0, 1.5));
@@ -286,8 +404,35 @@ impl AudioPlayer {
         decoded: DecodedAudio,
         volume: f32,
     ) -> Result<(), String> {
+        self.play_bgm_faded(channel, decoded, volume, 0)
+    }
+
+    /// Plays a looping BGM track with a smooth fade-in (and crossfades out any active track on the same channel).
+    pub fn play_bgm_faded(
+        &mut self,
+        channel: u8,
+        decoded: DecodedAudio,
+        volume: f32,
+        fade_in_ms: u32,
+    ) -> Result<(), String> {
         let idx = usize::from(channel.min(1));
-        self.stop_bgm(channel);
+        if fade_in_ms > 0 {
+            if let Some(old_sink) = self.bgm_sinks[idx].take() {
+                if !old_sink.empty() {
+                    let from_gain = self.bgm_fades[idx].value();
+                    self.fading_out_bgm_sinks.push(FadingOutBgmSink {
+                        sink: old_sink,
+                        base_vol: self.bgm_base_volumes[idx],
+                        fade: GainRamp::fade(from_gain, 0.0, fade_in_ms),
+                    });
+                } else {
+                    old_sink.stop();
+                }
+            }
+        } else {
+            self.stop_bgm(channel);
+        }
+
         let handle = self.handle.as_ref().ok_or_else(|| {
             self.backend_error
                 .clone()
@@ -295,9 +440,13 @@ impl AudioPlayer {
         })?;
         let sink = Sink::try_new(handle).map_err(|e| e.to_string())?;
         self.bgm_base_volumes[idx] = volume.clamp(0.0, 1.5);
-        sink.set_volume(
-            (self.bgm_base_volumes[idx] * self.bgm_volume * self.master_volume).clamp(0.0, 1.5),
-        );
+        self.bgm_fades[idx] = GainRamp::fade(0.0, 1.0, fade_in_ms);
+        self.bgm_stop_on_fade_complete[idx] = false;
+        let init_gain = self.bgm_base_volumes[idx]
+            * self.bgm_fades[idx].value()
+            * self.bgm_volume
+            * self.master_volume;
+        sink.set_volume(init_gain.clamp(0.0, 1.5));
         self.bgm_info[idx] = Some(decoded.info.clone());
         self.bgm_telemetry[idx]
             .current_frame
@@ -321,9 +470,23 @@ impl AudioPlayer {
             sink.stop();
         }
         self.bgm_info[idx] = None;
+        self.bgm_fades[idx] = GainRamp::immediate(1.0);
+        self.bgm_stop_on_fade_complete[idx] = false;
         self.bgm_telemetry[idx]
             .current_frame
             .store(0, Ordering::Relaxed);
+    }
+
+    /// Smoothly fades out the BGM track on `channel` and stops it when the ramp reaches zero.
+    pub fn stop_bgm_faded(&mut self, channel: u8, fade_out_ms: u32) {
+        let idx = usize::from(channel.min(1));
+        if fade_out_ms == 0 || self.bgm_sinks[idx].as_ref().is_none_or(|s| s.empty()) {
+            self.stop_bgm(channel);
+            return;
+        }
+        let from_gain = self.bgm_fades[idx].value();
+        self.bgm_fades[idx] = GainRamp::fade(from_gain, 0.0, fade_out_ms);
+        self.bgm_stop_on_fade_complete[idx] = true;
     }
 
     pub fn set_bgm_looping(&mut self, channel: u8, looping: bool) {
@@ -373,10 +536,20 @@ impl AudioPlayer {
         Some((elapsed, info.duration_seconds()))
     }
 
-    /// Plays a one-shot sound effect (allowing concurrent overlapping SE clips).
+    /// Plays a one-shot sound effect (allowing concurrent overlapping SE clips up to a safe cap).
     pub fn play_se(&mut self, decoded: DecodedAudio, volume: f32) -> Result<(), String> {
         // Reap finished SE sinks
-        self.se_sinks.retain(|(s, _)| !s.empty());
+        self.se_sinks.retain(|s| !s.sink.empty());
+        while self.se_sinks.len() >= MAX_CONCURRENT_SE_SINKS {
+            if let Some(evict_idx) =
+                pick_se_eviction_index(&self.se_sinks, |s| s.stop_when_faded, |s| s.fade.value())
+            {
+                let old = self.se_sinks.remove(evict_idx);
+                old.sink.stop();
+            } else {
+                break;
+            }
+        }
         let handle = self.handle.as_ref().ok_or_else(|| {
             self.backend_error
                 .clone()
@@ -398,19 +571,47 @@ impl AudioPlayer {
         );
         sink.append(source);
         sink.play();
-        self.se_sinks.push((sink, base_vol));
+        self.se_sinks.push(SeSink {
+            sink,
+            base_vol,
+            fade: GainRamp::immediate(1.0),
+            stop_when_faded: false,
+        });
         Ok(())
     }
 
     pub fn stop_all_se(&mut self) {
-        for (sink, _) in self.se_sinks.drain(..) {
-            sink.stop();
+        for se in self.se_sinks.drain(..) {
+            se.sink.stop();
+        }
+    }
+
+    /// Fades out all currently playing sound effects and reaps them once silent.
+    pub fn stop_all_se_faded(&mut self, fade_out_ms: u32) {
+        if fade_out_ms == 0 {
+            self.stop_all_se();
+            return;
+        }
+        for se in &mut self.se_sinks {
+            let from_gain = se.fade.value();
+            se.fade = GainRamp::fade(from_gain, 0.0, fade_out_ms);
+            se.stop_when_faded = true;
         }
     }
 
     /// Plays a character dialogue voice clip on the dedicated Voice channel with live RMS lip-sync tap.
     pub fn play_voice(&mut self, decoded: DecodedAudio) -> Result<(), String> {
+        self.play_voice_with_volume(decoded, 1.0)
+    }
+
+    /// Plays a character dialogue voice clip scaled by a per-clip volume multiplier.
+    pub fn play_voice_with_volume(
+        &mut self,
+        decoded: DecodedAudio,
+        volume: f32,
+    ) -> Result<(), String> {
         self.stop_voice();
+        self.voice_base_volume = volume.clamp(0.0, 1.5);
         self.voice_rms_envelope = decoded.rms_envelope(self.rms_window_ms);
         self.voice_info = Some(decoded.info.clone());
         self.voice_telemetry
@@ -422,7 +623,9 @@ impl AudioPlayer {
                 .unwrap_or_else(|| "No audio output".into())
         })?;
         let sink = Sink::try_new(handle).map_err(|e| e.to_string())?;
-        sink.set_volume((self.voice_volume * self.master_volume).clamp(0.0, 1.5));
+        sink.set_volume(
+            (self.voice_base_volume * self.voice_volume * self.master_volume).clamp(0.0, 1.5),
+        );
         let source = LoopingPcmSource::new(
             Arc::new(decoded.samples),
             decoded.info.channels,
@@ -434,6 +637,54 @@ impl AudioPlayer {
         sink.play();
         self.voice_sink = Some(sink);
         Ok(())
+    }
+
+    /// Advances all active BGM/SE fade ramps and reaps completed outgoing sinks.
+    pub fn tick_audio(&mut self, dt_seconds: f32) {
+        let dt = dt_seconds.max(0.0);
+        for i in 0..2 {
+            let gain = self.bgm_fades[i].advance(dt);
+            if let Some(ref sink) = self.bgm_sinks[i] {
+                if self.bgm_stop_on_fade_complete[i] && self.bgm_fades[i].is_finished() {
+                    self.stop_bgm(i as u8);
+                } else {
+                    let effective =
+                        (self.bgm_base_volumes[i] * gain * self.bgm_volume * self.master_volume)
+                            .clamp(0.0, 1.5);
+                    sink.set_volume(effective);
+                }
+            }
+        }
+
+        let mut i = 0;
+        while i < self.fading_out_bgm_sinks.len() {
+            let fading = &mut self.fading_out_bgm_sinks[i];
+            let gain = fading.fade.advance(dt);
+            if fading.sink.empty() || fading.fade.is_finished() {
+                let done = self.fading_out_bgm_sinks.swap_remove(i);
+                done.sink.stop();
+            } else {
+                let effective =
+                    (fading.base_vol * gain * self.bgm_volume * self.master_volume).clamp(0.0, 1.5);
+                fading.sink.set_volume(effective);
+                i += 1;
+            }
+        }
+
+        let mut j = 0;
+        while j < self.se_sinks.len() {
+            let se = &mut self.se_sinks[j];
+            let gain = se.fade.advance(dt);
+            if se.sink.empty() || (se.stop_when_faded && se.fade.is_finished()) {
+                let done = self.se_sinks.remove(j);
+                done.sink.stop();
+            } else {
+                let effective =
+                    (se.base_vol * gain * self.se_volume * self.master_volume).clamp(0.0, 1.5);
+                se.sink.set_volume(effective);
+                j += 1;
+            }
+        }
     }
 
     pub fn stop_voice(&mut self) {
@@ -507,10 +758,13 @@ impl AudioPlayer {
             .store(0, Ordering::Relaxed);
     }
 
-    /// Stops all VN playback channels (BGM ch0/ch1, SE, Voice, Movie).
+    /// Stops all VN playback channels (BGM ch0/ch1, fading BGM, SE, Voice, Movie).
     pub fn stop_vn_all(&mut self) {
         self.stop_bgm(0);
         self.stop_bgm(1);
+        for fading in self.fading_out_bgm_sinks.drain(..) {
+            fading.sink.stop();
+        }
         self.stop_all_se();
         self.stop_voice();
         self.stop_movie_audio();
@@ -624,6 +878,32 @@ impl AudioOutputBackend for AudioPlayer {
         AudioPlayer::set_channel_volumes(self, master, bgm, se, voice);
     }
 
+    fn play_bgm_faded(
+        &mut self,
+        channel: u8,
+        decoded: DecodedAudio,
+        volume: f32,
+        fade_in_ms: u32,
+    ) -> Result<(), String> {
+        AudioPlayer::play_bgm_faded(self, channel, decoded, volume, fade_in_ms)
+    }
+
+    fn stop_bgm_faded(&mut self, channel: u8, fade_out_ms: u32) {
+        AudioPlayer::stop_bgm_faded(self, channel, fade_out_ms);
+    }
+
+    fn stop_all_se_faded(&mut self, fade_out_ms: u32) {
+        AudioPlayer::stop_all_se_faded(self, fade_out_ms);
+    }
+
+    fn play_voice_with_volume(&mut self, decoded: DecodedAudio, volume: f32) -> Result<(), String> {
+        AudioPlayer::play_voice_with_volume(self, decoded, volume)
+    }
+
+    fn tick_audio(&mut self, dt_seconds: f32) {
+        AudioPlayer::tick_audio(self, dt_seconds);
+    }
+
     fn set_bgm_looping(&mut self, channel: u8, looping: bool) {
         AudioPlayer::set_bgm_looping(self, channel, looping);
     }
@@ -679,5 +959,42 @@ mod tests {
         telemetry.loop_enabled.store(false, Ordering::Relaxed);
         let tail: Vec<i16> = src.map(|v| (v * 32768.0).round() as i16).collect();
         assert_eq!(tail, vec![500, 600]);
+    }
+
+    #[test]
+    fn gain_ramp_fade_in_out_and_zero_duration() {
+        let mut fade_in = GainRamp::fade(0.0, 1.0, 1000);
+        assert_eq!(fade_in.value(), 0.0);
+        assert!(!fade_in.is_finished());
+        let mid = fade_in.advance(0.5);
+        assert!((mid - 0.5).abs() < 1e-4);
+        assert!(fade_in.advance(0.25) > mid);
+        assert_eq!(fade_in.advance(0.5), 1.0);
+        assert!(fade_in.is_finished());
+
+        let mut fade_out = GainRamp::fade(0.8, 0.0, 400);
+        assert!((fade_out.value() - 0.8).abs() < 1e-4);
+        assert!(fade_out.advance(-1.0) <= 0.8);
+        assert_eq!(fade_out.advance(0.4), 0.0);
+        assert!(fade_out.is_finished());
+
+        let snap = GainRamp::fade(0.0, 1.0, 0);
+        assert_eq!(snap.value(), 1.0);
+        assert!(snap.is_finished());
+    }
+
+    #[test]
+    fn se_eviction_prefers_quietest_fading_sink_then_oldest() {
+        let items = vec![(false, 1.0f32), (true, 0.6f32), (true, 0.1f32)];
+        assert_eq!(pick_se_eviction_index(&items, |x| x.0, |x| x.1), Some(2));
+        let active_only = vec![(false, 1.0f32), (false, 0.4f32)];
+        assert_eq!(
+            pick_se_eviction_index(&active_only, |x| x.0, |x| x.1),
+            Some(0)
+        );
+        assert_eq!(
+            pick_se_eviction_index::<(bool, f32)>(&[], |x| x.0, |x| x.1),
+            None
+        );
     }
 }

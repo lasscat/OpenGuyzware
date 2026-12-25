@@ -30,18 +30,19 @@ use crate::diagnostics::{
 };
 use crate::fingerprint::{EngineError, Result};
 use crate::portrait::{
-    Live2dPortraitActor, MotionPortraitActor, MpTopicSlot, SavedLive2dPortraitState,
+    smoothstep01, Live2dPortraitActor, MotionPortraitActor, MpTopicSlot, SavedLive2dPortraitState,
     SavedMotionPortraitState, SavedPortraitState, StaticSpritePortrait,
 };
 use crate::profile::{
     canonical_series_save_id, PortraitActor, PSP_VIRTUAL_HEIGHT, PSP_VIRTUAL_WIDTH,
 };
 use crate::save::{
-    build_dialogue_preview, AnohanaSubsystemState, BacklogEntry, HaganaiAaaBubbleState,
-    HaganaiAaaSlotBinding, HaganaiKeywordRecord, HaganaiSubsystemState, HennekoSubsystemState,
-    InventoryItem, OokamiSubsystemState, OreimoDocumentKind, OreimoDocumentPopup, SaveSnapshot,
-    Sos2State, SosState, SystemSave, ToaruSubsystemState, TownMapPin, SAVE_THUMB_HEIGHT,
-    SAVE_THUMB_WIDTH,
+    build_dialogue_preview, build_dialogue_preview_clean, AnohanaSubsystemState, BacklogEntry,
+    HaganaiAaaBubbleState, HaganaiAaaSlotBinding, HaganaiKeywordRecord, HaganaiSubsystemState,
+    HennekoSubsystemState, InventoryItem, OokamiSubsystemState, OreimoDocumentKind,
+    OreimoDocumentPopup, SaveSnapshot, SavedGen3ActorState, SavedGen3ChatPanelState,
+    SavedGen3State, SavedLayerState, Sos2State, SosState, SystemSave, ToaruSubsystemState,
+    TownMapPin, SAVE_THUMB_HEIGHT, SAVE_THUMB_WIDTH,
 };
 use crate::script_host::{
     gen3_speaker_name, gen3_speaker_name_from_asset, load_disc_text_tables, ookami_speaker_name,
@@ -53,6 +54,8 @@ use crate::translation::{
 };
 
 const MAX_BACKLOG_ENTRIES: usize = 200;
+const GEN3_TO_PSP_SCALE_X: f32 = PSP_VIRTUAL_WIDTH as f32 / 1280.0;
+const GEN3_CAMERA_ASPECT: f32 = 1280.0 / 720.0;
 
 /// Source UV rect for a full-screen image layer texture. Toradora/Ookami 512×272 GIMs
 /// store left-aligned 480×272 artwork followed by 32 px of padding (white/black); sampling
@@ -162,9 +165,10 @@ impl VisualLayerState {
     pub fn update(&mut self, dt_seconds: f32) {
         if self.alpha_duration > 0.0 {
             self.alpha_elapsed += dt_seconds.max(0.0);
-            let t = (self.alpha_elapsed / self.alpha_duration).clamp(0.0, 1.0);
+            let raw_t = (self.alpha_elapsed / self.alpha_duration).clamp(0.0, 1.0);
+            let t = smoothstep01(raw_t);
             self.alpha = self.alpha_from + (self.alpha_to - self.alpha_from) * t;
-            if t >= 1.0 {
+            if raw_t >= 1.0 {
                 self.alpha_duration = 0.0;
                 if self.hide_on_complete {
                     self.visible = false;
@@ -227,10 +231,12 @@ impl ScreenOverlayState {
     pub fn update(&mut self, dt_seconds: f32) {
         if self.alpha_duration > 0.0 {
             self.alpha_elapsed += dt_seconds.max(0.0);
-            let t = (self.alpha_elapsed / self.alpha_duration).clamp(0.0, 1.0);
+            let raw_t = (self.alpha_elapsed / self.alpha_duration).clamp(0.0, 1.0);
+            let t = smoothstep01(raw_t);
             self.alpha = self.alpha_from + (self.alpha_to - self.alpha_from) * t;
-            if t >= 1.0 {
+            if raw_t >= 1.0 {
                 self.alpha_duration = 0.0;
+                self.is_flash = false;
             }
         }
     }
@@ -308,8 +314,10 @@ impl SceneTransitionState {
     pub fn update(&mut self, dt_seconds: f32) {
         if self.duration > 0.0 {
             self.elapsed += dt_seconds.max(0.0);
-            self.progress = (self.elapsed / self.duration).clamp(0.0, 1.0);
-            if self.progress >= 1.0 {
+            let raw_t = (self.elapsed / self.duration).clamp(0.0, 1.0);
+            self.progress = smoothstep01(raw_t);
+            if raw_t >= 1.0 {
+                self.progress = 1.0;
                 self.duration = 0.0;
                 self.kind = TransitionKind::None;
             }
@@ -419,6 +427,7 @@ pub struct CameraState {
     shake_amp_y: f32,
     shake_freq_hz: f32,
     shake_remaining: f32,
+    shake_total_secs: f32,
     shake_phase: f32,
 }
 
@@ -437,6 +446,7 @@ impl Default for CameraState {
             shake_amp_y: 0.0,
             shake_freq_hz: 18.0,
             shake_remaining: 0.0,
+            shake_total_secs: 0.0,
             shake_phase: 0.0,
         }
     }
@@ -508,7 +518,9 @@ impl CameraState {
     pub fn start_shake(&mut self, amp_x: f32, amp_y: f32, duration_ms: u32) {
         self.shake_amp_x = amp_x;
         self.shake_amp_y = amp_y;
-        self.shake_remaining = duration_ms as f32 / 1000.0;
+        let total = (duration_ms as f32 / 1000.0).max(0.0);
+        self.shake_remaining = total;
+        self.shake_total_secs = total;
         self.shake_phase = 0.0;
     }
 
@@ -516,11 +528,12 @@ impl CameraState {
         let dt = dt_seconds.max(0.0);
         if self.pan_duration > 0.0 {
             self.pan_elapsed += dt;
-            let t = (self.pan_elapsed / self.pan_duration).clamp(0.0, 1.0);
+            let raw_t = (self.pan_elapsed / self.pan_duration).clamp(0.0, 1.0);
+            let t = smoothstep01(raw_t);
             self.offset_x = self.pan_from.0 + (self.pan_to.0 - self.pan_from.0) * t;
             self.offset_y = self.pan_from.1 + (self.pan_to.1 - self.pan_from.1) * t;
             self.zoom = self.pan_from.2 + (self.pan_to.2 - self.pan_from.2) * t;
-            if t >= 1.0 {
+            if raw_t >= 1.0 {
                 self.pan_duration = 0.0;
             }
         }
@@ -538,8 +551,8 @@ impl CameraState {
 
     /// Returns only the active camera shake delta `[dx, dy]` in virtual `480×272` pixels.
     pub fn shake_delta(&self) -> [f32; 2] {
-        if self.shake_remaining > 0.0 {
-            let decay = (self.shake_remaining * 3.0).clamp(0.0, 1.0);
+        if self.shake_remaining > 0.0 && self.shake_total_secs > 1e-4 {
+            let decay = (self.shake_remaining / self.shake_total_secs).clamp(0.0, 1.0);
             let sx = self.shake_phase.sin() * self.shake_amp_x * decay;
             let sy = (self.shake_phase * 1.37).cos() * self.shake_amp_y * decay;
             [sx, sy]
@@ -876,6 +889,7 @@ pub enum AudioCue {
         channel: u8,
         track_id: u32,
         volume: f32,
+        fade_ms: u32,
     },
     StopBgm {
         channel: u8,
@@ -898,6 +912,7 @@ pub enum AudioCue {
     PlayNamedBgm {
         path: String,
         volume: f32,
+        fade_ms: u32,
     },
     /// Gen 1.0 loose-file SE cue (`sound/se/**/<name>.adx`).
     PlayNamedSe {
@@ -1516,7 +1531,7 @@ impl Default for Gen3SubsystemState {
                 eye: default_eye,
                 target: [0.0, 1.22, 0.0],
                 fov_y_deg: 7.5,
-                aspect: PSP_VIRTUAL_WIDTH as f32 / PSP_VIRTUAL_HEIGHT as f32,
+                aspect: GEN3_CAMERA_ASPECT,
             },
             camera_start_eye: default_eye,
             camera_target_eye: default_eye,
@@ -1580,9 +1595,27 @@ impl Gen3SubsystemState {
         {
             self.camera_shake_elapsed =
                 (self.camera_shake_elapsed + dt).min(self.camera_shake_duration);
-            let t = (self.camera_shake_elapsed / self.camera_shake_duration).clamp(0.0, 1.0);
+            let t = smoothstep01(self.camera_shake_elapsed / self.camera_shake_duration);
             self.camera_shake_offset =
                 ogw_gfx::vec3_lerp(self.camera_shake_start, self.camera_shake_target, t);
+        } else if self.camera_shake_offset.iter().any(|v| v.abs() > 1e-4)
+            || self.camera_shake_target.iter().any(|v| v.abs() > 1e-4)
+        {
+            // Smoothly decay completed shake impulses back to zero so offsets never accumulate permanently.
+            let decay = (-dt * 8.0).exp();
+            for i in 0..3 {
+                self.camera_shake_offset[i] *= decay;
+                self.camera_shake_target[i] *= decay;
+                if self.camera_shake_offset[i].abs() <= 1e-4 {
+                    self.camera_shake_offset[i] = 0.0;
+                }
+                if self.camera_shake_target[i].abs() <= 1e-4 {
+                    self.camera_shake_target[i] = 0.0;
+                }
+            }
+            if self.camera_shake_offset == [0.0; 3] && self.camera_shake_target == [0.0; 3] {
+                self.camera_shake_duration = 0.0;
+            }
         }
     }
 
@@ -1746,6 +1779,36 @@ impl Default for SceneState {
 }
 
 impl SceneState {
+    /// Clears transient overlays, banners, topic menus, prompts, and restores dialogue window visibility.
+    pub fn reset_transient_overlays(&mut self) {
+        self.map_select = None;
+        self.aaa_choice = None;
+        self.keyword_toast = None;
+        self.banner_text = None;
+        self.banner_texture_key = None;
+        self.banner_texture = None;
+        self.banner_remaining_secs = 0.0;
+        self.mp_topics.clear();
+        self.mp_active_slots.clear();
+        self.mp_topic_menu = None;
+        self.active_speaker_slots.clear();
+        self.map_event_labels.clear();
+        self.map_overlay_active = false;
+        self.ois_active = false;
+        self.last_ois_hit = None;
+        self.last_ois_hit_remaining_secs = 0.0;
+        self.document_popup = None;
+        self.tsukkomi = None;
+        self.choice = None;
+        self.ois_choice = None;
+        self.movie = None;
+        self.dialogue = None;
+        self.window_open = true;
+        self.window_alpha = 1.0;
+        self.window_target_alpha = 1.0;
+        self.window_fade_speed = 4.0;
+    }
+
     /// Builds the GPU [`PostEffectState`] combining active scene transition, flash, camera shake,
     /// blur vignette, and color-grading filters (sepia, monochrome, mood tint).
     pub fn build_post_effect_state(&self) -> PostEffectState {
@@ -1805,6 +1868,7 @@ pub struct SceneHost {
     pending_mp_topic_yield: bool,
     pending_sos_btd_menu: Option<MpTopicPresentation>,
     pending_loose_voice_lip_sync: Option<VoicePackEntry>,
+    pending_loose_voice_name: Option<String>,
     pending_document_yield: bool,
     pending_gen3_route_ui: Option<(String, String, String)>,
     active_gen3_route_ui_var: Option<String>,
@@ -1905,6 +1969,7 @@ impl SceneHost {
             pending_mp_topic_yield: false,
             pending_sos_btd_menu: None,
             pending_loose_voice_lip_sync: None,
+            pending_loose_voice_name: None,
             pending_document_yield: false,
             pending_gen3_route_ui: None,
             active_gen3_route_ui_var: None,
@@ -2469,8 +2534,29 @@ impl SceneHost {
         self.pending_sos_btd_menu.take()
     }
 
+    /// Clears all pending cross-step host handoff flags and transient Gen 1.1 clock caches.
+    pub fn reset_pending_flags(&mut self) {
+        self.pending_mp_blink = None;
+        self.pending_mp_camera = None;
+        self.pending_mp_sway = None;
+        self.pending_mp_topic_yield = false;
+        self.pending_sos_btd_menu = None;
+        self.pending_loose_voice_lip_sync = None;
+        self.pending_loose_voice_name = None;
+        self.pending_document_yield = false;
+        self.pending_gen3_route_ui = None;
+        self.active_gen3_route_ui_var = None;
+        self.pending_local_writes.clear();
+        self.pending_gen11_clock_end = false;
+        self.gen11_clock_tried.clear();
+    }
+
     fn take_pending_loose_voice_lip_sync(&mut self) -> Option<VoicePackEntry> {
         self.pending_loose_voice_lip_sync.take()
+    }
+
+    fn take_pending_loose_voice_name(&mut self) -> Option<String> {
+        self.pending_loose_voice_name.take()
     }
 
     fn take_pending_document_yield(&mut self) -> bool {
@@ -4088,10 +4174,14 @@ impl VmHost for SceneHost {
                         }
                     }
                 }
-                if matches!(
-                    cmd.layer,
-                    LayerSlot::Background | LayerSlot::EventCg | LayerSlot::EventCgDiff
-                ) && cmd.duration_ms > 0
+                let active_to_color =
+                    self.state.scene_transition.is_active() && self.state.scene_transition.to_color;
+                if !active_to_color
+                    && matches!(
+                        cmd.layer,
+                        LayerSlot::Background | LayerSlot::EventCg | LayerSlot::EventCgDiff
+                    )
+                    && cmd.duration_ms > 0
                 {
                     let kind = TransitionKind::from_script_mode(cmd.mode);
                     self.state.scene_transition.start(
@@ -4285,6 +4375,7 @@ impl VmHost for SceneHost {
             channel,
             track_id,
             volume,
+            fade_ms: 0,
         });
     }
 
@@ -4628,6 +4719,8 @@ impl VmHost for SceneHost {
             speaker: speaker_name,
             line: line.clone(),
             voice_id: voice_id as i16,
+            voice_name: None,
+            voice_volume: 1.0,
         });
         while self.state.backlog.len() > MAX_BACKLOG_ENTRIES {
             self.state.backlog.pop_front();
@@ -4723,6 +4816,7 @@ impl VmHost for SceneHost {
     fn on_play_voice_by_name(&mut self, name: &str) {
         let trimmed = name.trim();
         if !trimmed.is_empty() {
+            self.pending_loose_voice_name = Some(trimmed.to_string());
             self.state.audio_cues.push(AudioCue::PlayNamedVoice {
                 path: trimmed.to_string(),
                 lip_sync: None,
@@ -4730,7 +4824,7 @@ impl VmHost for SceneHost {
         }
     }
 
-    fn on_play_bgm_by_name(&mut self, name: &str, _fade_ms: u32) {
+    fn on_play_bgm_by_name(&mut self, name: &str, fade_ms: u32) {
         let trimmed = name.trim();
         if !trimmed.is_empty() {
             self.state.active_bgm_label[0] = Some(trimmed.to_string());
@@ -4739,6 +4833,7 @@ impl VmHost for SceneHost {
             self.state.audio_cues.push(AudioCue::PlayNamedBgm {
                 path: trimmed.to_string(),
                 volume: 0.85,
+                fade_ms,
             });
         }
     }
@@ -5863,7 +5958,7 @@ impl SceneHost {
                                     _ => (PSP_VIRTUAL_WIDTH as f32 * 0.5, 16.0),
                                 };
                                 portrait.set_position(vx, vy);
-                                portrait.scale = 480.0 / 1280.0;
+                                portrait.scale = GEN3_TO_PSP_SCALE_X;
                                 portrait.show(255, 255, 0);
                             }
                             _ => {
@@ -5890,7 +5985,7 @@ impl SceneHost {
                                     .portraits
                                     .entry(slot)
                                     .or_insert_with(|| StaticSpritePortrait::new(slot));
-                                portrait.scale = (pct as f32 / 100.0) * (480.0 / 1280.0);
+                                portrait.scale = (pct as f32 / 100.0) * GEN3_TO_PSP_SCALE_X;
                             }
                         }
                     }
@@ -5919,7 +6014,7 @@ impl SceneHost {
                                     .or_insert_with(|| StaticSpritePortrait::new(slot));
                                 if !portrait.visible {
                                     portrait.set_position(PSP_VIRTUAL_WIDTH as f32 * 0.5, 16.0);
-                                    portrait.scale = 480.0 / 1280.0;
+                                    portrait.scale = GEN3_TO_PSP_SCALE_X;
                                     portrait.show(255, 255, 0);
                                 }
                             } else if let Some(p) = self.state.portraits.get_mut(&slot) {
@@ -6016,7 +6111,7 @@ impl SceneHost {
                                 scale_pct: 100,
                             });
                         } else if let Some(p) = self.state.portraits.get_mut(&slot) {
-                            p.scale = 480.0 / 1280.0;
+                            p.scale = GEN3_TO_PSP_SCALE_X;
                             p.show(0, 0, 0);
                         }
                     }
@@ -6402,9 +6497,9 @@ impl SceneHost {
                             let dur_ms = event.camera_dur_ms().unwrap_or(0);
                             let g3 = &mut self.state.gen3;
                             let next = [
-                                g3.camera_shake_target[0] + delta[0],
-                                g3.camera_shake_target[1] + delta[1],
-                                g3.camera_shake_target[2] + delta[2],
+                                (g3.camera_shake_target[0] + delta[0]).clamp(-0.5, 0.5),
+                                (g3.camera_shake_target[1] + delta[1]).clamp(-0.5, 0.5),
+                                (g3.camera_shake_target[2] + delta[2]).clamp(-0.5, 0.5),
                             ];
                             if dur_ms > 0 {
                                 g3.camera_shake_start = g3.camera_shake_offset;
@@ -6640,6 +6735,7 @@ impl SceneHost {
                     self.state.audio_cues.push(AudioCue::PlayNamedBgm {
                         path: tag.clone(),
                         volume: 0.85,
+                        fade_ms: 0,
                     });
                 }
             }
@@ -6713,6 +6809,7 @@ impl SceneHost {
                         }
                     };
                     self.pending_loose_voice_lip_sync = lip_sync.clone();
+                    self.pending_loose_voice_name = Some(tag.clone());
                     self.state.audio_cues.push(AudioCue::PlayNamedVoice {
                         path: tag.clone(),
                         lip_sync,
@@ -7869,47 +7966,78 @@ impl SceneRuntime {
         self.block = RuntimeBlock::Movie;
     }
 
-    /// Jumps cleanly to `script_id`, resetting transient scene layers/dialogue/prompts.
+    /// Jumps cleanly to `script_id`, resetting transient scene layers, overlays, subsystem visual state,
+    /// pending host flags, playback toggles, dialogue, and prompts.
     pub fn start_script_id(&mut self, script_id: usize) -> Result<()> {
         self.host.state.layers.clear();
         self.host.state.portraits.clear();
         self.host.state.live2d_portraits.clear();
         self.host.state.motion_portrait = None;
         self.host.state.gen3.reset_transient_for_script();
-        self.host.state.mp_topics.clear();
-        self.host.state.mp_active_slots.clear();
-        self.host.state.mp_topic_menu = None;
-        self.host.state.active_speaker_slots.clear();
+        self.host.state.haganai.aaa_active = false;
+        self.host.state.haganai.aaa_slots.clear();
+        self.host.state.haganai.aaa_bubbles.clear();
+        self.host.state.henneko.manpu_id = None;
+        self.host.state.henneko.live2d_interactive_active = false;
+        self.host.state.anohana.active_map_pins.clear();
+        self.host.state.anohana.active_sprite_slots.clear();
+        self.host.state.anohana.current_speaker_name = None;
+        self.host.state.toaru.active_actors.clear();
+        self.host.state.ookami.actpedia_toast = None;
+        self.host.state.ookami.layer_group_stack.clear();
+        self.host.state.reset_transient_overlays();
         self.host.state.map_pins.clear();
-        self.host.state.map_event_labels.clear();
-        self.host.state.map_overlay_active = false;
-        self.host.state.ois_active = false;
-        self.host.state.last_ois_hit = None;
-        self.host.state.last_ois_hit_remaining_secs = 0.0;
-        self.host.state.document_popup = None;
-        self.host.pending_mp_blink = None;
-        self.host.pending_mp_camera = None;
-        self.host.pending_mp_sway = None;
-        self.host.pending_mp_topic_yield = false;
-        self.host.pending_sos_btd_menu = None;
-        self.host.pending_loose_voice_lip_sync = None;
-        self.host.pending_document_yield = false;
-        self.host.pending_gen3_route_ui = None;
-        self.host.active_gen3_route_ui_var = None;
+        self.host.reset_pending_flags();
         self.host.state.portrait_tint = [1.0, 1.0, 1.0];
         self.host.state.screen_overlay = ScreenOverlayState::default();
         self.host.state.scene_transition = SceneTransitionState::default();
         self.host.state.color_grading = ColorGradingState::default();
         self.host.state.camera = CameraState::default();
-        self.host.state.dialogue = None;
-        self.host.state.choice = None;
-        self.host.state.ois_choice = None;
-        self.host.state.tsukkomi = None;
-        self.host.state.movie = None;
+        self.auto_mode = false;
+        self.skip_read_mode = false;
+        self.ui_hidden = false;
+        self.backlog_open = false;
+        self.backlog_scroll = 0;
+        self.external_voice_rms = 0.0;
         self.host.state.audio_cues.push(AudioCue::StopVoice);
         self.vm.start_script(&mut self.host, script_id)?;
         self.block = RuntimeBlock::Ready;
         Ok(())
+    }
+
+    /// Performs a full clean reset for a New Game session before launching `script_id`.
+    pub fn reset_for_new_game(&mut self, script_id: usize) -> Result<()> {
+        self.vm.state_mut().local_vars.clear();
+        self.host.state.backlog.clear();
+        self.host.state.chapter_title = None;
+        self.host.state.location_name = None;
+        self.host.state.location_bg_id = None;
+        self.host.state.calendar_date = None;
+        self.host.state.inventory.clear();
+        self.host.state.sos_state = SosState::default();
+        self.host.state.sos2_state = Sos2State::default();
+        self.host.state.haganai = HaganaiSubsystemState::default();
+        self.host.state.ookami = OokamiSubsystemState::default();
+        self.host.state.henneko = HennekoSubsystemState::default();
+        self.host.state.anohana = AnohanaSubsystemState::default();
+        self.host.state.toaru = ToaruSubsystemState::default();
+        self.host.state.gen3 = Gen3SubsystemState::default();
+        self.host.state.sys_save_flags = [0, 1, 1];
+        self.host.state.sys_transition_speed = 1.0;
+        self.host.state.last_sys_transition = None;
+        self.host.state.active_bgm_label = [None, None];
+        self.host.state.last_se_label = None;
+        self.host.state.active_voice_label = None;
+        self.auto_mode = false;
+        self.skip_read_mode = false;
+        self.ui_hidden = false;
+        self.backlog_open = false;
+        self.backlog_scroll = 0;
+        self.external_voice_rms = 0.0;
+        self.play_time_secs = 0.0;
+        self.host.reset_pending_flags();
+        self.host.state.reset_transient_overlays();
+        self.start_script_id(script_id)
     }
 
     /// Resets transient per-script VM `local_vars` and Gen 3.0 scene state before launching an
@@ -7923,7 +8051,7 @@ impl SceneRuntime {
 
     /// Advances the scene runtime by real frame delta-time `dt_seconds`.
     pub fn update(&mut self, dt_seconds: f32) -> Result<()> {
-        let dt = dt_seconds.clamp(0.0, 0.25);
+        let dt = dt_seconds.clamp(0.0, 0.1);
         self.play_time_secs += f64::from(dt);
 
         // 1. Interpolate visual layers, screen fade/flash, GPU transitions, color filters, camera, UI window & banner.
@@ -8252,6 +8380,7 @@ impl SceneRuntime {
                     is_notice,
                 } => {
                     let speaker_name = self.host.resolve_speaker_name(speaker_id, &line);
+                    let pending_voice_name = self.host.take_pending_loose_voice_name();
                     let vp_entry = if voice_id >= 0 {
                         let entry = self.host.lookup_voicepack_entry(script_id, insn_index);
                         if entry
@@ -8291,6 +8420,8 @@ impl SceneRuntime {
                         entry
                     } else if let Some(loose_env) = self.host.take_pending_loose_voice_lip_sync() {
                         Some(loose_env)
+                    } else if pending_voice_name.is_some() {
+                        None
                     } else {
                         self.host.state.audio_cues.push(AudioCue::StopVoice);
                         None
@@ -8302,6 +8433,8 @@ impl SceneRuntime {
                         speaker: speaker_name.clone(),
                         line: line.clone(),
                         voice_id,
+                        voice_name: pending_voice_name.clone(),
+                        voice_volume: 1.0,
                     });
                     while self.host.state.backlog.len() > MAX_BACKLOG_ENTRIES {
                         self.host.state.backlog.pop_front();
@@ -8320,6 +8453,9 @@ impl SceneRuntime {
                         is_notice,
                         vp_entry,
                     );
+                    if pending_voice_name.is_some() {
+                        dlg.voice_playing = true;
+                    }
                     dlg.chars_per_second = self.typewriter_chars_per_sec;
                     if self.typewriter_chars_per_sec >= 220.0 {
                         dlg.reveal_all();
@@ -9126,6 +9262,31 @@ impl SceneRuntime {
         }
     }
 
+    /// Re-emits the voice audio cue associated with `backlog[entry_index]` (numeric or named).
+    /// Returns `true` if the entry had a replayable voice cue.
+    pub fn replay_backlog_voice(&mut self, entry_index: usize) -> bool {
+        let Some(entry) = self.host.state.backlog.get(entry_index).cloned() else {
+            return false;
+        };
+        if entry.voice_id >= 0 {
+            self.host.state.audio_cues.push(AudioCue::PlayVoice {
+                voice_id: entry.voice_id as u32,
+                script_id: entry.script_id,
+                insn_index: entry.insn_index,
+                lip_sync: None,
+            });
+            true
+        } else if let Some(name) = entry.voice_name {
+            self.host.state.audio_cues.push(AudioCue::PlayNamedVoice {
+                path: name,
+                lip_sync: None,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
     /// Captures a complete serializable `SaveSnapshot` (VM state + visual layers + portraits + backlog).
     pub fn save_snapshot(&self) -> SaveSnapshot {
         let vm_state = self.vm.snapshot();
@@ -9135,20 +9296,28 @@ impl SceneRuntime {
             .get(vm_state.script_id)
             .map(|r| r.stem.clone())
             .unwrap_or_else(|| format!("#{}", vm_state.script_id));
-        let (last_speaker, last_dialogue) = self
+        let (last_speaker, last_dialogue, dialogue_preview) = self
             .host
             .state
             .dialogue
             .as_ref()
-            .map(|d| (d.speaker_name.clone(), d.line.plain_text()))
-            .or_else(|| {
-                self.host
-                    .state
-                    .backlog
-                    .back()
-                    .map(|b| (b.speaker.clone(), b.line.plain_text()))
+            .map(|d| {
+                (
+                    d.speaker_name.clone(),
+                    d.line.plain_text(),
+                    build_dialogue_preview_clean(d.speaker_name.as_deref(), &d.line),
+                )
             })
-            .unwrap_or((None, String::new()));
+            .or_else(|| {
+                self.host.state.backlog.back().map(|b| {
+                    (
+                        b.speaker.clone(),
+                        b.line.plain_text(),
+                        build_dialogue_preview_clean(b.speaker.as_deref(), &b.line),
+                    )
+                })
+            })
+            .unwrap_or((None, String::new(), String::new()));
 
         let scene_layers: BTreeMap<LayerSlot, i32> = self
             .host
@@ -9166,6 +9335,85 @@ impl SceneRuntime {
             .filter(|(_, v)| v.visible)
             .filter_map(|(&k, v)| v.asset_path.clone().map(|p| (k, p)))
             .collect();
+        let scene_layer_states: BTreeMap<LayerSlot, SavedLayerState> = self
+            .host
+            .state
+            .layers
+            .iter()
+            .filter(|(_, v)| v.visible)
+            .map(|(&k, v)| {
+                (
+                    k,
+                    SavedLayerState {
+                        image_id: v.image_id,
+                        alpha: v.alpha,
+                        scale: v.scale,
+                        mode: v.mode,
+                        asset_path: v.asset_path.clone(),
+                    },
+                )
+            })
+            .collect();
+        let active_bgm_paths: [Option<String>; 2] = if matches!(
+            self.host.generation,
+            EngineGeneration::Gen1_0 | EngineGeneration::CpkAno | EngineGeneration::CpkSsb
+        ) {
+            self.host.state.active_bgm_label.clone()
+        } else {
+            [None, None]
+        };
+        let gen3_state = if self.host.generation == EngineGeneration::Gen3_0 {
+            let g3 = &self.host.state.gen3;
+            let save_panel = |p: &Gen3ChatPanelState| SavedGen3ChatPanelState {
+                slot: p.slot,
+                visible: p.visible,
+                image_id: p.image_id,
+                center_x_1280: p.center_x_1280,
+                center_y_1280: p.center_y_1280,
+                native_w: p.native_w,
+                native_h: p.native_h,
+                scale_pct: p.scale_pct,
+                alpha: p.alpha,
+                texture_path: p.texture_path.clone(),
+            };
+            Some(SavedGen3State {
+                stage_name: g3.stage_name.clone(),
+                stage_bundle_name: g3.stage_bundle_name.clone(),
+                actors: g3
+                    .actors
+                    .values()
+                    .map(|a| SavedGen3ActorState {
+                        name: a.name.clone(),
+                        visible: a.visible,
+                        x_offset: a.x_offset,
+                        yaw_rad: a.yaw_rad,
+                        scale: a.scale,
+                        motion_id: a.motion_id,
+                        motion_name: a.motion_name.clone(),
+                        idle_motion_name: a.idle_motion_name.clone(),
+                        expression: a.expression.clone(),
+                        bundle_name: a.bundle_name.clone(),
+                        motion_bundle_name: a.motion_bundle_name.clone(),
+                        costume_var: a.costume_var.clone(),
+                        costume_labels: a.costume_labels.clone(),
+                    })
+                    .collect(),
+                chat_mode: g3.chat_mode,
+                chat_bg_slot: g3.chat_bg_slot.as_ref().map(save_panel),
+                chat_portrait_slot: g3.chat_portrait_slot.as_ref().map(save_panel),
+                camera_eye: g3.camera.eye,
+                camera_target: g3.camera.target,
+                camera_fov_y_deg: g3.camera.fov_y_deg,
+                window_face_path: g3.window_face_path.clone(),
+                slot_sprites: g3.slot_sprites.clone(),
+                slot_speaker_names: g3.slot_speaker_names.clone(),
+                bg_offset: g3.bg_offset,
+                active_route_id: g3.active_route_id,
+                unlocked_scenes: g3.unlocked_scenes.clone(),
+            })
+        } else {
+            None
+        };
 
         let portraits: Vec<SavedPortraitState> = self
             .host
@@ -9191,7 +9439,11 @@ impl SceneRuntime {
             .as_ref()
             .map(MotionPortraitActor::to_saved);
 
-        let dialogue_preview = build_dialogue_preview(last_speaker.as_deref(), &last_dialogue);
+        let dialogue_preview = if !dialogue_preview.is_empty() {
+            dialogue_preview
+        } else {
+            build_dialogue_preview(last_speaker.as_deref(), &last_dialogue)
+        };
 
         SaveSnapshot {
             schema_version: 1,
@@ -9211,6 +9463,12 @@ impl SceneRuntime {
             vm_state,
             scene_layers,
             scene_layer_paths,
+            scene_layer_states,
+            active_bgm_paths,
+            active_bgm_volumes: [0.8, 0.8],
+            window_open: Some(self.host.state.window_open),
+            window_alpha: Some(self.host.state.window_alpha),
+            gen3_state,
             portraits,
             live2d_portraits,
             motion_portrait,
@@ -9265,35 +9523,198 @@ impl SceneRuntime {
         let active_bgm = snap.vm_state.active_bgm;
         self.vm.restore(&mut self.host, snap.vm_state)?;
 
+        // Reset Gen 3.0 state first so restoring sprites/actors never inherits stale scene data.
+        self.host.state.gen3 = Gen3SubsystemState::default();
+        if let Some(ref g3_saved) = snap.gen3_state {
+            self.host.state.gen3.chat_mode = g3_saved.chat_mode;
+            self.host.state.gen3.slot_sprites = g3_saved.slot_sprites.clone();
+            self.host.state.gen3.slot_speaker_names = g3_saved.slot_speaker_names.clone();
+            self.host.state.gen3.bg_offset = g3_saved.bg_offset;
+            self.host.state.gen3.active_route_id = g3_saved.active_route_id;
+            self.host.state.gen3.unlocked_scenes = g3_saved.unlocked_scenes.clone();
+            self.host.state.gen3.camera.eye = g3_saved.camera_eye;
+            self.host.state.gen3.camera.target = g3_saved.camera_target;
+            self.host.state.gen3.camera.fov_y_deg = if g3_saved.camera_fov_y_deg > 0.1 {
+                g3_saved.camera_fov_y_deg
+            } else {
+                7.5
+            };
+            self.host.state.gen3.camera_start_eye = g3_saved.camera_eye;
+            self.host.state.gen3.camera_target_eye = g3_saved.camera_eye;
+            if let Some(ref stage_bundle_name) = g3_saved.stage_bundle_name {
+                self.host.state.gen3.stage_name = g3_saved.stage_name.clone();
+                self.host.state.gen3.stage_bundle_name = Some(stage_bundle_name.clone());
+                self.host.state.gen3.stage_bundle = self
+                    .host
+                    .assets
+                    .resolve_gen3_stage_bundle(&mut self.host.vfs, stage_bundle_name)
+                    .ok()
+                    .flatten();
+            }
+            for saved_actor in &g3_saved.actors {
+                let bundle = saved_actor.bundle_name.as_deref().and_then(|bn| {
+                    self.host
+                        .assets
+                        .resolve_gen3_phyre_bundle(&mut self.host.vfs, bn)
+                        .ok()
+                        .flatten()
+                });
+                let motion_bundle = saved_actor.motion_bundle_name.as_deref().and_then(|mb| {
+                    self.host
+                        .assets
+                        .resolve_gen3_motion_bundle(&mut self.host.vfs, mb)
+                        .ok()
+                        .flatten()
+                });
+                let key = saved_actor.name.trim().to_ascii_lowercase();
+                self.host.state.gen3.actors.insert(
+                    key,
+                    Gen3ActorState {
+                        name: saved_actor.name.clone(),
+                        visible: saved_actor.visible,
+                        x_offset: saved_actor.x_offset,
+                        yaw_rad: saved_actor.yaw_rad,
+                        scale: saved_actor.scale,
+                        motion_id: saved_actor.motion_id,
+                        motion_name: saved_actor.motion_name.clone(),
+                        motion_is_behave: false,
+                        idle_motion_name: saved_actor.idle_motion_name.clone(),
+                        motion_bundle_name: saved_actor.motion_bundle_name.clone(),
+                        motion_bundle,
+                        active_body_clip: None,
+                        active_hair_clip: None,
+                        clip_time_secs: 0.0,
+                        prev_body_pose: None,
+                        prev_hair_pose: None,
+                        blend_elapsed_secs: 0.0,
+                        blend_duration_secs: 0.0,
+                        blend_ease: PhyreAnimEase::EaseInOut,
+                        expression: saved_actor.expression.clone(),
+                        face_clip_name: saved_actor.expression.clone(),
+                        face_clip_time_secs: 0.0,
+                        blink_timer_secs: 0.0,
+                        costume_var: saved_actor.costume_var.clone(),
+                        costume_labels: saved_actor.costume_labels.clone(),
+                        bundle_name: saved_actor.bundle_name.clone(),
+                        bundle,
+                        accessories: Vec::new(),
+                        fallback_sprite_slot: None,
+                    },
+                );
+            }
+            if let Some(ref bg_panel) = g3_saved.chat_bg_slot {
+                if bg_panel.image_id >= 0 {
+                    self.host.apply_gen3_chat_panel_image(
+                        bg_panel.slot,
+                        bg_panel.image_id,
+                        "script_chat_bg",
+                    );
+                }
+                if let Some(ref mut p) = self.host.state.gen3.chat_bg_slot {
+                    p.visible = bg_panel.visible;
+                    p.center_x_1280 = bg_panel.center_x_1280;
+                    p.center_y_1280 = bg_panel.center_y_1280;
+                    p.scale_pct = bg_panel.scale_pct;
+                    p.alpha = bg_panel.alpha;
+                }
+            }
+            if let Some(ref pr_panel) = g3_saved.chat_portrait_slot {
+                if pr_panel.image_id >= 0 {
+                    self.host.apply_gen3_chat_panel_image(
+                        pr_panel.slot,
+                        pr_panel.image_id,
+                        "script_character",
+                    );
+                }
+                if let Some(ref mut p) = self.host.state.gen3.chat_portrait_slot {
+                    p.visible = pr_panel.visible;
+                    p.center_x_1280 = pr_panel.center_x_1280;
+                    p.center_y_1280 = pr_panel.center_y_1280;
+                    p.scale_pct = pr_panel.scale_pct;
+                    p.alpha = pr_panel.alpha;
+                }
+            }
+            if let Some(ref wf_path) = g3_saved.window_face_path {
+                if let Some(idx) = self
+                    .host
+                    .assets
+                    .gen3_container_entry_index_by_path("script_window_face", wf_path)
+                {
+                    self.host.apply_gen3_window_face_for_sprite(idx);
+                }
+            }
+        }
+
         let prev_layers = std::mem::take(&mut self.host.state.layers);
         if matches!(
             self.host.generation,
             EngineGeneration::CpkAno | EngineGeneration::CpkSsb
         ) {
-            // `SaveSnapshot` stores numeric `image_id`s rather than CPK string filenames, so
-            // preserve currently loaded named layers whose slots were visible when snapshotted.
-            for layer in snap.scene_layers.keys() {
+            for (layer, &image_id) in &snap.scene_layers {
+                let saved_meta = snap.scene_layer_states.get(layer);
                 if let Some(prev) = prev_layers.get(layer) {
                     if prev.asset_path.is_some() {
-                        self.host.state.layers.insert(*layer, prev.clone());
+                        let mut restored = prev.clone();
+                        if let Some(meta) = saved_meta {
+                            restored.alpha = meta.alpha;
+                            restored.scale = meta.scale;
+                            restored.mode = meta.mode;
+                        }
+                        self.host.state.layers.insert(*layer, restored);
+                        continue;
+                    }
+                }
+                if let Some(path) = saved_meta
+                    .and_then(|m| m.asset_path.as_deref())
+                    .or_else(|| snap.scene_layer_paths.get(layer).map(String::as_str))
+                {
+                    let res = if self.host.generation == EngineGeneration::CpkAno {
+                        self.host
+                            .assets
+                            .resolve_ano_psp_tex(&mut self.host.vfs, path)
+                    } else {
+                        self.host.assets.resolve_toaru_gim(&mut self.host.vfs, path)
+                    };
+                    if let Ok(Some(asset)) = res {
+                        let cmd = LayerImageCmd {
+                            layer: *layer,
+                            image_id,
+                            alpha_from: (saved_meta.map_or(1.0, |m| m.alpha) * 255.0).round()
+                                as i32,
+                            alpha_to: (saved_meta.map_or(1.0, |m| m.alpha) * 255.0).round() as i32,
+                            duration_ms: 0,
+                            mode: saved_meta.map_or(0, |m| m.mode),
+                            scale_pct: (saved_meta.map_or(1.0, |m| m.scale) * 100.0).round() as i32,
+                        };
+                        self.host
+                            .state
+                            .layers
+                            .insert(*layer, VisualLayerState::from_cmd(&cmd, Some(asset)));
                     }
                 }
             }
         } else {
             for (layer, image_id) in snap.scene_layers {
+                let meta = snap.scene_layer_states.get(&layer);
+                let alpha_u8 = (meta.map_or(1.0, |m| m.alpha) * 255.0).round() as i32;
+                let scale_pct = (meta.map_or(1.0, |m| m.scale) * 100.0).round() as i32;
+                let mode = meta.map_or(0, |m| m.mode);
                 if self.host.generation == EngineGeneration::Gen1_0 {
-                    if let Some(path) = snap.scene_layer_paths.get(&layer) {
+                    if let Some(path) = meta
+                        .and_then(|m| m.asset_path.as_deref())
+                        .or_else(|| snap.scene_layer_paths.get(&layer).map(String::as_str))
+                    {
                         if let Ok(Some(asset)) =
                             self.host.assets.resolve_loose_gim(&mut self.host.vfs, path)
                         {
                             let cmd = LayerImageCmd {
                                 layer,
                                 image_id,
-                                alpha_from: 255,
-                                alpha_to: 255,
+                                alpha_from: alpha_u8,
+                                alpha_to: alpha_u8,
                                 duration_ms: 0,
-                                mode: 0,
-                                scale_pct: 100,
+                                mode,
+                                scale_pct,
                             };
                             self.host
                                 .state
@@ -9306,11 +9727,11 @@ impl SceneRuntime {
                 let cmd = LayerImageCmd {
                     layer,
                     image_id,
-                    alpha_from: 255,
-                    alpha_to: 255,
+                    alpha_from: alpha_u8,
+                    alpha_to: alpha_u8,
                     duration_ms: 0,
-                    mode: 0,
-                    scale_pct: 100,
+                    mode,
+                    scale_pct,
                 };
                 self.host.on_layer_image(&cmd);
             }
@@ -9446,6 +9867,8 @@ impl SceneRuntime {
             self.host.restore_motionportrait_actor(saved_mp);
         }
 
+        self.host.state.reset_transient_overlays();
+        self.host.reset_pending_flags();
         self.host.state.screen_overlay = ScreenOverlayState::default();
         self.host.state.scene_transition = SceneTransitionState::default();
         self.host.state.color_grading = ColorGradingState::default();
@@ -9466,15 +9889,25 @@ impl SceneRuntime {
         self.host.state.henneko = snap.henneko_state.unwrap_or_default();
         self.host.state.anohana = snap.anohana_state.unwrap_or_default();
         self.host.state.toaru = snap.toaru_state.unwrap_or_default();
-        self.host.state.map_select = None;
-        self.host.state.aaa_choice = None;
-        self.host.state.keyword_toast = None;
-        self.host.state.mp_topic_menu = None;
-        self.host.state.dialogue = None;
-        self.host.state.choice = None;
-        self.host.state.ois_choice = None;
-        self.host.state.tsukkomi = None;
-        self.host.state.movie = None;
+        self.host.state.window_open = snap.window_open.unwrap_or(true);
+        self.host.state.window_alpha =
+            snap.window_alpha.unwrap_or(if self.host.state.window_open {
+                1.0
+            } else {
+                0.0
+            });
+        self.host.state.window_target_alpha = self.host.state.window_alpha;
+        self.host.state.sys_save_flags = [0, 1, 1];
+        self.host.state.sys_transition_speed = 1.0;
+        self.host.state.last_sys_transition = None;
+        self.host.state.last_se_label = None;
+        self.host.state.active_voice_label = None;
+        self.auto_mode = false;
+        self.skip_read_mode = false;
+        self.ui_hidden = false;
+        self.backlog_open = false;
+        self.backlog_scroll = 0;
+        self.external_voice_rms = 0.0;
         self.host.state.backlog = snap.backlog.into_iter().collect();
         self.play_time_secs = snap.play_time_secs as f64;
 
@@ -9482,7 +9915,12 @@ impl SceneRuntime {
         self.host.state.audio_cues.push(AudioCue::StopVoice);
         for (ch, track) in active_bgm.iter().enumerate() {
             if let Some(tid) = track {
-                self.host.on_play_bgm(ch as u8, *tid, 80);
+                let vol_pct = (snap.active_bgm_volumes[ch] * 100.0).round() as u32;
+                self.host.on_play_bgm(ch as u8, *tid, vol_pct);
+            } else if let Some(ref named_path) = snap.active_bgm_paths[ch] {
+                if ch == 0 {
+                    self.host.on_play_bgm_by_name(named_path, 0);
+                }
             } else {
                 self.host.on_stop_bgm(ch as u8, 0);
             }
@@ -10038,8 +10476,10 @@ mod tests {
         assert_eq!(rt.state().stats.voicepack_entries_synced, 1);
         assert!(rt.state().stats.resolution_errors.is_empty());
 
-        // Typewriter & fade interpolation + VoicePack lip-sync
-        rt.update(0.25).unwrap();
+        // Typewriter & fade interpolation + VoicePack lip-sync (step in <=0.1s frames per dt clamp)
+        for _ in 0..3 {
+            rt.update(0.1).unwrap();
+        }
         assert!(rt.state().portraits.get(&0).unwrap().mouth_open > 0.5);
         assert!(rt.state().layers.get(&LayerSlot::Background).unwrap().alpha > 0.4);
 
@@ -10361,7 +10801,9 @@ mod tests {
         assert_eq!(rt.state().stats.mp_commands_handled, 10);
         assert!(rt.state().stats.resolution_errors.is_empty());
 
-        rt.update(0.25).unwrap();
+        for _ in 0..3 {
+            rt.update(0.1).unwrap();
+        }
         assert!(rt.state().stats.mp_meshes_evaluated >= 2);
         let mp = rt.state().motion_portrait.as_ref().unwrap();
         assert!(mp.instance.visible);
@@ -10887,8 +11329,9 @@ mod tests {
         let vfs = MountedVfs::open(&root).unwrap();
         assert_eq!(vfs.features().generation, EngineGeneration::Gen2_1);
         let mut rt = SceneRuntime::open(vfs, None).unwrap();
-        rt.update(0.25).unwrap();
-        rt.update(0.25).unwrap();
+        for _ in 0..5 {
+            rt.update(0.1).unwrap();
+        }
 
         // First dialogue: EVENT_CG_SET img=6 resolves image_bg/BG01C (not image_event/CG005A!),
         // counts as a background, and enables the sepia flashback filter.
@@ -13415,5 +13858,73 @@ mod tests {
             SceneHost::parse_gen3_var_expr("?G50"),
             Some((VarScope::Global, 50))
         );
+    }
+
+    #[test]
+    fn camera_shake_short_duration_and_gen3_shake_decay_and_flash_clear() {
+        // Short 100ms shake should start near full amplitude (not clamped to 0.3x by remaining * 3.0).
+        let mut cam = CameraState::default();
+        cam.start_shake(10.0, 8.0, 100);
+        cam.update(0.015); // ~15% elapsed -> 85% decay remaining, near sine peak
+        let d = cam.shake_delta();
+        assert!(d[0].abs() > 5.0, "expected strong initial shake, got {d:?}");
+        cam.update(0.10);
+        assert_eq!(cam.shake_delta(), [0.0, 0.0]);
+
+        // Smoothstep transition curve should ease slowly at endpoints and reach 1.0 cleanly.
+        let mut tr = SceneTransitionState::default();
+        tr.start(TransitionKind::IrisIn, 400, true, [0.0, 0.0, 0.0]);
+        tr.update(0.04); // 10% elapsed -> smoothstep(0.1) = 0.028 < 0.1
+        assert!(tr.progress < 0.05);
+        tr.update(0.36);
+        assert!((tr.progress - 1.0).abs() < 1e-5);
+        assert!(!tr.is_active());
+
+        // Flash flag clears cleanly on overlay fade completion.
+        let mut ov = ScreenOverlayState::default();
+        ov.apply(1, 255, 0, 200, 0, true);
+        assert!(ov.is_flash);
+        ov.update(0.25);
+        assert!(!ov.is_flash);
+        assert!(ov.alpha <= 1e-5);
+
+        // Gen 3.0 camera uses 1280/720 aspect ratio and decays completed shake offsets to zero.
+        let mut g3 = Gen3SubsystemState::default();
+        assert!((g3.camera.aspect - 1280.0 / 720.0).abs() < 1e-4);
+        g3.camera_shake_start = [0.0; 3];
+        g3.camera_shake_target = [0.2, -0.1, 0.0];
+        g3.camera_shake_elapsed = 0.0;
+        g3.camera_shake_duration = 0.05;
+        g3.update_camera(0.05);
+        assert!((g3.camera_shake_offset[0] - 0.2).abs() < 1e-4);
+        for _ in 0..30 {
+            g3.update_camera(0.1);
+        }
+        assert_eq!(g3.camera_shake_offset, [0.0; 3]);
+        assert_eq!(g3.camera_shake_target, [0.0; 3]);
+    }
+
+    #[test]
+    fn reset_transient_overlays_restores_window_and_clears_banners() {
+        let mut st = SceneState {
+            banner_text: Some("Banner".into()),
+            banner_remaining_secs: 2.0,
+            ois_active: true,
+            window_open: false,
+            window_alpha: 0.0,
+            map_overlay_active: true,
+            ..Default::default()
+        };
+        st.map_event_labels.push("Pin".into());
+        st.active_speaker_slots.push(3);
+        st.reset_transient_overlays();
+        assert!(st.banner_text.is_none());
+        assert_eq!(st.banner_remaining_secs, 0.0);
+        assert!(!st.ois_active);
+        assert!(!st.map_overlay_active);
+        assert!(st.map_event_labels.is_empty());
+        assert!(st.active_speaker_slots.is_empty());
+        assert!(st.window_open);
+        assert!((st.window_alpha - 1.0).abs() < 1e-5);
     }
 }

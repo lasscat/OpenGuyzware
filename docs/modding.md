@@ -115,9 +115,9 @@ cargo run --release -p ogw-cli -- verify-translations /path/to/game.iso ./my-tra
 
 ## 3. English Word-Boundary Wrapping & Custom Fonts
 
-`ogw-gfx::GlyphAtlas` implements hybrid **Latin/English word-boundary wrapping** alongside **CJK character wrapping**:
+`ogw-gfx::GlyphAtlas` implements hybrid **Latin/English word-boundary wrapping** alongside **CJK character wrapping** and **kinsoku line-breaking** (preventing opening/closing punctuation from stranding on line edges):
 - Western/Latin words wrap cleanly on whitespace boundaries without mid-word breaks or leading spaces on wrapped lines, while keeping typewriter character reveal non-reflowing.
-- Japanese / CJK characters wrap cleanly on character boundaries, and ruby annotations (`《base：reading》`) stay atomic.
+- Japanese / CJK characters wrap cleanly on character boundaries, and per-line ruby/furigana annotations (`《base：reading》`) stay atomic and centered directly over each wrapped line segment.
 
 ### Loading a Custom `.ttf` / `.otf` / `.ttc` Font
 

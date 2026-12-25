@@ -21,20 +21,24 @@ pub use bitmap_font::{
 };
 pub use bustup::{build_synthetic_bustup_bundle, BustUpBundle, BustUpRect};
 pub use compositor::{
-    AlphaMode, BlendMode, CameraTransform, ColorFilterKind, DrawCommand, Mesh3dCommand,
-    MeshCommand, MeshTransform, PostEffectState, PostEffectUniforms, QuadCommand, SceneCompositor,
-    TextureRef, TransitionKind, ViewportRect, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
+    srgb_to_linear, srgb_to_linear_rgba, AlphaMode, BlendMode, CameraTransform, ColorFilterKind,
+    DrawCommand, Mesh3dCommand, MeshCommand, MeshTransform, PostEffectState, PostEffectUniforms,
+    QuadCommand, SceneCompositor, TextureRef, TransitionKind, ViewportRect, VIRTUAL_HEIGHT,
+    VIRTUAL_WIDTH,
 };
 pub use gim::{decode_gim, DecodedGim, GfxError, GimPixelFormat, Result, GIM_MAGIC};
 pub use hub_ui::{
-    push_cg_fullscreen_ui, push_cg_gallery_grid_ui, push_flowchart_overlay_ui,
-    push_gallery_header_ui, push_load_slot_overlay_ui, push_movie_theater_ui,
-    push_music_gallery_ui, push_save_load_slot_overlay_ui, push_settings_overlay_ui,
-    push_title_screen_ui, push_toradora_clock_hud_ui, push_toradora_extras_list_ui, CgCardView,
-    CgFullscreenView, FlowchartEdgeView, FlowchartNodeView, FlowchartOverlayView,
-    GalleryListItemView, LoadSlotRowView, MusicDeckView, SettingsRowView, TitleMenuItemView,
-    TitleScreenView, ToradoraClockView, HIT_ACTION_A, HIT_ACTION_B, HIT_ACTION_C, HIT_ACTION_D,
-    HIT_ACTION_E, HIT_ACTION_F, HIT_BACK, HIT_SUBTAB_BASE, HIT_TAB_BASE,
+    push_cg_fullscreen_ui, push_cg_gallery_grid_ui, push_confirm_dialog_ui,
+    push_flowchart_overlay_ui, push_gallery_header_ui, push_load_slot_overlay_ui,
+    push_movie_theater_ui, push_music_gallery_ui, push_save_load_slot_overlay_ui,
+    push_save_load_slot_overlay_v2, push_settings_overlay_ui, push_title_screen_ui,
+    push_toradora_clock_hud_ui, push_toradora_extras_list_ui, CgCardView, CgFullscreenView,
+    ConfirmDialogView, FlowchartEdgeView, FlowchartNodeView, FlowchartOverlayView,
+    GalleryListItemView, LoadSlotRowView, MusicDeckView, SaveSlotCardExtras, SettingsRowView,
+    TitleMenuItemView, TitleScreenView, ToradoraClockView, HIT_ACTION_A, HIT_ACTION_B,
+    HIT_ACTION_C, HIT_ACTION_D, HIT_ACTION_E, HIT_ACTION_F, HIT_BACK, HIT_CONFIRM_CANCEL,
+    HIT_CONFIRM_OK, HIT_DELETE_BASE, HIT_SUBTAB_BASE, HIT_TAB_BASE, SETTINGS_SLIDER_W,
+    SETTINGS_SLIDER_X,
 };
 pub use image_io::{
     decode_image_rgba, decode_png_rgba, downscale_rgba_bilinear, encode_png_rgba, DecodedRgbaImage,
@@ -71,16 +75,19 @@ pub use sup::{
     build_synthetic_sbd, build_synthetic_sup, SbdStrip, SupAnimFrame, SupAnimPart, SupAnimTrack,
     SupRect, SupSprite, SupSubRect,
 };
-pub use text::{GlyphAtlas, JapaneseFont, RasterizedGlyph};
+pub use text::{BitmapGlyphProvider, GlyphAtlas, JapaneseFont, RasterizedGlyph, TextRenderOptions};
 pub use tga::{
     build_synthetic_grayscale_tga, decode_tga_grayscale, decode_tga_rgba, DecodedGrayscaleImage,
 };
 pub use vn_ui::{
-    push_backlog_overlay_ui, push_banner_ui, push_choice_menu_ui, push_debug_inspector_ui,
-    push_dialogue_box_ui, push_mobile_touch_hud_ui, push_movie_handoff_ui, push_mp_topic_menu_ui,
-    push_ois_choice_ui, push_ois_hit_indicator_ui, push_oreimo_document_ui, push_toradora_hud_ui,
-    push_tsukkomi_hud, BacklogLineView, ChoiceButtonView, DebugDiagnosticView, DebugInspectorView,
-    DialogueBoxView, InventoryItemView, MobileTouchHudView, MpTopicItemView, MpTopicMenuView,
-    MpTopicOptionView, OisChoiceButtonView, OreimoDocumentView, ToradoraHudView, TouchHudButton,
-    TouchHudHitRect, TownMapPinView, TsukkomiHudView, UiHitRect,
+    push_backlog_overlay_interactive, push_backlog_overlay_ui, push_banner_ui, push_banner_ui_at,
+    push_border_frame, push_choice_menu_ui, push_debug_inspector_ui, push_dialogue_box_ui,
+    push_dialogue_box_ui_with_options, push_mobile_touch_hud_ui,
+    push_mobile_touch_hud_ui_with_inset, push_movie_handoff_ui, push_mp_topic_menu_ui,
+    push_ois_choice_ui, push_ois_hit_indicator_ui, push_oreimo_document_ui, push_panel_box,
+    push_toradora_hud_ui, push_tsukkomi_hud, BacklogEntryView, BacklogLineView, ChoiceButtonView,
+    DebugDiagnosticView, DebugInspectorView, DialogueBoxView, InventoryItemView,
+    MobileTouchHudView, MpTopicItemView, MpTopicMenuView, MpTopicOptionView, OisChoiceButtonView,
+    OreimoDocumentView, ToradoraHudView, TouchHudButton, TouchHudHitRect, TownMapPinView,
+    TsukkomiHudView, UiHitRect,
 };

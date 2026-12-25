@@ -5,23 +5,27 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ogw_audio::DecodedAudio;
 use ogw_gfx::{
-    compose_phyre_scene_commands, mat4_from_offset_yaw_scale, mat4_mul, push_backlog_overlay_ui,
-    push_banner_ui, push_cg_fullscreen_ui, push_cg_gallery_grid_ui, push_choice_menu_ui,
-    push_dialogue_box_ui, push_flowchart_overlay_ui, push_gallery_header_ui,
-    push_mobile_touch_hud_ui, push_movie_handoff_ui, push_movie_theater_ui, push_mp_topic_menu_ui,
-    push_music_gallery_ui, push_ois_choice_ui, push_ois_hit_indicator_ui, push_oreimo_document_ui,
-    push_save_load_slot_overlay_ui, push_settings_overlay_ui, push_title_screen_ui,
-    push_toradora_clock_hud_ui, push_toradora_extras_list_ui, push_toradora_hud_ui,
-    push_tsukkomi_hud, BacklogLineView, BlendMode, CameraTransform, CgCardView, CgFullscreenView,
-    ChoiceButtonView, DecodedRgbaImage, DialogueBoxView, DrawCommand, FlowchartEdgeView,
-    FlowchartNodeView, FlowchartOverlayView, GalleryListItemView, GlyphAtlas, InventoryItemView,
-    JapaneseFont, LoadSlotRowView, MeshCommand, MobileTouchHudView, MpTopicItemView,
-    MpTopicMenuView, MpTopicOptionView, MusicDeckView, OisChoiceButtonView, OreimoDocumentView,
-    PhyreRenderOptions, PhyreScenePart, PhyreSubmesh, QuadCommand, SceneCompositor,
-    SettingsRowView, TextureRef, TitleMenuItemView, TitleScreenView, ToradoraClockView,
-    ToradoraHudView, TouchHudButton, TouchHudHitRect, TownMapPinView, TsukkomiHudView, UiHitRect,
-    ViewportRect, HIT_ACTION_A, HIT_ACTION_B, HIT_ACTION_C, HIT_ACTION_D, HIT_ACTION_E,
-    HIT_ACTION_F, HIT_BACK, HIT_SUBTAB_BASE, HIT_TAB_BASE, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
+    compose_phyre_scene_commands, mat4_from_offset_yaw_scale, mat4_mul,
+    push_backlog_overlay_interactive, push_banner_ui, push_banner_ui_at, push_cg_fullscreen_ui,
+    push_cg_gallery_grid_ui, push_choice_menu_ui, push_confirm_dialog_ui,
+    push_dialogue_box_ui_with_options, push_flowchart_overlay_ui, push_gallery_header_ui,
+    push_mobile_touch_hud_ui_with_inset, push_movie_handoff_ui, push_movie_theater_ui,
+    push_mp_topic_menu_ui, push_music_gallery_ui, push_ois_choice_ui, push_ois_hit_indicator_ui,
+    push_oreimo_document_ui, push_panel_box, push_save_load_slot_overlay_v2,
+    push_settings_overlay_ui, push_title_screen_ui, push_toradora_clock_hud_ui,
+    push_toradora_extras_list_ui, push_toradora_hud_ui, push_tsukkomi_hud, BacklogEntryView,
+    BlendMode, CameraTransform, CgCardView, CgFullscreenView, ChoiceButtonView, ConfirmDialogView,
+    DecodedRgbaImage, DialogueBoxView, DrawCommand, FlowchartEdgeView, FlowchartNodeView,
+    FlowchartOverlayView, GalleryListItemView, GlyphAtlas, InventoryItemView, JapaneseFont,
+    LoadSlotRowView, MeshCommand, MobileTouchHudView, MpTopicItemView, MpTopicMenuView,
+    MpTopicOptionView, MusicDeckView, OisChoiceButtonView, OreimoDocumentView, PhyreRenderOptions,
+    PhyreScenePart, PhyreSubmesh, QuadCommand, SaveSlotCardExtras, SceneCompositor,
+    SettingsRowView, TextRenderOptions, TextureRef, TitleMenuItemView, TitleScreenView,
+    ToradoraClockView, ToradoraHudView, TouchHudButton, TouchHudHitRect, TownMapPinView,
+    TsukkomiHudView, UiHitRect, ViewportRect, HIT_ACTION_A, HIT_ACTION_B, HIT_ACTION_C,
+    HIT_ACTION_D, HIT_ACTION_E, HIT_ACTION_F, HIT_BACK, HIT_CONFIRM_CANCEL, HIT_CONFIRM_OK,
+    HIT_DELETE_BASE, HIT_SUBTAB_BASE, HIT_TAB_BASE, SETTINGS_SLIDER_W, SETTINGS_SLIDER_X,
+    VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
 };
 use ogw_live2d::BlendMode as Live2dBlendMode;
 use ogw_motionportrait::{Fgeo2Geometry, MotionPortraitInstance, FGEO2_SOLID_TEXTURE_KEY};
@@ -35,8 +39,8 @@ use crate::gallery::GalleryCatalog;
 use crate::portrait::MotionPortraitActor;
 use crate::profile::{lookup_known_game, PortraitActor};
 use crate::save::{
-    format_play_time, OreimoDocumentKind, SaveManager, SystemSave, SAVE_THUMB_HEIGHT,
-    SAVE_THUMB_WIDTH,
+    format_play_time, format_saved_timestamp, OreimoDocumentKind, SaveManager, SystemSave,
+    SAVE_THUMB_HEIGHT, SAVE_THUMB_WIDTH,
 };
 use crate::scene::{
     background_layer_slots, foreground_layer_slots, layer_renders_behind_portraits,
@@ -64,6 +68,39 @@ pub trait AudioOutputBackend {
 
     /// Updates independent channel volume multipliers (`0.0..=1.0`) from `settings.json`.
     fn set_channel_volumes(&mut self, _master: f32, _bgm: f32, _se: f32, _voice: f32) {}
+
+    /// Starts BGM with an optional fade-in duration (defaults to immediate [`Self::play_bgm`]).
+    fn play_bgm_faded(
+        &mut self,
+        channel: u8,
+        decoded: DecodedAudio,
+        volume: f32,
+        _fade_in_ms: u32,
+    ) -> std::result::Result<(), String> {
+        self.play_bgm(channel, decoded, volume)
+    }
+
+    /// Stops BGM with an optional fade-out duration (defaults to immediate [`Self::stop_bgm`]).
+    fn stop_bgm_faded(&mut self, channel: u8, _fade_out_ms: u32) {
+        self.stop_bgm(channel);
+    }
+
+    /// Stops all active sound effects with an optional fade-out (defaults to [`Self::stop_all_se`]).
+    fn stop_all_se_faded(&mut self, _fade_out_ms: u32) {
+        self.stop_all_se();
+    }
+
+    /// Plays a voice clip with a per-clip volume multiplier (defaults to [`Self::play_voice`]).
+    fn play_voice_with_volume(
+        &mut self,
+        decoded: DecodedAudio,
+        _volume: f32,
+    ) -> std::result::Result<(), String> {
+        self.play_voice(decoded)
+    }
+
+    /// Advances backend-managed audio fades each frame.
+    fn tick_audio(&mut self, _dt_seconds: f32) {}
 
     /// Toggles loop mode on a BGM channel (used by the Gallery Music & Commentary Player).
     fn set_bgm_looping(&mut self, _channel: u8, _looping: bool) {}
@@ -238,6 +275,74 @@ pub enum PlayerAction {
     OpenSettings,
 }
 
+/// Total numbered save slots (`slot_00.json`..`slot_10.json`) alongside Quick Save (row `0`).
+pub const SAVE_SLOT_COUNT: usize = 11;
+/// Total Save/Load overlay rows (`0` = Quick Save, `1..=11` = numbered slots `1..=11`).
+pub const SAVE_TOTAL_ROWS: usize = SAVE_SLOT_COUNT + 1;
+
+const SETTINGS_ROW_COUNT: usize = 14;
+
+/// Destructive or session-switching action awaiting user confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingConfirmAction {
+    OverwriteSave(usize),
+    DeleteSave(usize),
+    NewGame,
+    ReturnToTitle,
+    ReturnToLibrary,
+    FlowchartJump(usize),
+}
+
+impl PendingConfirmAction {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::OverwriteSave(0) => "Overwrite Quick Save?",
+            Self::OverwriteSave(_) => "Overwrite Save Slot?",
+            Self::DeleteSave(_) => "Delete Save Slot?",
+            Self::NewGame => "Start New Game?",
+            Self::ReturnToTitle => "Return to Title Screen?",
+            Self::ReturnToLibrary => "Return to Game Library?",
+            Self::FlowchartJump(_) => "Jump to Flowchart Node?",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::OverwriteSave(0) => "Replace the existing Quick Save with current progress?",
+            Self::OverwriteSave(_) => "Replace the existing save data in this slot?",
+            Self::DeleteSave(_) => "Permanently remove this save slot and its thumbnail?",
+            Self::NewGame => "Start from the beginning? Unsaved progress will be lost.",
+            Self::ReturnToTitle => "Return to the Title Screen? Unsaved progress will be lost.",
+            Self::ReturnToLibrary => "Return to the Game Library? Unsaved progress will be lost.",
+            Self::FlowchartJump(_) => {
+                "Jump directly to the selected flowchart node? Unsaved progress will be lost."
+            }
+        }
+    }
+
+    pub fn confirm_label(self) -> &'static str {
+        match self {
+            Self::OverwriteSave(_) => "Overwrite",
+            Self::DeleteSave(_) => "Delete",
+            Self::NewGame => "Start",
+            Self::ReturnToTitle => "Title",
+            Self::ReturnToLibrary => "Library",
+            Self::FlowchartJump(_) => "Jump",
+        }
+    }
+
+    pub fn is_destructive(self) -> bool {
+        matches!(
+            self,
+            Self::OverwriteSave(_)
+                | Self::DeleteSave(_)
+                | Self::NewGame
+                | Self::ReturnToTitle
+                | Self::ReturnToLibrary
+        )
+    }
+}
+
 /// Active top-level presentation screen managed by [`VnPlayerCore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayerOverlayMode {
@@ -319,12 +424,20 @@ pub fn dispatch_audio_cues(runtime: &mut SceneRuntime, audio: &mut impl AudioOut
             AudioCue::PlayNamedBgm { path, .. } => runtime.host_mut().decode_named_bgm(path),
             AudioCue::PlayNamedSe { path, .. } => runtime.host_mut().decode_named_se(path),
             AudioCue::PlayNamedVoice { path, .. } => runtime.host_mut().decode_named_voice(path),
-            AudioCue::StopBgm { channel, .. } => {
-                audio.stop_bgm(*channel);
+            AudioCue::StopBgm { channel, fade_ms } => {
+                if let Some(slot) = runtime
+                    .host_mut()
+                    .state
+                    .active_bgm_label
+                    .get_mut(usize::from(*channel))
+                {
+                    *slot = None;
+                }
+                audio.stop_bgm_faded(*channel, *fade_ms);
                 continue;
             }
-            AudioCue::StopSe { .. } => {
-                audio.stop_all_se();
+            AudioCue::StopSe { fade_ms } => {
+                audio.stop_all_se_faded(*fade_ms);
                 continue;
             }
             AudioCue::StopVoice => {
@@ -388,7 +501,12 @@ pub fn dispatch_audio_cues(runtime: &mut SceneRuntime, audio: &mut impl AudioOut
             }
         };
         let playback = match &cue {
-            AudioCue::PlayNamedBgm { volume, .. } | AudioCue::PlayBgm { volume, .. } => {
+            AudioCue::PlayNamedBgm {
+                volume, fade_ms, ..
+            }
+            | AudioCue::PlayBgm {
+                volume, fade_ms, ..
+            } => {
                 let channel = if let AudioCue::PlayBgm { channel, .. } = cue {
                     channel
                 } else {
@@ -403,14 +521,14 @@ pub fn dispatch_audio_cues(runtime: &mut SceneRuntime, audio: &mut impl AudioOut
                     *slot = Some(track.track_label);
                 }
                 audio.set_bgm_looping(channel, true);
-                audio.play_bgm(channel, track.decoded, *volume)
+                audio.play_bgm_faded(channel, track.decoded, *volume, *fade_ms)
             }
             AudioCue::PlaySe { volume, .. } | AudioCue::PlayNamedSe { volume, .. } => {
                 runtime.host_mut().state.last_se_label = Some(track.track_label);
                 audio.play_se(track.decoded, *volume)
             }
             AudioCue::PlayVoice { .. } | AudioCue::PlayNamedVoice { .. } => {
-                let result = audio.play_voice(track.decoded);
+                let result = audio.play_voice_with_volume(track.decoded, 1.0);
                 runtime.host_mut().state.active_voice_label =
                     result.is_ok().then_some(track.track_label);
                 result
@@ -517,6 +635,7 @@ pub struct VnPlayerCore {
     pub flowchart: Option<FlowchartGraph>,
     pub flowchart_selected: usize,
     pub flowchart_scroll: (f32, f32),
+    pub flowchart_search_query: String,
     pub gallery_catalog: Option<GalleryCatalog>,
     gallery_ui: GalleryUiState,
     title_backdrop: Option<ResolvedGimAsset>,
@@ -525,21 +644,37 @@ pub struct VnPlayerCore {
     audio_volumes_synced: bool,
     pub elapsed_secs: f32,
     pub choice_hit_rects: Vec<UiHitRect>,
+    pub backlog_hit_rects: Vec<UiHitRect>,
     pub hud_hit_rects: Vec<TouchHudHitRect>,
     pub last_viewport: ViewportRect,
     pub toast_message: Option<(String, f32)>,
     pub show_touch_hud: bool,
+    /// Optional safe-area top inset in physical pixels forwarded to `push_mobile_touch_hud_ui_with_inset`.
+    pub touch_hud_top_inset_px: f32,
     pub inventory_open: bool,
     /// Optional GPU texture key rendered full-bleed inside `480×272` when an external
     /// PMF video bridge is actively presenting decoded cutscene frames.
     pub active_video_frame_key: Option<String>,
     compositor_cache_dirty: bool,
+    /// Set `true` across hard scene resets (`NewGame`, `Load`, `FlowchartJump`, disc swap, title)
+    /// so `ogw-gfx` invalidates any cached previous-scene transition snapshot.
+    pub transition_snapshot_dirty: bool,
+    /// Active confirmation dialog `(action, selected_confirm)`.
+    pub pending_confirm: Option<(PendingConfirmAction, bool)>,
+    /// Backlog entry index whose voice clip is currently replaying, if any.
+    pub backlog_playing_entry: Option<usize>,
+    /// Tracks whether Gallery Music/Movie playback replaced story BGM while opened from `InGame`.
+    gallery_bgm_override_active: bool,
     /// Last uploaded `(asset_path, key_suffix)` for each pre-composited multi-layer portrait slot.
     portrait_gpu_keys: HashMap<u16, (String, String)>,
+    /// Monotonic generation bumped on save/overwrite/delete/disc-swap so same-second saves refresh thumbnails.
+    slot_thumb_cache_gen: u64,
     /// Cached decoded `160×90` PNG thumbnails keyed by UI slot row (`0` = quicksave, `1..=11` = slots).
-    slot_thumb_cache: HashMap<usize, (u64, DecodedRgbaImage)>,
+    slot_thumb_cache: HashMap<usize, (u64, u64, DecodedRgbaImage)>,
     /// Most recently captured `160×90` in-game RGBA frame (updated from GPU when available).
     last_ingame_thumb: Option<Vec<u8>>,
+    /// True when `last_ingame_thumb` came from live GPU readback rather than software fallback.
+    last_ingame_thumb_from_gpu: bool,
     /// Set to `true` when the user selects "Game Library" from the native Title Screen.
     return_to_library_requested: bool,
 }
@@ -605,6 +740,7 @@ impl VnPlayerCore {
             flowchart: None,
             flowchart_selected: 0,
             flowchart_scroll: (0.0, 0.0),
+            flowchart_search_query: String::new(),
             gallery_catalog: None,
             gallery_ui: GalleryUiState::default(),
             title_backdrop: None,
@@ -613,16 +749,24 @@ impl VnPlayerCore {
             audio_volumes_synced: false,
             elapsed_secs: 0.0,
             choice_hit_rects: Vec::new(),
+            backlog_hit_rects: Vec::new(),
             hud_hit_rects: Vec::new(),
             last_viewport: ViewportRect::fit_aspect(1280, 720),
             toast_message: None,
             show_touch_hud,
+            touch_hud_top_inset_px: 0.0,
             inventory_open: false,
             active_video_frame_key: None,
             compositor_cache_dirty: false,
+            transition_snapshot_dirty: false,
+            pending_confirm: None,
+            backlog_playing_entry: None,
+            gallery_bgm_override_active: false,
             portrait_gpu_keys: HashMap::new(),
+            slot_thumb_cache_gen: 0,
             slot_thumb_cache: HashMap::new(),
             last_ingame_thumb: None,
+            last_ingame_thumb_from_gpu: false,
             return_to_library_requested: false,
         };
         core.reload_title_assets();
@@ -639,22 +783,28 @@ impl VnPlayerCore {
         std::mem::take(&mut self.return_to_library_requested)
     }
 
-    /// Captures the most recently rendered GPU scene (`scene_rt`) into a `160×90` RGBA thumbnail
-    /// for crisp Save Slot PNG persistence (capturing Live2D, MotionPortrait 3D, and post-filters).
+    /// Captures the most recently rendered post-effect GPU frame into a `160×90` RGBA thumbnail
+    /// for crisp Save Slot PNG persistence, falling back to `scene_rt` if unavailable.
     pub fn refresh_gpu_thumbnail(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         compositor: &SceneCompositor,
     ) {
-        if let Some(rgba) = compositor.capture_last_scene_thumbnail_rgba(
-            device,
-            queue,
-            self.last_viewport,
-            SAVE_THUMB_WIDTH,
-            SAVE_THUMB_HEIGHT,
-        ) {
+        let captured = compositor
+            .capture_post_effect_thumbnail_rgba(device, queue, SAVE_THUMB_WIDTH, SAVE_THUMB_HEIGHT)
+            .or_else(|| {
+                compositor.capture_last_scene_thumbnail_rgba(
+                    device,
+                    queue,
+                    self.last_viewport,
+                    SAVE_THUMB_WIDTH,
+                    SAVE_THUMB_HEIGHT,
+                )
+            });
+        if let Some(rgba) = captured {
             self.last_ingame_thumb = Some(rgba);
+            self.last_ingame_thumb_from_gpu = true;
         }
     }
 
@@ -662,7 +812,29 @@ impl VnPlayerCore {
     pub fn set_captured_ingame_thumbnail(&mut self, rgba_160x90: Vec<u8>) {
         if rgba_160x90.len() == (SAVE_THUMB_WIDTH as usize * SAVE_THUMB_HEIGHT as usize * 4) {
             self.last_ingame_thumb = Some(rgba_160x90);
+            self.last_ingame_thumb_from_gpu = true;
         }
+    }
+
+    fn reset_player_transient_visual_state(&mut self) {
+        self.active_video_frame_key = None;
+        self.gallery_ui.return_to_movie_theater = false;
+        self.gallery_bgm_override_active = false;
+        self.backlog_playing_entry = None;
+        self.pending_confirm = None;
+        self.inventory_open = false;
+        self.portrait_gpu_keys.clear();
+        self.choice_hit_rects.clear();
+        self.backlog_hit_rects.clear();
+        self.hud_hit_rects.clear();
+        self.last_ingame_thumb = None;
+        self.last_ingame_thumb_from_gpu = false;
+        self.transition_snapshot_dirty = true;
+    }
+
+    fn invalidate_slot_thumb_row(&mut self, row_idx: usize) {
+        self.slot_thumb_cache_gen = self.slot_thumb_cache_gen.wrapping_add(1);
+        self.slot_thumb_cache.remove(&row_idx);
     }
 
     fn reload_title_assets(&mut self) {
@@ -711,20 +883,26 @@ impl VnPlayerCore {
     /// Transitions into the native Title Screen & Main Menu overlay.
     pub fn enter_title_screen(&mut self, audio: &mut impl AudioOutputBackend) {
         self.persist_system_save();
-        audio.stop_vn_all();
-        self.active_video_frame_key = None;
-        self.gallery_ui.return_to_movie_theater = false;
+        audio.stop_bgm_faded(0, 220);
+        audio.stop_bgm_faded(1, 220);
+        audio.stop_all_se_faded(120);
+        audio.stop_voice();
+        self.runtime.host_mut().state.active_bgm_label = [None, None];
+        self.runtime.host_mut().state.last_se_label = None;
+        self.runtime.host_mut().state.active_voice_label = None;
+        self.reset_player_transient_visual_state();
+        self.toast_message = None;
         self.overlay_mode = PlayerOverlayMode::TitleMenu;
         self.title_selected = 0;
         self.runtime.ui_hidden = false;
         self.runtime.backlog_open = false;
-        self.inventory_open = false;
     }
 
     /// Opens the interactive Route Flowchart viewer (extracting the graph lazily on first open).
     pub fn open_flowchart(&mut self, return_mode: PlayerOverlayMode) {
         self.persist_system_save();
         self.ensure_flowchart_loaded();
+        self.toast_message = None;
         self.return_mode = return_mode;
         self.overlay_mode = PlayerOverlayMode::Flowchart;
         self.scroll_flowchart_to_selected();
@@ -734,6 +912,7 @@ impl VnPlayerCore {
     pub fn open_gallery(&mut self, return_mode: PlayerOverlayMode) {
         self.persist_system_save();
         self.ensure_gallery_loaded();
+        self.toast_message = None;
         self.return_mode = return_mode;
         self.overlay_mode = PlayerOverlayMode::Gallery;
         self.gallery_ui.cg_fullscreen = None;
@@ -742,6 +921,7 @@ impl VnPlayerCore {
 
     /// Opens the native Settings overlay (`settings.json`).
     pub fn open_settings(&mut self, return_mode: PlayerOverlayMode) {
+        self.toast_message = None;
         self.return_mode = return_mode;
         self.overlay_mode = PlayerOverlayMode::Settings;
         self.settings_selected = 0;
@@ -749,7 +929,7 @@ impl VnPlayerCore {
 
     /// Opens the native Save Slot overlay (`Quick Save` + Slots `1..=11` with live thumbnails).
     pub fn open_save_slot_overlay(&mut self, return_mode: PlayerOverlayMode) {
-        if self.overlay_mode == PlayerOverlayMode::InGame && self.last_ingame_thumb.is_none() {
+        if self.overlay_mode == PlayerOverlayMode::InGame && !self.last_ingame_thumb_from_gpu {
             self.last_ingame_thumb = Some(self.runtime.capture_thumbnail_rgba());
         }
         self.return_mode = return_mode;
@@ -782,7 +962,10 @@ impl VnPlayerCore {
         self.gallery_catalog.as_ref().unwrap()
     }
 
-    fn play_ui_sfx(&mut self, kind: UiSfxKind, audio: &mut impl AudioOutputBackend) {
+    fn play_ui_sfx(&mut self, kind: UiSfxKind, audio: &mut (impl AudioOutputBackend + ?Sized)) {
+        if !self.audio_volumes_synced {
+            self.sync_audio_settings(audio);
+        }
         if !self.ui_sfx_cache.contains_key(&kind) {
             let decoded = self.runtime.host_mut().decode_ui_sfx_asset(kind);
             self.ui_sfx_cache.insert(kind, decoded);
@@ -812,7 +995,7 @@ impl VnPlayerCore {
     }
 
     /// Syncs `UserSettings` channel volumes into `audio` immediately.
-    pub fn sync_audio_settings(&mut self, audio: &mut impl AudioOutputBackend) {
+    pub fn sync_audio_settings(&mut self, audio: &mut (impl AudioOutputBackend + ?Sized)) {
         audio.set_channel_volumes(
             self.settings.master_volume,
             self.settings.bgm_volume,
@@ -835,6 +1018,10 @@ impl VnPlayerCore {
 
         if !self.audio_volumes_synced {
             self.sync_audio_settings(audio);
+        }
+        audio.tick_audio(dt);
+        if self.backlog_playing_entry.is_some() && !audio.is_voice_playing() {
+            self.backlog_playing_entry = None;
         }
 
         if let Some((_, ref mut rem)) = self.toast_message {
@@ -943,7 +1130,7 @@ impl VnPlayerCore {
             Some((SAVE_THUMB_WIDTH, SAVE_THUMB_HEIGHT, &thumb_rgba)),
         ) {
             Ok(_) => {
-                self.slot_thumb_cache.remove(&0);
+                self.invalidate_slot_thumb_row(0);
                 self.notify("Quick Saved");
             }
             Err(err) => self.notify_save_failure(format!("Quick Save failed: {err}")),
@@ -973,10 +1160,44 @@ impl VnPlayerCore {
             Some((SAVE_THUMB_WIDTH, SAVE_THUMB_HEIGHT, &thumb_rgba)),
         ) {
             Ok(_) => {
-                self.slot_thumb_cache.remove(&(slot + 1));
+                self.invalidate_slot_thumb_row(slot + 1);
                 self.notify(format!("Saved to Slot {}", slot + 1));
             }
             Err(err) => self.notify_save_failure(format!("Save Slot {} failed: {err}", slot + 1)),
+        }
+    }
+
+    /// Deletes a numbered save slot (`0..SAVE_SLOT_COUNT`), invalidates its thumbnail cache, and shows a toast.
+    pub fn delete_save_slot(&mut self, slot: usize) -> bool {
+        match self.save_manager.delete_slot(slot) {
+            Ok(true) => {
+                self.invalidate_slot_thumb_row(slot + 1);
+                self.notify(format!("Deleted Slot {}", slot + 1));
+                true
+            }
+            Ok(false) => {
+                self.notify(format!("Slot {} is already empty", slot + 1));
+                false
+            }
+            Err(err) => {
+                self.notify_save_failure(format!("Delete Slot {} failed: {err}", slot + 1));
+                false
+            }
+        }
+    }
+
+    /// Replays the voice line attached to backlog entry `entry_index`.
+    pub fn replay_backlog_entry(
+        &mut self,
+        entry_index: usize,
+        audio: &mut impl AudioOutputBackend,
+    ) -> bool {
+        if self.runtime.replay_backlog_voice(entry_index) {
+            self.dispatch_audio(audio);
+            self.backlog_playing_entry = Some(entry_index);
+            true
+        } else {
+            false
         }
     }
 
@@ -990,9 +1211,9 @@ impl VnPlayerCore {
         }
     }
 
-    /// Loads the latest save across `quicksave.json` and `slot_00..slot_09.json` (for Title Screen `Continue`).
+    /// Loads the latest save across `quicksave.json` and `slot_00..slot_10.json` (for Title Screen `Continue`).
     pub fn continue_latest_save(&mut self, audio: &mut impl AudioOutputBackend) -> bool {
-        if let Some((label, snap)) = self.save_manager.latest_save_snapshot(10) {
+        if let Some((label, snap)) = self.save_manager.latest_save_snapshot(SAVE_SLOT_COUNT) {
             self.overlay_mode = PlayerOverlayMode::InGame;
             self.restore_loaded_snapshot(snap, &format!("Continued ({label})"), audio);
             true
@@ -1009,6 +1230,10 @@ impl VnPlayerCore {
         audio: &mut impl AudioOutputBackend,
     ) {
         audio.stop_vn_all();
+        self.runtime.host_mut().state.active_bgm_label = [None, None];
+        self.runtime.host_mut().state.last_se_label = None;
+        self.runtime.host_mut().state.active_voice_label = None;
+        self.reset_player_transient_visual_state();
         // Auto-swap disc if this save belongs to another mounted disc in our multi-disc set!
         if ogw_vfs::normalize_disc_id(&snap.disc_id)
             != ogw_vfs::normalize_disc_id(self.runtime.host().disc_id())
@@ -1042,7 +1267,12 @@ impl VnPlayerCore {
             return;
         }
         audio.stop_vn_all();
-        self.active_video_frame_key = None;
+        self.runtime.host_mut().state.active_bgm_label = [None, None];
+        self.runtime.host_mut().state.last_se_label = None;
+        self.runtime.host_mut().state.active_voice_label = None;
+        self.reset_player_transient_visual_state();
+        self.slot_thumb_cache.clear();
+        self.slot_thumb_cache_gen = self.slot_thumb_cache_gen.wrapping_add(1);
         let mut sys = self.system_save.clone();
         match self.runtime.switch_next_disc(None, &mut sys) {
             Ok(disc_id) => {
@@ -1077,6 +1307,10 @@ impl VnPlayerCore {
 
     /// Unified high-level player action handler (keyboard, gamepad, and Android touch gestures).
     pub fn handle_action(&mut self, action: PlayerAction, audio: &mut impl AudioOutputBackend) {
+        if self.pending_confirm.is_some() {
+            self.handle_confirm_action(action, audio);
+            return;
+        }
         // Global overlay shortcut actions work from any screen
         match action {
             PlayerAction::ToggleDebugOverlay => {
@@ -1283,28 +1517,130 @@ impl VnPlayerCore {
         }
     }
 
+    /// Requests confirmation for a destructive/session-switching action when
+    /// `settings.confirm_destructive_actions` is enabled, or runs it immediately.
+    pub fn request_confirm(
+        &mut self,
+        action: PendingConfirmAction,
+        audio: &mut impl AudioOutputBackend,
+    ) {
+        if self.settings.confirm_destructive_actions {
+            self.pending_confirm = Some((action, false));
+            self.play_ui_sfx(UiSfxKind::Cursor, audio);
+        } else {
+            self.execute_confirm_action(action, audio);
+        }
+    }
+
+    fn handle_confirm_action(&mut self, action: PlayerAction, audio: &mut impl AudioOutputBackend) {
+        let Some((pending, selected_confirm)) = self.pending_confirm else {
+            return;
+        };
+        match action {
+            PlayerAction::NavigateLeft
+            | PlayerAction::NavigateRight
+            | PlayerAction::NavigateUp
+            | PlayerAction::NavigateDown => {
+                self.pending_confirm = Some((pending, !selected_confirm));
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            PlayerAction::ChooseIndex(0) => {
+                self.pending_confirm = None;
+                self.execute_confirm_action(pending, audio);
+            }
+            PlayerAction::ChooseIndex(1) | PlayerAction::CancelOrHideUi => {
+                self.pending_confirm = None;
+                self.play_ui_sfx(UiSfxKind::Cancel, audio);
+            }
+            PlayerAction::Advance => {
+                self.pending_confirm = None;
+                if selected_confirm {
+                    self.execute_confirm_action(pending, audio);
+                } else {
+                    self.play_ui_sfx(UiSfxKind::Cancel, audio);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn execute_confirm_action(
+        &mut self,
+        action: PendingConfirmAction,
+        audio: &mut impl AudioOutputBackend,
+    ) {
+        match action {
+            PendingConfirmAction::OverwriteSave(row) => {
+                self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                if row == 0 {
+                    self.quick_save();
+                } else {
+                    self.save_slot(row - 1);
+                }
+            }
+            PendingConfirmAction::DeleteSave(slot) => {
+                self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                self.delete_save_slot(slot);
+            }
+            PendingConfirmAction::NewGame => {
+                self.start_new_game_now(audio);
+            }
+            PendingConfirmAction::ReturnToTitle => {
+                self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                self.enter_title_screen(audio);
+            }
+            PendingConfirmAction::ReturnToLibrary => {
+                self.play_ui_sfx(UiSfxKind::Confirm, audio);
+                self.persist_system_save();
+                audio.stop_vn_all();
+                self.runtime.host_mut().state.active_bgm_label = [None, None];
+                self.runtime.host_mut().state.last_se_label = None;
+                self.runtime.host_mut().state.active_voice_label = None;
+                self.reset_player_transient_visual_state();
+                self.return_to_library_requested = true;
+            }
+            PendingConfirmAction::FlowchartJump(idx) => {
+                self.flowchart_selected = idx;
+                self.perform_flowchart_jump(audio);
+            }
+        }
+    }
+
+    fn start_new_game_now(&mut self, audio: &mut impl AudioOutputBackend) {
+        self.play_ui_sfx(UiSfxKind::Confirm, audio);
+        audio.stop_bgm_faded(0, 180);
+        audio.stop_bgm_faded(1, 180);
+        audio.stop_all_se_faded(100);
+        audio.stop_voice();
+        self.reset_player_transient_visual_state();
+        let sid = self.runtime.host().first_story_script_id();
+        match self.runtime.reset_for_new_game(sid) {
+            Ok(()) => {
+                self.overlay_mode = PlayerOverlayMode::InGame;
+                let _ = self.runtime.update(0.016);
+                self.dispatch_audio(audio);
+            }
+            Err(err) => self.notify(format!("New Game failed: {err}")),
+        }
+    }
+
     fn activate_title_item(&mut self, idx: usize, audio: &mut impl AudioOutputBackend) {
         let Some(&item) = TitleMenuItem::ALL.get(idx) else {
             return;
         };
         match item {
             TitleMenuItem::NewGame => {
-                self.play_ui_sfx(UiSfxKind::Confirm, audio);
-                audio.stop_bgm(0);
-                audio.stop_bgm(1);
-                self.runtime.reset_play_time();
-                let sid = self.runtime.host().first_story_script_id();
-                match self.runtime.start_script_id(sid) {
-                    Ok(()) => {
-                        self.overlay_mode = PlayerOverlayMode::InGame;
-                        let _ = self.runtime.update(0.016);
-                        self.dispatch_audio(audio);
-                    }
-                    Err(err) => self.notify(format!("New Game failed: {err}")),
+                if self.settings.confirm_destructive_actions
+                    && self.save_manager.has_any_save(SAVE_SLOT_COUNT)
+                {
+                    self.pending_confirm = Some((PendingConfirmAction::NewGame, false));
+                    self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                } else {
+                    self.start_new_game_now(audio);
                 }
             }
             TitleMenuItem::Continue => {
-                if self.save_manager.has_any_save(12) {
+                if self.save_manager.has_any_save(SAVE_SLOT_COUNT) {
                     self.play_ui_sfx(UiSfxKind::Confirm, audio);
                     self.continue_latest_save(audio);
                 } else {
@@ -1338,10 +1674,14 @@ impl VnPlayerCore {
                 }
             }
             TitleMenuItem::GameLibrary => {
-                self.play_ui_sfx(UiSfxKind::Confirm, audio);
-                self.persist_system_save();
-                audio.stop_vn_all();
-                self.return_to_library_requested = true;
+                if self.settings.confirm_destructive_actions
+                    && self.overlay_mode == PlayerOverlayMode::InGame
+                {
+                    self.pending_confirm = Some((PendingConfirmAction::ReturnToLibrary, false));
+                    self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                } else {
+                    self.execute_confirm_action(PendingConfirmAction::ReturnToLibrary, audio);
+                }
             }
         }
     }
@@ -1351,7 +1691,7 @@ impl VnPlayerCore {
         action: PlayerAction,
         audio: &mut impl AudioOutputBackend,
     ) {
-        const TOTAL_ROWS: usize = 12; // 0 = Quick Save, 1..=11 = Slot 0..10 (2 pages of 6 cards)
+        const TOTAL_ROWS: usize = SAVE_TOTAL_ROWS; // 0 = Quick Save, 1..=11 = Slot 0..10 (2 pages of 6 cards)
         match action {
             PlayerAction::NavigateLeft => {
                 self.load_slot_selected = (self.load_slot_selected + TOTAL_ROWS - 1) % TOTAL_ROWS;
@@ -1400,11 +1740,16 @@ impl VnPlayerCore {
     fn activate_load_slot_row(&mut self, row: usize, audio: &mut impl AudioOutputBackend) {
         let is_save = self.overlay_mode == PlayerOverlayMode::SaveSlot;
         if is_save {
-            self.play_ui_sfx(UiSfxKind::Confirm, audio);
-            if row == 0 {
-                self.quick_save();
+            let exists = if row == 0 {
+                self.save_manager.quicksave_path().is_file()
             } else {
-                self.save_slot(row - 1);
+                self.save_manager.slot_path(row - 1).is_file()
+            };
+            if exists && self.settings.confirm_destructive_actions {
+                self.pending_confirm = Some((PendingConfirmAction::OverwriteSave(row), false));
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            } else {
+                self.execute_confirm_action(PendingConfirmAction::OverwriteSave(row), audio);
             }
         } else if row == 0 {
             if self.save_manager.quicksave_path().is_file() {
@@ -1542,8 +1887,37 @@ impl VnPlayerCore {
             self.notify("Node locked — visit in story or enable Unlock All in Settings");
             return false;
         }
+        if self.settings.confirm_destructive_actions
+            && self.return_mode == PlayerOverlayMode::InGame
+        {
+            self.pending_confirm = Some((
+                PendingConfirmAction::FlowchartJump(self.flowchart_selected),
+                false,
+            ));
+            self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            return false;
+        }
+        self.perform_flowchart_jump(audio)
+    }
+
+    fn perform_flowchart_jump(&mut self, audio: &mut impl AudioOutputBackend) -> bool {
+        let Some(node) = self
+            .flowchart
+            .as_ref()
+            .and_then(|g| g.nodes.get(self.flowchart_selected))
+            .cloned()
+        else {
+            return false;
+        };
         self.play_ui_sfx(UiSfxKind::Confirm, audio);
-        audio.stop_vn_all();
+        audio.stop_bgm_faded(0, 180);
+        audio.stop_bgm_faded(1, 180);
+        audio.stop_all_se_faded(100);
+        audio.stop_voice();
+        self.runtime.host_mut().state.active_bgm_label = [None, None];
+        self.runtime.host_mut().state.last_se_label = None;
+        self.runtime.host_mut().state.active_voice_label = None;
+        self.reset_player_transient_visual_state();
         match self
             .runtime
             .start_script_at_insn(node.script_id, node.insn_index)
@@ -1650,10 +2024,7 @@ impl VnPlayerCore {
 
         match action {
             PlayerAction::CancelOrHideUi => {
-                audio.stop_vn_all();
-                self.gallery_ui.music_now_playing = None;
-                self.play_ui_sfx(UiSfxKind::Cancel, audio);
-                self.overlay_mode = self.return_mode;
+                self.exit_gallery(audio);
             }
             PlayerAction::NavigateUp => {
                 let step = if self.gallery_ui.tab == GalleryTab::Cg {
@@ -1821,6 +2192,7 @@ impl VnPlayerCore {
                 if let Some(movie) = movie_opt {
                     self.play_ui_sfx(UiSfxKind::Confirm, audio);
                     audio.stop_vn_all();
+                    self.gallery_bgm_override_active = true;
                     self.gallery_ui.return_to_movie_theater = true;
                     self.runtime.launch_standalone_movie(movie.filename);
                     self.overlay_mode = PlayerOverlayMode::InGame;
@@ -1965,7 +2337,8 @@ impl VnPlayerCore {
         };
         match decoded_res {
             Ok(Some(res)) => {
-                let _ = audio.play_bgm(0, res.decoded, 1.0);
+                self.gallery_bgm_override_active = true;
+                let _ = audio.play_bgm_faded(0, res.decoded, 1.0, 120);
                 self.gallery_ui.music_now_playing =
                     Some((is_comm, idx, track.title.clone(), track.bank_label.clone()));
             }
@@ -2159,19 +2532,42 @@ impl VnPlayerCore {
         }
     }
 
+    fn exit_gallery(&mut self, audio: &mut impl AudioOutputBackend) {
+        if self.gallery_bgm_override_active {
+            audio.stop_vn_all();
+            self.gallery_bgm_override_active = false;
+            if self.return_mode == PlayerOverlayMode::InGame {
+                let active_bgm = self.runtime.vm().state().active_bgm;
+                for (ch, tid_opt) in active_bgm.iter().enumerate() {
+                    if let Some(tid) = tid_opt {
+                        if let Ok(Some(track)) = self.runtime.host().decode_bgm(ch as u8, *tid) {
+                            audio.set_bgm_looping(ch as u8, true);
+                            let _ = audio.play_bgm_faded(ch as u8, track.decoded, 0.8, 250);
+                        }
+                    }
+                }
+            }
+        } else if self.return_mode != PlayerOverlayMode::InGame {
+            audio.stop_vn_all();
+        }
+        self.gallery_ui.music_now_playing = None;
+        self.play_ui_sfx(UiSfxKind::Cancel, audio);
+        self.overlay_mode = self.return_mode;
+    }
+
     fn handle_settings_action(
         &mut self,
         action: PlayerAction,
         audio: &mut impl AudioOutputBackend,
     ) {
-        const ROW_COUNT: usize = 9;
         match action {
             PlayerAction::NavigateUp => {
-                self.settings_selected = (self.settings_selected + ROW_COUNT - 1) % ROW_COUNT;
+                self.settings_selected =
+                    (self.settings_selected + SETTINGS_ROW_COUNT - 1) % SETTINGS_ROW_COUNT;
                 self.play_ui_sfx(UiSfxKind::Cursor, audio);
             }
             PlayerAction::NavigateDown => {
-                self.settings_selected = (self.settings_selected + 1) % ROW_COUNT;
+                self.settings_selected = (self.settings_selected + 1) % SETTINGS_ROW_COUNT;
                 self.play_ui_sfx(UiSfxKind::Cursor, audio);
             }
             PlayerAction::NavigateLeft => {
@@ -2189,6 +2585,35 @@ impl VnPlayerCore {
         }
     }
 
+    /// Sets the exact proportional value of a slider-backed Settings row from virtual X (`224..=360`).
+    /// Returns `true` if `row` is a slider row and `vx` mapped onto its slider track.
+    pub fn set_settings_slider_from_virtual_x(
+        &mut self,
+        row: usize,
+        vx: f32,
+        audio: &mut impl AudioOutputBackend,
+    ) -> bool {
+        if !(SETTINGS_SLIDER_X..=(SETTINGS_SLIDER_X + SETTINGS_SLIDER_W)).contains(&vx) {
+            return false;
+        }
+        let t = ((vx - SETTINGS_SLIDER_X) / SETTINGS_SLIDER_W).clamp(0.0, 1.0);
+        match row {
+            0 => self.settings.master_volume = t,
+            1 => self.settings.bgm_volume = t,
+            2 => self.settings.se_volume = t,
+            3 => self.settings.voice_volume = t,
+            4 => self.settings.typewriter_chars_per_sec = 10.0 + t * 230.0,
+            5 => self.settings.auto_advance_delay_secs = 0.2 + t * 5.8,
+            10 => self.settings.font_scale = 0.8 + t * 0.6,
+            11 => self.settings.dialogue_box_opacity = 0.35 + t * 0.65,
+            _ => return false,
+        }
+        self.persist_settings();
+        self.sync_audio_settings(audio);
+        self.play_ui_sfx(UiSfxKind::Cursor, audio);
+        true
+    }
+
     fn adjust_setting_row(&mut self, row: usize, dir: isize, audio: &mut impl AudioOutputBackend) {
         let d = if dir < 0 { -1.0f32 } else { 1.0f32 };
         match row {
@@ -2203,7 +2628,7 @@ impl VnPlayerCore {
             }
             4 => {
                 self.settings.typewriter_chars_per_sec =
-                    (self.settings.typewriter_chars_per_sec + d * 15.0).clamp(15.0, 240.0);
+                    (self.settings.typewriter_chars_per_sec + d * 15.0).clamp(10.0, 240.0);
             }
             5 => {
                 self.settings.auto_advance_delay_secs =
@@ -2221,6 +2646,19 @@ impl VnPlayerCore {
                     );
                 }
             }
+            9 => self.settings.show_ruby = !self.settings.show_ruby,
+            10 => {
+                self.settings.font_scale = (self.settings.font_scale + d * 0.05).clamp(0.8, 1.4);
+            }
+            11 => {
+                self.settings.dialogue_box_opacity =
+                    (self.settings.dialogue_box_opacity + d * 0.05).clamp(0.35, 1.0);
+            }
+            12 => {
+                self.settings.confirm_destructive_actions =
+                    !self.settings.confirm_destructive_actions;
+            }
+            13 => self.settings.fullscreen = !self.settings.fullscreen,
             _ => return,
         }
         self.persist_settings();
@@ -2228,11 +2666,117 @@ impl VnPlayerCore {
         self.play_ui_sfx(UiSfxKind::Cursor, audio);
     }
 
+    /// Pans the Route Flowchart scroll offset by `(dx_virtual, dy_virtual)` in virtual `480×272` units.
+    pub fn pan_flowchart(&mut self, dx_virtual: f32, dy_virtual: f32) {
+        if self.overlay_mode != PlayerOverlayMode::Flowchart {
+            return;
+        }
+        self.flowchart_scroll.0 = (self.flowchart_scroll.0 + dx_virtual).max(0.0);
+        self.flowchart_scroll.1 = (self.flowchart_scroll.1 + dy_virtual).max(0.0);
+    }
+
+    /// Updates the Flowchart search query and jumps selection to the first matching node, if any.
+    pub fn set_flowchart_search(&mut self, query: &str) {
+        self.flowchart_search_query = query.trim().to_string();
+        if let Some(&first_idx) = self.matching_flowchart_indices().first() {
+            self.flowchart_selected = first_idx;
+            self.scroll_flowchart_to_selected();
+        }
+    }
+
+    /// Clears the active Flowchart search filter query.
+    pub fn clear_flowchart_search(&mut self) {
+        self.flowchart_search_query.clear();
+    }
+
+    /// Returns node indices matching `flowchart_search_query` (case-insensitive over id, title, script stem).
+    pub fn matching_flowchart_indices(&self) -> Vec<usize> {
+        let Some(ref graph) = self.flowchart else {
+            return Vec::new();
+        };
+        let q = self.flowchart_search_query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return (0..graph.nodes.len()).collect();
+        }
+        graph
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                n.id.to_ascii_lowercase().contains(&q)
+                    || n.title.to_ascii_lowercase().contains(&q)
+                    || n.script_stem.to_ascii_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Handles mouse-wheel scrolling across Backlog, Flowchart, Gallery lists, Save/Load pages, and Settings.
+    pub fn handle_mouse_wheel(&mut self, delta_lines: i32, audio: &mut dyn AudioOutputBackend) {
+        if delta_lines == 0 {
+            return;
+        }
+        match self.overlay_mode {
+            PlayerOverlayMode::InGame => {
+                if self.runtime.backlog_open || delta_lines > 0 {
+                    self.scroll_backlog(delta_lines as isize);
+                }
+            }
+            PlayerOverlayMode::Flowchart => {
+                self.flowchart_scroll.1 =
+                    (self.flowchart_scroll.1 - delta_lines as f32 * 24.0).max(0.0);
+            }
+            PlayerOverlayMode::Gallery => {
+                let step = if self.gallery_ui.tab == GalleryTab::Cg {
+                    if delta_lines > 0 {
+                        -3
+                    } else {
+                        3
+                    }
+                } else if delta_lines > 0 {
+                    -1
+                } else {
+                    1
+                };
+                self.step_gallery_selection(step);
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            PlayerOverlayMode::SaveSlot | PlayerOverlayMode::LoadSlot => {
+                let total_pages = SAVE_TOTAL_ROWS.div_ceil(6) as i32;
+                let page = (self.load_slot_selected / 6) as i32;
+                let delta_page = if delta_lines > 0 { -1 } else { 1 };
+                let next_page = (page + delta_page).rem_euclid(total_pages) as usize;
+                self.load_slot_selected = next_page * 6;
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            PlayerOverlayMode::Settings => {
+                let step = if delta_lines > 0 {
+                    SETTINGS_ROW_COUNT - 1
+                } else {
+                    1
+                };
+                self.settings_selected = (self.settings_selected + step) % SETTINGS_ROW_COUNT;
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
+            PlayerOverlayMode::TitleMenu => {}
+        }
+    }
+
     /// Handles pointer hover movement in physical surface pixels.
     pub fn handle_pointer_moved(&mut self, px: f32, py: f32) {
         let Some((vx, vy)) = self.last_viewport.physical_to_virtual(px, py) else {
             return;
         };
+        if let Some((pending, _)) = self.pending_confirm {
+            if let Some(hit) = self.choice_hit_rects.iter().find(|r| r.contains(vx, vy)) {
+                match hit.index {
+                    HIT_CONFIRM_OK => self.pending_confirm = Some((pending, true)),
+                    HIT_CONFIRM_CANCEL => self.pending_confirm = Some((pending, false)),
+                    _ => {}
+                }
+            }
+            return;
+        }
         match self.overlay_mode {
             PlayerOverlayMode::TitleMenu => {
                 if let Some(hit) = self.choice_hit_rects.iter().find(|r| r.contains(vx, vy)) {
@@ -2243,14 +2787,14 @@ impl VnPlayerCore {
             }
             PlayerOverlayMode::SaveSlot | PlayerOverlayMode::LoadSlot => {
                 if let Some(hit) = self.choice_hit_rects.iter().find(|r| r.contains(vx, vy)) {
-                    if hit.index < 12 {
+                    if hit.index < SAVE_TOTAL_ROWS {
                         self.load_slot_selected = hit.index;
                     }
                 }
             }
             PlayerOverlayMode::Settings => {
                 if let Some(hit) = self.choice_hit_rects.iter().find(|r| r.contains(vx, vy)) {
-                    if hit.index < 9 {
+                    if hit.index < SETTINGS_ROW_COUNT {
                         self.settings_selected = hit.index;
                     }
                 }
@@ -2291,6 +2835,22 @@ impl VnPlayerCore {
             return None;
         };
 
+        // Route active confirmation dialog clicks/taps before underlying overlays
+        if self.pending_confirm.is_some() {
+            if let Some(hit) = self.choice_hit_rects.iter().find(|r| r.contains(vx, vy)) {
+                match hit.index {
+                    HIT_CONFIRM_OK | HIT_ACTION_A | 0 => {
+                        self.handle_confirm_action(PlayerAction::ChooseIndex(0), audio)
+                    }
+                    HIT_CONFIRM_CANCEL | HIT_ACTION_B | HIT_BACK | 1 => {
+                        self.handle_confirm_action(PlayerAction::ChooseIndex(1), audio)
+                    }
+                    _ => {}
+                }
+            }
+            return None;
+        }
+
         // Route clicks/taps to active native overlay first
         match self.overlay_mode {
             PlayerOverlayMode::TitleMenu => {
@@ -2328,7 +2888,15 @@ impl VnPlayerCore {
                         let next_page = (page + 1) % 2;
                         self.load_slot_selected = next_page * 6;
                         self.play_ui_sfx(UiSfxKind::Cursor, audio);
-                    } else if idx < 12 {
+                    } else if idx >= HIT_DELETE_BASE {
+                        let row = idx - HIT_DELETE_BASE;
+                        if (1..SAVE_TOTAL_ROWS).contains(&row) {
+                            let slot = row - 1;
+                            if self.save_manager.slot_path(slot).is_file() {
+                                self.request_confirm(PendingConfirmAction::DeleteSave(slot), audio);
+                            }
+                        }
+                    } else if idx < SAVE_TOTAL_ROWS {
                         self.load_slot_selected = idx;
                         self.activate_load_slot_row(idx, audio);
                     }
@@ -2365,15 +2933,17 @@ impl VnPlayerCore {
                         self.persist_settings();
                         self.play_ui_sfx(UiSfxKind::Cancel, audio);
                         self.overlay_mode = self.return_mode;
-                    } else if idx < 9 {
+                    } else if idx < SETTINGS_ROW_COUNT {
                         self.settings_selected = idx;
-                        // Clicking left half of slider decreases; right half increases/toggles
-                        let dir = if idx <= 5 && vx < hit.rect[0] + hit.rect[2] * 0.62 {
-                            -1
-                        } else {
-                            1
-                        };
-                        self.adjust_setting_row(idx, dir, audio);
+                        if !self.set_settings_slider_from_virtual_x(idx, vx, audio) {
+                            let is_slider = idx <= 5 || idx == 10 || idx == 11;
+                            let dir = if is_slider && vx < SETTINGS_SLIDER_X {
+                                -1
+                            } else {
+                                1
+                            };
+                            self.adjust_setting_row(idx, dir, audio);
+                        }
                     }
                 }
                 return None;
@@ -2419,6 +2989,11 @@ impl VnPlayerCore {
             return None;
         }
         if self.runtime.backlog_open {
+            if let Some(hit) = self.backlog_hit_rects.iter().find(|r| r.contains(vx, vy)) {
+                let entry_idx = hit.index;
+                self.replay_backlog_entry(entry_idx, audio);
+                return None;
+            }
             self.runtime.backlog_open = false;
             return None;
         }
@@ -2504,10 +3079,7 @@ impl VnPlayerCore {
                 self.gallery_ui.toradora_tab = ToradoraExtraTab::CardAlbum;
                 self.play_ui_sfx(UiSfxKind::Cancel, audio);
             } else {
-                audio.stop_vn_all();
-                self.gallery_ui.music_now_playing = None;
-                self.play_ui_sfx(UiSfxKind::Cancel, audio);
-                self.overlay_mode = self.return_mode;
+                self.exit_gallery(audio);
             }
             return;
         }
@@ -2707,6 +3279,11 @@ impl VnPlayerCore {
             self.portrait_gpu_keys.clear();
             self.compositor_cache_dirty = false;
         }
+        if self.transition_snapshot_dirty {
+            compositor.invalidate_transition_snapshot();
+            self.transition_snapshot_dirty = false;
+        }
+        self.glyph_atlas.begin_frame();
 
         let usable_h = ((surface_h as f32) - top_inset_px).max(1.0) as u32;
         let mut vp = ViewportRect::fit_aspect(surface_w, usable_h);
@@ -2717,6 +3294,7 @@ impl VnPlayerCore {
         let mut commands: Vec<DrawCommand> = Vec::with_capacity(512);
         let mut ui_quads: Vec<QuadCommand> = Vec::with_capacity(256);
         self.choice_hit_rects.clear();
+        self.backlog_hit_rects.clear();
         self.hud_hit_rects.clear();
 
         match self.overlay_mode {
@@ -2760,11 +3338,66 @@ impl VnPlayerCore {
         }
 
         if let Some((ref msg, rem)) = self.toast_message {
-            push_banner_ui(
+            let a = rem.clamp(0.0, 1.0);
+            if a > 0.01 && !msg.is_empty() {
+                let font_size = 8.2;
+                let max_text_w = 260.0;
+                let fitted = self
+                    .glyph_atlas
+                    .truncate_plain_text(msg, max_text_w, font_size, vp.scale);
+                let tw = self
+                    .glyph_atlas
+                    .measure_plain_width(&fitted, font_size, vp.scale);
+                let toast_w = (tw + 20.0).clamp(72.0, VIRTUAL_WIDTH - 24.0);
+                let toast_h = 15.5;
+                let toast_x = (468.0 - toast_w).max(12.0);
+                let toast_y = if self.overlay_mode == PlayerOverlayMode::InGame
+                    && !self.runtime.backlog_open
+                {
+                    152.0
+                } else if self.overlay_mode == PlayerOverlayMode::Flowchart {
+                    204.0
+                } else {
+                    228.0
+                };
+                push_panel_box(
+                    &mut ui_quads,
+                    [toast_x, toast_y, toast_w, toast_h],
+                    [0.04, 0.07, 0.14, 0.90 * a],
+                    [0.58, 0.84, 1.0, 0.80 * a],
+                    0.8,
+                    0.26 * a,
+                    true,
+                );
+                ui_quads.push(QuadCommand::solid_hud(
+                    [toast_x, toast_y, 2.5, toast_h],
+                    [0.50, 0.88, 1.0, 0.95 * a],
+                ));
+                self.glyph_atlas.push_plain_text(
+                    &mut ui_quads,
+                    &fitted,
+                    toast_x + (toast_w - tw) * 0.5,
+                    toast_y + 3.2,
+                    font_size,
+                    vp.scale,
+                    [1.0, 0.98, 0.92, a],
+                    true,
+                );
+            }
+        }
+
+        if let Some((pending, selected_confirm)) = self.pending_confirm {
+            self.choice_hit_rects = push_confirm_dialog_ui(
                 &mut ui_quads,
                 &mut self.glyph_atlas,
-                msg,
-                rem.clamp(0.0, 1.0),
+                &ConfirmDialogView {
+                    title: pending.title(),
+                    message: pending.message(),
+                    confirm_label: pending.confirm_label(),
+                    cancel_label: "Cancel",
+                    selected_confirm,
+                    destructive: pending.is_destructive(),
+                },
                 vp.scale,
             );
         }
@@ -2936,7 +3569,28 @@ impl VnPlayerCore {
         let backdrop_key = if let Some(ref bg) = self.title_backdrop {
             if let Some(img) = bg.layers.first() {
                 let key = format!("title_bg#{}", bg.path);
-                compositor.ensure_texture(device, queue, &key, img.width, img.height, &img.rgba);
+                if img.width == 512 && img.height == 272 {
+                    // Crop the 32 px right-edge PSP padding strip (`512x272` -> `480x272`).
+                    let crop_w = 480usize;
+                    let src_w = 512usize;
+                    let h = 272usize;
+                    let mut cropped = Vec::with_capacity(crop_w * h * 4);
+                    for y in 0..h {
+                        let start = y * src_w * 4;
+                        cropped.extend_from_slice(&img.rgba[start..start + crop_w * 4]);
+                    }
+                    compositor.ensure_texture(
+                        device,
+                        queue,
+                        &key,
+                        crop_w as u32,
+                        h as u32,
+                        &cropped,
+                    );
+                } else {
+                    compositor
+                        .ensure_texture(device, queue, &key, img.width, img.height, &img.rgba);
+                }
                 Some(key)
             } else {
                 None
@@ -2971,18 +3625,18 @@ impl VnPlayerCore {
             })
             .unwrap_or_else(|| disc_id.clone());
 
+        let gen_label = format_generation_label(self.runtime.host().generation());
         let disc_info = if self.runtime.can_switch_disc() {
             format!(
-                "{disc_id} • Disc {}/{} • {:?}",
+                "{disc_id} • Disc {}/{} • {gen_label}",
                 self.runtime.active_disc_index() + 1,
                 self.runtime.disc_count(),
-                self.runtime.host().generation()
             )
         } else {
-            format!("{disc_id} • {:?}", self.runtime.host().generation())
+            format!("{disc_id} • {gen_label}")
         };
 
-        let has_save = self.save_manager.has_any_save(10);
+        let has_save = self.save_manager.has_any_save(SAVE_SLOT_COUNT);
         let can_switch = self.runtime.can_switch_disc();
         let items: Vec<TitleMenuItemView<'_>> = TitleMenuItem::ALL
             .iter()
@@ -3002,6 +3656,12 @@ impl VnPlayerCore {
             })
             .collect();
 
+        let footer_hint = if self.show_touch_hud {
+            "Tap Menu Item to Start  |  Switch Disc in Menu"
+        } else {
+            "Up/Down/Click: Select  |  Enter/Space: Confirm  |  F8: Disc Switch"
+        };
+
         self.choice_hit_rects = push_title_screen_ui(
             ui_quads,
             &mut self.glyph_atlas,
@@ -3012,7 +3672,7 @@ impl VnPlayerCore {
                 logo_tex_key: logo_key.as_deref(),
                 logo_aspect,
                 items: &items,
-                footer_hint: "Up/Down/Click: Select  |  Enter/Space: Confirm  |  F8: Disc Switch",
+                footer_hint,
             },
             vp_scale,
         );
@@ -3026,7 +3686,7 @@ impl VnPlayerCore {
         ui_quads: &mut Vec<QuadCommand>,
         vp_scale: f32,
     ) {
-        const TOTAL_ROWS: usize = 12;
+        const TOTAL_ROWS: usize = SAVE_TOTAL_ROWS;
         const PER_PAGE: usize = 6;
         let page = (self.load_slot_selected / PER_PAGE).min(1);
         let page_start = page * PER_PAGE;
@@ -3043,6 +3703,8 @@ impl VnPlayerCore {
             chapter_title: String,
             play_time: String,
             dialogue_preview: String,
+            saved_at_label: String,
+            allow_delete: bool,
             thumb_tex_key: Option<String>,
             populated: bool,
         }
@@ -3062,10 +3724,12 @@ impl VnPlayerCore {
 
             if let Some(info) = info_opt {
                 let thumb_tex_key = if info.thumbnail_path.is_some() {
-                    let needs_reload = self
-                        .slot_thumb_cache
-                        .get(&row_idx)
-                        .is_none_or(|(ts, _)| *ts != info.saved_at_unix);
+                    let needs_reload =
+                        self.slot_thumb_cache
+                            .get(&row_idx)
+                            .is_none_or(|(ts, gen, _)| {
+                                *ts != info.saved_at_unix || *gen != self.slot_thumb_cache_gen
+                            });
                     if needs_reload {
                         let loaded = if row_idx == 0 {
                             self.save_manager.load_quicksave_thumbnail()
@@ -3073,12 +3737,14 @@ impl VnPlayerCore {
                             self.save_manager.load_slot_thumbnail(row_idx - 1)
                         };
                         if let Some(img) = loaded {
-                            self.slot_thumb_cache
-                                .insert(row_idx, (info.saved_at_unix, img));
+                            self.slot_thumb_cache.insert(
+                                row_idx,
+                                (info.saved_at_unix, self.slot_thumb_cache_gen, img),
+                            );
                         }
                     }
-                    if let Some((ts, img)) = self.slot_thumb_cache.get(&row_idx) {
-                        let key = format!("save_thumb_{row_idx}_{ts}");
+                    if let Some((ts, gen, img)) = self.slot_thumb_cache.get(&row_idx) {
+                        let key = format!("save_thumb_{row_idx}_{ts}_{gen}");
                         compositor
                             .upsert_texture(device, queue, &key, img.width, img.height, &img.rgba);
                         Some(key)
@@ -3109,6 +3775,8 @@ impl VnPlayerCore {
                     chapter_title: chapter,
                     play_time,
                     dialogue_preview: preview,
+                    saved_at_label: format_saved_timestamp(info.saved_at_unix),
+                    allow_delete: row_idx >= 1,
                     thumb_tex_key,
                     populated: true,
                 });
@@ -3121,6 +3789,8 @@ impl VnPlayerCore {
                     chapter_title: String::new(),
                     play_time: String::new(),
                     dialogue_preview: String::new(),
+                    saved_at_label: String::new(),
+                    allow_delete: false,
                     thumb_tex_key: None,
                     populated: false,
                 });
@@ -3142,15 +3812,23 @@ impl VnPlayerCore {
                 selected: self.load_slot_selected == r.index,
             })
             .collect();
+        let extras: Vec<SaveSlotCardExtras<'_>> = owned
+            .iter()
+            .map(|r| SaveSlotCardExtras {
+                saved_at_label: &r.saved_at_label,
+                allow_delete: r.allow_delete,
+            })
+            .collect();
 
         let is_save = self.overlay_mode == PlayerOverlayMode::SaveSlot;
         let can_toggle = self.return_mode == PlayerOverlayMode::InGame;
-        self.choice_hit_rects = push_save_load_slot_overlay_ui(
+        self.choice_hit_rects = push_save_load_slot_overlay_v2(
             ui_quads,
             &mut self.glyph_atlas,
             is_save,
             can_toggle,
             &rows,
+            &extras,
             page,
             TOTAL_ROWS.div_ceil(PER_PAGE),
             vp_scale,
@@ -3167,7 +3845,22 @@ impl VnPlayerCore {
         };
         let total = graph.nodes.len();
         let visited_cnt = graph.visited_count(&visited);
-        let progress_label = if unlock_all {
+        let progress_label = if !self.flowchart_search_query.trim().is_empty() {
+            let match_cnt = graph
+                .nodes
+                .iter()
+                .filter(|n| {
+                    let q = self.flowchart_search_query.trim().to_ascii_lowercase();
+                    n.id.to_ascii_lowercase().contains(&q)
+                        || n.title.to_ascii_lowercase().contains(&q)
+                        || n.script_stem.to_ascii_lowercase().contains(&q)
+                })
+                .count();
+            format!(
+                "Search \"{}\": {match_cnt}/{total}",
+                self.flowchart_search_query.trim()
+            )
+        } else if unlock_all {
             format!("{total}/{total} unlocked (Unlock All ON)")
         } else {
             format!("{visited_cnt}/{total} visited")
@@ -3844,12 +4537,37 @@ impl VnPlayerCore {
             s.custom_font_path
                 .as_deref()
                 .map(|p| {
-                    Path::new(p)
+                    let name = Path::new(p)
                         .file_name()
-                        .map(|n| format!("{} [Click: Reset]", n.to_string_lossy()))
-                        .unwrap_or_else(|| p.to_string())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "font".to_string());
+                    format!("Custom ({name}) [Click: Reset]")
                 })
-                .unwrap_or_else(|| format!("System ({})", self.glyph_atlas.font().source_label)),
+                .unwrap_or_else(|| {
+                    let raw = self.glyph_atlas.font().source_label.as_str();
+                    let name = Path::new(raw)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "default".to_string());
+                    format!("System ({name})")
+                }),
+            if s.show_ruby {
+                "ON".to_string()
+            } else {
+                "OFF".to_string()
+            },
+            format!("{}%", (s.font_scale * 100.0).round() as u32),
+            format!("{}%", (s.dialogue_box_opacity * 100.0).round() as u32),
+            if s.confirm_destructive_actions {
+                "ON".to_string()
+            } else {
+                "OFF".to_string()
+            },
+            if s.fullscreen {
+                "Fullscreen".to_string()
+            } else {
+                "Windowed".to_string()
+            },
         ];
 
         let rows = [
@@ -3916,11 +4634,46 @@ impl VnPlayerCore {
                 bar_fill: None,
                 selected: self.settings_selected == 8,
             },
+            SettingsRowView {
+                index: 9,
+                label: "Show Ruby / Furigana",
+                value_text: &vals[9],
+                bar_fill: None,
+                selected: self.settings_selected == 9,
+            },
+            SettingsRowView {
+                index: 10,
+                label: "Dialogue Font Scale",
+                value_text: &vals[10],
+                bar_fill: Some((s.font_scale - 0.8) / 0.6),
+                selected: self.settings_selected == 10,
+            },
+            SettingsRowView {
+                index: 11,
+                label: "Dialogue Box Opacity",
+                value_text: &vals[11],
+                bar_fill: Some((s.dialogue_box_opacity - 0.35) / 0.65),
+                selected: self.settings_selected == 11,
+            },
+            SettingsRowView {
+                index: 12,
+                label: "Confirm Destructive Actions",
+                value_text: &vals[12],
+                bar_fill: None,
+                selected: self.settings_selected == 12,
+            },
+            SettingsRowView {
+                index: 13,
+                label: "Display Mode",
+                value_text: &vals[13],
+                bar_fill: None,
+                selected: self.settings_selected == 13,
+            },
         ];
 
-        let footer = format!("Saved to: {}", self.save_manager.settings_path().display());
+        let footer = "Settings auto-saved";
         self.choice_hit_rects =
-            push_settings_overlay_ui(ui_quads, &mut self.glyph_atlas, &rows, &footer, vp_scale);
+            push_settings_overlay_ui(ui_quads, &mut self.glyph_atlas, &rows, footer, vp_scale);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4589,13 +5342,27 @@ impl VnPlayerCore {
 
             if let Some(ref banner) = state.banner_text {
                 let banner_alpha = state.banner_remaining_secs.clamp(0.0, 1.0);
-                push_banner_ui(
-                    ui_quads,
-                    &mut self.glyph_atlas,
-                    banner,
-                    banner_alpha,
-                    vp_scale,
-                );
+                if self.show_touch_hud {
+                    let top_inset_virtual =
+                        (self.touch_hud_top_inset_px.max(0.0) / vp_scale.max(0.5)).clamp(0.0, 28.0);
+                    push_banner_ui_at(
+                        ui_quads,
+                        &mut self.glyph_atlas,
+                        banner,
+                        banner_alpha,
+                        Some(8.0),
+                        25.0 + top_inset_virtual,
+                        vp_scale,
+                    );
+                } else {
+                    push_banner_ui(
+                        ui_quads,
+                        &mut self.glyph_atlas,
+                        banner,
+                        banner_alpha,
+                        vp_scale,
+                    );
+                }
             } else if let (Some(ref key), Some(ref img)) =
                 (&state.banner_texture_key, &state.banner_texture)
             {
@@ -4670,49 +5437,60 @@ impl VnPlayerCore {
             }
 
             if let Some(ref dlg) = state.dialogue {
-                let win_face = if state.window_open && state.window_alpha > 0.01 {
-                    match (
-                        &state.gen3.window_face_path,
-                        &state.gen3.window_face_texture,
-                    ) {
-                        (Some(path), Some(layers)) => layers.first().map(|img| (path, img)),
-                        _ => None,
+                if state.window_open || state.window_alpha > 0.01 {
+                    let win_face = if state.window_open && state.window_alpha > 0.01 {
+                        match (
+                            &state.gen3.window_face_path,
+                            &state.gen3.window_face_texture,
+                        ) {
+                            (Some(path), Some(layers)) => layers.first().map(|img| (path, img)),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let text_left_inset = if win_face.is_some() { 96.0 } else { 0.0 };
+                    let mouth = dlg.sample_mouth_open(self.runtime.external_voice_rms());
+                    let effective_alpha =
+                        (state.window_alpha * self.settings.dialogue_box_opacity).clamp(0.0, 1.0);
+                    let text_opts = TextRenderOptions {
+                        show_ruby: self.settings.show_ruby,
+                        ruby_scale: 0.48,
+                        line_height_mult: 1.22,
+                        font_scale: self.settings.font_scale,
+                    };
+                    push_dialogue_box_ui_with_options(
+                        ui_quads,
+                        &mut self.glyph_atlas,
+                        &DialogueBoxView {
+                            speaker: dlg.speaker_name.as_deref(),
+                            line: &dlg.line,
+                            revealed_chars: dlg.revealed_chars,
+                            typewriter_complete: dlg.is_typewriter_complete(),
+                            is_notice: dlg.is_notice,
+                            already_read: dlg.already_read,
+                            window_alpha: effective_alpha,
+                            auto_mode: self.runtime.auto_mode,
+                            skip_read_mode: self.runtime.skip_read_mode,
+                            voice_mouth_open: mouth,
+                            text_left_inset,
+                        },
+                        vp_scale,
+                        self.elapsed_secs,
+                        text_opts,
+                    );
+                    // Gen 3.0 transparent dialogue-window face inset (`script_window_face.dat`).
+                    if let Some((path, img)) = win_face {
+                        let key = format!("{path}#winface");
+                        compositor
+                            .ensure_texture(device, queue, &key, img.width, img.height, &img.rgba);
+                        let alpha = state.window_alpha.clamp(0.0, 1.0);
+                        ui_quads.push(QuadCommand::textured_hud(
+                            key,
+                            [18.0, 194.0, 80.0, 64.0],
+                            [1.0, 1.0, 1.0, alpha],
+                        ));
                     }
-                } else {
-                    None
-                };
-                let text_left_inset = if win_face.is_some() { 92.0 } else { 0.0 };
-                let mouth = dlg.sample_mouth_open(self.runtime.external_voice_rms());
-                push_dialogue_box_ui(
-                    ui_quads,
-                    &mut self.glyph_atlas,
-                    &DialogueBoxView {
-                        speaker: dlg.speaker_name.as_deref(),
-                        line: &dlg.line,
-                        revealed_chars: dlg.revealed_chars,
-                        typewriter_complete: dlg.is_typewriter_complete(),
-                        is_notice: dlg.is_notice,
-                        already_read: dlg.already_read,
-                        window_alpha: state.window_alpha.max(0.15),
-                        auto_mode: self.runtime.auto_mode,
-                        skip_read_mode: self.runtime.skip_read_mode,
-                        voice_mouth_open: mouth,
-                        text_left_inset,
-                    },
-                    vp_scale,
-                    self.elapsed_secs,
-                );
-                // Gen 3.0 transparent dialogue-window face inset (`script_window_face.dat`, 384×280 aspect ratio).
-                if let Some((path, img)) = win_face {
-                    let key = format!("{path}#winface");
-                    compositor
-                        .ensure_texture(device, queue, &key, img.width, img.height, &img.rgba);
-                    let alpha = state.window_alpha.clamp(0.0, 1.0);
-                    ui_quads.push(QuadCommand::textured_hud(
-                        key,
-                        [14.0, 198.0, 89.0, 65.0],
-                        [1.0, 1.0, 1.0, alpha],
-                    ));
                 }
             }
 
@@ -4924,27 +5702,31 @@ impl VnPlayerCore {
             }
 
             if self.runtime.backlog_open {
-                let views: Vec<BacklogLineView<'_>> = state
+                let views: Vec<BacklogEntryView<'_>> = state
                     .backlog
                     .iter()
-                    .map(|b| BacklogLineView {
+                    .enumerate()
+                    .map(|(i, b)| BacklogEntryView {
+                        entry_index: i,
                         speaker: b.speaker.as_deref(),
                         line: &b.line,
-                        voiced: b.voice_id >= 0,
+                        voiced: b.voice_id >= 0 || b.voice_name.is_some(),
+                        is_playing: self.backlog_playing_entry == Some(i),
                     })
                     .collect();
-                push_backlog_overlay_ui(
+                self.backlog_hit_rects = push_backlog_overlay_interactive(
                     ui_quads,
                     &mut self.glyph_atlas,
                     &views,
                     self.runtime.backlog_scroll,
                     vp_scale,
+                    self.show_touch_hud,
                 );
             }
 
             if self.show_touch_hud {
                 let disc_lbl = format!("D{}", self.runtime.active_disc_index() + 1);
-                self.hud_hit_rects = push_mobile_touch_hud_ui(
+                self.hud_hit_rects = push_mobile_touch_hud_ui_with_inset(
                     ui_quads,
                     &mut self.glyph_atlas,
                     &MobileTouchHudView {
@@ -4955,9 +5737,28 @@ impl VnPlayerCore {
                         can_switch_disc: self.runtime.can_switch_disc(),
                     },
                     vp_scale,
+                    self.touch_hud_top_inset_px,
                 );
             }
         }
+    }
+}
+
+fn format_generation_label(gen: ogw_vfs::EngineGeneration) -> &'static str {
+    use ogw_vfs::EngineGeneration as G;
+    match gen {
+        G::Gen1_0 => "PSP · Gen 1.0",
+        G::Gen1_1 => "PSP · Gen 1.1",
+        G::Gen1_1b => "PSP · Gen 1.1b",
+        G::Gen2_0 => "PSP · Gen 2.0",
+        G::Gen2_0b => "PSP · Gen 2.0b",
+        G::Gen2_0c => "PSP · Gen 2.0c",
+        G::Gen2_1 => "PSP · Gen 2.1",
+        G::Gen2_2 => "PSP · Gen 2.2",
+        G::CpkAno => "PSP · CPK-ANO",
+        G::CpkSsb => "PSP · CPK-SSB",
+        G::Gen3_0 => "PS3 · Gen 3.0",
+        G::Unknown => "Unknown",
     }
 }
 
@@ -5239,11 +6040,210 @@ mod tests {
 
         // 4. Quick Save -> Title Menu -> Continue restores cleanly
         core.quick_save();
-        assert!(core.save_manager.has_any_save(10));
+        assert!(core.save_manager.has_any_save(SAVE_SLOT_COUNT));
         core.enter_title_screen(&mut audio);
+        assert!(core.transition_snapshot_dirty);
         core.handle_action(PlayerAction::ChooseIndex(1), &mut audio); // Continue
         assert_eq!(core.overlay_mode, PlayerOverlayMode::InGame);
         assert_eq!(core.runtime.vm().state().script_id, 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn confirm_dialog_settings_sliders_backlog_replay_and_delete_slot_work() {
+        use crate::save::SaveSnapshot;
+        let base = std::env::temp_dir().join(format!(
+            "ogw_wave2b_player_test_{}_{}",
+            std::process::id(),
+            SaveSnapshot::now_unix()
+        ));
+        let disc = base.join("disc1");
+        let save_dir = base.join("saves");
+        build_m7_synthetic_disc(&disc);
+
+        let mount = MultiDiscMount::open_discs(&[disc], &[], false).unwrap();
+        let mut core = VnPlayerCore::open(mount, None, Some(&save_dir), false).unwrap();
+        let mut audio = NullAudioBackend::default();
+
+        // 1. Settings slider click maps exact proportional value on track `224..=360`
+        assert!(core.set_settings_slider_from_virtual_x(0, 292.0, &mut audio));
+        assert!((core.settings.master_volume - 0.5).abs() < 1e-3);
+        assert!(!core.set_settings_slider_from_virtual_x(0, 100.0, &mut audio));
+        assert!(core.set_settings_slider_from_virtual_x(10, 224.0 + 136.0 * 0.5, &mut audio));
+        assert!((core.settings.font_scale - 1.1).abs() < 1e-3);
+        assert!(core.set_settings_slider_from_virtual_x(11, 224.0 + 136.0, &mut audio));
+        assert!((core.settings.dialogue_box_opacity - 1.0).abs() < 1e-3);
+
+        // 2. Save to slot 0, delete slot 0 via confirm dialog (Cancel leaves it, Confirm removes it)
+        core.save_slot(0);
+        assert!(core.save_manager.slot_path(0).is_file());
+        core.request_confirm(PendingConfirmAction::DeleteSave(0), &mut audio);
+        assert_eq!(
+            core.pending_confirm,
+            Some((PendingConfirmAction::DeleteSave(0), false))
+        );
+        // Advance on default `false` (Cancel) keeps the slot
+        core.handle_action(PlayerAction::Advance, &mut audio);
+        assert!(core.pending_confirm.is_none());
+        assert!(core.save_manager.slot_path(0).is_file());
+
+        // Toggle to Confirm (`true`) and advance -> deletes slot
+        core.request_confirm(PendingConfirmAction::DeleteSave(0), &mut audio);
+        core.handle_action(PlayerAction::NavigateRight, &mut audio);
+        assert_eq!(
+            core.pending_confirm,
+            Some((PendingConfirmAction::DeleteSave(0), true))
+        );
+        core.handle_action(PlayerAction::Advance, &mut audio);
+        assert!(!core.save_manager.slot_path(0).exists());
+
+        // 3. Backlog voice replay emits audio cues for numeric and named entries
+        core.runtime
+            .host_mut()
+            .state
+            .backlog
+            .push_back(crate::save::BacklogEntry {
+                script_id: 1,
+                insn_index: 2,
+                speaker: Some("A".into()),
+                line: ogw_script::DialogueLine::parse("A「テスト」"),
+                voice_id: 42,
+                voice_name: None,
+                voice_volume: 1.0,
+            });
+        core.runtime
+            .host_mut()
+            .state
+            .backlog
+            .push_back(crate::save::BacklogEntry {
+                script_id: 1,
+                insn_index: 3,
+                speaker: Some("B".into()),
+                line: ogw_script::DialogueLine::parse("B「名前」"),
+                voice_id: -1,
+                voice_name: Some("voice_clip_01".into()),
+                voice_volume: 1.0,
+            });
+        assert!(core.runtime.replay_backlog_voice(0));
+        assert!(matches!(
+            core.runtime.drain_audio_cues().as_slice(),
+            [AudioCue::PlayVoice { voice_id: 42, .. }]
+        ));
+        assert!(core.runtime.replay_backlog_voice(1));
+        assert!(matches!(
+            core.runtime.drain_audio_cues().as_slice(),
+            [AudioCue::PlayNamedVoice { ref path, .. }] if path == "voice_clip_01"
+        ));
+
+        // 4. Clean `reset_for_new_game` clears transient overlays, backlog, and pending flags
+        core.runtime.host_mut().state.banner_text = Some("Old".into());
+        core.runtime.host_mut().state.banner_remaining_secs = 2.0;
+        core.runtime.host_mut().state.window_open = false;
+        core.runtime.host_mut().state.window_alpha = 0.0;
+        core.runtime.auto_mode = true;
+        core.runtime.skip_read_mode = true;
+        core.runtime.ui_hidden = true;
+        core.runtime.reset_for_new_game(1).unwrap();
+        assert!(core.runtime.state().banner_text.is_none());
+        assert!(core.runtime.state().backlog.is_empty());
+        assert!(core.runtime.state().window_open);
+        assert!((core.runtime.state().window_alpha - 1.0).abs() < 1e-5);
+        assert!(!core.runtime.auto_mode);
+        assert!(!core.runtime.skip_read_mode);
+        assert!(!core.runtime.ui_hidden);
+
+        // 5. Title screen generation labels are human-readable
+        assert_eq!(
+            format_generation_label(ogw_vfs::EngineGeneration::Gen3_0),
+            "PS3 · Gen 3.0"
+        );
+        assert_eq!(
+            format_generation_label(ogw_vfs::EngineGeneration::Gen2_1),
+            "PSP · Gen 2.1"
+        );
+        assert_eq!(
+            format_generation_label(ogw_vfs::EngineGeneration::Gen1_1),
+            "PSP · Gen 1.1"
+        );
+
+        // 6. Gallery opened from InGame without playing audio preserves story BGM
+        core.overlay_mode = PlayerOverlayMode::InGame;
+        core.open_gallery(PlayerOverlayMode::InGame);
+        let stopped_before = audio.stopped_all;
+        core.handle_action(PlayerAction::CancelOrHideUi, &mut audio);
+        assert_eq!(core.overlay_mode, PlayerOverlayMode::InGame);
+        assert_eq!(audio.stopped_all, stopped_before);
+
+        // 7. Interactive backlog voiced tap keeps backlog open; outside tap closes it
+        core.runtime
+            .host_mut()
+            .state
+            .backlog
+            .push_back(crate::save::BacklogEntry {
+                script_id: 1,
+                insn_index: 2,
+                speaker: Some("A".into()),
+                line: ogw_script::DialogueLine::parse("A「再生テスト」"),
+                voice_id: 77,
+                voice_name: None,
+                voice_volume: 1.0,
+            });
+        core.runtime.backlog_open = true;
+        core.backlog_hit_rects = vec![UiHitRect {
+            index: 0,
+            rect: [40.0, 60.0, 380.0, 24.0],
+        }];
+        let vp = ViewportRect::fit_aspect(960, 544);
+        core.last_viewport = vp;
+        let _ = core.handle_pointer_tap(120.0, 140.0, &mut audio);
+        assert!(core.runtime.backlog_open);
+        assert_eq!(core.backlog_playing_entry, Some(0));
+        let _ = core.handle_pointer_tap(20.0, 20.0, &mut audio);
+        assert!(!core.runtime.backlog_open);
+
+        // 8. Mouse wheel, flowchart pan & search helpers
+        core.overlay_mode = PlayerOverlayMode::Settings;
+        core.settings_selected = 0;
+        core.handle_mouse_wheel(-1, &mut audio);
+        assert_eq!(core.settings_selected, 1);
+        core.handle_mouse_wheel(1, &mut audio);
+        assert_eq!(core.settings_selected, 0);
+
+        core.overlay_mode = PlayerOverlayMode::SaveSlot;
+        core.load_slot_selected = 0;
+        core.handle_mouse_wheel(-1, &mut audio);
+        assert_eq!(core.load_slot_selected, 6);
+
+        core.open_flowchart(PlayerOverlayMode::TitleMenu);
+        core.pan_flowchart(32.0, 48.0);
+        assert!(core.flowchart_scroll.0 >= 32.0);
+        assert!(core.flowchart_scroll.1 >= 48.0);
+        core.set_flowchart_search("CH_001");
+        assert!(!core.matching_flowchart_indices().is_empty());
+        core.clear_flowchart_search();
+        assert_eq!(core.matching_flowchart_indices().len(), 2);
+
+        // 9. Confirm dialog pointer click on HIT_CONFIRM_OK deletes slot
+        core.save_slot(0);
+        assert!(core.save_manager.slot_path(0).is_file());
+        core.overlay_mode = PlayerOverlayMode::SaveSlot;
+        core.choice_hit_rects = vec![UiHitRect {
+            index: HIT_DELETE_BASE + 1,
+            rect: [100.0, 40.0, 30.0, 18.0],
+        }];
+        let _ = core.handle_pointer_tap(220.0, 96.0, &mut audio);
+        assert_eq!(
+            core.pending_confirm,
+            Some((PendingConfirmAction::DeleteSave(0), false))
+        );
+        core.choice_hit_rects = vec![UiHitRect {
+            index: HIT_CONFIRM_OK,
+            rect: [260.0, 150.0, 100.0, 22.0],
+        }];
+        let _ = core.handle_pointer_tap(600.0, 320.0, &mut audio);
+        assert!(core.pending_confirm.is_none());
+        assert!(!core.save_manager.slot_path(0).exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }

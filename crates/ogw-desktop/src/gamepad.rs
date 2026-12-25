@@ -3,6 +3,15 @@ use ogw_engine::PlayerAction;
 
 const STICK_DEADZONE: f32 = 0.55;
 const STICK_REPEAT_SECS: f32 = 0.22;
+const SCROLL_REPEAT_SECS: f32 = 0.14;
+
+/// Batched per-frame gamepad input: discrete [`PlayerAction`]s plus overlay scroll lines
+/// produced by the Right Stick vertical axis.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct GamepadInput {
+    pub actions: Vec<PlayerAction>,
+    pub scroll_lines: i32,
+}
 
 /// Maps a standard controller button press into a platform-independent [`PlayerAction`].
 pub fn map_gamepad_button(button: Button) -> Option<PlayerAction> {
@@ -79,11 +88,55 @@ impl StickRepeater {
     }
 }
 
+/// Stateful Right Stick vertical repeater emitting discrete line-scroll deltas for overlays
+/// (Backlog, Flowchart, Gallery, Save/Load, Settings).
+#[derive(Debug, Default)]
+pub struct ScrollStickRepeater {
+    axis_y: f32,
+    active_dir: i32,
+    repeat_timer: f32,
+}
+
+impl ScrollStickRepeater {
+    pub fn update_axis(&mut self, axis: Axis, value: f32) -> i32 {
+        if axis != Axis::RightStickY {
+            return 0;
+        }
+        self.axis_y = value;
+        let next = if self.axis_y > STICK_DEADZONE {
+            1
+        } else if self.axis_y < -STICK_DEADZONE {
+            -1
+        } else {
+            0
+        };
+        if next != self.active_dir {
+            self.active_dir = next;
+            self.repeat_timer = SCROLL_REPEAT_SECS;
+            return next;
+        }
+        0
+    }
+
+    pub fn tick(&mut self, dt_seconds: f32) -> i32 {
+        if self.active_dir == 0 {
+            return 0;
+        }
+        self.repeat_timer -= dt_seconds.max(0.0);
+        if self.repeat_timer <= 0.0 {
+            self.repeat_timer = SCROLL_REPEAT_SECS;
+            return self.active_dir;
+        }
+        0
+    }
+}
+
 /// Cross-platform desktop gamepad input handler backed by `gilrs`.
 /// Degrades gracefully (no-op) on headless systems or when no controller is connected.
 pub struct GamepadController {
     gilrs: Option<Gilrs>,
     stick: StickRepeater,
+    scroll_stick: ScrollStickRepeater,
 }
 
 impl GamepadController {
@@ -91,34 +144,43 @@ impl GamepadController {
         Self {
             gilrs: Gilrs::new().ok(),
             stick: StickRepeater::default(),
+            scroll_stick: ScrollStickRepeater::default(),
         }
     }
 
-    /// Polls all queued gamepad events and analog-stick repeats, returning ordered [`PlayerAction`]s.
-    pub fn poll_actions(&mut self, dt_seconds: f32) -> Vec<PlayerAction> {
-        let mut actions = Vec::new();
+    /// Polls all queued gamepad events and analog-stick repeats, returning discrete actions and scroll deltas.
+    pub fn poll_inputs(&mut self, dt_seconds: f32) -> GamepadInput {
+        let mut input = GamepadInput::default();
         let Some(ref mut gilrs) = self.gilrs else {
-            return actions;
+            return input;
         };
         while let Some(Event { event, .. }) = gilrs.next_event() {
             match event {
                 EventType::ButtonPressed(button, _) => {
                     if let Some(act) = map_gamepad_button(button) {
-                        actions.push(act);
+                        input.actions.push(act);
                     }
                 }
                 EventType::AxisChanged(axis, value, _) => {
                     if let Some(act) = self.stick.update_axis(axis, value) {
-                        actions.push(act);
+                        input.actions.push(act);
                     }
+                    input.scroll_lines += self.scroll_stick.update_axis(axis, value);
                 }
                 _ => {}
             }
         }
         if let Some(rep) = self.stick.tick(dt_seconds) {
-            actions.push(rep);
+            input.actions.push(rep);
         }
-        actions
+        input.scroll_lines += self.scroll_stick.tick(dt_seconds);
+        input
+    }
+
+    /// Polls all queued gamepad events and analog-stick repeats, returning ordered [`PlayerAction`]s.
+    #[allow(dead_code)]
+    pub fn poll_actions(&mut self, dt_seconds: f32) -> Vec<PlayerAction> {
+        self.poll_inputs(dt_seconds).actions
     }
 }
 
@@ -167,5 +229,19 @@ mod tests {
         assert_eq!(stick.tick(0.15), Some(PlayerAction::NavigateUp));
         assert_eq!(stick.update_axis(Axis::LeftStickY, 0.0), None);
         assert_eq!(stick.tick(0.5), None);
+    }
+
+    #[test]
+    fn right_stick_vertical_scrolls_overlays_with_deadzone_and_repeat() {
+        let mut scroll = ScrollStickRepeater::default();
+        assert_eq!(scroll.update_axis(Axis::RightStickX, 0.9), 0);
+        assert_eq!(scroll.update_axis(Axis::RightStickY, 0.3), 0);
+        assert_eq!(scroll.update_axis(Axis::RightStickY, 0.8), 1);
+        assert_eq!(scroll.tick(0.05), 0);
+        assert_eq!(scroll.tick(0.10), 1);
+        assert_eq!(scroll.update_axis(Axis::RightStickY, -0.75), -1);
+        assert_eq!(scroll.tick(0.15), -1);
+        assert_eq!(scroll.update_axis(Axis::RightStickY, 0.0), 0);
+        assert_eq!(scroll.tick(0.5), 0);
     }
 }

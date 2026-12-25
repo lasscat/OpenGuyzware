@@ -14,8 +14,10 @@ pub enum TouchPhase {
 pub enum TouchGesture {
     /// Single-finger tap at physical surface coordinates `(x, y)`.
     Tap { x: f32, y: f32 },
-    /// Pointer move while pressed (used for choice/topic hover feedback).
+    /// Pointer move while pressed within tap slop (used for choice/topic hover feedback).
     Hover { x: f32, y: f32 },
+    /// Continuous single-finger drag delta in physical surface pixels (used for Flowchart pan).
+    DragMove { dx: f32, dy: f32 },
     /// Quick two-finger tap (toggles Hide UI).
     TwoFingerTap,
     /// Stationary single-finger press held >= 0.55s (toggles Hide UI).
@@ -24,6 +26,10 @@ pub enum TouchGesture {
     SwipeUp,
     /// Vertical swipe downward (scrolls/closes Backlog).
     SwipeDown,
+    /// Horizontal swipe left (Save/Load next page, Gallery next item/tab).
+    SwipeLeft,
+    /// Horizontal swipe right (Save/Load previous page, Gallery previous item/tab).
+    SwipeRight,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -36,9 +42,11 @@ struct ActivePointer {
 
 /// Stateful mobile touch gesture recognizer supporting:
 /// - Single tap (`Tap`) for advancing dialogue, selecting choices/topics, O.I.S. hit-testing, Tsukkomi, and HUD buttons
+/// - Continuous drag (`DragMove`) for panning the Route Flowchart
 /// - Two-finger tap (`TwoFingerTap`) to toggle Hide UI
 /// - Long-press (`LongPress`) to toggle Hide UI
 /// - Vertical swipes (`SwipeUp` / `SwipeDown`) to open & scroll Backlog
+/// - Horizontal swipes (`SwipeLeft` / `SwipeRight`) to turn Save/Load pages & step Gallery items
 #[derive(Debug, Clone)]
 pub struct TouchGestureRecognizer {
     pointers: HashMap<i32, ActivePointer>,
@@ -46,7 +54,7 @@ pub struct TouchGestureRecognizer {
     elapsed_since_down: f32,
     long_press_fired: bool,
     moved_far: bool,
-    /// Minimum vertical displacement (physical pixels) for swipe detection.
+    /// Minimum displacement (physical pixels) for swipe detection.
     pub swipe_threshold_px: f32,
     /// Maximum drift (physical pixels) still considered a stationary tap or long-press.
     pub tap_slop_px: f32,
@@ -122,7 +130,9 @@ impl TouchGestureRecognizer {
                 Some(TouchGesture::Hover { x, y })
             }
             TouchPhase::Move => {
+                let mut delta = (0.0f32, 0.0f32);
                 if let Some(p) = self.pointers.get_mut(&pointer_id) {
+                    delta = (x - p.last_x, y - p.last_y);
                     p.last_x = x;
                     p.last_y = y;
                     let dx = x - p.start_x;
@@ -132,7 +142,14 @@ impl TouchGestureRecognizer {
                     }
                 }
                 if self.pointers.len() == 1 {
-                    Some(TouchGesture::Hover { x, y })
+                    if self.moved_far {
+                        Some(TouchGesture::DragMove {
+                            dx: delta.0,
+                            dy: delta.1,
+                        })
+                    } else {
+                        Some(TouchGesture::Hover { x, y })
+                    }
                 } else {
                     None
                 }
@@ -161,6 +178,12 @@ impl TouchGestureRecognizer {
                             Some(TouchGesture::SwipeUp)
                         } else {
                             Some(TouchGesture::SwipeDown)
+                        }
+                    } else if abs_x >= self.swipe_threshold_px && abs_x > abs_y * 1.4 {
+                        if dx < 0.0 {
+                            Some(TouchGesture::SwipeLeft)
+                        } else {
+                            Some(TouchGesture::SwipeRight)
                         }
                     } else if !self.moved_far {
                         Some(TouchGesture::Tap { x, y })
@@ -223,9 +246,15 @@ mod tests {
         assert_eq!(rec.tick(0.3), Some(TouchGesture::LongPress));
         assert_eq!(rec.on_touch(0, TouchPhase::Up, 200.0, 200.0), None);
 
-        // Swipe up -> Backlog open/scroll
+        // Swipe up -> Backlog open/scroll (emits DragMove once beyond slop)
         rec.on_touch(0, TouchPhase::Down, 240.0, 300.0);
-        rec.on_touch(0, TouchPhase::Move, 242.0, 200.0);
+        assert_eq!(
+            rec.on_touch(0, TouchPhase::Move, 242.0, 200.0),
+            Some(TouchGesture::DragMove {
+                dx: 2.0,
+                dy: -100.0
+            })
+        );
         assert_eq!(
             rec.on_touch(0, TouchPhase::Up, 245.0, 180.0),
             Some(TouchGesture::SwipeUp)
@@ -237,6 +266,38 @@ mod tests {
         assert_eq!(
             rec.on_touch(0, TouchPhase::Up, 238.0, 260.0),
             Some(TouchGesture::SwipeDown)
+        );
+    }
+
+    #[test]
+    fn recognizes_horizontal_swipes_and_drag_deltas() {
+        let mut rec = TouchGestureRecognizer::new();
+
+        // Swipe left
+        rec.on_touch(0, TouchPhase::Down, 300.0, 200.0);
+        assert_eq!(
+            rec.on_touch(0, TouchPhase::Move, 290.0, 200.0),
+            Some(TouchGesture::Hover { x: 290.0, y: 200.0 })
+        );
+        assert_eq!(
+            rec.on_touch(0, TouchPhase::Move, 260.0, 204.0),
+            Some(TouchGesture::DragMove { dx: -30.0, dy: 4.0 })
+        );
+        assert_eq!(
+            rec.on_touch(0, TouchPhase::Move, 220.0, 204.0),
+            Some(TouchGesture::DragMove { dx: -40.0, dy: 0.0 })
+        );
+        assert_eq!(
+            rec.on_touch(0, TouchPhase::Up, 220.0, 204.0),
+            Some(TouchGesture::SwipeLeft)
+        );
+
+        // Swipe right
+        rec.on_touch(0, TouchPhase::Down, 120.0, 200.0);
+        rec.on_touch(0, TouchPhase::Move, 180.0, 202.0);
+        assert_eq!(
+            rec.on_touch(0, TouchPhase::Up, 210.0, 205.0),
+            Some(TouchGesture::SwipeRight)
         );
     }
 }

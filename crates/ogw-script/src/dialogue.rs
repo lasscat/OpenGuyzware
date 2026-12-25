@@ -85,17 +85,23 @@ impl DialogueLine {
 /// Keeps the opening quotation mark inside the returned body so rendering preserves quotes.
 fn extract_speaker_prefix(raw: &str) -> (Option<String>, &str) {
     let mut quote_pos = None;
+    let mut quote_ch = '\0';
     let mut char_count = 0usize;
 
     for (idx, ch) in raw.char_indices() {
         if matches!(ch, '「' | '『' | '（') {
-            if idx > 0 && char_count <= 16 {
+            let max_len = if ch == '『' { 6 } else { 16 };
+            if idx > 0 && char_count <= max_len {
                 quote_pos = Some(idx);
+                quote_ch = ch;
             }
             break;
         }
-        // Stop scanning if we hit sentence punctuation or whitespace that disqualifies a speaker tag.
-        if matches!(ch, '。' | '、' | '！' | '？' | '＿' | '\n' | '\r' | '《') {
+        // Stop scanning if we hit sentence punctuation, control tags, or whitespace that disqualifies a speaker tag.
+        if matches!(
+            ch,
+            '。' | '、' | '！' | '？' | '＿' | '\n' | '\r' | '《' | '≪' | '¶'
+        ) {
             break;
         }
         char_count += 1;
@@ -106,7 +112,15 @@ fn extract_speaker_prefix(raw: &str) -> (Option<String>, &str) {
 
     if let Some(pos) = quote_pos {
         let prefix = raw[..pos].trim();
-        if !prefix.is_empty() {
+        // Guard against narrative clauses before `『...』` (e.g. `彼女は『...』` or `俺たち『...』`).
+        let looks_like_clause_before_double_quote = quote_ch == '『'
+            && prefix.chars().any(|c| {
+                matches!(
+                    c,
+                    'を' | 'が' | 'は' | 'に' | 'で' | 'と' | 'も' | 'の' | 'へ' | 'や' | 'て'
+                )
+            });
+        if !prefix.is_empty() && !looks_like_clause_before_double_quote {
             return (Some(prefix.to_string()), &raw[pos..]);
         }
     }
@@ -431,11 +445,11 @@ mod tests {
             "そんな楽園を俺たち『≪RUBY≫隣人部≪RT COLOR=#FFFFFF≫りんじんぶ≪/RUBY≫』と≪RUBY≫無知蒙昧≪RT COLOR=#FF8800≫むちもうまい≪/RUBY≫と≪RUBY≫漢字≪RT≫かんじ≪/RUBY≫",
         );
         assert!(line.has_ruby());
-        assert_eq!(line.speaker_name.as_deref(), Some("そんな楽園を俺たち"));
+        assert_eq!(line.speaker_name, None);
         assert_eq!(
             line.segments,
             vec![
-                TextSegment::Text("『".into()),
+                TextSegment::Text("そんな楽園を俺たち『".into()),
                 TextSegment::Ruby {
                     base: "隣人部".into(),
                     reading: "りんじんぶ".into(),
@@ -456,6 +470,24 @@ mod tests {
             line.plain_text(),
             "そんな楽園を俺たち『隣人部(りんじんぶ)』と無知蒙昧(むちもうまい)と漢字(かんじ)"
         );
+    }
+
+    #[test]
+    fn speaker_prefix_stops_at_tags_and_rejects_prose_before_double_quotes() {
+        // Inline emphasis tag `≪...≫` before quote must not become a speaker prefix.
+        let emp = DialogueLine::parse("≪注意≫「テスト」");
+        assert_eq!(emp.speaker_name, None);
+        // Toaru ruby marker `¶` before quote must not become a speaker prefix.
+        let ruby = DialogueLine::parse("¶単語《たんご》「テスト」");
+        assert_eq!(ruby.speaker_name, None);
+        // Narrative prose with punctuation or particle before `『` is not a speaker.
+        let prose_particle = DialogueLine::parse("彼は『テスト』と言った");
+        assert_eq!(prose_particle.speaker_name, None);
+        let prose_long = DialogueLine::parse("あいうえおかきく『テスト』");
+        assert_eq!(prose_long.speaker_name, None);
+        // Short clean speaker tag before `『` still parses cleanly.
+        let valid_double = DialogueLine::parse("主人公『了解』");
+        assert_eq!(valid_double.speaker_name.as_deref(), Some("主人公"));
     }
 
     #[test]

@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use egui::{Color32, RichText, TextureId, Vec2};
-use ogw_engine::{GameLibrary, GameLibraryEntry};
+use ogw_engine::{format_saved_timestamp, GameLibrary, GameLibraryEntry};
 use ogw_gfx::decode_png_rgba;
+use ogw_vfs::{EngineGeneration, PortraitBackend};
 
 /// Decoded cover-art texture cache (`ICON0.PNG` and `PIC1.PNG`) registered with `egui-wgpu`.
 #[derive(Default)]
@@ -43,10 +44,188 @@ impl LibraryCoverTextures {
     }
 }
 
+/// Platform filter chips for the Game Library toolbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LibraryPlatformFilter {
+    #[default]
+    All,
+    Psp,
+    Ps3,
+}
+
+/// Sort selector for the Game Library grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LibrarySortOrder {
+    #[default]
+    Recent,
+    Title,
+    DiscId,
+}
+
+impl LibrarySortOrder {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Recent => "Recent",
+            Self::Title => "Title",
+            Self::DiscId => "Disc ID",
+        }
+    }
+}
+
+/// Returns `true` if `entry` represents a PlayStation 3 title rather than PSP.
+pub fn is_ps3_entry(entry: &GameLibraryEntry) -> bool {
+    if entry.generation == EngineGeneration::Gen3_0 {
+        return true;
+    }
+    let id = entry.logical_series_id.to_ascii_uppercase();
+    id.starts_with("BL")
+        || id.starts_with("BC")
+        || id.starts_with("NPJB")
+        || id.starts_with("NPEB")
+        || id.starts_with("NPUB")
+}
+
+/// Formats an [`EngineGeneration`] as a clean human-readable platform + generation badge
+/// (never exposing raw Rust `Debug` enum names like `Gen3_0`).
+pub fn format_platform_generation_badge(generation: EngineGeneration) -> &'static str {
+    match generation {
+        EngineGeneration::Gen1_0 => "PSP · Gen 1.0",
+        EngineGeneration::Gen1_1 => "PSP · Gen 1.1",
+        EngineGeneration::Gen1_1b => "PSP · Gen 1.1b",
+        EngineGeneration::Gen2_0 => "PSP · Gen 2.0",
+        EngineGeneration::Gen2_0b => "PSP · Gen 2.0b",
+        EngineGeneration::Gen2_0c => "PSP · Gen 2.0c",
+        EngineGeneration::Gen2_1 => "PSP · Gen 2.1",
+        EngineGeneration::Gen2_2 => "PSP · Gen 2.2",
+        EngineGeneration::Gen3_0 => "PS3 · Gen 3.0",
+        EngineGeneration::CpkAno => "PSP · 5pb CPK",
+        EngineGeneration::CpkSsb => "PSP · SSB CPK",
+        EngineGeneration::Unknown => "PSP · Unknown",
+    }
+}
+
+/// Formats a [`PortraitBackend`] as a concise human-readable label.
+pub fn format_portrait_backend_label(backend: PortraitBackend) -> &'static str {
+    match backend {
+        PortraitBackend::MotionPortraitV1 => "MotionPortrait v1",
+        PortraitBackend::MotionPortrait => "MotionPortrait v2",
+        PortraitBackend::MotionPortraitUnion => "MotionPortrait Union",
+        PortraitBackend::LayeredSprite2d => "2D Layered Sprites",
+        PortraitBackend::Live2dAndLayeredSprite2d => "Live2D + 2D Sprites",
+        PortraitBackend::Sprite2dAndGmo3d => "2D Sprites + GMO 3D",
+        PortraitBackend::Live2dAndSup2d => "Live2D + SUP Sprites",
+        PortraitBackend::Phyre3dAndSprite2d => "PhyreEngine 3D + 2D",
+        PortraitBackend::Live2dV1 => "Live2D",
+        PortraitBackend::Unknown => "Unknown Backend",
+    }
+}
+
+/// Truncates `text` to at most `max_chars` Unicode scalar values, appending `…` when truncated.
+pub fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let char_count = text.chars().count();
+    if char_count <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let prefix: String = text.chars().take(max_chars - 1).collect();
+    let trimmed = prefix.trim_end();
+    format!("{trimmed}…")
+}
+
+/// Formats a `last_played_unix` timestamp using the shared human-readable engine formatter.
+pub fn format_last_played_label(unix_secs: u64) -> String {
+    format_saved_timestamp(unix_secs)
+}
+
+/// Filters and sorts library games consistently for both rendering and keyboard navigation.
+pub fn filter_and_sort_games<'a>(
+    games: &'a [GameLibraryEntry],
+    search_query: &str,
+    platform: LibraryPlatformFilter,
+    sort: LibrarySortOrder,
+) -> Vec<&'a GameLibraryEntry> {
+    let q = search_query.trim().to_ascii_lowercase();
+    let mut visible: Vec<&GameLibraryEntry> = games
+        .iter()
+        .filter(|g| {
+            let platform_ok = match platform {
+                LibraryPlatformFilter::All => true,
+                LibraryPlatformFilter::Psp => !is_ps3_entry(g),
+                LibraryPlatformFilter::Ps3 => is_ps3_entry(g),
+            };
+            if !platform_ok {
+                return false;
+            }
+            if q.is_empty() {
+                return true;
+            }
+            g.title.to_ascii_lowercase().contains(&q)
+                || g.logical_series_id.to_ascii_lowercase().contains(&q)
+                || format_platform_generation_badge(g.generation)
+                    .to_ascii_lowercase()
+                    .contains(&q)
+                || g.discs
+                    .iter()
+                    .any(|d| d.disc_id.to_ascii_lowercase().contains(&q))
+        })
+        .collect();
+
+    match sort {
+        LibrarySortOrder::Recent => {
+            visible.sort_by(|a, b| {
+                b.last_played_unix
+                    .unwrap_or(0)
+                    .cmp(&a.last_played_unix.unwrap_or(0))
+                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            });
+        }
+        LibrarySortOrder::Title => {
+            visible.sort_by(|a, b| {
+                a.title
+                    .to_lowercase()
+                    .cmp(&b.title.to_lowercase())
+                    .then_with(|| a.logical_series_id.cmp(&b.logical_series_id))
+            });
+        }
+        LibrarySortOrder::DiscId => {
+            visible.sort_by(|a, b| {
+                a.logical_series_id
+                    .cmp(&b.logical_series_id)
+                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            });
+        }
+    }
+
+    visible
+}
+
+/// Computes the next selected `logical_series_id` after moving `delta` entries in `visible_ids`.
+pub fn move_library_selection(
+    visible_ids: &[String],
+    current: Option<&str>,
+    delta: isize,
+) -> Option<String> {
+    if visible_ids.is_empty() {
+        return None;
+    }
+    let cur_idx = current
+        .and_then(|cid| visible_ids.iter().position(|id| id == cid))
+        .unwrap_or(0) as isize;
+    let max_idx = (visible_ids.len() - 1) as isize;
+    let next_idx = (cur_idx + delta).clamp(0, max_idx) as usize;
+    visible_ids.get(next_idx).cloned()
+}
+
 /// User actions emitted by the native Game Library Launcher UI.
 #[derive(Debug, Clone)]
 pub enum LibraryAction {
     LaunchPlay(String),
+    LaunchContinue(String),
     LaunchExplorer(String),
     AddIso,
     AddUmdFolder,
@@ -68,6 +247,10 @@ pub fn render_library_ui<F>(
     library: &GameLibrary,
     selected_series_id: &mut Option<String>,
     search_filter: &mut String,
+    platform_filter: &mut LibraryPlatformFilter,
+    sort_order: &mut LibrarySortOrder,
+    grid_cols_out: &mut usize,
+    saved_series_ids: &HashSet<String>,
     status_message: &str,
     covers: &mut LibraryCoverTextures,
     mut upload_rgba: F,
@@ -77,10 +260,22 @@ where
 {
     let mut action: Option<LibraryAction> = None;
 
-    // Ensure selection points to a valid game if library is non-empty
-    if selected_series_id
-        .as_deref()
-        .is_none_or(|id| library.find_game(id).is_none())
+    let visible_games =
+        filter_and_sort_games(&library.games, search_filter, *platform_filter, *sort_order);
+
+    // Keep selection pointed at a visible game when possible
+    if !visible_games.is_empty()
+        && selected_series_id.as_deref().is_none_or(|id| {
+            !visible_games
+                .iter()
+                .any(|g| g.logical_series_id.as_str() == id)
+        })
+    {
+        *selected_series_id = Some(visible_games[0].logical_series_id.clone());
+    } else if visible_games.is_empty()
+        && selected_series_id
+            .as_deref()
+            .is_none_or(|id| library.find_game(id).is_none())
     {
         *selected_series_id = library.games.first().map(|g| g.logical_series_id.clone());
     }
@@ -98,38 +293,65 @@ where
             ui.separator();
             if ui
                 .button("+ Add ISO")
-                .on_hover_text("Add a PSP UMD .iso image to your library")
+                .on_hover_text("Add a PSP or PS3 .iso image to your library")
                 .clicked()
             {
                 action = Some(LibraryAction::AddIso);
             }
             if ui
-                .button("+ Add UMD Folder")
-                .on_hover_text("Add an extracted PSP UMD directory to your library")
+                .button("+ Add Disc Folder")
+                .on_hover_text("Add an extracted PSP UMD or PS3 disc directory to your library")
                 .clicked()
             {
                 action = Some(LibraryAction::AddUmdFolder);
             }
             if ui
                 .button("Scan Folder...")
-                .on_hover_text("Scan a folder for .iso / UMD dumps and auto-pair multi-disc titles")
+                .on_hover_text(
+                    "Scan a folder for PSP/PS3 .iso or extracted disc dumps and auto-pair multi-disc titles",
+                )
                 .clicked()
             {
                 action = Some(LibraryAction::ScanFolder);
             }
             ui.separator();
-            ui.label("Filter:");
+
+            // Search box with quick clear
+            ui.label("Search:");
             ui.add(
                 egui::TextEdit::singleline(search_filter)
-                    .desired_width(170.0)
+                    .desired_width(155.0)
                     .hint_text("Title or Disc ID..."),
             );
+            if !search_filter.is_empty() && ui.small_button("×").on_hover_text("Clear search").clicked()
+            {
+                search_filter.clear();
+            }
+
+            ui.separator();
+            // Platform filter chips
+            ui.selectable_value(platform_filter, LibraryPlatformFilter::All, "All");
+            ui.selectable_value(platform_filter, LibraryPlatformFilter::Psp, "PSP");
+            ui.selectable_value(platform_filter, LibraryPlatformFilter::Ps3, "PS3");
+
+            ui.separator();
+            // Sort selector
+            egui::ComboBox::from_id_salt("library_sort_combo")
+                .selected_text(format!("Sort: {}", sort_order.label()))
+                .width(105.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(sort_order, LibrarySortOrder::Recent, "Recent");
+                    ui.selectable_value(sort_order, LibrarySortOrder::Title, "Title");
+                    ui.selectable_value(sort_order, LibrarySortOrder::DiscId, "Disc ID");
+                });
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("{} title(s)", library.games.len()))
-                        .weak()
-                        .size(12.0),
-                );
+                let count_txt = if visible_games.len() == library.games.len() {
+                    format!("{} title(s)", library.games.len())
+                } else {
+                    format!("{} / {} title(s)", visible_games.len(), library.games.len())
+                };
+                ui.label(RichText::new(count_txt).weak().size(12.0));
             });
         });
         ui.add_space(3.0);
@@ -137,11 +359,11 @@ where
 
     // Bottom status bar
     egui::TopBottomPanel::bottom("library_status_bar").show(ctx, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(status_message).weak());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    RichText::new("Double-click any game card to launch • Multi-disc titles auto-pair via logical_series_id")
+                    RichText::new("Arrows: select • Enter / Double-click: launch • Alt+Enter / F12: fullscreen")
                         .weak()
                         .size(11.0),
                 );
@@ -152,6 +374,7 @@ where
     // Right inspector & per-game configuration panel
     if let Some(sel_id) = selected_series_id.clone() {
         if let Some(game) = library.find_game(&sel_id) {
+            let has_save = saved_series_ids.contains(&game.logical_series_id);
             egui::SidePanel::right("library_inspector")
                 .default_width(340.0)
                 .min_width(290.0)
@@ -160,6 +383,7 @@ where
                         render_selected_game_inspector(
                             ui,
                             game,
+                            has_save,
                             covers,
                             &mut upload_rgba,
                             &mut action,
@@ -183,11 +407,11 @@ where
                     );
                     ui.add_space(10.0);
                     ui.label(
-                        "Add legally dumped PSP Guyzware .iso files or extracted UMD directories.",
+                        "Add legally dumped PSP or PS3 Guyzware .iso files or extracted disc directories.",
                     );
                     ui.label(
                         RichText::new(
-                            "Real ICON0.PNG / PIC1.PNG cover art and PARAM.SFO titles load directly from disc, and multi-disc games (e.g. Oreimo Tsuzuku) pair automatically.",
+                            "Real ICON0.PNG / PIC1.PNG cover art and PARAM.SFO titles load directly from disc, and multi-disc titles pair automatically.",
                         )
                         .weak(),
                     );
@@ -196,7 +420,7 @@ where
                         if ui.button("  + Add .iso Image  ").clicked() {
                             action = Some(LibraryAction::AddIso);
                         }
-                        if ui.button("  + Add UMD Folder  ").clicked() {
+                        if ui.button("  + Add Disc Folder  ").clicked() {
                             action = Some(LibraryAction::AddUmdFolder);
                         }
                         if ui.button("  Scan ROM Folder...  ").clicked() {
@@ -205,36 +429,44 @@ where
                     });
                 });
             });
+            *grid_cols_out = 1;
             return;
         }
 
-        let q = search_filter.trim().to_ascii_lowercase();
-        let visible_games: Vec<&GameLibraryEntry> = library
-            .games
-            .iter()
-            .filter(|g| {
-                if q.is_empty() {
-                    return true;
-                }
-                g.title.to_ascii_lowercase().contains(&q)
-                    || g.logical_series_id.to_ascii_lowercase().contains(&q)
-                    || g.discs
-                        .iter()
-                        .any(|d| d.disc_id.to_ascii_lowercase().contains(&q))
-            })
-            .collect();
+        if visible_games.is_empty() {
+            ui.centered_and_justified(|ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(40.0);
+                    ui.label(
+                        RichText::new("No titles match the current search or platform filter.")
+                            .strong()
+                            .size(16.0),
+                    );
+                    ui.add_space(10.0);
+                    if ui.button("Clear Filters").clicked() {
+                        search_filter.clear();
+                        *platform_filter = LibraryPlatformFilter::All;
+                    }
+                });
+            });
+            *grid_cols_out = 1;
+            return;
+        }
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             let avail_w = ui.available_width().max(260.0);
-            let card_w = 236.0f32;
+            let card_w = 248.0f32;
             let gap = 12.0f32;
             let cols = ((avail_w + gap) / (card_w + gap)).floor().max(1.0) as usize;
+            *grid_cols_out = cols;
 
             for chunk in visible_games.chunks(cols) {
                 ui.horizontal(|ui| {
                     for game in chunk {
                         let is_selected =
                             selected_series_id.as_deref() == Some(game.logical_series_id.as_str());
+                        let has_save = saved_series_ids.contains(&game.logical_series_id);
+                        let can_launch = game.has_available_disc();
                         let icon_tex = game
                             .icon0_cache_path
                             .as_ref()
@@ -243,7 +475,7 @@ where
                         let border_col = if is_selected {
                             Color32::from_rgb(120, 215, 255)
                         } else {
-                            Color32::from_rgb(65, 80, 110)
+                            Color32::from_rgb(58, 74, 102)
                         };
                         let bg_col = if is_selected {
                             Color32::from_rgb(26, 44, 72)
@@ -257,33 +489,49 @@ where
                                 if is_selected { 2.0_f32 } else { 1.0_f32 },
                                 border_col,
                             ))
-                            .corner_radius(6.0)
+                            .corner_radius(8.0)
                             .inner_margin(8.0)
                             .show(ui, |ui| {
-                                ui.set_width(card_w - 16.0);
-                                ui.set_min_height(150.0);
+                                let inner_w = card_w - 16.0;
+                                ui.set_width(inner_w);
+                                ui.set_min_height(198.0);
 
-                                // ICON0.PNG cover art (natural aspect ratio for PSP 144×80 and PS3 320×176)
-                                let img_w = card_w - 16.0;
-                                let img_h = 92.0;
+                                // Framed ICON0.PNG well preserving native PSP (144×80) and PS3 (320×176) aspect ratio.
+                                let well_h = 114.0;
+                                let (well_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(inner_w, well_h),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    well_rect,
+                                    5.0,
+                                    Color32::from_rgb(10, 14, 24),
+                                );
+                                ui.painter().rect_stroke(
+                                    well_rect,
+                                    5.0,
+                                    egui::Stroke::new(1.0_f32, Color32::from_rgb(42, 54, 78)),
+                                    egui::StrokeKind::Inside,
+                                );
+
                                 if let Some((tex_id, dims)) = icon_tex {
-                                    let fit = fit_aspect_size(dims, img_w, img_h);
-                                    ui.add_sized(
-                                        Vec2::new(img_w, img_h),
-                                        egui::Image::new((tex_id, fit)).corner_radius(4.0),
+                                    let fit = fit_aspect_size(dims, inner_w - 6.0, well_h - 6.0);
+                                    let img_rect = egui::Rect::from_center_size(
+                                        well_rect.center(),
+                                        fit,
+                                    );
+                                    ui.painter().image(
+                                        tex_id,
+                                        img_rect,
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        Color32::WHITE,
                                     );
                                 } else {
-                                    let (rect, _) = ui.allocate_exact_size(
-                                        Vec2::new(img_w, img_h),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        4.0,
-                                        Color32::from_rgb(12, 16, 28),
-                                    );
                                     ui.painter().text(
-                                        rect.center(),
+                                        well_rect.center(),
                                         egui::Align2::CENTER_CENTER,
                                         &game.logical_series_id,
                                         egui::FontId::proportional(14.0),
@@ -291,9 +539,35 @@ where
                                     );
                                 }
 
-                                ui.add_space(5.0);
-                                let title_trunc: String = game.title.chars().take(28).collect();
-                                ui.label(RichText::new(title_trunc).strong().size(13.0));
+                                // Top-left platform badge pill over cover well
+                                let is_ps3 = is_ps3_entry(game);
+                                let plat_badge = format_platform_generation_badge(game.generation);
+                                let badge_bg = if is_ps3 {
+                                    Color32::from_rgba_unmultiplied(45, 78, 155, 230)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(24, 92, 118, 230)
+                                };
+                                let badge_pos = egui::pos2(well_rect.left() + 6.0, well_rect.top() + 6.0);
+                                let galley = ui.painter().layout_no_wrap(
+                                    plat_badge.to_string(),
+                                    egui::FontId::proportional(10.0),
+                                    Color32::from_rgb(230, 245, 255),
+                                );
+                                let pill_rect = egui::Rect::from_min_size(
+                                    badge_pos,
+                                    galley.size() + Vec2::new(8.0, 4.0),
+                                );
+                                ui.painter().rect_filled(pill_rect, 3.0, badge_bg);
+                                ui.painter().galley(
+                                    pill_rect.min + Vec2::new(4.0, 2.0),
+                                    galley,
+                                    Color32::WHITE,
+                                );
+
+                                ui.add_space(6.0);
+                                let title_trunc = truncate_with_ellipsis(&game.title, 28);
+                                ui.label(RichText::new(title_trunc).strong().size(13.0))
+                                    .on_hover_text(&game.title);
 
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
@@ -302,27 +576,73 @@ where
                                             .color(Color32::from_rgb(145, 195, 245)),
                                     );
                                     if game.is_multi_disc() {
-                                        ui.colored_label(
-                                            Color32::from_rgb(110, 235, 190),
-                                            format!("• {} Discs", game.discs.len()),
+                                        draw_badge_pill(
+                                            ui,
+                                            &format!("{} Discs", game.discs.len()),
+                                            Color32::from_rgb(26, 78, 62),
+                                            Color32::from_rgb(130, 245, 198),
                                         );
                                     } else if game.disc_total > 1 {
-                                        ui.colored_label(
-                                            Color32::from_rgb(245, 195, 105),
-                                            format!("• 1/{} Discs", game.disc_total),
+                                        draw_badge_pill(
+                                            ui,
+                                            &format!("1/{} Discs", game.disc_total),
+                                            Color32::from_rgb(88, 62, 22),
+                                            Color32::from_rgb(250, 204, 118),
                                         );
                                     }
                                     if !game.override_dirs.is_empty() {
-                                        ui.colored_label(
-                                            Color32::from_rgb(180, 230, 130),
-                                            format!("• {} Mod(s)", game.override_dirs.len()),
+                                        draw_badge_pill(
+                                            ui,
+                                            &format!("{} Mod", game.override_dirs.len()),
+                                            Color32::from_rgb(48, 76, 30),
+                                            Color32::from_rgb(188, 238, 138),
                                         );
                                     }
                                     if game.custom_font_path.is_some() {
-                                        ui.colored_label(
-                                            Color32::from_rgb(215, 175, 255),
-                                            "• Font",
+                                        draw_badge_pill(
+                                            ui,
+                                            "Font",
+                                            Color32::from_rgb(68, 46, 98),
+                                            Color32::from_rgb(220, 184, 255),
                                         );
+                                    }
+                                    if has_save {
+                                        draw_badge_pill(
+                                            ui,
+                                            "Save",
+                                            Color32::from_rgb(30, 62, 92),
+                                            Color32::from_rgb(150, 215, 255),
+                                        );
+                                    }
+                                });
+
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(can_launch, egui::Button::new("▶ Launch"))
+                                        .clicked()
+                                    {
+                                        *selected_series_id = Some(game.logical_series_id.clone());
+                                        action = Some(LibraryAction::LaunchPlay(
+                                            game.logical_series_id.clone(),
+                                        ));
+                                    }
+                                    if has_save
+                                        && ui
+                                            .add_enabled(
+                                                can_launch,
+                                                egui::Button::new(
+                                                    RichText::new("Continue")
+                                                        .color(Color32::from_rgb(145, 238, 195)),
+                                                ),
+                                            )
+                                            .on_hover_text("Resume from the most recent save")
+                                            .clicked()
+                                    {
+                                        *selected_series_id = Some(game.logical_series_id.clone());
+                                        action = Some(LibraryAction::LaunchContinue(
+                                            game.logical_series_id.clone(),
+                                        ));
                                     }
                                 });
                             })
@@ -332,7 +652,7 @@ where
                         if resp.clicked() {
                             *selected_series_id = Some(game.logical_series_id.clone());
                         }
-                        if resp.double_clicked() {
+                        if resp.double_clicked() && can_launch {
                             *selected_series_id = Some(game.logical_series_id.clone());
                             action = Some(LibraryAction::LaunchPlay(
                                 game.logical_series_id.clone(),
@@ -348,9 +668,20 @@ where
     action
 }
 
+fn draw_badge_pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
+    egui::Frame::NONE
+        .fill(bg)
+        .corner_radius(3.0)
+        .inner_margin(egui::Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(10.0).color(fg));
+        });
+}
+
 fn render_selected_game_inspector<F>(
     ui: &mut egui::Ui,
     game: &GameLibraryEntry,
+    has_save: bool,
     covers: &mut LibraryCoverTextures,
     upload_rgba: &mut F,
     action: &mut Option<LibraryAction>,
@@ -374,33 +705,63 @@ fn render_selected_game_inspector<F>(
     }
 
     ui.label(RichText::new(&game.title).strong().size(16.0));
-    ui.label(
-        RichText::new(format!(
-            "{} • {:?} • {:?}",
-            game.logical_series_id, game.generation, game.portrait_backend
-        ))
-        .weak()
-        .size(12.0),
-    );
+    ui.horizontal_wrapped(|ui| {
+        let is_ps3 = is_ps3_entry(game);
+        draw_badge_pill(
+            ui,
+            format_platform_generation_badge(game.generation),
+            if is_ps3 {
+                Color32::from_rgb(45, 78, 155)
+            } else {
+                Color32::from_rgb(24, 92, 118)
+            },
+            Color32::from_rgb(230, 245, 255),
+        );
+        ui.label(
+            RichText::new(format!(
+                "{} • {}",
+                game.logical_series_id,
+                format_portrait_backend_label(game.portrait_backend)
+            ))
+            .weak()
+            .size(12.0),
+        );
+    });
     if let Some(ts) = game.last_played_unix {
         ui.label(
-            RichText::new(format!("Last played (unix): {ts}"))
+            RichText::new(format!("Last played: {}", format_last_played_label(ts)))
                 .weak()
-                .size(11.0),
+                .size(11.5),
         );
     }
 
     ui.add_space(8.0);
     let can_launch = game.has_available_disc();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(
                 can_launch,
-                egui::Button::new(RichText::new("▶ Play Visual Novel").strong().size(14.0)),
+                egui::Button::new(RichText::new("▶ Launch").strong().size(14.0)),
             )
             .clicked()
         {
             *action = Some(LibraryAction::LaunchPlay(sid.clone()));
+        }
+        if has_save
+            && ui
+                .add_enabled(
+                    can_launch,
+                    egui::Button::new(
+                        RichText::new("↻ Continue")
+                            .strong()
+                            .size(14.0)
+                            .color(Color32::from_rgb(145, 238, 195)),
+                    ),
+                )
+                .on_hover_text("Load the most recent save directly")
+                .clicked()
+        {
+            *action = Some(LibraryAction::LaunchContinue(sid.clone()));
         }
         if ui
             .add_enabled(can_launch, egui::Button::new("Asset Explorer"))
@@ -517,6 +878,36 @@ fn fit_aspect_size(dims: [u32; 2], max_w: f32, max_h: f32) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ogw_engine::LibraryDiscEntry;
+    use ogw_vfs::AudioMiddleware;
+
+    fn sample_entry(
+        id: &str,
+        title: &str,
+        generation: EngineGeneration,
+        last_played_unix: Option<u64>,
+    ) -> GameLibraryEntry {
+        GameLibraryEntry {
+            logical_series_id: id.to_string(),
+            title: title.to_string(),
+            generation,
+            audio_middleware: AudioMiddleware::CriAwbHca,
+            portrait_backend: PortraitBackend::Live2dV1,
+            disc_total: 1,
+            discs: vec![LibraryDiscEntry {
+                disc_number: 1,
+                disc_id: id.to_string(),
+                path: PathBuf::from(format!("{id}.iso")),
+                title: None,
+            }],
+            icon0_cache_path: None,
+            pic1_cache_path: None,
+            override_dirs: Vec::new(),
+            custom_font_path: None,
+            last_played_unix,
+            added_at_unix: 0,
+        }
+    }
 
     #[test]
     fn fits_psp_and_ps3_cover_aspect_ratios_without_distortion() {
@@ -531,5 +922,127 @@ mod tests {
         let icon = fit_aspect_size([320, 176], 220.0, 92.0);
         assert!((icon.y - 92.0).abs() < 1e-3);
         assert!((icon.x / icon.y - 320.0 / 176.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn formats_badges_without_raw_debug_names() {
+        assert_eq!(
+            format_platform_generation_badge(EngineGeneration::Gen3_0),
+            "PS3 · Gen 3.0"
+        );
+        assert_eq!(
+            format_platform_generation_badge(EngineGeneration::Gen2_1),
+            "PSP · Gen 2.1"
+        );
+        assert_eq!(
+            format_platform_generation_badge(EngineGeneration::Gen1_1),
+            "PSP · Gen 1.1"
+        );
+        assert!(!format_platform_generation_badge(EngineGeneration::Gen3_0).contains('_'));
+        assert_eq!(
+            format_portrait_backend_label(PortraitBackend::Phyre3dAndSprite2d),
+            "PhyreEngine 3D + 2D"
+        );
+    }
+
+    #[test]
+    fn truncates_titles_with_clean_ellipsis() {
+        assert_eq!(truncate_with_ellipsis("Short Title", 28), "Short Title");
+        assert_eq!(
+            truncate_with_ellipsis("A Very Long Visual Novel Subtitle Here", 16),
+            "A Very Long Vis…"
+        );
+        assert_eq!(truncate_with_ellipsis("ABCDEF", 1), "…");
+        assert_eq!(truncate_with_ellipsis("ABCDEF", 0), "");
+    }
+
+    #[test]
+    fn formats_last_played_timestamp_as_human_readable_date() {
+        let formatted = format_last_played_label(1_700_000_000);
+        assert_ne!(formatted, "1700000000");
+        assert!(formatted.contains("2023-11-14"));
+    }
+
+    #[test]
+    fn filters_by_platform_and_search_and_sorts_accurately() {
+        let games = vec![
+            sample_entry(
+                "ULJS-00186",
+                "Beta Novel",
+                EngineGeneration::Gen1_1,
+                Some(100),
+            ),
+            sample_entry("BLJS-10247", "Alpha HD", EngineGeneration::Gen3_0, Some(50)),
+            sample_entry(
+                "NPJH-50568",
+                "Gamma Portable",
+                EngineGeneration::Gen2_1,
+                Some(200),
+            ),
+        ];
+
+        let psp_only = filter_and_sort_games(
+            &games,
+            "",
+            LibraryPlatformFilter::Psp,
+            LibrarySortOrder::Title,
+        );
+        assert_eq!(psp_only.len(), 2);
+        assert_eq!(psp_only[0].logical_series_id, "ULJS-00186");
+
+        let ps3_only = filter_and_sort_games(
+            &games,
+            "",
+            LibraryPlatformFilter::Ps3,
+            LibrarySortOrder::Title,
+        );
+        assert_eq!(ps3_only.len(), 1);
+        assert_eq!(ps3_only[0].logical_series_id, "BLJS-10247");
+
+        let recent = filter_and_sort_games(
+            &games,
+            "",
+            LibraryPlatformFilter::All,
+            LibrarySortOrder::Recent,
+        );
+        assert_eq!(recent[0].logical_series_id, "NPJH-50568");
+        assert_eq!(recent[2].logical_series_id, "BLJS-10247");
+
+        let by_id = filter_and_sort_games(
+            &games,
+            "",
+            LibraryPlatformFilter::All,
+            LibrarySortOrder::DiscId,
+        );
+        assert_eq!(by_id[0].logical_series_id, "BLJS-10247");
+        assert_eq!(by_id[2].logical_series_id, "ULJS-00186");
+
+        let searched = filter_and_sort_games(
+            &games,
+            "gen 3.0",
+            LibraryPlatformFilter::All,
+            LibrarySortOrder::Title,
+        );
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].logical_series_id, "BLJS-10247");
+    }
+
+    #[test]
+    fn moves_library_selection_within_bounds() {
+        let ids = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        assert_eq!(
+            move_library_selection(&ids, Some("A"), 1).as_deref(),
+            Some("B")
+        );
+        assert_eq!(
+            move_library_selection(&ids, Some("A"), -2).as_deref(),
+            Some("A")
+        );
+        assert_eq!(
+            move_library_selection(&ids, Some("B"), 5).as_deref(),
+            Some("C")
+        );
+        assert_eq!(move_library_selection(&ids, None, 1).as_deref(), Some("B"));
+        assert_eq!(move_library_selection(&[], Some("A"), 1), None);
     }
 }

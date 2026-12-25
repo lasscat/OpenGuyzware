@@ -27,6 +27,16 @@ pub struct UserSettings {
     pub custom_font_path: Option<String>,
     /// When `true`, unlocks all CG Gallery items, BGM/commentary tracks, Movies, and Flowchart nodes for browsing.
     pub unlock_all_gallery: bool,
+    /// When `true`, renders inline ruby / furigana annotations above dialogue text.
+    pub show_ruby: bool,
+    /// Dialogue text font size multiplier (`0.8..=1.4`).
+    pub font_scale: f32,
+    /// Dialogue box background opacity multiplier (`0.35..=1.0`).
+    pub dialogue_box_opacity: f32,
+    /// When `true`, shows a confirmation dialog before destructive actions (overwrite/delete/title/new game).
+    pub confirm_destructive_actions: bool,
+    /// Preferred fullscreen display mode (`ogw-desktop` window toggle).
+    pub fullscreen: bool,
 }
 
 impl Default for UserSettings {
@@ -42,6 +52,11 @@ impl Default for UserSettings {
             skip_unread: false,
             custom_font_path: None,
             unlock_all_gallery: false,
+            show_ruby: true,
+            font_scale: 1.0,
+            dialogue_box_opacity: 1.0,
+            confirm_destructive_actions: true,
+            fullscreen: false,
         }
     }
 }
@@ -57,6 +72,8 @@ impl UserSettings {
         self.typewriter_chars_per_sec =
             clamp_finite(self.typewriter_chars_per_sec, 10.0, 240.0, 48.0);
         self.auto_advance_delay_secs = clamp_finite(self.auto_advance_delay_secs, 0.2, 6.0, 1.2);
+        self.font_scale = clamp_finite(self.font_scale, 0.8, 1.4, 1.0);
+        self.dialogue_box_opacity = clamp_finite(self.dialogue_box_opacity, 0.35, 1.0, 1.0);
         if let Some(ref p) = self.custom_font_path {
             if p.trim().is_empty() {
                 self.custom_font_path = None;
@@ -99,6 +116,11 @@ mod tests {
             skip_unread: true,
             custom_font_path: Some("/fonts/MyFont.ttf".into()),
             unlock_all_gallery: true,
+            show_ruby: false,
+            font_scale: 2.5,
+            dialogue_box_opacity: 0.1,
+            confirm_destructive_actions: false,
+            fullscreen: true,
             ..Default::default()
         };
         let json = s.to_json().unwrap();
@@ -115,11 +137,21 @@ mod tests {
             Some("/fonts/MyFont.ttf")
         );
         assert!(loaded.unlock_all_gallery);
+        assert!(!loaded.show_ruby);
+        assert!((loaded.font_scale - 1.4).abs() < 1e-5);
+        assert!((loaded.dialogue_box_opacity - 0.35).abs() < 1e-5);
+        assert!(!loaded.confirm_destructive_actions);
+        assert!(loaded.fullscreen);
 
         // Partial JSON uses sane defaults for missing fields
         let partial = UserSettings::from_json(r#"{"skip_unread": true}"#).unwrap();
         assert!(partial.skip_unread);
         assert!((partial.master_volume - 0.85).abs() < 1e-5);
         assert_eq!(partial.custom_font_path, None);
+        assert!(partial.show_ruby);
+        assert!((partial.font_scale - 1.0).abs() < 1e-5);
+        assert!((partial.dialogue_box_opacity - 1.0).abs() < 1e-5);
+        assert!(partial.confirm_destructive_actions);
+        assert!(!partial.fullscreen);
     }
 }

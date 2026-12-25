@@ -1,13 +1,14 @@
 //! `ogw-cli capture-frames`: headless GPU frame-capture command for visual QA
-//! of Title Screens and selected scripts across any supported disc.
+//! of Title Screens, selected scripts, and full UI overlay suites across any supported disc.
 
 use std::path::PathBuf;
 
 use clap::Args;
 use ogw_engine::{
-    DiagnosticConfig, NullAudioBackend, PlayerOverlayMode, RuntimeBlock, VnPlayerCore,
+    DiagnosticConfig, NullAudioBackend, PendingConfirmAction, PlayerOverlayMode, RuntimeBlock,
+    VnPlayerCore,
 };
-use ogw_gfx::TransitionKind;
+use ogw_gfx::{TransitionKind, HIT_TAB_BASE};
 use ogw_vfs::MultiDiscMount;
 
 use crate::audit_cmd::HeadlessFrameCapturer;
@@ -16,6 +17,76 @@ const SETTLE_DT_SECS: f32 = 0.1;
 const MAX_WAIT_SETTLE_TICKS: usize = 60;
 const MAX_FADE_SETTLE_TICKS: usize = 40;
 const NARRATION_LOOKAHEAD_LINES: usize = 8;
+const UI_BACKLOG_TARGET_ENTRIES: usize = 4;
+const UI_CHOICE_MAX_CANDIDATES: usize = 12;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UiOverlayTarget {
+    Title,
+    Dialogue,
+    Choice,
+    Backlog,
+    SaveLoad,
+    Flowchart,
+    Gallery,
+    Settings,
+    Confirm,
+}
+
+impl UiOverlayTarget {
+    pub(crate) const ALL: [Self; 9] = [
+        Self::Title,
+        Self::Dialogue,
+        Self::Choice,
+        Self::Backlog,
+        Self::SaveLoad,
+        Self::Flowchart,
+        Self::Gallery,
+        Self::Settings,
+        Self::Confirm,
+    ];
+
+    pub(crate) fn parse_token(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "title" => Ok(Self::Title),
+            "dialogue" => Ok(Self::Dialogue),
+            "choice" => Ok(Self::Choice),
+            "backlog" => Ok(Self::Backlog),
+            "saveload" | "save-load" | "save_load" => Ok(Self::SaveLoad),
+            "flowchart" => Ok(Self::Flowchart),
+            "gallery" => Ok(Self::Gallery),
+            "settings" => Ok(Self::Settings),
+            "confirm" => Ok(Self::Confirm),
+            other => Err(format!(
+                "unknown overlay {other:?}; expected one of: title,dialogue,choice,backlog,saveload,flowchart,gallery,settings,confirm"
+            )),
+        }
+    }
+
+    pub(crate) fn parse_list(raw: &[String]) -> Result<Vec<Self>, String> {
+        let mut out = Vec::new();
+        for item in raw {
+            for part in item.split(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let target = Self::parse_token(trimmed)?;
+                if !out.contains(&target) {
+                    out.push(target);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn needs_dialogue_scene(self) -> bool {
+        matches!(
+            self,
+            Self::Dialogue | Self::Backlog | Self::SaveLoad | Self::Confirm
+        )
+    }
+}
 
 #[derive(Args, Debug, Clone)]
 pub struct CaptureFramesArgs {
@@ -30,6 +101,21 @@ pub struct CaptureFramesArgs {
     /// Capture the native Title Screen as `<DISC_ID>_TITLE.png`
     #[arg(long)]
     pub title: bool,
+    /// Capture the full UI QA suite (`<DISC_ID>_UI_*.png`)
+    #[arg(long)]
+    pub ui_screens: bool,
+    /// Capture only the listed UI overlays (comma-separated: title,dialogue,choice,backlog,saveload,flowchart,gallery,settings,confirm)
+    #[arg(long, value_delimiter = ',')]
+    pub overlays: Vec<String>,
+    /// Optional persistent save directory (defaults to an ephemeral temporary directory)
+    #[arg(long)]
+    pub save_dir: Option<PathBuf>,
+    /// Enable the slim mobile touch HUD bar during capture
+    #[arg(long)]
+    pub touch_hud: bool,
+    /// Optional custom .ttf/.otf/.ttc font override used during capture
+    #[arg(long)]
+    pub font: Option<PathBuf>,
     /// Maximum interactive yields to advance per script before capturing
     #[arg(long, default_value_t = 40)]
     pub steps: usize,
@@ -169,7 +255,7 @@ fn frame_visual_score(player: &VnPlayerCore) -> u8 {
     let has_dialogue = has_visible_dialogue_text(player);
     let has_choice = matches!(
         player.runtime.block(),
-        RuntimeBlock::Choice | RuntimeBlock::OisChoice
+        RuntimeBlock::Choice | RuntimeBlock::OisChoice | RuntimeBlock::AaaChoice
     );
     let obscured = is_screen_obscured(player);
     score_scene_state(
@@ -213,6 +299,7 @@ fn reset_for_script(player: &mut VnPlayerCore, script_query: &str) -> Result<(),
         .ok_or_else(|| format!("script {script_query:?} not found"))?;
 
     player.overlay_mode = PlayerOverlayMode::InGame;
+    player.pending_confirm = None;
     player.active_video_frame_key = None;
     player.inventory_open = false;
     player.runtime.ui_hidden = false;
@@ -419,7 +506,10 @@ fn advance_to_capture_frame(
                     }
                 }
             }
-        } else if matches!(block, RuntimeBlock::Choice | RuntimeBlock::OisChoice) {
+        } else if matches!(
+            block,
+            RuntimeBlock::Choice | RuntimeBlock::OisChoice | RuntimeBlock::AaaChoice
+        ) {
             if let Err(err) = settle_waits_and_fades(player, audio, false) {
                 errors.push(format!("{script_query}@{step} choice settle: {err}"));
                 break;
@@ -492,10 +582,441 @@ fn advance_to_capture_frame(
     current_step
 }
 
+fn candidate_scripts(player: &VnPlayerCore, requested: &[String], max_auto: usize) -> Vec<String> {
+    let mut out = requested.to_vec();
+    let host = player.runtime.host();
+    let first_story = host.first_story_script_id();
+    let entry = host.entry_script_id();
+    let resolved = host.resolved_scripts();
+
+    let push_id = |list: &mut Vec<String>, id: usize| {
+        if let Some(entry) = resolved.get(id) {
+            if !list.iter().any(|s| s.eq_ignore_ascii_case(&entry.stem)) {
+                list.push(entry.stem.clone());
+            }
+        }
+    };
+
+    push_id(&mut out, first_story);
+    for (idx, entry) in resolved.iter().enumerate() {
+        if out.len() >= requested.len() + max_auto {
+            break;
+        }
+        if idx == entry_script_skip_check(entry.stem.as_str(), idx) {
+            continue;
+        }
+        push_id(&mut out, entry.script_id);
+    }
+    push_id(&mut out, entry);
+    out
+}
+
+fn entry_script_skip_check(stem: &str, idx: usize) -> usize {
+    let up = stem.to_ascii_uppercase();
+    if matches!(up.as_str(), "STARTPOINT" | "AASTARTPOINT" | "_AASTARTPOINT") {
+        idx
+    } else {
+        usize::MAX
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_and_record(
+    capturer: &mut HeadlessFrameCapturer,
+    player: &mut VnPlayerCore,
+    out_dir: &std::path::Path,
+    filename: String,
+    target_label: &str,
+    step: usize,
+    block_label: String,
+    rows: &mut Vec<CaptureRow>,
+    errors: &mut Vec<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let out_path = out_dir.join(filename);
+    match capturer.capture_png(player) {
+        Some(png) => {
+            std::fs::write(&out_path, png)?;
+            rows.push(CaptureRow {
+                target: target_label.to_string(),
+                step,
+                block: block_label,
+                layers: count_visible_layers(player),
+                actors_3d: count_visible_3d_actors(player),
+                portraits: count_visible_portraits(player),
+                output_path: out_path.display().to_string(),
+            });
+        }
+        None => errors.push(format!("{target_label}: headless GPU readback failed")),
+    }
+    Ok(())
+}
+
+/// Advances the currently active script forward until at least `target_entries` backlog items
+/// exist (or `max_advances` is hit), stopping on a clean settled dialogue frame.
+fn build_backlog_entries(
+    player: &mut VnPlayerCore,
+    audio: &mut NullAudioBackend,
+    target_entries: usize,
+    max_advances: usize,
+) {
+    let mut steps = 0usize;
+    while player.runtime.state().backlog.len() < target_entries && steps < max_advances {
+        steps += 1;
+        let block = player.runtime.block().clone();
+        if matches!(block, RuntimeBlock::Wait { .. }) {
+            let _ = settle_waits_and_fades(player, audio, true);
+        }
+        if matches!(block, RuntimeBlock::Dialogue) {
+            let _ = reveal_current_dialogue(player);
+        }
+        if matches!(
+            block,
+            RuntimeBlock::Choice
+                | RuntimeBlock::OisChoice
+                | RuntimeBlock::AaaChoice
+                | RuntimeBlock::Halted
+                | RuntimeBlock::Movie
+        ) {
+            break;
+        }
+        if player.runtime.advance().is_err() {
+            break;
+        }
+        let _ = player.tick(0.016, audio);
+    }
+    let _ = reveal_current_dialogue(player);
+    let _ = settle_waits_and_fades(player, audio, false);
+}
+
+/// Searches candidate scripts for a live choice prompt (`Choice`, `OisChoice`, or `AaaChoice`).
+fn find_choice_scene(
+    player: &mut VnPlayerCore,
+    audio: &mut NullAudioBackend,
+    candidates: &[String],
+    max_steps: usize,
+) -> Option<(String, usize)> {
+    let limit = max_steps.max(80);
+    for stem in candidates {
+        if reset_for_script(player, stem).is_err() {
+            continue;
+        }
+        let _ = player.tick(0.016, audio);
+        for step in 1..=limit {
+            let block = player.runtime.block().clone();
+            if matches!(
+                block,
+                RuntimeBlock::Choice | RuntimeBlock::OisChoice | RuntimeBlock::AaaChoice
+            ) {
+                let _ = settle_waits_and_fades(player, audio, false);
+                return Some((stem.clone(), step));
+            }
+            if matches!(block, RuntimeBlock::Wait { .. }) {
+                let _ = settle_waits_and_fades(player, audio, true);
+                if matches!(player.runtime.block(), RuntimeBlock::Wait { .. })
+                    && player.runtime.advance().is_err()
+                {
+                    break;
+                }
+                let _ = player.tick(0.016, audio);
+                continue;
+            }
+            if matches!(block, RuntimeBlock::Halted | RuntimeBlock::Movie) {
+                break;
+            }
+            if matches!(block, RuntimeBlock::Dialogue) {
+                let _ = reveal_current_dialogue(player);
+            }
+            if player.runtime.advance().is_err() {
+                break;
+            }
+            let _ = player.tick(0.016, audio);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_ui_suite(
+    capturer: &mut HeadlessFrameCapturer,
+    player: &mut VnPlayerCore,
+    audio: &mut NullAudioBackend,
+    out_dir: &std::path::Path,
+    disc_id: &str,
+    requested_scripts: &[String],
+    targets: &[UiOverlayTarget],
+    max_steps: usize,
+    dialogue_index: Option<usize>,
+    rows: &mut Vec<CaptureRow>,
+    errors: &mut Vec<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let candidates = candidate_scripts(player, requested_scripts, UI_CHOICE_MAX_CANDIDATES);
+
+    if targets.contains(&UiOverlayTarget::Title) {
+        player.pending_confirm = None;
+        player.enter_title_screen(audio);
+        if let Err(err) = player.tick(0.05, audio) {
+            errors.push(format!("UI_TITLE tick: {err}"));
+        }
+        capture_and_record(
+            capturer,
+            player,
+            out_dir,
+            format!("{disc_id}_UI_TITLE.png"),
+            "UI_TITLE",
+            0,
+            "TitleMenu".to_string(),
+            rows,
+            errors,
+        )?;
+    }
+
+    // Prepare a rich live in-game dialogue scene if any dependent overlay is requested.
+    let need_scene = targets.iter().any(|t| t.needs_dialogue_scene());
+    let mut active_scene_step = 0usize;
+    let mut have_dialogue_scene = false;
+
+    if need_scene {
+        for stem in &candidates {
+            if reset_for_script(player, stem).is_err() {
+                continue;
+            }
+            let step =
+                advance_to_capture_frame(player, audio, max_steps, dialogue_index, stem, errors);
+            if matches!(player.runtime.block(), RuntimeBlock::Dialogue)
+                || frame_visual_score(player) >= 2
+            {
+                active_scene_step = step;
+                have_dialogue_scene = true;
+                break;
+            }
+        }
+        if !have_dialogue_scene {
+            errors.push("UI suite: could not reach a dialogue frame on candidate scripts".into());
+        }
+    }
+
+    if targets.contains(&UiOverlayTarget::Dialogue) && have_dialogue_scene {
+        player.overlay_mode = PlayerOverlayMode::InGame;
+        player.runtime.backlog_open = false;
+        player.pending_confirm = None;
+        capture_and_record(
+            capturer,
+            player,
+            out_dir,
+            format!("{disc_id}_UI_DIALOGUE.png"),
+            "UI_DIALOGUE",
+            active_scene_step,
+            format!("{:?}", player.runtime.block()),
+            rows,
+            errors,
+        )?;
+    }
+
+    // Capture a real GPU post-effect thumbnail BEFORE opening Backlog/SaveLoad/other overlays.
+    if targets.contains(&UiOverlayTarget::SaveLoad) {
+        if have_dialogue_scene {
+            player.overlay_mode = PlayerOverlayMode::InGame;
+            player.runtime.backlog_open = false;
+            player.pending_confirm = None;
+            capturer.refresh_thumbnail(player);
+        }
+        player.save_slot(0); // Save into Slot 1 with live GPU thumbnail + timestamp + metadata
+        player.open_save_slot_overlay(PlayerOverlayMode::InGame);
+        if let Err(err) = player.tick(0.05, audio) {
+            errors.push(format!("UI_SAVELOAD tick: {err}"));
+        }
+        capture_and_record(
+            capturer,
+            player,
+            out_dir,
+            format!("{disc_id}_UI_SAVELOAD.png"),
+            "UI_SAVELOAD",
+            active_scene_step,
+            "SaveSlot".to_string(),
+            rows,
+            errors,
+        )?;
+        player.overlay_mode = PlayerOverlayMode::InGame;
+    }
+
+    if targets.contains(&UiOverlayTarget::Backlog) {
+        if have_dialogue_scene {
+            player.overlay_mode = PlayerOverlayMode::InGame;
+            player.pending_confirm = None;
+            build_backlog_entries(player, audio, UI_BACKLOG_TARGET_ENTRIES, 24);
+        }
+        player.runtime.backlog_open = true;
+        player.runtime.backlog_scroll = 0;
+        if let Err(err) = player.tick(0.05, audio) {
+            errors.push(format!("UI_BACKLOG tick: {err}"));
+        }
+        capture_and_record(
+            capturer,
+            player,
+            out_dir,
+            format!("{disc_id}_UI_BACKLOG.png"),
+            "UI_BACKLOG",
+            active_scene_step,
+            format!("Backlog({})", player.runtime.state().backlog.len()),
+            rows,
+            errors,
+        )?;
+        player.runtime.backlog_open = false;
+    }
+
+    if targets.contains(&UiOverlayTarget::Confirm) {
+        if have_dialogue_scene {
+            player.overlay_mode = PlayerOverlayMode::InGame;
+        } else {
+            player.enter_title_screen(audio);
+        }
+        player.runtime.backlog_open = false;
+        player.pending_confirm = Some((PendingConfirmAction::ReturnToTitle, false));
+        if let Err(err) = player.tick(0.05, audio) {
+            errors.push(format!("UI_CONFIRM tick: {err}"));
+        }
+        capture_and_record(
+            capturer,
+            player,
+            out_dir,
+            format!("{disc_id}_UI_CONFIRM.png"),
+            "UI_CONFIRM",
+            active_scene_step,
+            "ConfirmModal".to_string(),
+            rows,
+            errors,
+        )?;
+        player.pending_confirm = None;
+    }
+
+    if targets.contains(&UiOverlayTarget::Flowchart) {
+        player.pending_confirm = None;
+        player.open_flowchart(PlayerOverlayMode::InGame);
+        if let Err(err) = player.tick(0.05, audio) {
+            errors.push(format!("UI_FLOWCHART tick: {err}"));
+        }
+        let node_count = player.flowchart.as_ref().map_or(0, |f| f.nodes.len());
+        capture_and_record(
+            capturer,
+            player,
+            out_dir,
+            format!("{disc_id}_UI_FLOWCHART.png"),
+            "UI_FLOWCHART",
+            0,
+            format!("Flowchart({node_count})"),
+            rows,
+            errors,
+        )?;
+    }
+
+    if targets.contains(&UiOverlayTarget::Gallery) {
+        player.pending_confirm = None;
+        player.open_gallery(PlayerOverlayMode::InGame);
+        if let Err(err) = player.tick(0.05, audio) {
+            errors.push(format!("UI_GALLERY tick: {err}"));
+        }
+        capture_and_record(
+            capturer,
+            player,
+            out_dir,
+            format!("{disc_id}_UI_GALLERY.png"),
+            "UI_GALLERY",
+            0,
+            "Gallery(CG)".to_string(),
+            rows,
+            errors,
+        )?;
+
+        let has_music = player
+            .gallery_catalog
+            .as_ref()
+            .is_some_and(|c| !c.bgm_tracks.is_empty());
+        if has_music {
+            if let Some(hit) = player
+                .choice_hit_rects
+                .iter()
+                .find(|h| h.index == HIT_TAB_BASE + 1)
+                .copied()
+            {
+                let vx = hit.rect[0] + hit.rect[2] * 0.5;
+                let vy = hit.rect[1] + hit.rect[3] * 0.5;
+                let px = player.last_viewport.offset_x + vx * player.last_viewport.scale;
+                let py = player.last_viewport.offset_y + vy * player.last_viewport.scale;
+                let _ = player.handle_pointer_tap(px, py, audio);
+                let _ = player.tick(0.05, audio);
+                capture_and_record(
+                    capturer,
+                    player,
+                    out_dir,
+                    format!("{disc_id}_UI_GALLERY_MUSIC.png"),
+                    "UI_GALLERY_MUSIC",
+                    0,
+                    "Gallery(Music)".to_string(),
+                    rows,
+                    errors,
+                )?;
+            }
+        }
+    }
+
+    if targets.contains(&UiOverlayTarget::Settings) {
+        player.pending_confirm = None;
+        player.open_settings(PlayerOverlayMode::InGame);
+        if let Err(err) = player.tick(0.05, audio) {
+            errors.push(format!("UI_SETTINGS tick: {err}"));
+        }
+        capture_and_record(
+            capturer,
+            player,
+            out_dir,
+            format!("{disc_id}_UI_SETTINGS.png"),
+            "UI_SETTINGS",
+            0,
+            "Settings".to_string(),
+            rows,
+            errors,
+        )?;
+    }
+
+    if targets.contains(&UiOverlayTarget::Choice) {
+        player.pending_confirm = None;
+        if let Some((stem, step)) = find_choice_scene(player, audio, &candidates, max_steps) {
+            capture_and_record(
+                capturer,
+                player,
+                out_dir,
+                format!("{disc_id}_UI_CHOICE.png"),
+                "UI_CHOICE",
+                step,
+                format!("{:?}({stem})", player.runtime.block()),
+                rows,
+                errors,
+            )?;
+        } else {
+            println!(
+                "Note: skipped UI_CHOICE — no choice prompt encountered across {} candidate script(s).",
+                candidates.len()
+            );
+        }
+    }
+
+    Ok(())
+}
+
 pub fn cmd_capture_frames(args: CaptureFramesArgs) -> Result<(), Box<dyn std::error::Error>> {
     let scripts = parse_script_list(&args.scripts);
-    if !args.title && scripts.is_empty() {
-        return Err("specify --title and/or --scripts <COMMA_LIST>".into());
+    let overlay_targets = if !args.overlays.is_empty() {
+        UiOverlayTarget::parse_list(&args.overlays)?
+    } else if args.ui_screens {
+        UiOverlayTarget::ALL.to_vec()
+    } else {
+        Vec::new()
+    };
+
+    if !args.title && scripts.is_empty() && overlay_targets.is_empty() {
+        return Err(
+            "specify --title, --scripts <COMMA_LIST>, --ui-screens, and/or --overlays <CSV>".into(),
+        );
     }
 
     std::fs::create_dir_all(&args.out_dir)?;
@@ -504,23 +1025,39 @@ pub fn cmd_capture_frames(args: CaptureFramesArgs) -> Result<(), Box<dyn std::er
         .ok_or("no compatible headless wgpu adapter available for frame capture")?;
 
     let mount = MultiDiscMount::open_single(&args.path, &[], false)?;
-    let save_dir = std::env::temp_dir().join(format!(
-        "ogw_capture_saves_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
+    let cleanup_save_dir = args.save_dir.is_none();
+    let save_dir = match &args.save_dir {
+        Some(dir) => {
+            std::fs::create_dir_all(dir)?;
+            dir.clone()
+        }
+        None => std::env::temp_dir().join(format!(
+            "ogw_capture_saves_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )),
+    };
+
     let mut player = VnPlayerCore::open_with_diagnostics(
         mount,
         None,
         Some(&save_dir),
-        false,
+        args.touch_hud,
         DiagnosticConfig::default(),
     )?;
+    if args.touch_hud {
+        player.show_touch_hud = true;
+    }
+    if let Some(ref font_path) = args.font {
+        player.set_custom_font(Some(font_path.as_path()), false)?;
+    }
+
     let mut audio = NullAudioBackend::default();
     let disc_id = sanitize_filename_token(player.runtime.host().disc_id());
+    let max_steps = args.steps.max(1);
 
     let mut rows: Vec<CaptureRow> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
@@ -530,73 +1067,81 @@ pub fn cmd_capture_frames(args: CaptureFramesArgs) -> Result<(), Box<dyn std::er
         if let Err(err) = player.tick(0.05, &mut audio) {
             errors.push(format!("TITLE tick: {err}"));
         }
-        let out_path = args.out_dir.join(format!("{disc_id}_TITLE.png"));
-        match capturer.capture_png(&mut player) {
-            Some(png) => {
-                std::fs::write(&out_path, png)?;
-                rows.push(CaptureRow {
-                    target: "TITLE".to_string(),
-                    step: 0,
-                    block: "TitleScreen".to_string(),
-                    layers: count_visible_layers(&player),
-                    actors_3d: count_visible_3d_actors(&player),
-                    portraits: count_visible_portraits(&player),
-                    output_path: out_path.display().to_string(),
-                });
-            }
-            None => errors.push("TITLE: headless GPU readback failed".to_string()),
-        }
+        capture_and_record(
+            &mut capturer,
+            &mut player,
+            &args.out_dir,
+            format!("{disc_id}_TITLE.png"),
+            "TITLE",
+            0,
+            "TitleScreen".to_string(),
+            &mut rows,
+            &mut errors,
+        )?;
     }
 
-    let max_steps = args.steps.max(1);
-    for script_query in &scripts {
-        if let Err(err) = reset_for_script(&mut player, script_query) {
-            errors.push(format!("{script_query}: {err}"));
-            continue;
-        }
-
-        let captured_step = advance_to_capture_frame(
+    if !overlay_targets.is_empty() {
+        capture_ui_suite(
+            &mut capturer,
             &mut player,
             &mut audio,
+            &args.out_dir,
+            &disc_id,
+            &scripts,
+            &overlay_targets,
             max_steps,
             args.dialogue_index,
-            script_query,
+            &mut rows,
             &mut errors,
-        );
-
-        let safe_script = sanitize_filename_token(script_query);
-        let out_path = args.out_dir.join(format!("{disc_id}_{safe_script}.png"));
-        match capturer.capture_png(&mut player) {
-            Some(png) => {
-                std::fs::write(&out_path, png)?;
-                rows.push(CaptureRow {
-                    target: script_query.clone(),
-                    step: captured_step,
-                    block: format!("{:?}", player.runtime.block()),
-                    layers: count_visible_layers(&player),
-                    actors_3d: count_visible_3d_actors(&player),
-                    portraits: count_visible_portraits(&player),
-                    output_path: out_path.display().to_string(),
-                });
+        )?;
+    } else {
+        for script_query in &scripts {
+            if let Err(err) = reset_for_script(&mut player, script_query) {
+                errors.push(format!("{script_query}: {err}"));
+                continue;
             }
-            None => errors.push(format!("{script_query}: headless GPU readback failed")),
+
+            let captured_step = advance_to_capture_frame(
+                &mut player,
+                &mut audio,
+                max_steps,
+                args.dialogue_index,
+                script_query,
+                &mut errors,
+            );
+
+            let safe_script = sanitize_filename_token(script_query);
+            let block_label = format!("{:?}", player.runtime.block());
+            capture_and_record(
+                &mut capturer,
+                &mut player,
+                &args.out_dir,
+                format!("{disc_id}_{safe_script}.png"),
+                script_query,
+                captured_step,
+                block_label,
+                &mut rows,
+                &mut errors,
+            )?;
         }
     }
 
-    let _ = std::fs::remove_dir_all(&save_dir);
+    if cleanup_save_dir {
+        let _ = std::fs::remove_dir_all(&save_dir);
+    }
 
     println!(
         "=== Frame Capture Summary ({disc_id}, {}x{}) ===",
         args.width, args.height
     );
     println!(
-        "{:<20} {:>5} {:<16} {:>7} {:>10} {:>9}  OUTPUT",
+        "{:<20} {:>5} {:<20} {:>7} {:>10} {:>9}  OUTPUT",
         "TARGET", "STEP", "BLOCK", "LAYERS", "PORTRAITS", "3D_ACTORS"
     );
-    println!("{}", "-".repeat(100));
+    println!("{}", "-".repeat(104));
     for row in &rows {
         println!(
-            "{:<20} {:>5} {:<16} {:>7} {:>10} {:>9}  {}",
+            "{:<20} {:>5} {:<20} {:>7} {:>10} {:>9}  {}",
             row.target,
             row.step,
             row.block,
@@ -619,6 +1164,7 @@ pub fn cmd_capture_frames(args: CaptureFramesArgs) -> Result<(), Box<dyn std::er
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
 
     #[test]
     fn parses_script_list_and_sanitizes_tokens() {
@@ -634,6 +1180,50 @@ mod tests {
         assert_eq!(sanitize_filename_token("BLJS-10238"), "BLJS-10238");
         assert_eq!(sanitize_filename_token("dir/EDG_01.obj"), "dir_EDG_01_obj");
         assert_eq!(sanitize_filename_token("///"), "FRAME");
+    }
+
+    #[test]
+    fn parses_overlay_targets_and_rejects_unknown() {
+        let raw = vec![
+            "title, dialogue, SaveLoad".to_string(),
+            "confirm, title".to_string(),
+        ];
+        assert_eq!(
+            UiOverlayTarget::parse_list(&raw).unwrap(),
+            vec![
+                UiOverlayTarget::Title,
+                UiOverlayTarget::Dialogue,
+                UiOverlayTarget::SaveLoad,
+                UiOverlayTarget::Confirm,
+            ]
+        );
+        assert!(UiOverlayTarget::parse_list(&["bogus".to_string()]).is_err());
+    }
+
+    #[test]
+    fn parses_cli_ui_qa_flags() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: CaptureFramesArgs,
+        }
+        let parsed = Wrapper::parse_from([
+            "capture-frames",
+            "game.iso",
+            "--ui-screens",
+            "--overlays",
+            "title,saveload,gallery",
+            "--save-dir",
+            "tmp_saves",
+            "--touch-hud",
+            "--font",
+            "custom.otf",
+        ]);
+        assert!(parsed.args.ui_screens);
+        assert_eq!(parsed.args.overlays, vec!["title", "saveload", "gallery"]);
+        assert_eq!(parsed.args.save_dir, Some(PathBuf::from("tmp_saves")));
+        assert!(parsed.args.touch_hud);
+        assert_eq!(parsed.args.font, Some(PathBuf::from("custom.otf")));
     }
 
     #[test]

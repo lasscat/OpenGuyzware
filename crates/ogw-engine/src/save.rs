@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ogw_gfx::{decode_png_rgba, downscale_rgba_bilinear, encode_png_rgba, DecodedRgbaImage};
-use ogw_script::{DialogueLine, LayerSlot, VmState};
+use ogw_script::{DialogueLine, LayerSlot, TextSegment, VmState};
 use ogw_vfs::format_disc_id;
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +25,30 @@ pub fn format_play_time(secs: u64) -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
+/// Formats a Unix epoch timestamp (UTC) as `YYYY-MM-DD HH:MM` with zero external crates.
+pub fn format_saved_timestamp(unix_secs: u64) -> String {
+    if unix_secs == 0 {
+        return "--".to_string();
+    }
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let h = rem / 3600;
+    let m = (rem % 3600) / 60;
+
+    // Civil date from Unix days (Howard Hinnant algorithm)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if mo <= 2 { y + 1 } else { y };
+    format!("{yr:04}-{mo:02}-{d:02} {h:02}:{m:02}")
+}
+
 /// Builds a concise single-line dialogue preview snippet suitable for save slot cards.
 pub fn build_dialogue_preview(speaker: Option<&str>, text: &str) -> String {
     let clean = text
@@ -39,14 +63,132 @@ pub fn build_dialogue_preview(speaker: Option<&str>, text: &str) -> String {
     combined.chars().take(64).collect()
 }
 
+/// Builds a concise single-line dialogue preview stripping inline furigana readings
+/// so ruby-annotated lines read naturally on Save/Load cards.
+pub fn build_dialogue_preview_clean(speaker: Option<&str>, line: &DialogueLine) -> String {
+    let mut base_text = String::new();
+    for seg in &line.segments {
+        match seg {
+            TextSegment::Text(t) => base_text.push_str(t),
+            TextSegment::LineBreak => base_text.push(' '),
+            TextSegment::Ruby { base, .. } => base_text.push_str(base),
+            TextSegment::Tag { content, .. } => base_text.push_str(content),
+            TextSegment::Pause { .. }
+            | TextSegment::VoiceSync { .. }
+            | TextSegment::Color { .. } => {}
+        }
+    }
+    build_dialogue_preview(speaker.or(line.speaker_name.as_deref()), &base_text)
+}
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+fn default_bgm_volumes() -> [f32; 2] {
+    [0.8, 0.8]
+}
+
 /// Single entry in the rolling dialogue backlog history.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BacklogEntry {
     pub script_id: usize,
     pub insn_index: usize,
     pub speaker: Option<String>,
     pub line: DialogueLine,
     pub voice_id: i16,
+    #[serde(default)]
+    pub voice_name: Option<String>,
+    #[serde(default = "default_one_f32")]
+    pub voice_volume: f32,
+}
+
+/// Rich per-layer visual state persisted alongside `scene_layers` in `SaveSnapshot`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SavedLayerState {
+    pub image_id: i32,
+    pub alpha: f32,
+    pub scale: f32,
+    pub mode: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_path: Option<String>,
+}
+
+/// Serializable Gen 3.0 2D Chat-ADV panel state (`script_chat_bg` / `script_character`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SavedGen3ChatPanelState {
+    pub slot: u16,
+    pub visible: bool,
+    pub image_id: i32,
+    pub center_x_1280: f32,
+    pub center_y_1280: f32,
+    pub native_w: f32,
+    pub native_h: f32,
+    pub scale_pct: f32,
+    pub alpha: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_path: Option<String>,
+}
+
+/// Serializable Gen 3.0 3D actor state (`OP 1003..1028`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SavedGen3ActorState {
+    pub name: String,
+    pub visible: bool,
+    pub x_offset: f32,
+    pub yaw_rad: f32,
+    pub scale: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_motion_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_bundle_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub costume_var: Option<String>,
+    #[serde(default)]
+    pub costume_labels: Vec<String>,
+}
+
+/// Serializable Gen 3.0 PS3 (*Oreimo Happy End*) scene subsystem snapshot.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SavedGen3State {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_bundle_name: Option<String>,
+    #[serde(default)]
+    pub actors: Vec<SavedGen3ActorState>,
+    #[serde(default)]
+    pub chat_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_bg_slot: Option<SavedGen3ChatPanelState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_portrait_slot: Option<SavedGen3ChatPanelState>,
+    #[serde(default)]
+    pub camera_eye: [f32; 3],
+    #[serde(default)]
+    pub camera_target: [f32; 3],
+    #[serde(default)]
+    pub camera_fov_y_deg: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_face_path: Option<String>,
+    #[serde(default)]
+    pub slot_sprites: BTreeMap<u16, usize>,
+    #[serde(default)]
+    pub slot_speaker_names: BTreeMap<u16, String>,
+    #[serde(default)]
+    pub bg_offset: [f32; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_route_id: Option<i32>,
+    #[serde(default)]
+    pub unlocked_scenes: BTreeSet<String>,
 }
 
 /// Toradora town map pin recorded by `OP 1102` (`MAP_PIN`).
@@ -450,6 +592,24 @@ pub struct SaveSnapshot {
     /// Optional loose-file asset paths (e.g. Gen 1.0 `data/bg/*.gim`) paired with `scene_layers`.
     #[serde(default)]
     pub scene_layer_paths: BTreeMap<LayerSlot, String>,
+    /// Rich per-layer alpha/scale/mode/path state for faithful CPK & non-CPK save restoration.
+    #[serde(default)]
+    pub scene_layer_states: BTreeMap<LayerSlot, SavedLayerState>,
+    /// Optional active named BGM paths per channel (`[ch0, ch1]`) for loose/CPK games.
+    #[serde(default)]
+    pub active_bgm_paths: [Option<String>; 2],
+    /// Active BGM channel volume multipliers (`0.0..=1.5`).
+    #[serde(default = "default_bgm_volumes")]
+    pub active_bgm_volumes: [f32; 2],
+    /// Saved dialogue window open flag (for closed-window CG holds).
+    #[serde(default)]
+    pub window_open: Option<bool>,
+    /// Saved dialogue window opacity (`0.0..=1.0`).
+    #[serde(default)]
+    pub window_alpha: Option<f32>,
+    /// Saved Gen 3.0 PS3 PhyreEngine 3D stage/actor/camera/chat-panel state.
+    #[serde(default)]
+    pub gen3_state: Option<SavedGen3State>,
     pub portraits: Vec<SavedPortraitState>,
     #[serde(default)]
     pub live2d_portraits: Vec<SavedLive2dPortraitState>,
@@ -921,6 +1081,12 @@ mod tests {
             vm_state,
             scene_layers: BTreeMap::from([(LayerSlot::Background, 65)]),
             scene_layer_paths: BTreeMap::new(),
+            scene_layer_states: BTreeMap::new(),
+            active_bgm_paths: [None, None],
+            active_bgm_volumes: [0.8, 0.8],
+            window_open: Some(true),
+            window_alpha: Some(1.0),
+            gen3_state: None,
             portraits: vec![SavedPortraitState {
                 slot: 28,
                 x: 240.0,
@@ -941,6 +1107,8 @@ mod tests {
                 speaker: Some("桐乃".into()),
                 line: DialogueLine::parse("桐乃「人生相談があるの」"),
                 voice_id: 1364,
+                voice_name: None,
+                voice_volume: 1.0,
             }],
             location_name: Some("２年Ｃ組教室".into()),
             location_bg_id: Some("BG007".into()),
@@ -1053,6 +1221,12 @@ mod tests {
             vm_state: VmState::default(),
             scene_layers: BTreeMap::new(),
             scene_layer_paths: BTreeMap::new(),
+            scene_layer_states: BTreeMap::new(),
+            active_bgm_paths: [None, None],
+            active_bgm_volumes: [0.8, 0.8],
+            window_open: Some(true),
+            window_alpha: Some(1.0),
+            gen3_state: None,
             portraits: Vec::new(),
             live2d_portraits: Vec::new(),
             motion_portrait: None,
@@ -1170,6 +1344,12 @@ mod tests {
             vm_state: VmState::default(),
             scene_layers: BTreeMap::new(),
             scene_layer_paths: BTreeMap::new(),
+            scene_layer_states: BTreeMap::new(),
+            active_bgm_paths: [None, None],
+            active_bgm_volumes: [0.8, 0.8],
+            window_open: Some(true),
+            window_alpha: Some(1.0),
+            gen3_state: None,
             portraits: Vec::new(),
             live2d_portraits: Vec::new(),
             motion_portrait: None,
@@ -1194,17 +1374,40 @@ mod tests {
         let loaded = SaveSnapshot::from_json(&json).unwrap();
         assert_eq!(loaded, snap);
 
-        // Verify legacy JSON omitting Milestone 11 fields still parses cleanly as `None`.
+        // Verify legacy JSON omitting Milestone 11 & Wave 2B fields still parses cleanly.
         let mut val: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = val.as_object_mut().unwrap();
         obj.remove("ookami_state");
         obj.remove("henneko_state");
         obj.remove("anohana_state");
         obj.remove("toaru_state");
+        obj.remove("scene_layer_states");
+        obj.remove("active_bgm_paths");
+        obj.remove("active_bgm_volumes");
+        obj.remove("window_open");
+        obj.remove("window_alpha");
+        obj.remove("gen3_state");
         let legacy = SaveSnapshot::from_json(&serde_json::to_string(&val).unwrap()).unwrap();
         assert!(legacy.ookami_state.is_none());
         assert!(legacy.henneko_state.is_none());
         assert!(legacy.anohana_state.is_none());
         assert!(legacy.toaru_state.is_none());
+        assert!(legacy.scene_layer_states.is_empty());
+        assert_eq!(legacy.active_bgm_paths, [None, None]);
+        assert!((legacy.active_bgm_volumes[0] - 0.8).abs() < 1e-5);
+        assert!(legacy.window_open.is_none());
+        assert!(legacy.window_alpha.is_none());
+        assert!(legacy.gen3_state.is_none());
+    }
+
+    #[test]
+    fn clean_dialogue_preview_and_timestamp_formatting_work() {
+        let line = DialogueLine::parse("きりりん「《稀人：まれびと》の＿物語」<w=250>");
+        assert_eq!(
+            build_dialogue_preview_clean(Some("きりりん"), &line),
+            "きりりん: 「稀人の 物語」"
+        );
+        assert_eq!(format_saved_timestamp(0), "--");
+        assert_eq!(format_saved_timestamp(1_700_000_000), "2023-11-14 22:13");
     }
 }

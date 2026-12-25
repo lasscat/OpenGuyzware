@@ -17,7 +17,7 @@ Target platforms: **Windows**, **macOS** (Apple Silicon & Intel), **Linux** (inc
   - **Live2D 1.x** (`.moc` / `.mtn` / `hit*.txt` + `.lbd` bundles, `OP 1500` & `OP 1080`) for Gen 2.0 / 2.0c / 2.1 / 2.2 / `CpkSsb` titles.
   - **MotionPortrait v1/v2, Guyzware 3D Union Rigs & Sony `.GMO` 3D** (`ITOM` v1 `.mpb` + grayscale `.tga` depth maps, Gen 1.1 `MP_*.dat` / `.fmdl` v1 / `.fgeo2` / `.fskl` / `.fmot` / `.aim`, Gen 2.0b `.funi` 3D Union bundles, and `CpkAno` Sony `OMG.00.1PSP` `.gmo` models/motions).
   - **2D Layered Bust-Up & `.sup`/`.PSP` Sprites** (13-slot & 22-slot anonymous GPDA bust-up bundles in *Ookami Kakushi* & *Henneko*, `.sup` TLV sprites in *Toaru Ensemble*, swizzled `.PSP` textures in *Anohana*).
-- **Complete native VN experience & modding**: GPU scene transitions & post-filters (crossfade, horizontal/vertical wipe, iris/curtain mask, flash, camera shake, sepia/monochrome/tint color grading), `160×90` PNG save slot thumbnails with rich metadata (`play_time_secs`, `chapter_title`, `disc_id`, `dialogue_preview`), HiDPI crisp font rendering with hybrid **English word-boundary + CJK wrapping** & custom `.ttf`/`.otf` fonts, native **Title Screen**, interactive **Route Flowchart**, **Extras / Gallery Hub**, persistent **`settings.json`**, seamless Disc 1 ↔ Disc 2 switching with shared `system.json`, A/V-synced `.pmf` cutscene playback on both Desktop & Android, full touch/gamepad/mouse/keyboard controls, and **loose-file JSON fan-translation overrides** with `ogw-cli dump-translations` / `verify-translations`.
+- **Complete native VN experience & modding**: GPU scene transitions & post-filters (crossfade, horizontal/vertical wipe, iris/curtain mask, flash, camera shake, sepia/monochrome/tint color grading), post-effect `160×90` PNG save slot thumbnails with timestamps, delete buttons, and rich metadata (`play_time_secs`, `chapter_title`, `disc_id`, `dialogue_preview`), HiDPI crisp font rendering with **kinsoku line-breaking**, per-line **ruby/furigana** rendering, hybrid **English word-boundary + CJK wrapping** & custom `.ttf`/`.otf` fonts, **interactive Backlog voice replay**, **confirmation dialogs** for destructive/session-switching actions, smooth **BGM fade-in/out/crossfade & SE fade-out**, native **Title Screen**, interactive **Route Flowchart** with drag-pan & search, **Extras / Gallery Hub**, expanded **Settings** (`settings.json`), seamless Disc 1 ↔ Disc 2 switching with shared `system.json`, A/V-synced `.pmf` cutscene playback on both Desktop & Android, full touch/gamepad/mouse/keyboard controls, and **loose-file JSON fan-translation overrides** with `ogw-cli dump-translations` / `verify-translations`.
 
 ---
 
@@ -91,20 +91,28 @@ cargo run --release -p ogw-desktop -- /path/to/game.iso
 | `P` | — | Pause / Resume active `.pmf` cutscene playback (Desktop) |
 | `A` | `Y` / `Triangle` | Toggle **Auto** advance mode |
 | `S` / `Tab` | `R1` / `RB` | Toggle **Skip** mode (`Skip-Read` or `Skip-All` per `settings.json`) |
-| `B` / `L` / Mouse Wheel Up | `L1` / `LB` | Open/scroll **Dialogue Backlog** (`Esc` or Click to close) |
+| `B` / `L` / Mouse Wheel | `L1` / `LB` | Open/scroll **Dialogue Backlog** (`Esc` or Click to close; click/tap voiced entries to replay voice); also scrolls Flowchart, Gallery lists, Save/Load pages, and Settings |
+| Drag Left Mouse (Flowchart) | — | Smoothly pan the **Route Flowchart** canvas |
+| `F` | — | Open **Route Flowchart** (with search & node jump confirmation) |
+| `G` | — | Open **Gallery / Extras Hub** |
+| `O` | — | Open **Settings (`settings.json`)** |
 | `H` / Right Click | `B` / `Circle` / `Back` | Back / Cancel overlay / close drawer / toggle **Hide UI** |
 | `I` | `X` / `Square` | Toggle **Inventory Drawer** (Toradora `ItemList.csv.gz`) |
 | `F4` / `F7` | `Menu` | Open **Title / Main Menu** / **Settings (`settings.json`)** |
-| `F5` / `F9` / `F6` | `Select` / `L2` / `Start` | **Quick Save** (with `160×90` PNG thumbnail) / **Quick Load** / **Save & Load Slots** thumbnail grid |
+| `F5` / `F9` / `F6` | `Select` / `L2` / `Start` | **Quick Save** (with post-effect `160×90` PNG thumbnail) / **Quick Load** / **Save & Load Slots** thumbnail grid |
 | `F8` | `R2` / `RT` | **Switch Disc** (Disc 1 ↔ Disc 2 hot-swap preserving shared `system.json`) |
 | `F10` | — | Toggle the live debug inspector with VM history, layers, actors, audio and recent issues |
 | `F11` | — | Save a JSON report and a matching PNG of the displayed frame. A banner shows the destination. |
+| `Alt+Enter` / `F12` | — | Toggle **Fullscreen** window mode |
 | `F2` / `F3` / `F1` | — | Jump to **Script #1** / **Chapter Select** / toggle **Asset Explorer** |
 
 #### Android Controls & Features (`crates/ogw-android` & `android/`)
-- **Single Tap**: Navigate Title Screen (including **Game Library** SAF picker for `.iso` / UMD folders / Disc 2 / Mod Override folder / Custom Font), Save & Load Slot `160×90` thumbnail grid, Route Flowchart, Gallery / Extras Hub, Settings, choices, `OP 803` topics, O.I.S. Live2D `hit*.txt` zones, Tsukkomi, or slim top HUD pills (`MENU`, `AUTO`, `SKIP`, `LOG`, `Q.SAVE`, `Q.LOAD`, `HIDE`, `DISC`).
+- **Single Tap**: Navigate Title Screen (including **Game Library** SAF picker for `.iso` / UMD folders / Disc 2 / Mod Override folder / Custom Font), Save & Load Slot `160×90` thumbnail grid (with delete & overwrite confirmation), Route Flowchart, Gallery / Extras Hub, Settings, Backlog voiced-line replay, choices, `OP 803` topics, O.I.S. Live2D `hit*.txt` zones, Tsukkomi, or slim top HUD pills (`MENU`, `AUTO`, `SKIP`, `LOG`, `Q.SAVE`, `Q.LOAD`, `HIDE`, `DISC`) respecting display-cutout safe-area insets (`set_top_inset_px`).
 - **Two-Finger Tap** or **Long-Press**: Toggle **Hide UI**.
 - **Swipe Up / Down**: Open & scroll **Dialogue Backlog**.
+- **Swipe Left / Right**: Turn **Save/Load** pages and step **Gallery** items/tabs.
+- **Drag (Flowchart)**: Continuously pan the **Route Flowchart** canvas.
+- **Audio Engine**: Linearly interpolated resampling with smooth **BGM fade-in/fade-out/crossfade**, **SE fade-out**, per-clip voice gain, and live RMS lip-sync tap over Android NDK **AAudio**.
 - **Hardware Gamepad**: Full D-Pad + Left Analog Stick scrolling (with deadzone & repeat), `A` confirm, `B` / `Back` overlay navigation & Hide UI, `X` Inventory, `Y` Auto, `L1` Backlog, `R1` Skip, `L2` Quick-Load, `R2` Disc Switch, `Start` Save/Load Thumbnail Grid, `Select` Quick Save.
 - **Native `.pmf` Cutscenes**: Pure-Rust `ogw-video::PsmfDemuxer` -> Android hardware `MediaCodec` (`video/avc`) `SurfaceView` + optional `AudioTrack` with tap-to-skip and clean fallback card when unsupported.
 - **Pause / Background**: Automatically halts active cutscenes, pauses AAudio playback, and writes an automatic quicksave (+ `160×90` PNG thumbnail) & `system.json`.
@@ -177,6 +185,12 @@ cargo run --release -p ogw-cli -- scene-smoke /path/to/game.iso
 
 # Capture headless 960x544 GPU PNG frames for Title Screen and/or selected scripts for visual QA
 cargo run --release -p ogw-cli -- capture-frames /path/to/game.iso --title --scripts APR_NONE0000,BST_KIRI0000 --steps 40 --out-dir diagnostics/captures
+
+# Capture the full UI QA overlay suite (Title, Dialogue, Choice, Backlog, Save/Load w/ live GPU thumbnail, Flowchart, Gallery/Music, Settings, Confirm)
+cargo run --release -p ogw-cli -- capture-frames /path/to/game.iso --ui-screens --touch-hud --out-dir diagnostics/captures
+
+# Capture a specific subset of UI overlays with a persistent save directory and custom font
+cargo run --release -p ogw-cli -- capture-frames /path/to/game.iso --overlays title,saveload,flowchart,confirm --save-dir diagnostics/saves --font /path/to/font.otf --out-dir diagnostics/captures
 
 # Deep-verify 100% of archive GIMs (CRC32), CRI audio banks, PSMF cutscenes, scripts/voicepacks, Live2D, and MotionPortrait/3D rig assets
 cargo run --release -p ogw-cli -- verify --deep /path/to/game.iso

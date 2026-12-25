@@ -302,6 +302,15 @@ impl VnSession {
         self.stop_movie_if_changed(prev_movie, audio);
     }
 
+    pub fn handle_mouse_wheel(&mut self, delta_lines: i32, audio: &mut AudioPlayer) {
+        self.core.handle_mouse_wheel(delta_lines, audio);
+    }
+
+    pub fn pan_flowchart(&mut self, dx_virtual: f32, dy_virtual: f32) {
+        self.core.pan_flowchart(dx_virtual, dy_virtual);
+    }
+
+    #[allow(dead_code)]
     pub fn scroll_backlog(&mut self, delta_lines: isize) {
         self.core.scroll_backlog(delta_lines);
     }

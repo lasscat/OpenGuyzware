@@ -6,13 +6,16 @@ mod model;
 mod pmf_player;
 mod vn_player;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use clap::Parser;
 use egui::{Color32, RichText, TextureId, Vec2};
-use ogw_engine::{GameLibrary, PlayerAction, PlayerOverlayMode, RuntimeBlock};
+use ogw_engine::{
+    GameLibrary, PlayerAction, PlayerOverlayMode, RuntimeBlock, SaveManager, SAVE_SLOT_COUNT,
+};
 use ogw_gfx::{
     compose_phyre_scene_commands, BlendMode, CameraTransform, DrawCommand, MeshCommand,
     MeshTransform, PhyreAnimationSet, PhyreMesh, PhyreRenderOptions, PhyreScenePart,
@@ -24,12 +27,15 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::audio_player::AudioPlayer;
 use crate::gamepad::GamepadController;
-use crate::library_ui::{render_library_ui, LibraryAction, LibraryCoverTextures};
+use crate::library_ui::{
+    filter_and_sort_games, move_library_selection, render_library_ui, truncate_with_ellipsis,
+    LibraryAction, LibraryCoverTextures, LibraryPlatformFilter, LibrarySortOrder,
+};
 use crate::model::{
     auto_frame_phyre_camera, filter_seekmap_entries, is_previewable_asset_name,
     resolve_phyre_submesh_texture_key, AssetCatalog, DecodedLayer,
@@ -448,6 +454,104 @@ impl GpuState {
     }
 }
 
+const FLOWCHART_DRAG_THRESHOLD_PX: f32 = 6.0;
+
+/// Distinguishes short clicks (node selection/jump) from left-drag panning on the Flowchart overlay.
+#[derive(Debug, Default, Clone, Copy)]
+struct FlowchartDragTracker {
+    active: bool,
+    dragging: bool,
+    start_px: (f32, f32),
+    last_px: (f32, f32),
+}
+
+impl FlowchartDragTracker {
+    fn begin(&mut self, px: f32, py: f32) {
+        self.active = true;
+        self.dragging = false;
+        self.start_px = (px, py);
+        self.last_px = (px, py);
+    }
+
+    /// Updates drag position and returns `(dx_virtual, dy_virtual)` for `pan_flowchart`
+    /// once pointer displacement exceeds [`FLOWCHART_DRAG_THRESHOLD_PX`].
+    fn move_to(&mut self, px: f32, py: f32, viewport_scale: f32) -> Option<(f32, f32)> {
+        if !self.active {
+            return None;
+        }
+        if !self.dragging {
+            let total_dx = px - self.start_px.0;
+            let total_dy = py - self.start_px.1;
+            if total_dx.hypot(total_dy) < FLOWCHART_DRAG_THRESHOLD_PX {
+                return None;
+            }
+            self.dragging = true;
+        }
+        let dx = px - self.last_px.0;
+        let dy = py - self.last_px.1;
+        self.last_px = (px, py);
+        let scale = viewport_scale.max(0.01);
+        Some((-dx / scale, -dy / scale))
+    }
+
+    /// Finishes the pointer gesture. Returns `Some((px, py))` if it was a short click,
+    /// or `None` if it was consumed as a drag pan or no gesture was active.
+    fn end(&mut self, px: f32, py: f32) -> Option<(f32, f32)> {
+        if !self.active {
+            return None;
+        }
+        let was_dragging = self.dragging;
+        self.cancel();
+        if was_dragging {
+            None
+        } else {
+            Some((px, py))
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.active = false;
+        self.dragging = false;
+    }
+
+    fn is_active(&self) -> bool {
+        self.active
+    }
+}
+
+/// Accumulates fractional trackpad/wheel scroll deltas into crisp integer line steps.
+#[derive(Debug, Default, Clone, Copy)]
+struct WheelAccumulator {
+    pending: f32,
+}
+
+impl WheelAccumulator {
+    fn accumulate(&mut self, delta_lines: f32) -> i32 {
+        if delta_lines.abs() < f32::EPSILON {
+            return 0;
+        }
+        // Reset residual when scroll direction reverses for snappy response.
+        if (self.pending > 0.0 && delta_lines < 0.0) || (self.pending < 0.0 && delta_lines > 0.0) {
+            self.pending = 0.0;
+        }
+        self.pending += delta_lines;
+        let steps = self.pending.trunc() as i32;
+        self.pending -= steps as f32;
+        steps
+    }
+}
+
+fn set_window_fullscreen(window: &Window, fullscreen: bool) {
+    let target = if fullscreen {
+        Some(Fullscreen::Borderless(None))
+    } else {
+        None
+    };
+    if window.fullscreen().is_some() != fullscreen {
+        window.set_fullscreen(target);
+    }
+}
+
 struct DesktopApp {
     umd_path: Option<PathBuf>,
     disc2_path: Option<PathBuf>,
@@ -464,6 +568,10 @@ struct DesktopApp {
     cover_cache_dir: PathBuf,
     library_selected: Option<String>,
     library_filter: String,
+    library_platform_filter: LibraryPlatformFilter,
+    library_sort_order: LibrarySortOrder,
+    library_grid_cols: usize,
+    saved_series_ids: HashSet<String>,
     cover_textures: LibraryCoverTextures,
 
     catalog: Option<AssetCatalog>,
@@ -472,6 +580,14 @@ struct DesktopApp {
     gamepad: GamepadController,
     last_gamepad_poll: Instant,
     gpu: Option<GpuState>,
+
+    // Playable UI & window coordination state
+    flowchart_search_buf: String,
+    flowchart_drag: FlowchartDragTracker,
+    wheel_accum: WheelAccumulator,
+    modifiers: ModifiersState,
+    last_vn_fullscreen_setting: Option<bool>,
+    vn_hud_height_logical: f32,
 
     // Explorer state
     tab: SidebarTab,
@@ -534,7 +650,7 @@ impl DesktopApp {
             (AppMode::Explorer, status)
         };
 
-        Self {
+        let mut app = Self {
             umd_path: args.path,
             disc2_path: args.disc2,
             override_dirs: args.override_dirs,
@@ -549,6 +665,10 @@ impl DesktopApp {
             cover_cache_dir,
             library_selected,
             library_filter: String::new(),
+            library_platform_filter: LibraryPlatformFilter::All,
+            library_sort_order: LibrarySortOrder::Recent,
+            library_grid_cols: 1,
+            saved_series_ids: HashSet::new(),
             cover_textures: LibraryCoverTextures::default(),
             catalog,
             vn,
@@ -556,6 +676,12 @@ impl DesktopApp {
             gamepad: GamepadController::new(),
             last_gamepad_poll: Instant::now(),
             gpu: None,
+            flowchart_search_buf: String::new(),
+            flowchart_drag: FlowchartDragTracker::default(),
+            wheel_accum: WheelAccumulator::default(),
+            modifiers: ModifiersState::empty(),
+            last_vn_fullscreen_setting: None,
+            vn_hud_height_logical: 34.0,
             tab: SidebarTab::Seekmap,
             search_query: String::new(),
             gim_only: true,
@@ -573,6 +699,108 @@ impl DesktopApp {
             mp_filter: String::new(),
             status_message: status,
             cursor_physical: (0.0, 0.0),
+        };
+        app.refresh_saved_series_ids();
+        app
+    }
+
+    fn refresh_saved_series_ids(&mut self) {
+        self.saved_series_ids.clear();
+        for game in &self.library.games {
+            let mgr = SaveManager::default_for_series(&game.logical_series_id);
+            if mgr.has_any_save(SAVE_SLOT_COUNT) {
+                self.saved_series_ids.insert(game.logical_series_id.clone());
+            }
+        }
+    }
+
+    fn sync_window_fullscreen_from_vn(&mut self) {
+        let Some(ref vn) = self.vn else {
+            return;
+        };
+        let desired = vn.core.settings.fullscreen;
+        if self.last_vn_fullscreen_setting == Some(desired) {
+            return;
+        }
+        self.last_vn_fullscreen_setting = Some(desired);
+        if let Some(ref gpu) = self.gpu {
+            set_window_fullscreen(&gpu.window, desired);
+        }
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        let currently_full = self
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.window.fullscreen().is_some());
+        let next = !currently_full;
+        if let Some(ref gpu) = self.gpu {
+            set_window_fullscreen(&gpu.window, next);
+        }
+        if let Some(ref mut vn) = self.vn {
+            vn.core.settings.fullscreen = next;
+            vn.core.persist_settings();
+            self.last_vn_fullscreen_setting = Some(next);
+            vn.notify(if next {
+                "Fullscreen On (Alt+Enter / F12)"
+            } else {
+                "Windowed Mode (Alt+Enter / F12)"
+            });
+        }
+    }
+
+    fn handle_library_key(&mut self, code: KeyCode) {
+        let visible_ids: Vec<String> = filter_and_sort_games(
+            &self.library.games,
+            &self.library_filter,
+            self.library_platform_filter,
+            self.library_sort_order,
+        )
+        .into_iter()
+        .map(|g| g.logical_series_id.clone())
+        .collect();
+        let cols = self.library_grid_cols.max(1) as isize;
+        match code {
+            KeyCode::ArrowLeft => {
+                if let Some(next) =
+                    move_library_selection(&visible_ids, self.library_selected.as_deref(), -1)
+                {
+                    self.library_selected = Some(next);
+                }
+            }
+            KeyCode::ArrowRight => {
+                if let Some(next) =
+                    move_library_selection(&visible_ids, self.library_selected.as_deref(), 1)
+                {
+                    self.library_selected = Some(next);
+                }
+            }
+            KeyCode::ArrowUp => {
+                if let Some(next) =
+                    move_library_selection(&visible_ids, self.library_selected.as_deref(), -cols)
+                {
+                    self.library_selected = Some(next);
+                }
+            }
+            KeyCode::ArrowDown => {
+                if let Some(next) =
+                    move_library_selection(&visible_ids, self.library_selected.as_deref(), cols)
+                {
+                    self.library_selected = Some(next);
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(sel) = self.library_selected.clone() {
+                    if self
+                        .library
+                        .find_game(&sel)
+                        .is_some_and(ogw_engine::GameLibraryEntry::has_available_disc)
+                    {
+                        self.launch_from_library(&sel, AppMode::Playable);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -708,6 +936,10 @@ impl DesktopApp {
                 self.audio.stop_all();
                 self.vn = None;
                 self.catalog = None;
+                self.flowchart_drag.cancel();
+                self.flowchart_search_buf.clear();
+                self.last_vn_fullscreen_setting = None;
+                self.refresh_saved_series_ids();
                 self.mode = AppMode::Library;
                 self.update_window_title();
             }
@@ -807,6 +1039,10 @@ impl DesktopApp {
                 &self.library,
                 &mut self.library_selected,
                 &mut self.library_filter,
+                &mut self.library_platform_filter,
+                &mut self.library_sort_order,
+                &mut self.library_grid_cols,
+                &self.saved_series_ids,
                 &self.status_message,
                 &mut self.cover_textures,
                 |w, h, rgba| {
@@ -846,52 +1082,6 @@ impl DesktopApp {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("ogw-desktop-library-encoder"),
             });
-        // Pass 0c (when Seekmap tab previews a `.dae.phyre` 3D mesh): render via PhyreRenderOptions::character()
-        if self.tab == SidebarTab::Seekmap {
-            if let (Some(ref mut pmesh), Some(ref rt)) =
-                (&mut self.phyre_mesh_preview, &gpu.mp_target)
-            {
-                let vp = ViewportRect::fit_aspect(rt.width, rt.height);
-                let cam = auto_frame_phyre_camera(
-                    &pmesh.mesh,
-                    pmesh.orbit_yaw_deg.to_radians(),
-                    pmesh.orbit_pitch_deg.to_radians(),
-                    pmesh.zoom,
-                );
-                let opts = PhyreRenderOptions::character();
-                let mesh_ref = &*pmesh.mesh;
-                let tex_keys = &pmesh.texture_keys;
-                let resolve_tex = |sub: &ogw_gfx::PhyreSubmesh| {
-                    let key = resolve_phyre_submesh_texture_key(sub, mesh_ref, tex_keys)
-                        .unwrap_or(PHYRE_WHITE_TEXTURE_KEY);
-                    Some(key.to_string())
-                };
-                let part = PhyreScenePart {
-                    mesh: mesh_ref,
-                    world_mats: None,
-                    options: opts,
-                    resolve_texture: &resolve_tex,
-                };
-                let cmds = compose_phyre_scene_commands(&[part], &cam);
-                pmesh.last_cmd_count = cmds.len();
-                gpu.mp_compositor.render_commands(
-                    &gpu.device,
-                    &gpu.queue,
-                    &mut encoder,
-                    &rt.view,
-                    vp,
-                    CameraTransform::default(),
-                    &cmds,
-                    wgpu::Color {
-                        r: 0.11,
-                        g: 0.12,
-                        b: 0.16,
-                        a: 1.0,
-                    },
-                );
-            }
-        }
-
         gpu.egui_renderer.update_buffers(
             &gpu.device,
             &gpu.queue,
@@ -939,13 +1129,19 @@ impl DesktopApp {
             LibraryAction::LaunchPlay(sid) => {
                 self.launch_from_library(&sid, AppMode::Playable);
             }
+            LibraryAction::LaunchContinue(sid) => {
+                self.launch_from_library(&sid, AppMode::Playable);
+                if let Some(ref mut vn) = self.vn {
+                    vn.core.continue_latest_save(&mut self.audio);
+                }
+            }
             LibraryAction::LaunchExplorer(sid) => {
                 self.launch_from_library(&sid, AppMode::Explorer);
             }
             LibraryAction::AddIso => {
                 if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Add PSP UMD .iso Image")
-                    .add_filter("PSP ISO Image", &["iso", "ISO"])
+                    .set_title("Add PSP or PS3 .iso Image")
+                    .add_filter("Disc ISO Image", &["iso", "ISO"])
                     .pick_file()
                 {
                     match self.library.add_disc(&path, Some(&self.cover_cache_dir)) {
@@ -963,6 +1159,7 @@ impl DesktopApp {
                                 entry.logical_series_id,
                                 entry.discs.len()
                             );
+                            self.refresh_saved_series_ids();
                             self.save_library();
                         }
                         Err(err) => {
@@ -973,7 +1170,7 @@ impl DesktopApp {
             }
             LibraryAction::AddUmdFolder => {
                 if let Some(dir) = rfd::FileDialog::new()
-                    .set_title("Add Extracted PSP UMD Folder")
+                    .set_title("Add Extracted PSP UMD or PS3 Disc Folder")
                     .pick_folder()
                 {
                     match self.library.add_disc(&dir, Some(&self.cover_cache_dir)) {
@@ -991,17 +1188,18 @@ impl DesktopApp {
                                 entry.logical_series_id,
                                 entry.discs.len()
                             );
+                            self.refresh_saved_series_ids();
                             self.save_library();
                         }
                         Err(err) => {
-                            self.status_message = format!("Failed to add UMD folder: {err}");
+                            self.status_message = format!("Failed to add disc folder: {err}");
                         }
                     }
                 }
             }
             LibraryAction::ScanFolder => {
                 if let Some(dir) = rfd::FileDialog::new()
-                    .set_title("Scan Folder for PSP ISO / UMD Dumps")
+                    .set_title("Scan Folder for PSP / PS3 ISO or Disc Dumps")
                     .pick_folder()
                 {
                     let report = self
@@ -1022,6 +1220,7 @@ impl DesktopApp {
                             .first()
                             .map(|g| g.logical_series_id.clone());
                     }
+                    self.refresh_saved_series_ids();
                     self.save_library();
                 }
             }
@@ -1118,6 +1317,7 @@ impl DesktopApp {
                         .games
                         .first()
                         .map(|g| g.logical_series_id.clone());
+                    self.saved_series_ids.remove(&sid);
                     self.status_message = format!("Removed {sid} from library");
                     self.save_library();
                 }
@@ -1142,21 +1342,28 @@ impl DesktopApp {
             return;
         }
 
-        // Poll standard gamepad input alongside keyboard/mouse
+        // Keep window fullscreen synchronized with persisted `settings.fullscreen` (including in-game Settings toggles)
+        self.sync_window_fullscreen_from_vn();
+
+        // Poll standard gamepad input (buttons, left-stick nav, right-stick overlay scroll)
         let gp_now = Instant::now();
         let gp_dt = gp_now
             .duration_since(self.last_gamepad_poll)
             .as_secs_f32()
             .min(0.1);
         self.last_gamepad_poll = gp_now;
-        let gp_actions = self.gamepad.poll_actions(gp_dt);
-        if !gp_actions.is_empty() {
+        let gp_input = self.gamepad.poll_inputs(gp_dt);
+        if !gp_input.actions.is_empty() || gp_input.scroll_lines != 0 {
             if let Some(ref mut vn) = self.vn {
-                for act in gp_actions {
+                for act in gp_input.actions {
                     vn.handle_action(act, &mut self.audio);
+                }
+                if gp_input.scroll_lines != 0 {
+                    vn.handle_mouse_wheel(gp_input.scroll_lines, &mut self.audio);
                 }
             }
         }
+        self.sync_window_fullscreen_from_vn();
 
         let Some(gpu) = self.gpu.as_mut() else {
             return;
@@ -1176,13 +1383,16 @@ impl DesktopApp {
         let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
         let ctx = gpu.egui_ctx.clone();
         let ppp = gpu.window.scale_factor() as f32;
+        let is_fullscreen = gpu.window.fullscreen().is_some();
 
         let mut switch_to_library = false;
         let mut switch_to_explorer = false;
         let mut req_quick_save = false;
         let mut req_quick_load = false;
-        let mut req_open_slots = false;
+        let mut req_open_save_slots = false;
+        let mut req_open_load_slots = false;
         let mut req_toggle_movie_pause = false;
+        let mut req_toggle_fullscreen = false;
         let mut req_jump_script: Option<usize> = None;
         let mut req_switch_disc = false;
         let mut req_overlay_action: Option<PlayerAction> = None;
@@ -1190,7 +1400,11 @@ impl DesktopApp {
         let ui_hidden = self.vn.as_ref().is_some_and(|v| {
             v.core.overlay_mode == PlayerOverlayMode::InGame && v.core.runtime.ui_hidden
         });
-        let top_bar_logical_h = if ui_hidden { 0.0 } else { 30.0 };
+        let mut measured_hud_h = if ui_hidden {
+            0.0
+        } else {
+            self.vn_hud_height_logical.max(28.0)
+        };
 
         let full_output = ctx.run(raw_input, |ctx| {
             let Some(ref mut vn) = self.vn else {
@@ -1201,161 +1415,239 @@ impl DesktopApp {
                 return;
             }
 
-            egui::TopBottomPanel::top("vn_hud_bar")
-                .exact_height(top_bar_logical_h)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .button("Library")
-                            .on_hover_text("Return to Game Library Launcher")
-                            .clicked()
-                        {
-                            switch_to_library = true;
-                        }
-                        if ui
-                            .button("Explorer (F1)")
-                            .on_hover_text("Switch to UMD Asset Explorer")
-                            .clicked()
-                        {
-                            switch_to_explorer = true;
-                        }
-                        let mode = vn.core.overlay_mode;
-                        if ui
-                            .selectable_label(mode == PlayerOverlayMode::TitleMenu, "Title (F4)")
-                            .clicked()
-                        {
-                            req_overlay_action = Some(PlayerAction::OpenTitleMenu);
-                        }
-                        if ui
-                            .selectable_label(mode == PlayerOverlayMode::Flowchart, "Flowchart")
-                            .clicked()
-                        {
-                            req_overlay_action = Some(PlayerAction::OpenFlowchart);
-                        }
-                        if ui
-                            .selectable_label(mode == PlayerOverlayMode::Gallery, "Gallery")
-                            .clicked()
-                        {
-                            req_overlay_action = Some(PlayerAction::OpenGallery);
-                        }
-                        if ui
-                            .selectable_label(mode == PlayerOverlayMode::Settings, "Settings (F7)")
-                            .clicked()
-                        {
-                            req_overlay_action = Some(PlayerAction::OpenSettings);
-                        }
-                        ui.separator();
+            if vn.core.overlay_mode == PlayerOverlayMode::Flowchart
+                && self.flowchart_search_buf != vn.core.flowchart_search_query
+                && !ctx.wants_keyboard_input()
+            {
+                self.flowchart_search_buf = vn.core.flowchart_search_query.clone();
+            }
 
-                        let active_disc_id = vn.core.runtime.host().disc_id().to_string();
-                        let sid = vn.core.runtime.vm().state().script_id;
-                        let sname = vn
-                            .core
-                            .runtime
-                            .host()
-                            .resolved_scripts()
-                            .get(sid)
-                            .map(|r| r.stem.as_str())
-                            .unwrap_or("?");
-                        ui.label(
-                            RichText::new(format!("{active_disc_id} [#{sid} {sname}]")).strong(),
+            let panel_resp = egui::TopBottomPanel::top("vn_hud_bar").show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let mode = vn.core.overlay_mode;
+
+                    // Primary playback & overlay controls
+                    if ui
+                        .selectable_label(vn.core.runtime.auto_mode, "Auto")
+                        .on_hover_text("Toggle Auto-Advance (A)")
+                        .clicked()
+                    {
+                        vn.core.runtime.toggle_auto();
+                    }
+                    if ui
+                        .selectable_label(vn.core.runtime.skip_read_mode, "Skip")
+                        .on_hover_text("Toggle Skip-Read (S / Tab)")
+                        .clicked()
+                    {
+                        vn.core.runtime.toggle_skip_read();
+                    }
+                    if ui
+                        .selectable_label(vn.core.runtime.backlog_open, "Log")
+                        .on_hover_text("Toggle Backlog (B / L)")
+                        .clicked()
+                    {
+                        vn.core.runtime.toggle_backlog();
+                    }
+                    let save_open = mode == PlayerOverlayMode::SaveSlot;
+                    let load_open = mode == PlayerOverlayMode::LoadSlot;
+                    if ui
+                        .selectable_label(save_open, "Save")
+                        .on_hover_text("Open Save Slots (F6) • Quick Save (F5)")
+                        .clicked()
+                    {
+                        req_open_save_slots = true;
+                    }
+                    if ui
+                        .selectable_label(load_open, "Load")
+                        .on_hover_text("Open Load Slots • Quick Load (F9)")
+                        .clicked()
+                    {
+                        req_open_load_slots = true;
+                    }
+                    if ui
+                        .selectable_label(mode == PlayerOverlayMode::Flowchart, "Flow")
+                        .on_hover_text("Open Route Flowchart (F)")
+                        .clicked()
+                    {
+                        req_overlay_action = Some(PlayerAction::OpenFlowchart);
+                    }
+                    if ui
+                        .selectable_label(mode == PlayerOverlayMode::Gallery, "Gallery")
+                        .on_hover_text("Open CG / Music / Movie Gallery (G)")
+                        .clicked()
+                    {
+                        req_overlay_action = Some(PlayerAction::OpenGallery);
+                    }
+                    if ui
+                        .selectable_label(mode == PlayerOverlayMode::Settings, "Settings")
+                        .on_hover_text("Open Settings (O / F7)")
+                        .clicked()
+                    {
+                        req_overlay_action = Some(PlayerAction::OpenSettings);
+                    }
+                    if ui
+                        .button("Hide")
+                        .on_hover_text("Hide HUD & dialogue window (H)")
+                        .clicked()
+                    {
+                        vn.core.runtime.toggle_ui_hidden();
+                    }
+                    if ui
+                        .selectable_label(mode == PlayerOverlayMode::TitleMenu, "Title")
+                        .on_hover_text("Open Title Menu (F4)")
+                        .clicked()
+                    {
+                        req_overlay_action = Some(PlayerAction::OpenTitleMenu);
+                    }
+                    if ui
+                        .selectable_label(is_fullscreen, "Full")
+                        .on_hover_text("Toggle Fullscreen (Alt+Enter / F12)")
+                        .clicked()
+                    {
+                        req_toggle_fullscreen = true;
+                    }
+
+                    ui.separator();
+
+                    // Live Flowchart search input when Flowchart overlay is active
+                    if mode == PlayerOverlayMode::Flowchart {
+                        ui.label(RichText::new("Search:").size(11.5).weak());
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.flowchart_search_buf)
+                                .desired_width(135.0)
+                                .hint_text("Node / script..."),
                         );
-
-                        if let Some(ref ch) = vn.core.runtime.state().chapter_title {
-                            ui.label(RichText::new(format!("• {ch}")).weak());
+                        if resp.changed() {
+                            vn.core.set_flowchart_search(&self.flowchart_search_buf);
                         }
-                        ui.separator();
-
-                        if ui
-                            .selectable_label(vn.core.runtime.auto_mode, "Auto (A)")
-                            .clicked()
-                        {
-                            vn.core.runtime.toggle_auto();
-                        }
-                        if ui
-                            .selectable_label(vn.core.runtime.skip_read_mode, "Skip-Read (S)")
-                            .clicked()
-                        {
-                            vn.core.runtime.toggle_skip_read();
-                        }
-                        if ui
-                            .selectable_label(vn.core.runtime.backlog_open, "Backlog (B)")
-                            .clicked()
-                        {
-                            vn.core.runtime.toggle_backlog();
-                        }
-                        if ui.button("Hide UI (H)").clicked() {
-                            vn.core.runtime.toggle_ui_hidden();
-                        }
-                        if !vn.core.runtime.state().inventory.is_empty()
+                        if (!self.flowchart_search_buf.is_empty()
+                            || !vn.core.flowchart_search_query.is_empty())
                             && ui
-                                .selectable_label(vn.core.inventory_open, "Items (I)")
+                                .small_button("×")
+                                .on_hover_text("Clear flowchart search")
                                 .clicked()
                         {
-                            vn.core.inventory_open = !vn.core.inventory_open;
+                            self.flowchart_search_buf.clear();
+                            vn.core.clear_flowchart_search();
                         }
-                        if vn.core.runtime.can_switch_disc() {
-                            let dnum = vn.core.runtime.active_disc_index() + 1;
-                            let total = vn.core.runtime.disc_count();
-                            if ui
-                                .button(format!("Disc {dnum}/{total} (F8)"))
-                                .on_hover_text("Hot-swap Disc 1 ↔ Disc 2 preserving system.json")
-                                .clicked()
-                            {
-                                req_switch_disc = true;
-                            }
+                        if !vn.core.flowchart_search_query.is_empty() {
+                            let matches = vn.core.matching_flowchart_indices().len();
+                            ui.label(
+                                RichText::new(format!("{matches} match"))
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(135, 225, 195)),
+                            );
                         }
                         ui.separator();
+                    }
 
-                        if ui.button("Q.Save (F5)").clicked() {
-                            req_quick_save = true;
-                        }
-                        if ui.button("Q.Load (F9)").clicked() {
-                            req_quick_load = true;
-                        }
-                        let slots_open = matches!(
-                            vn.core.overlay_mode,
-                            PlayerOverlayMode::SaveSlot | PlayerOverlayMode::LoadSlot
-                        );
-                        if ui.selectable_label(slots_open, "Slots (F6)").clicked() {
-                            req_open_slots = true;
-                        }
-                        if vn.pmf_player.is_decoding_live() {
-                            let progress_txt = vn
-                                .pmf_player
-                                .playback_progress(&self.audio)
-                                .map(|(e, d)| format!(" ({e:.0}s/{d:.0}s)"))
-                                .unwrap_or_default();
-                            let mlbl = if vn.pmf_player.is_paused() {
-                                format!("Resume Movie (P){progress_txt}")
-                            } else {
-                                format!("Pause Movie (P){progress_txt}")
-                            };
-                            if ui.button(mlbl).clicked() {
-                                req_toggle_movie_pause = true;
-                            }
-                        }
-                        ui.separator();
-
-                        if ui.button("Script #1 (F2)").clicked() {
-                            req_jump_script = Some(1);
-                        }
+                    // Secondary quick utilities
+                    if ui
+                        .button("Q.Save")
+                        .on_hover_text("Quick Save (F5)")
+                        .clicked()
+                    {
+                        req_quick_save = true;
+                    }
+                    if ui
+                        .button("Q.Load")
+                        .on_hover_text("Quick Load (F9)")
+                        .clicked()
+                    {
+                        req_quick_load = true;
+                    }
+                    if !vn.core.runtime.state().inventory.is_empty()
+                        && ui
+                            .selectable_label(vn.core.inventory_open, "Items")
+                            .on_hover_text("Toggle Inventory (I)")
+                            .clicked()
+                    {
+                        vn.core.inventory_open = !vn.core.inventory_open;
+                    }
+                    if vn.core.runtime.can_switch_disc() {
+                        let dnum = vn.core.runtime.active_disc_index() + 1;
+                        let total = vn.core.runtime.disc_count();
                         if ui
-                            .selectable_label(vn.chapter_picker_open, "Chapters (F3)")
+                            .button(format!("D{dnum}/{total}"))
+                            .on_hover_text("Hot-swap Disc 1 ↔ Disc 2 (F8)")
                             .clicked()
                         {
-                            vn.chapter_picker_open = !vn.chapter_picker_open;
+                            req_switch_disc = true;
                         }
+                    }
+                    if ui
+                        .selectable_label(vn.chapter_picker_open, "Chapters")
+                        .on_hover_text("Chapter / Script Jump (F3)")
+                        .clicked()
+                    {
+                        vn.chapter_picker_open = !vn.chapter_picker_open;
+                    }
+                    if ui
+                        .button("Explorer")
+                        .on_hover_text("Switch to Asset Explorer (F1)")
+                        .clicked()
+                    {
+                        switch_to_explorer = true;
+                    }
+                    if ui
+                        .button("Lib")
+                        .on_hover_text("Return to Game Library")
+                        .clicked()
+                    {
+                        switch_to_library = true;
+                    }
+                    if vn.pmf_player.is_decoding_live() {
+                        let progress_txt = vn
+                            .pmf_player
+                            .playback_progress(&self.audio)
+                            .map(|(e, d)| format!(" {e:.0}/{d:.0}s"))
+                            .unwrap_or_default();
+                        let mlbl = if vn.pmf_player.is_paused() {
+                            format!("▶ Movie{progress_txt}")
+                        } else {
+                            format!("⏸ Movie{progress_txt}")
+                        };
+                        if ui
+                            .button(mlbl)
+                            .on_hover_text("Pause / Resume Cutscene (P)")
+                            .clicked()
+                        {
+                            req_toggle_movie_pause = true;
+                        }
+                    }
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if let Some(ref bgm) = vn.core.runtime.state().active_bgm_label[0] {
-                                ui.colored_label(
-                                    Color32::from_rgb(135, 210, 255),
-                                    format!("♪ {bgm}"),
-                                );
-                            }
-                        });
+                    // Concise chapter & BGM pills
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(ref bgm) = vn.core.runtime.state().active_bgm_label[0] {
+                            let bgm_short = truncate_with_ellipsis(bgm, 20);
+                            ui.colored_label(
+                                Color32::from_rgb(135, 210, 255),
+                                format!("♪ {bgm_short}"),
+                            )
+                            .on_hover_text(bgm);
+                        }
+                        if let Some(ref ch) = vn.core.runtime.state().chapter_title {
+                            let ch_short = truncate_with_ellipsis(ch, 24);
+                            ui.label(RichText::new(ch_short).weak().size(11.5))
+                                .on_hover_text(ch);
+                        } else {
+                            let sid = vn.core.runtime.vm().state().script_id;
+                            let sname = vn
+                                .core
+                                .runtime
+                                .host()
+                                .resolved_scripts()
+                                .get(sid)
+                                .map(|r| r.stem.as_str())
+                                .unwrap_or("?");
+                            let pill = truncate_with_ellipsis(&format!("#{sid} {sname}"), 22);
+                            ui.label(RichText::new(pill).weak().size(11.5));
+                        }
                     });
                 });
+            });
+            measured_hud_h = panel_resp.response.rect.height();
 
             // Optional Chapter / Script Selector modal
             if vn.chapter_picker_open {
@@ -1436,6 +1728,11 @@ impl DesktopApp {
                 label: Some("ogw-desktop-vn-encoder"),
             });
 
+        if !ui_hidden {
+            self.vn_hud_height_logical = measured_hud_h;
+        }
+        let top_bar_logical_h = if ui_hidden { 0.0 } else { measured_hud_h };
+
         // Pass 1: Native HiDPI wgpu 2D scene compositor + Japanese ruby text & VN UI
         if let Some(ref mut vn) = self.vn {
             vn.render_scene(
@@ -1452,52 +1749,6 @@ impl DesktopApp {
         }
 
         // Pass 2: Slim egui HUD bar & optional Save/Chapter modals layered on top (`LoadOp::Load`)
-        // Pass 0c (when Seekmap tab previews a `.dae.phyre` 3D mesh): render via PhyreRenderOptions::character()
-        if self.tab == SidebarTab::Seekmap {
-            if let (Some(ref mut pmesh), Some(ref rt)) =
-                (&mut self.phyre_mesh_preview, &gpu.mp_target)
-            {
-                let vp = ViewportRect::fit_aspect(rt.width, rt.height);
-                let cam = auto_frame_phyre_camera(
-                    &pmesh.mesh,
-                    pmesh.orbit_yaw_deg.to_radians(),
-                    pmesh.orbit_pitch_deg.to_radians(),
-                    pmesh.zoom,
-                );
-                let opts = PhyreRenderOptions::character();
-                let mesh_ref = &*pmesh.mesh;
-                let tex_keys = &pmesh.texture_keys;
-                let resolve_tex = |sub: &ogw_gfx::PhyreSubmesh| {
-                    let key = resolve_phyre_submesh_texture_key(sub, mesh_ref, tex_keys)
-                        .unwrap_or(PHYRE_WHITE_TEXTURE_KEY);
-                    Some(key.to_string())
-                };
-                let part = PhyreScenePart {
-                    mesh: mesh_ref,
-                    world_mats: None,
-                    options: opts,
-                    resolve_texture: &resolve_tex,
-                };
-                let cmds = compose_phyre_scene_commands(&[part], &cam);
-                pmesh.last_cmd_count = cmds.len();
-                gpu.mp_compositor.render_commands(
-                    &gpu.device,
-                    &gpu.queue,
-                    &mut encoder,
-                    &rt.view,
-                    vp,
-                    CameraTransform::default(),
-                    &cmds,
-                    wgpu::Color {
-                        r: 0.11,
-                        g: 0.12,
-                        b: 0.16,
-                        a: 1.0,
-                    },
-                );
-            }
-        }
-
         gpu.egui_renderer.update_buffers(
             &gpu.device,
             &gpu.queue,
@@ -1553,6 +1804,9 @@ impl DesktopApp {
             self.switch_mode(AppMode::Explorer);
             return;
         }
+        if req_toggle_fullscreen {
+            self.toggle_fullscreen();
+        }
         if let Some(ref mut vn) = self.vn {
             if req_quick_save {
                 if let Some(ref gpu) = self.gpu {
@@ -1565,11 +1819,8 @@ impl DesktopApp {
             if req_quick_load {
                 vn.quick_load(&mut self.audio);
             }
-            if req_open_slots {
-                if matches!(
-                    vn.core.overlay_mode,
-                    PlayerOverlayMode::SaveSlot | PlayerOverlayMode::LoadSlot
-                ) {
+            if req_open_save_slots {
+                if vn.core.overlay_mode == PlayerOverlayMode::SaveSlot {
                     vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
                 } else {
                     if let Some(ref gpu) = self.gpu {
@@ -1578,6 +1829,13 @@ impl DesktopApp {
                         }
                     }
                     vn.core.open_save_slot_overlay(PlayerOverlayMode::InGame);
+                }
+            }
+            if req_open_load_slots {
+                if vn.core.overlay_mode == PlayerOverlayMode::LoadSlot {
+                    vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
+                } else {
+                    vn.core.open_load_slot_overlay(PlayerOverlayMode::InGame);
                 }
             }
             if req_toggle_movie_pause {
@@ -3690,6 +3948,29 @@ impl DesktopApp {
             KeyCode::KeyI => {
                 vn.handle_action(PlayerAction::ToggleInventory, &mut self.audio);
             }
+            KeyCode::KeyF => {
+                if vn.core.overlay_mode == PlayerOverlayMode::Flowchart {
+                    vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
+                } else {
+                    vn.stop_movie(&mut self.audio);
+                    vn.handle_action(PlayerAction::OpenFlowchart, &mut self.audio);
+                }
+            }
+            KeyCode::KeyG => {
+                if vn.core.overlay_mode == PlayerOverlayMode::Gallery {
+                    vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
+                } else {
+                    vn.stop_movie(&mut self.audio);
+                    vn.handle_action(PlayerAction::OpenGallery, &mut self.audio);
+                }
+            }
+            KeyCode::KeyO => {
+                if vn.core.overlay_mode == PlayerOverlayMode::Settings {
+                    vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
+                } else {
+                    vn.handle_action(PlayerAction::OpenSettings, &mut self.audio);
+                }
+            }
             KeyCode::Escape => {
                 if vn.core.overlay_mode != PlayerOverlayMode::InGame {
                     vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
@@ -3757,6 +4038,10 @@ impl DesktopApp {
             }
             KeyCode::F10 => vn.handle_action(PlayerAction::ToggleDebugOverlay, &mut self.audio),
             KeyCode::F11 => vn.handle_action(PlayerAction::DumpDiagnosticSnapshot, &mut self.audio),
+            KeyCode::F12 => {
+                self.toggle_fullscreen();
+                return;
+            }
             KeyCode::Digit1
             | KeyCode::Digit2
             | KeyCode::Digit3
@@ -3854,6 +4139,9 @@ impl ApplicationHandler for DesktopApp {
                 self.audio.stop_all();
                 event_loop.exit();
             }
+            WindowEvent::ModifiersChanged(new_mods) => {
+                self.modifiers = new_mods.state();
+            }
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.resize(new_size.width, new_size.height);
@@ -3862,46 +4150,76 @@ impl ApplicationHandler for DesktopApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_physical = (position.x as f32, position.y as f32);
-                if self.mode == AppMode::Playable && !egui_wants_ptr {
+                if self.mode == AppMode::Playable {
                     if let Some(ref mut vn) = self.vn {
-                        vn.handle_cursor_moved(self.cursor_physical.0, self.cursor_physical.1);
+                        if self.flowchart_drag.is_active()
+                            && vn.core.overlay_mode == PlayerOverlayMode::Flowchart
+                        {
+                            let scale = vn.core.last_viewport.scale;
+                            if let Some((dx_v, dy_v)) = self.flowchart_drag.move_to(
+                                self.cursor_physical.0,
+                                self.cursor_physical.1,
+                                scale,
+                            ) {
+                                vn.pan_flowchart(dx_v, dy_v);
+                            }
+                        } else if !egui_wants_ptr {
+                            vn.handle_cursor_moved(self.cursor_physical.0, self.cursor_physical.1);
+                        }
                     }
                 }
             }
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button,
-                ..
-            } => {
-                if self.mode == AppMode::Playable && !egui_consumed && !egui_wants_ptr {
-                    if let Some(ref mut vn) = self.vn {
-                        match button {
-                            MouseButton::Left => {
-                                vn.handle_left_click(
-                                    self.cursor_physical.0,
-                                    self.cursor_physical.1,
-                                    &mut self.audio,
-                                );
+            WindowEvent::MouseInput { state, button, .. } => {
+                if self.mode == AppMode::Playable {
+                    match (button, state) {
+                        (MouseButton::Left, ElementState::Pressed) => {
+                            if !egui_consumed && !egui_wants_ptr {
+                                if let Some(ref mut vn) = self.vn {
+                                    if vn.core.overlay_mode == PlayerOverlayMode::Flowchart {
+                                        self.flowchart_drag
+                                            .begin(self.cursor_physical.0, self.cursor_physical.1);
+                                    } else {
+                                        vn.handle_left_click(
+                                            self.cursor_physical.0,
+                                            self.cursor_physical.1,
+                                            &mut self.audio,
+                                        );
+                                    }
+                                }
                             }
-                            MouseButton::Right => {
+                        }
+                        (MouseButton::Left, ElementState::Released) => {
+                            if let Some((px, py)) = self
+                                .flowchart_drag
+                                .end(self.cursor_physical.0, self.cursor_physical.1)
+                            {
+                                if let Some(ref mut vn) = self.vn {
+                                    vn.handle_left_click(px, py, &mut self.audio);
+                                }
+                            }
+                        }
+                        (MouseButton::Right, ElementState::Pressed)
+                            if !egui_consumed && !egui_wants_ptr =>
+                        {
+                            self.flowchart_drag.cancel();
+                            if let Some(ref mut vn) = self.vn {
                                 vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
                             }
-                            _ => {}
                         }
+                        _ => {}
                     }
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if self.mode == AppMode::Playable && !egui_consumed && !egui_wants_ptr {
-                    let y = match delta {
+                    let dy_lines = match delta {
                         MouseScrollDelta::LineDelta(_, dy) => dy,
                         MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 30.0,
                     };
-                    if let Some(ref mut vn) = self.vn {
-                        if y > 0.2 {
-                            vn.scroll_backlog(1);
-                        } else if y < -0.2 {
-                            vn.scroll_backlog(-1);
+                    let steps = self.wheel_accum.accumulate(dy_lines);
+                    if steps != 0 {
+                        if let Some(ref mut vn) = self.vn {
+                            vn.handle_mouse_wheel(steps, &mut self.audio);
                         }
                     }
                 }
@@ -3910,7 +4228,15 @@ impl ApplicationHandler for DesktopApp {
                 if key_ev.state == ElementState::Pressed =>
             {
                 if let PhysicalKey::Code(code) = key_ev.physical_key {
-                    if self.mode == AppMode::Explorer && code == KeyCode::F1 && !egui_wants_kb {
+                    let alt_enter = code == KeyCode::Enter && self.modifiers.alt_key();
+                    if (alt_enter || code == KeyCode::F12) && !key_ev.repeat {
+                        self.toggle_fullscreen();
+                    } else if self.mode == AppMode::Library && !egui_wants_kb {
+                        self.handle_library_key(code);
+                    } else if self.mode == AppMode::Explorer
+                        && code == KeyCode::F1
+                        && !egui_wants_kb
+                    {
                         self.switch_mode(AppMode::Playable);
                     } else if self.mode == AppMode::Playable {
                         let diagnostic_key = matches!(code, KeyCode::F10 | KeyCode::F11);
@@ -3976,4 +4302,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = DesktopApp::new(args, catalog, vn);
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flowchart_drag_tracker_separates_click_from_pan() {
+        let mut tracker = FlowchartDragTracker::default();
+        tracker.begin(100.0, 100.0);
+        // Sub-threshold jitter should not trigger pan and should still emit a click.
+        assert_eq!(tracker.move_to(102.0, 103.0, 2.0), None);
+        assert_eq!(tracker.end(102.0, 103.0), Some((102.0, 103.0)));
+
+        // Larger movement triggers drag panning scaled by viewport scale and suppresses click.
+        tracker.begin(200.0, 200.0);
+        assert_eq!(tracker.move_to(220.0, 210.0, 2.0), Some((-10.0, -5.0)));
+        assert_eq!(tracker.move_to(216.0, 218.0, 2.0), Some((2.0, -4.0)));
+        assert_eq!(tracker.end(216.0, 218.0), None);
+    }
+
+    #[test]
+    fn wheel_accumulator_emits_smooth_integer_steps_and_resets_on_reversal() {
+        let mut acc = WheelAccumulator::default();
+        assert_eq!(acc.accumulate(0.4), 0);
+        assert_eq!(acc.accumulate(0.4), 0);
+        assert_eq!(acc.accumulate(0.4), 1);
+        assert_eq!(acc.accumulate(-0.5), 0);
+        assert_eq!(acc.accumulate(-0.6), -1);
+    }
 }

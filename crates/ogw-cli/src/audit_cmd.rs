@@ -186,6 +186,10 @@ impl HeadlessFrameCapturer {
         })
     }
 
+    pub(crate) fn refresh_thumbnail(&self, player: &mut VnPlayerCore) {
+        player.refresh_gpu_thumbnail(&self.device, &self.queue, &self.compositor);
+    }
+
     pub(crate) fn capture_png(&mut self, player: &mut VnPlayerCore) -> Option<Vec<u8>> {
         let view = self
             .target

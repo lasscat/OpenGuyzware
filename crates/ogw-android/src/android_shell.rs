@@ -8,7 +8,7 @@ use jni::objects::{JClass, JObject, JString, JValue};
 use jni::sys::jboolean;
 use jni::{EnvUnowned, JavaVM};
 use ogw_engine::PlayerAction;
-use ogw_gfx::SceneCompositor;
+use ogw_gfx::{SceneCompositor, TouchHudButton};
 use raw_window_handle::{
     AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle,
 };
@@ -588,7 +588,12 @@ fn drain_android_input(
                     }
                     MotionAction::Up | MotionAction::PointerUp => {
                         let p = me.pointer_at_index(ptr_idx);
-                        if p.y() <= (state.surface_size.1 as f32 * 0.16) {
+                        // Refresh GPU thumbnail only when tapping Menu or QuickSave HUD pills
+                        // instead of stalling the GPU on every top-bar touch.
+                        if matches!(
+                            state.hit_test_touch_hud_button(p.x(), p.y()),
+                            Some(TouchHudButton::Menu | TouchHudButton::QuickSave)
+                        ) {
                             if let Some(g) = gpu {
                                 state.refresh_gpu_thumbnail(&g.device, &g.queue, &g.compositor);
                             }

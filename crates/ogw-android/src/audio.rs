@@ -14,7 +14,14 @@ struct TrackChannel {
     loop_enabled: bool,
     paused: bool,
     volume: f32,
-    /// Fractional source frame cursor for clean resampling to device output rate.
+    /// Dynamic fade multiplier (`0.0..=1.0`) stepped via [`Self::advance_fade`].
+    fade_gain: f32,
+    fade_start_gain: f32,
+    fade_target_gain: f32,
+    fade_elapsed_secs: f32,
+    fade_duration_secs: f32,
+    stop_after_fade: bool,
+    /// Fractional source frame cursor for clean linear resampling to device output rate.
     frame_pos: f64,
     finished: bool,
 }
@@ -29,8 +36,60 @@ impl TrackChannel {
             loop_enabled: looping,
             paused: false,
             volume,
+            fade_gain: 1.0,
+            fade_start_gain: 1.0,
+            fade_target_gain: 1.0,
+            fade_elapsed_secs: 0.0,
+            fade_duration_secs: 0.0,
+            stop_after_fade: false,
             frame_pos: 0.0,
             finished: false,
+        }
+    }
+
+    fn start_fade(
+        &mut self,
+        from_gain: Option<f32>,
+        target_gain: f32,
+        duration_ms: u32,
+        stop_after: bool,
+    ) {
+        let start = from_gain.unwrap_or(self.fade_gain).clamp(0.0, 1.0);
+        let target = target_gain.clamp(0.0, 1.0);
+        if duration_ms == 0 {
+            self.fade_gain = target;
+            self.fade_start_gain = target;
+            self.fade_target_gain = target;
+            self.fade_elapsed_secs = 0.0;
+            self.fade_duration_secs = 0.0;
+            self.stop_after_fade = false;
+            if stop_after {
+                self.finished = true;
+            }
+            return;
+        }
+        self.fade_gain = start;
+        self.fade_start_gain = start;
+        self.fade_target_gain = target;
+        self.fade_elapsed_secs = 0.0;
+        self.fade_duration_secs = duration_ms as f32 / 1000.0;
+        self.stop_after_fade = stop_after;
+    }
+
+    fn advance_fade(&mut self, dt_seconds: f32) {
+        if self.finished || self.fade_duration_secs <= 0.0 {
+            return;
+        }
+        self.fade_elapsed_secs += dt_seconds.max(0.0);
+        let t = (self.fade_elapsed_secs / self.fade_duration_secs).clamp(0.0, 1.0);
+        self.fade_gain = self.fade_start_gain + (self.fade_target_gain - self.fade_start_gain) * t;
+        if t >= 1.0 {
+            self.fade_duration_secs = 0.0;
+            self.fade_gain = self.fade_target_gain;
+            if self.stop_after_fade {
+                self.stop_after_fade = false;
+                self.finished = true;
+            }
         }
     }
 
@@ -46,6 +105,17 @@ impl TrackChannel {
         self.frame_pos / f64::from(self.sample_rate.max(1))
     }
 
+    fn frame_stereo(&self, frame_idx: usize) -> (f32, f32) {
+        let base = frame_idx * self.channels;
+        let l = f32::from(self.samples[base]) / 32768.0;
+        let r = if self.channels >= 2 && base + 1 < self.samples.len() {
+            f32::from(self.samples[base + 1]) / 32768.0
+        } else {
+            l
+        };
+        (l, r)
+    }
+
     fn sample_stereo(&mut self, output_rate: u32) -> Option<(f32, f32)> {
         if self.paused {
             return Some((0.0, 0.0));
@@ -56,17 +126,28 @@ impl TrackChannel {
             return None;
         }
 
-        if self.loop_enabled {
+        let (loop_start, loop_end) = if self.loop_enabled {
             if let Some(lp) = self.loop_points {
                 let end = (lp.end_sample as usize).min(total);
                 let start = (lp.start_sample as usize).min(end);
-                if end > start && self.frame_pos >= end as f64 {
-                    self.frame_pos = start as f64 + (self.frame_pos - end as f64);
+                if end > start {
+                    if self.frame_pos >= end as f64 {
+                        let span = (end - start) as f64;
+                        self.frame_pos = start as f64 + (self.frame_pos - end as f64) % span;
+                    }
+                    (start, end)
+                } else {
+                    (0, total)
                 }
-            } else if self.frame_pos >= total as f64 {
-                self.frame_pos = 0.0;
+            } else {
+                if self.frame_pos >= total as f64 {
+                    self.frame_pos %= total as f64;
+                }
+                (0, total)
             }
-        }
+        } else {
+            (0, total)
+        };
 
         let idx = self.frame_pos as usize;
         if idx >= total {
@@ -74,13 +155,21 @@ impl TrackChannel {
             return None;
         }
 
-        let base = idx * self.channels;
-        let l = f32::from(self.samples[base]) / 32768.0 * self.volume;
-        let r = if self.channels >= 2 && base + 1 < self.samples.len() {
-            f32::from(self.samples[base + 1]) / 32768.0 * self.volume
+        // Linear interpolation between frame `idx` and `next_idx`
+        let frac = (self.frame_pos - idx as f64) as f32;
+        let next_idx = if idx + 1 < loop_end {
+            idx + 1
+        } else if self.loop_enabled {
+            loop_start
         } else {
-            l
+            idx
         };
+
+        let (l0, r0) = self.frame_stereo(idx);
+        let (l1, r1) = self.frame_stereo(next_idx.min(total - 1));
+        let gain = self.volume * self.fade_gain;
+        let l = (l0 + (l1 - l0) * frac) * gain;
+        let r = (r0 + (r1 - r0) * frac) * gain;
 
         let step = f64::from(self.sample_rate) / f64::from(output_rate.max(1));
         self.frame_pos += step;
@@ -96,12 +185,15 @@ struct MixerInner {
     voice_volume: f32,
     bgm_loop_flags: [bool; 2],
     bgm: [Option<TrackChannel>; 2],
+    /// Crossfading / fading-out BGM tails drained automatically once fade completes.
+    fading_out_bgm: Vec<TrackChannel>,
     se: Vec<TrackChannel>,
     voice: Option<TrackChannel>,
 }
 
-/// Multi-channel pure-Rust PCM software mixer (2 looping BGM channels + concurrent SE + Voice
-/// with live RMS lip-sync tap) driving Android NDK AAudio callbacks and host unit tests.
+/// Multi-channel pure-Rust PCM software mixer (2 looping BGM channels with fade/crossfade +
+/// concurrent SE with fade-out + Voice with per-clip gain and live RMS lip-sync tap) driving
+/// Android NDK AAudio callbacks and host unit tests.
 #[derive(Clone)]
 pub struct AndroidAudioMixer {
     inner: Arc<Mutex<MixerInner>>,
@@ -127,6 +219,7 @@ impl AndroidAudioMixer {
                 voice_volume: 1.0,
                 bgm_loop_flags: [true, true],
                 bgm: [None, None],
+                fading_out_bgm: Vec::new(),
                 se: Vec::new(),
                 voice: None,
             })),
@@ -187,6 +280,13 @@ impl AndroidAudioMixer {
                 }
             }
 
+            for bgm in &mut guard.fading_out_bgm {
+                if let Some((bl, br)) = bgm.sample_stereo(rate) {
+                    l += bl * bgm_vol;
+                    r += br * bgm_vol;
+                }
+            }
+
             for se in &mut guard.se {
                 if let Some((sl, sr)) = se.sample_stereo(rate) {
                     l += sl * se_vol;
@@ -214,6 +314,7 @@ impl AndroidAudioMixer {
                 *bgm = None;
             }
         }
+        guard.fading_out_bgm.retain(|c| !c.finished);
         guard.se.retain(|c| !c.finished);
         if guard.voice.as_ref().is_some_and(|c| c.finished) {
             guard.voice = None;
@@ -232,10 +333,31 @@ impl AndroidAudioMixer {
 
 impl AudioOutputBackend for AndroidAudioMixer {
     fn play_bgm(&mut self, channel: u8, decoded: DecodedAudio, volume: f32) -> Result<(), String> {
+        self.play_bgm_faded(channel, decoded, volume, 0)
+    }
+
+    fn play_bgm_faded(
+        &mut self,
+        channel: u8,
+        decoded: DecodedAudio,
+        volume: f32,
+        fade_in_ms: u32,
+    ) -> Result<(), String> {
         let idx = usize::from(channel.min(1));
         let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
         let looping = guard.bgm_loop_flags[idx];
-        guard.bgm[idx] = Some(TrackChannel::new(decoded, volume.clamp(0.0, 1.5), looping));
+        let mut next = TrackChannel::new(decoded, volume.clamp(0.0, 1.5), looping);
+        if fade_in_ms > 0 {
+            // Crossfade any existing active BGM track out smoothly over the same window
+            if let Some(mut prev) = guard.bgm[idx].take() {
+                if !prev.finished {
+                    prev.start_fade(None, 0.0, fade_in_ms, true);
+                    guard.fading_out_bgm.push(prev);
+                }
+            }
+            next.start_fade(Some(0.0), 1.0, fade_in_ms, false);
+        }
+        guard.bgm[idx] = Some(next);
         Ok(())
     }
 
@@ -243,6 +365,19 @@ impl AudioOutputBackend for AndroidAudioMixer {
         let idx = usize::from(channel.min(1));
         if let Ok(mut guard) = self.inner.lock() {
             guard.bgm[idx] = None;
+        }
+    }
+
+    fn stop_bgm_faded(&mut self, channel: u8, fade_out_ms: u32) {
+        if fade_out_ms == 0 {
+            self.stop_bgm(channel);
+            return;
+        }
+        let idx = usize::from(channel.min(1));
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(ref mut ch) = guard.bgm[idx] {
+                ch.start_fade(None, 0.0, fade_out_ms, true);
+            }
         }
     }
 
@@ -261,9 +396,25 @@ impl AudioOutputBackend for AndroidAudioMixer {
         }
     }
 
+    fn stop_all_se_faded(&mut self, fade_out_ms: u32) {
+        if fade_out_ms == 0 {
+            self.stop_all_se();
+            return;
+        }
+        if let Ok(mut guard) = self.inner.lock() {
+            for se in &mut guard.se {
+                se.start_fade(None, 0.0, fade_out_ms, true);
+            }
+        }
+    }
+
     fn play_voice(&mut self, decoded: DecodedAudio) -> Result<(), String> {
+        self.play_voice_with_volume(decoded, 1.0)
+    }
+
+    fn play_voice_with_volume(&mut self, decoded: DecodedAudio, volume: f32) -> Result<(), String> {
         let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
-        guard.voice = Some(TrackChannel::new(decoded, 1.0, false));
+        guard.voice = Some(TrackChannel::new(decoded, volume.clamp(0.0, 1.5), false));
         self.voice_playing.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -278,10 +429,51 @@ impl AudioOutputBackend for AndroidAudioMixer {
     }
 
     fn stop_vn_all(&mut self) {
-        self.stop_bgm(0);
-        self.stop_bgm(1);
-        self.stop_all_se();
-        self.stop_voice();
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.bgm = [None, None];
+            guard.fading_out_bgm.clear();
+            guard.se.clear();
+            guard.voice = None;
+        }
+        self.voice_playing.store(false, Ordering::Relaxed);
+        self.voice_rms_bits
+            .store(0.0f32.to_bits(), Ordering::Relaxed);
+    }
+
+    fn tick_audio(&mut self, dt_seconds: f32) {
+        if self.paused.load(Ordering::Relaxed) || dt_seconds <= 0.0 {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        for bgm in &mut guard.bgm {
+            if let Some(ch) = bgm.as_mut() {
+                ch.advance_fade(dt_seconds);
+            }
+            if bgm.as_ref().is_some_and(|c| c.finished) {
+                *bgm = None;
+            }
+        }
+        for bgm in &mut guard.fading_out_bgm {
+            bgm.advance_fade(dt_seconds);
+        }
+        guard.fading_out_bgm.retain(|c| !c.finished);
+
+        for se in &mut guard.se {
+            se.advance_fade(dt_seconds);
+        }
+        guard.se.retain(|c| !c.finished);
+
+        if let Some(ref mut v) = guard.voice {
+            v.advance_fade(dt_seconds);
+        }
+        if guard.voice.as_ref().is_some_and(|c| c.finished) {
+            guard.voice = None;
+            self.voice_playing.store(false, Ordering::Relaxed);
+            self.voice_rms_bits
+                .store(0.0f32.to_bits(), Ordering::Relaxed);
+        }
     }
 
     fn current_voice_rms(&self) -> f32 {
@@ -452,8 +644,23 @@ impl AudioOutputBackend for AndroidAudioBridge {
         self.mixer.play_bgm(channel, decoded, volume)
     }
 
+    fn play_bgm_faded(
+        &mut self,
+        channel: u8,
+        decoded: DecodedAudio,
+        volume: f32,
+        fade_in_ms: u32,
+    ) -> Result<(), String> {
+        self.mixer
+            .play_bgm_faded(channel, decoded, volume, fade_in_ms)
+    }
+
     fn stop_bgm(&mut self, channel: u8) {
         self.mixer.stop_bgm(channel);
+    }
+
+    fn stop_bgm_faded(&mut self, channel: u8, fade_out_ms: u32) {
+        self.mixer.stop_bgm_faded(channel, fade_out_ms);
     }
 
     fn play_se(&mut self, decoded: DecodedAudio, volume: f32) -> Result<(), String> {
@@ -464,8 +671,16 @@ impl AudioOutputBackend for AndroidAudioBridge {
         self.mixer.stop_all_se();
     }
 
+    fn stop_all_se_faded(&mut self, fade_out_ms: u32) {
+        self.mixer.stop_all_se_faded(fade_out_ms);
+    }
+
     fn play_voice(&mut self, decoded: DecodedAudio) -> Result<(), String> {
         self.mixer.play_voice(decoded)
+    }
+
+    fn play_voice_with_volume(&mut self, decoded: DecodedAudio, volume: f32) -> Result<(), String> {
+        self.mixer.play_voice_with_volume(decoded, volume)
     }
 
     fn stop_voice(&mut self) {
@@ -474,6 +689,10 @@ impl AudioOutputBackend for AndroidAudioBridge {
 
     fn stop_vn_all(&mut self) {
         self.mixer.stop_vn_all();
+    }
+
+    fn tick_audio(&mut self, dt_seconds: f32) {
+        self.mixer.tick_audio(dt_seconds);
     }
 
     fn current_voice_rms(&self) -> f32 {
@@ -518,12 +737,17 @@ mod tests {
     use super::*;
     use ogw_audio::{AudioCodec, AudioInfo};
 
-    fn synthetic_audio(samples: Vec<i16>, channels: u16, lp: Option<LoopPoints>) -> DecodedAudio {
+    fn synthetic_audio(
+        samples: Vec<i16>,
+        sample_rate: u32,
+        channels: u16,
+        lp: Option<LoopPoints>,
+    ) -> DecodedAudio {
         let total_samples = (samples.len() / usize::from(channels)) as u64;
         DecodedAudio {
             info: AudioInfo {
                 codec: AudioCodec::Adx,
-                sample_rate: 44_100,
+                sample_rate,
                 channels,
                 total_samples,
                 loop_points: lp,
@@ -541,13 +765,14 @@ mod tests {
         // Play looping BGM + Voice clip
         let bgm = synthetic_audio(
             vec![4000i16; 8],
+            44_100,
             1,
             Some(LoopPoints {
                 start_sample: 2,
                 end_sample: 6,
             }),
         );
-        let voice = synthetic_audio(vec![16384i16; 64], 1, None);
+        let voice = synthetic_audio(vec![16384i16; 64], 44_100, 1, None);
         bridge.play_bgm(0, bgm, 0.5).unwrap();
         bridge.play_voice(voice).unwrap();
         assert!(bridge.is_voice_playing());
@@ -569,5 +794,72 @@ mod tests {
         assert!(!bridge.is_paused());
         bridge.mixer().mix_interleaved_f32(&mut buf);
         assert!(buf.iter().any(|&s| s > 0.1));
+    }
+
+    #[test]
+    fn linear_interpolation_smooths_fractional_resampling() {
+        let audio = synthetic_audio(vec![0i16, 10_000, 20_000, 30_000], 22_050, 1, None);
+        let mut ch = TrackChannel::new(audio, 1.0, false);
+        let (l0, _) = ch.sample_stereo(44_100).unwrap();
+        let (l1, _) = ch.sample_stereo(44_100).unwrap();
+        assert!(l0.abs() < 1e-5);
+        // At frame_pos = 0.5, linear interpolation produces midpoint ~5000 / 32768
+        let expected = 5_000.0 / 32_768.0;
+        assert!(
+            (l1 - expected).abs() < 1e-3,
+            "got {l1}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn supports_bgm_fade_in_crossfade_fade_out_se_fade_and_voice_volume() {
+        let mut bridge = AndroidAudioBridge::new();
+        let bgm1 = synthetic_audio(vec![16_384i16; 128], 44_100, 1, None);
+        bridge.play_bgm_faded(0, bgm1, 1.0, 1_000).unwrap();
+
+        let mut buf = vec![0.0f32; 4];
+        bridge.mixer().mix_interleaved_f32(&mut buf);
+        assert!(buf[0].abs() < 1e-5, "fade-in must start at silence");
+
+        // Halfway through 1000ms fade-in
+        bridge.tick_audio(0.5);
+        bridge.mixer().mix_interleaved_f32(&mut buf);
+        let mid_gain = buf[0];
+        assert!(mid_gain > 0.1 && mid_gain < 0.35, "mid fade={mid_gain}");
+
+        // Crossfade into bgm2 (negative amplitude distinguishes incoming track from outgoing)
+        let bgm2 = synthetic_audio(vec![-16_384i16; 128], 44_100, 1, None);
+        bridge.play_bgm_faded(0, bgm2, 1.0, 1_000).unwrap();
+        bridge.tick_audio(1.0); // finishes crossfade, old track reaped
+        bridge.mixer().mix_interleaved_f32(&mut buf);
+        assert!(
+            buf[0] < -0.25,
+            "crossfade target should dominate: {}",
+            buf[0]
+        );
+
+        // Fade out BGM completely
+        bridge.stop_bgm_faded(0, 500);
+        assert!(bridge.is_bgm_playing(0));
+        bridge.tick_audio(0.5);
+        assert!(!bridge.is_bgm_playing(0));
+
+        // SE fade-out
+        let se = synthetic_audio(vec![16_384i16; 128], 44_100, 1, None);
+        bridge.play_se(se, 1.0).unwrap();
+        bridge.stop_all_se_faded(200);
+        bridge.tick_audio(0.1);
+        bridge.mixer().mix_interleaved_f32(&mut buf);
+        assert!(buf[0] > 0.05);
+        bridge.tick_audio(0.2);
+        bridge.mixer().mix_interleaved_f32(&mut buf);
+        assert!(buf[0].abs() < 1e-5);
+
+        // Per-clip voice volume scaling
+        let voice = synthetic_audio(vec![16_384i16; 64], 44_100, 1, None);
+        bridge.play_voice_with_volume(voice, 0.25).unwrap();
+        bridge.mixer().mix_interleaved_f32(&mut buf);
+        let scaled_rms = bridge.current_voice_rms();
+        assert!(scaled_rms > 0.1 && scaled_rms < 0.16, "rms={scaled_rms}");
     }
 }

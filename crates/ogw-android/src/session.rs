@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use ogw_engine::{PlayerAction, PlayerOverlayMode, RuntimeBlock, VnPlayerCore};
-use ogw_gfx::{SceneCompositor, ViewportRect};
+use ogw_engine::{PlayerAction, PlayerOverlayMode, RuntimeBlock, VnPlayerCore, SAVE_TOTAL_ROWS};
+use ogw_gfx::{SceneCompositor, TouchHudButton, ViewportRect};
 use ogw_vfs::MultiDiscMount;
 use serde::{Deserialize, Serialize};
 
@@ -87,6 +87,7 @@ pub struct AndroidPlayerState {
     pub gestures: TouchGestureRecognizer,
     pub gamepad: AndroidGamepadState,
     pub surface_size: (u32, u32),
+    pub top_inset_px: f32,
     pub paused: bool,
     pub auto_quicksave_count: usize,
     pub last_error: Option<String>,
@@ -113,6 +114,7 @@ impl AndroidPlayerState {
             gestures: TouchGestureRecognizer::new(),
             gamepad: AndroidGamepadState::new(),
             surface_size: (1280, 720),
+            top_inset_px: 0.0,
             paused: false,
             auto_quicksave_count: 0,
             last_error: None,
@@ -181,10 +183,11 @@ impl AndroidPlayerState {
 
         if let Some(ref font_path) = persisted.custom_font_path {
             if font_path.is_file() {
-                let _ = core.set_custom_font(Some(font_path.as_path()), true);
+                let _ = core.set_custom_font(Some(font_path.as_path()), false);
             }
         }
 
+        core.touch_hud_top_inset_px = self.top_inset_px;
         core.last_viewport = ViewportRect::fit_aspect(self.surface_size.0, self.surface_size.1);
         let _ = persisted.save(&cfg.save_dir);
         self.save_dir = Some(cfg.save_dir);
@@ -375,6 +378,31 @@ impl AndroidPlayerState {
         }
     }
 
+    /// Sets the display-cutout / status-bar safe-area top inset (physical pixels) for the mobile touch HUD.
+    pub fn set_top_inset_px(&mut self, inset_px: f32) {
+        self.top_inset_px = inset_px.max(0.0);
+        if let Some(ref mut player) = self.player {
+            player.touch_hud_top_inset_px = self.top_inset_px;
+        }
+    }
+
+    /// Returns the mobile touch HUD button hit at physical coordinates `(px, py)`, if visible.
+    pub fn hit_test_touch_hud_button(&self, px: f32, py: f32) -> Option<TouchHudButton> {
+        let player = self.player.as_ref()?;
+        if !player.show_touch_hud
+            || player.overlay_mode != PlayerOverlayMode::InGame
+            || player.runtime.ui_hidden
+        {
+            return None;
+        }
+        let (vx, vy) = player.last_viewport.physical_to_virtual(px, py)?;
+        player
+            .hud_hit_rects
+            .iter()
+            .find(|r| r.contains(vx, vy))
+            .map(|r| r.button)
+    }
+
     /// Feeds a physical touch pointer event into the gesture recognizer and dispatches the
     /// resulting mobile gesture to [`VnPlayerCore`].
     pub fn on_touch(
@@ -420,6 +448,12 @@ impl AndroidPlayerState {
             TouchGesture::Hover { x, y } => {
                 player.handle_pointer_moved(x, y);
             }
+            TouchGesture::DragMove { dx, dy } => {
+                if player.overlay_mode == PlayerOverlayMode::Flowchart {
+                    let scale = player.last_viewport.scale.max(0.001);
+                    player.pan_flowchart(-dx / scale, -dy / scale);
+                }
+            }
             TouchGesture::Tap { x, y } => {
                 let _ = player.handle_pointer_tap(x, y, audio);
             }
@@ -427,9 +461,14 @@ impl AndroidPlayerState {
                 player.handle_action(PlayerAction::ToggleUiHidden, audio);
             }
             TouchGesture::SwipeUp => {
-                player.handle_action(PlayerAction::ScrollBacklog(1), audio);
+                if player.overlay_mode != PlayerOverlayMode::Flowchart {
+                    player.handle_action(PlayerAction::ScrollBacklog(1), audio);
+                }
             }
             TouchGesture::SwipeDown => {
+                if player.overlay_mode == PlayerOverlayMode::Flowchart {
+                    return;
+                }
                 if player.runtime.backlog_open {
                     if player.runtime.backlog_scroll == 0 {
                         player.runtime.backlog_open = false;
@@ -440,6 +479,28 @@ impl AndroidPlayerState {
                     player.handle_action(PlayerAction::ToggleBacklog, audio);
                 }
             }
+            TouchGesture::SwipeLeft => match player.overlay_mode {
+                PlayerOverlayMode::SaveSlot | PlayerOverlayMode::LoadSlot => {
+                    let total_pages = SAVE_TOTAL_ROWS.div_ceil(6);
+                    let page = player.load_slot_selected / 6;
+                    player.load_slot_selected = ((page + 1) % total_pages) * 6;
+                }
+                PlayerOverlayMode::Gallery => {
+                    player.handle_action(PlayerAction::NavigateRight, audio);
+                }
+                _ => {}
+            },
+            TouchGesture::SwipeRight => match player.overlay_mode {
+                PlayerOverlayMode::SaveSlot | PlayerOverlayMode::LoadSlot => {
+                    let total_pages = SAVE_TOTAL_ROWS.div_ceil(6);
+                    let page = player.load_slot_selected / 6;
+                    player.load_slot_selected = ((page + total_pages - 1) % total_pages) * 6;
+                }
+                PlayerOverlayMode::Gallery => {
+                    player.handle_action(PlayerAction::NavigateLeft, audio);
+                }
+                _ => {}
+            },
         }
     }
 
@@ -800,7 +861,24 @@ mod tests {
         assert!(state.take_library_picker_request());
         assert!(!state.take_library_picker_request());
 
-        // Tap MENU touch HUD button -> opens native Title Screen & Main Menu
+        // Repopulate touch HUD hit rects as the next rendered frame does after a disc switch,
+        // then tap MENU -> opens native Title Screen & Main Menu
+        {
+            let p = state.player.as_mut().unwrap();
+            let mut quads = Vec::new();
+            p.hud_hit_rects = push_mobile_touch_hud_ui(
+                &mut quads,
+                &mut p.glyph_atlas,
+                &MobileTouchHudView {
+                    auto_mode: false,
+                    skip_read_mode: false,
+                    backlog_open: false,
+                    disc_label: Some("D1"),
+                    can_switch_disc: true,
+                },
+                p.last_viewport.scale,
+            );
+        }
         let menu_rect = state
             .player
             .as_ref()
@@ -832,6 +910,40 @@ mod tests {
         state.on_resume(&mut audio);
         assert!(!state.paused);
         assert!(!audio.is_paused());
+
+        // Safe-area top inset propagates immediately to VnPlayerCore
+        state.set_top_inset_px(42.0);
+        assert_eq!(state.top_inset_px, 42.0);
+        assert_eq!(state.player.as_ref().unwrap().touch_hud_top_inset_px, 42.0);
+        state.set_top_inset_px(-10.0);
+        assert_eq!(state.top_inset_px, 0.0);
+
+        // Save/Load horizontal swipe pagination
+        {
+            let p = state.player.as_mut().unwrap();
+            p.open_save_slot_overlay(PlayerOverlayMode::InGame);
+            p.load_slot_selected = 0;
+        }
+        state.dispatch_gesture(TouchGesture::SwipeLeft, &mut audio);
+        assert_eq!(state.player.as_ref().unwrap().load_slot_selected, 6);
+        state.dispatch_gesture(TouchGesture::SwipeRight, &mut audio);
+        assert_eq!(state.player.as_ref().unwrap().load_slot_selected, 0);
+
+        // Flowchart drag-panning via DragMove
+        {
+            let p = state.player.as_mut().unwrap();
+            p.open_flowchart(PlayerOverlayMode::InGame);
+            p.flowchart_scroll = (100.0, 50.0);
+        }
+        state.dispatch_gesture(
+            TouchGesture::DragMove {
+                dx: -40.0,
+                dy: -20.0,
+            },
+            &mut audio,
+        );
+        let (sx, sy) = state.player.as_ref().unwrap().flowchart_scroll;
+        assert!(sx > 100.0 && sy > 50.0, "expected pan: ({sx}, {sy})");
 
         let _ = std::fs::remove_dir_all(&base);
     }

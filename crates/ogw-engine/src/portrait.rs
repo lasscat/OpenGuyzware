@@ -13,6 +13,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::profile::{PortraitActor, PSP_VIRTUAL_HEIGHT, PSP_VIRTUAL_WIDTH};
 
+/// Smoothstep ease-in-out curve (`3t^2 - 2t^3`) clamped to `[0, 1]`.
+#[inline]
+pub(crate) fn smoothstep01(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
 /// Per-expression layer indices for the three eye/blink frames (open, half, closed)
 /// and the three mouth lip-sync frames (closed, half, open).
 #[derive(Debug, Clone, PartialEq)]
@@ -743,19 +750,21 @@ impl PortraitActor for StaticSpritePortrait {
 
         if self.move_duration > 0.0 {
             self.move_elapsed += dt;
-            let t = (self.move_elapsed / self.move_duration).clamp(0.0, 1.0);
+            let raw_t = (self.move_elapsed / self.move_duration).clamp(0.0, 1.0);
+            let t = smoothstep01(raw_t);
             self.x = self.move_from.0 + (self.move_to.0 - self.move_from.0) * t;
             self.y = self.move_from.1 + (self.move_to.1 - self.move_from.1) * t;
-            if t >= 1.0 {
+            if raw_t >= 1.0 {
                 self.move_duration = 0.0;
             }
         }
 
         if self.alpha_duration > 0.0 {
             self.alpha_elapsed += dt;
-            let t = (self.alpha_elapsed / self.alpha_duration).clamp(0.0, 1.0);
+            let raw_t = (self.alpha_elapsed / self.alpha_duration).clamp(0.0, 1.0);
+            let t = smoothstep01(raw_t);
             self.alpha = self.alpha_from + (self.alpha_to - self.alpha_from) * t;
-            if t >= 1.0 {
+            if raw_t >= 1.0 {
                 self.alpha_duration = 0.0;
                 if self.hide_on_fade_complete {
                     self.visible = false;
@@ -816,6 +825,10 @@ pub struct SavedLive2dPortraitState {
     /// Gen 2.0c `OP 1500 sub=24` RGB tint multiplier.
     #[serde(default = "default_tint_rgb")]
     pub instance_tint_rgb: [f32; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_motion_name: Option<String>,
+    #[serde(default)]
+    pub motion_looping: bool,
 }
 
 fn default_tint_rgb() -> [f32; 3] {
@@ -1191,6 +1204,8 @@ impl Live2dPortraitActor {
             special_state: self.instance.special_state(),
             layer_flag: self.instance.layer_flag(),
             instance_tint_rgb: self.instance.tint_rgb(),
+            active_motion_name: self.active_motion_name.clone(),
+            motion_looping: self.motion_looping,
         }
     }
 
@@ -1210,6 +1225,8 @@ impl Live2dPortraitActor {
         self.set_yandere(saved.yandere);
         self.idle_motion_id = saved.idle_motion_id;
         self.active_motion_id = saved.active_motion_id;
+        self.active_motion_name = saved.active_motion_name.clone();
+        self.motion_looping = saved.motion_looping;
         self.instance.set_special_state(saved.special_state);
         self.instance.set_layer_flag(saved.layer_flag);
         self.instance.set_tint_rgb(
@@ -1227,20 +1244,22 @@ impl PortraitActor for Live2dPortraitActor {
 
         if self.pos_duration > 0.0 {
             self.pos_elapsed += dt;
-            let t = (self.pos_elapsed / self.pos_duration).clamp(0.0, 1.0);
+            let raw_t = (self.pos_elapsed / self.pos_duration).clamp(0.0, 1.0);
+            let t = smoothstep01(raw_t);
             self.x = self.pos_from.0 + (self.pos_to.0 - self.pos_from.0) * t;
             self.y = self.pos_from.1 + (self.pos_to.1 - self.pos_from.1) * t;
-            if t >= 1.0 {
+            if raw_t >= 1.0 {
                 self.pos_duration = 0.0;
             }
         }
 
         if self.scale_duration > 0.0 {
             self.scale_elapsed += dt;
-            let t = (self.scale_elapsed / self.scale_duration).clamp(0.0, 1.0);
+            let raw_t = (self.scale_elapsed / self.scale_duration).clamp(0.0, 1.0);
+            let t = smoothstep01(raw_t);
             self.scale_x = self.scale_from.0 + (self.scale_to.0 - self.scale_from.0) * t;
             self.scale_y = self.scale_from.1 + (self.scale_to.1 - self.scale_from.1) * t;
-            if t >= 1.0 {
+            if raw_t >= 1.0 {
                 self.scale_duration = 0.0;
             }
         }
@@ -1290,6 +1309,12 @@ pub struct SavedMotionPortraitState {
     pub sway_scale: [f32; 2],
     pub in_interactive_block: bool,
     pub active_topic_slots: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_motion_name: Option<String>,
+    #[serde(default)]
+    pub motion_looping: bool,
+    #[serde(default)]
+    pub prefer_3d_rig: bool,
 }
 
 /// Gen 1.1 MotionPortrait & 3D Rig `PortraitActor` backed by `ogw-motionportrait::MotionPortraitInstance`
@@ -1461,6 +1486,9 @@ impl MotionPortraitActor {
             sway_scale: self.instance.sway_scale,
             in_interactive_block: self.in_interactive_block,
             active_topic_slots: self.active_topic_slots.clone(),
+            active_motion_name: self.active_motion_name.clone(),
+            motion_looping: self.motion_looping,
+            prefer_3d_rig: self.prefer_3d_rig,
         }
     }
 
@@ -1492,6 +1520,9 @@ impl MotionPortraitActor {
             .set_sway_scale(saved.sway_scale[0], saved.sway_scale[1]);
         self.in_interactive_block = saved.in_interactive_block;
         self.active_topic_slots = saved.active_topic_slots.clone();
+        self.active_motion_name = saved.active_motion_name.clone();
+        self.motion_looping = saved.motion_looping;
+        self.prefer_3d_rig = saved.prefer_3d_rig;
     }
 }
 
