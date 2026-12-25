@@ -31,6 +31,8 @@ pub struct DialogueBoxView<'a> {
     pub auto_mode: bool,
     pub skip_read_mode: bool,
     pub voice_mouth_open: f32,
+    /// Optional left horizontal inset inside the dialogue box (e.g. for Gen 3.0 `window_face`).
+    pub text_left_inset: f32,
 }
 
 /// Single choice option for `build_choice_menu_quads`.
@@ -456,9 +458,10 @@ pub fn push_dialogue_box_ui(
     }
 
     // Rich dialogue text with ruby/furigana, line breaks, emphasis, and typewriter reveal
-    let text_x = box_x + 12.0;
+    let left_inset = view.text_left_inset.max(0.0);
+    let text_x = box_x + 12.0 + left_inset;
     let text_y = box_y + 10.0;
-    let max_text_w = box_w - 26.0;
+    let max_text_w = (box_w - 26.0 - left_inset).max(60.0);
     let text_color = if view.is_notice {
         [1.0, 0.95, 0.75, alpha]
     } else {
@@ -1550,6 +1553,7 @@ mod tests {
                 auto_mode: true,
                 skip_read_mode: false,
                 voice_mouth_open: 0.7,
+                text_left_inset: 0.0,
             },
             2.0,
             0.5,

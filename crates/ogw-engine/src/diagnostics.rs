@@ -619,7 +619,8 @@ impl RuntimeDiagnostics {
         use DiagnosticCategory::*;
         use DiagnosticSeverity::*;
         if let Some(d) = &state.dialogue {
-            let blank = !state.layers.values().any(|l| {
+            let window_closed = !state.window_open || state.window_alpha <= 0.01;
+            let has_2d_bg = state.layers.values().any(|l| {
                 matches!(
                     l.layer,
                     LayerSlot::Background
@@ -631,6 +632,14 @@ impl RuntimeDiagnostics {
                     && l.alpha > 0.001
                     && l.textures.as_ref().is_some_and(|v| !v.is_empty())
             });
+            let has_gen3_stage = state.gen3.stage_name.is_some();
+            let has_gen3_chat_bg = state.gen3.chat_mode
+                && state
+                    .gen3
+                    .chat_bg_slot
+                    .as_ref()
+                    .is_some_and(|p| p.visible && p.texture.is_some());
+            let blank = !window_closed && !has_2d_bg && !has_gen3_stage && !has_gen3_chat_bg;
             if blank {
                 self.counters.blank_dialogue_frames += 1;
             }

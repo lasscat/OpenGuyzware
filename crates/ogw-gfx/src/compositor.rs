@@ -310,6 +310,22 @@ pub enum BlendMode {
     Multiply,
 }
 
+/// Alpha handling mode for 3D [`Mesh3dCommand`] draws.
+///
+/// Sony PhyreEngine PS3 character DXT5 textures store a cel-shade / outline mask in Alpha
+/// rather than opacity, so character draws should use [`AlphaMode::Opaque`] (ignoring texel
+/// alpha) while stage overlays/foliage use [`AlphaMode::AlphaTest`] or [`AlphaMode::AlphaBlend`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum AlphaMode {
+    /// Writes RGB directly, ignoring texel alpha (`alpha = 1.0` in target).
+    Opaque,
+    /// Discards fragments with `texel.a < threshold` and writes remaining fragments opaque.
+    AlphaTest { threshold: f32 },
+    /// Standard straight-alpha blending (`src.rgb * src.a + dst.rgb * (1 - src.a)`).
+    #[default]
+    AlphaBlend,
+}
+
 /// Per-model 2D affine placement transform mapping local mesh coordinates into virtual space.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeshTransform {
@@ -500,13 +516,47 @@ impl MeshCommand {
     }
 }
 
+/// Extended 3D triangle mesh command supporting per-vertex lighting colors, opaque/alpha-test/
+/// alpha-blend modes, hardware `Repeat` UV sampling, and independent `depth_test` / `depth_write`.
+#[derive(Debug, Clone)]
+pub struct Mesh3dCommand {
+    pub texture: TextureRef,
+    /// Per-vertex 2D positions in virtual `480×272` space (or local space prior to `transform`).
+    pub positions: Vec<[f32; 2]>,
+    /// Per-vertex normalized NDC depth (`0.0` = near, `1.0` = far) matching `positions`.
+    pub depths: Vec<f32>,
+    /// Per-vertex texture UV coordinates `[u, v]` matching `positions` (may exceed `[0, 1]` when `wrap_repeat = true`).
+    pub uvs: Vec<[f32; 2]>,
+    /// Optional per-vertex RGBA multiplier (e.g. half-Lambert shading); falls back to `color`.
+    pub vertex_colors: Option<Vec<[f32; 4]>>,
+    /// Triangle index list (`indices.len() % 3 == 0`).
+    pub indices: Vec<u16>,
+    /// Constant RGBA tint multiplier applied to every vertex (multiplied with `vertex_colors` if present).
+    pub color: [f32; 4],
+    /// Opaque (ignores texel alpha), cutout alpha-test, or straight alpha-blend.
+    pub alpha_mode: AlphaMode,
+    /// When `true`, samples the texture with `wgpu::AddressMode::Repeat` (required for PhyreEngine UVs > 1.0).
+    pub wrap_repeat: bool,
+    /// Per-model 2D transform (`pivot`, `scale`, `translate`) applied prior to `CameraTransform`.
+    pub transform: MeshTransform,
+    /// When `true`, applies the frame's `CameraTransform`.
+    pub apply_camera: bool,
+    /// When `true`, enables `Depth32Float` depth testing (`LessEqual`).
+    pub depth_test: bool,
+    /// When `true`, writes fragment depth into the `Depth32Float` buffer.
+    pub depth_write: bool,
+    /// When `true`, enables hardware backface culling (`Face::Back`).
+    pub cull_backface: bool,
+}
+
 /// Ordered scene draw command interleaving 2D quads, indexed textured triangle meshes,
-/// and offscreen opacity groups (so multi-part actors fade uniformly without internal
-/// overlapping parts double-blending against each other).
+/// extended 3D meshes, and offscreen opacity groups (so multi-part actors fade uniformly
+/// without internal overlapping parts double-blending against each other).
 #[derive(Debug, Clone)]
 pub enum DrawCommand {
     Quad(QuadCommand),
     Mesh(MeshCommand),
+    Mesh3d(Mesh3dCommand),
     /// Renders `commands` at full opacity into a transparent offscreen buffer, then
     /// composites the flattened result onto the active target with unified opacity `alpha`.
     AlphaGroup {
@@ -527,12 +577,19 @@ impl From<MeshCommand> for DrawCommand {
     }
 }
 
+impl From<Mesh3dCommand> for DrawCommand {
+    fn from(m: Mesh3dCommand) -> Self {
+        Self::Mesh3d(m)
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct CompositorVertex {
     pos: [f32; 3],
     uv: [f32; 2],
     color: [f32; 4],
+    alpha_threshold: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -542,6 +599,12 @@ enum PipelineKind {
     Multiply2d,
     AlphaDepth3d,
     AlphaDepth3dCulled,
+    AlphaDepth3dNoWrite,
+    AlphaDepth3dNoWriteCulled,
+    OpaqueDepth3d,
+    OpaqueDepth3dCulled,
+    AlphaTestDepth3d,
+    AlphaTestDepth3dCulled,
 }
 
 struct DepthAttachment {
@@ -554,6 +617,7 @@ struct DepthAttachment {
 struct GpuTextureEntry {
     _texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+    repeat_bind_group: wgpu::BindGroup,
     width: u32,
     height: u32,
 }
@@ -561,6 +625,7 @@ struct GpuTextureEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DrawBatch {
     texture: TextureRef,
+    wrap_repeat: bool,
     pipeline: PipelineKind,
     index_start: u32,
     index_count: u32,
@@ -722,12 +787,14 @@ struct VertexInput {
     @location(0) pos: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
+    @location(3) alpha_threshold: f32,
 };
 
 struct VertexOutput {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
+    @location(2) alpha_threshold: f32,
 };
 
 @vertex
@@ -736,6 +803,7 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     out.clip_pos = vec4<f32>(in.pos, 1.0);
     out.uv = in.uv;
     out.color = in.color;
+    out.alpha_threshold = in.alpha_threshold;
     return out;
 }
 
@@ -749,6 +817,21 @@ var s_diffuse: sampler;
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let texel = textureSample(t_diffuse, s_diffuse, in.uv);
     return texel * in.color;
+}
+
+@fragment
+fn fs_opaque(in: VertexOutput) -> @location(0) vec4<f32> {
+    let texel = textureSample(t_diffuse, s_diffuse, in.uv);
+    return vec4<f32>(texel.rgb * in.color.rgb, 1.0);
+}
+
+@fragment
+fn fs_alpha_test(in: VertexOutput) -> @location(0) vec4<f32> {
+    let texel = textureSample(t_diffuse, s_diffuse, in.uv);
+    if (texel.a < in.alpha_threshold) {
+        discard;
+    }
+    return vec4<f32>(texel.rgb * in.color.rgb, in.color.a);
 }
 
 @fragment
@@ -772,6 +855,12 @@ pub struct SceneCompositor {
     pipeline_multiply: wgpu::RenderPipeline,
     pipeline_depth_3d: wgpu::RenderPipeline,
     pipeline_depth_3d_culled: wgpu::RenderPipeline,
+    pipeline_depth_3d_nowrite: wgpu::RenderPipeline,
+    pipeline_depth_3d_nowrite_culled: wgpu::RenderPipeline,
+    pipeline_opaque_3d: wgpu::RenderPipeline,
+    pipeline_opaque_3d_culled: wgpu::RenderPipeline,
+    pipeline_alphatest_3d: wgpu::RenderPipeline,
+    pipeline_alphatest_3d_culled: wgpu::RenderPipeline,
     pipeline_post: wgpu::RenderPipeline,
     post_bgl: wgpu::BindGroupLayout,
     post_uniform_buf: wgpu::Buffer,
@@ -784,6 +873,7 @@ pub struct SceneCompositor {
     depth_target: Option<DepthAttachment>,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler_linear: wgpu::Sampler,
+    sampler_repeat: wgpu::Sampler,
     white_tex: GpuTextureEntry,
     glyph_tex: GpuTextureEntry,
     cached_textures: HashMap<String, GpuTextureEntry>,
@@ -840,7 +930,8 @@ impl SceneCompositor {
             surface_format,
             "ogw-gfx-pipeline-alpha",
             "fs_main",
-            wgpu::BlendState::ALPHA_BLENDING,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            false,
             false,
             None,
         );
@@ -851,7 +942,8 @@ impl SceneCompositor {
             surface_format,
             "ogw-gfx-pipeline-premultiplied",
             "fs_main",
-            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            false,
             false,
             None,
         );
@@ -862,7 +954,7 @@ impl SceneCompositor {
             surface_format,
             "ogw-gfx-pipeline-additive",
             "fs_main",
-            wgpu::BlendState {
+            Some(wgpu::BlendState {
                 color: wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::SrcAlpha,
                     dst_factor: wgpu::BlendFactor::One,
@@ -873,7 +965,8 @@ impl SceneCompositor {
                     dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
                     operation: wgpu::BlendOperation::Add,
                 },
-            },
+            }),
+            false,
             false,
             None,
         );
@@ -884,7 +977,7 @@ impl SceneCompositor {
             surface_format,
             "ogw-gfx-pipeline-multiply",
             "fs_multiply",
-            wgpu::BlendState {
+            Some(wgpu::BlendState {
                 color: wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::Dst,
                     dst_factor: wgpu::BlendFactor::Zero,
@@ -895,7 +988,8 @@ impl SceneCompositor {
                     dst_factor: wgpu::BlendFactor::One,
                     operation: wgpu::BlendOperation::Add,
                 },
-            },
+            }),
+            false,
             false,
             None,
         );
@@ -906,7 +1000,8 @@ impl SceneCompositor {
             surface_format,
             "ogw-gfx-pipeline-depth-3d",
             "fs_main",
-            wgpu::BlendState::ALPHA_BLENDING,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            true,
             true,
             None,
         );
@@ -917,7 +1012,80 @@ impl SceneCompositor {
             surface_format,
             "ogw-gfx-pipeline-depth-3d-culled",
             "fs_main",
-            wgpu::BlendState::ALPHA_BLENDING,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            true,
+            true,
+            Some(wgpu::Face::Back),
+        );
+        let pipeline_depth_3d_nowrite = create_blend_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            surface_format,
+            "ogw-gfx-pipeline-depth-3d-nowrite",
+            "fs_main",
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            true,
+            false,
+            None,
+        );
+        let pipeline_depth_3d_nowrite_culled = create_blend_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            surface_format,
+            "ogw-gfx-pipeline-depth-3d-nowrite-culled",
+            "fs_main",
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            true,
+            false,
+            Some(wgpu::Face::Back),
+        );
+        let pipeline_opaque_3d = create_blend_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            surface_format,
+            "ogw-gfx-pipeline-opaque-3d",
+            "fs_opaque",
+            None,
+            true,
+            true,
+            None,
+        );
+        let pipeline_opaque_3d_culled = create_blend_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            surface_format,
+            "ogw-gfx-pipeline-opaque-3d-culled",
+            "fs_opaque",
+            None,
+            true,
+            true,
+            Some(wgpu::Face::Back),
+        );
+        let pipeline_alphatest_3d = create_blend_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            surface_format,
+            "ogw-gfx-pipeline-alphatest-3d",
+            "fs_alpha_test",
+            None,
+            true,
+            true,
+            None,
+        );
+        let pipeline_alphatest_3d_culled = create_blend_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            surface_format,
+            "ogw-gfx-pipeline-alphatest-3d-culled",
+            "fs_alpha_test",
+            None,
+            true,
             true,
             Some(wgpu::Face::Back),
         );
@@ -932,12 +1100,23 @@ impl SceneCompositor {
             mipmap_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
+        let sampler_repeat = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ogw-gfx-repeat-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
 
         let white_tex = create_gpu_texture(
             device,
             queue,
             &bind_group_layout,
             &sampler_linear,
+            &sampler_repeat,
             "ogw-gfx-white-1x1",
             1,
             1,
@@ -949,6 +1128,7 @@ impl SceneCompositor {
             queue,
             &bind_group_layout,
             &sampler_linear,
+            &sampler_repeat,
             "ogw-gfx-glyph-atlas-init",
             1,
             1,
@@ -1066,6 +1246,12 @@ impl SceneCompositor {
             pipeline_multiply,
             pipeline_depth_3d,
             pipeline_depth_3d_culled,
+            pipeline_depth_3d_nowrite,
+            pipeline_depth_3d_nowrite_culled,
+            pipeline_opaque_3d,
+            pipeline_opaque_3d_culled,
+            pipeline_alphatest_3d,
+            pipeline_alphatest_3d_culled,
             pipeline_post,
             post_bgl,
             post_uniform_buf,
@@ -1078,6 +1264,7 @@ impl SceneCompositor {
             depth_target: None,
             bind_group_layout,
             sampler_linear,
+            sampler_repeat,
             white_tex,
             glyph_tex,
             cached_textures: HashMap::new(),
@@ -1264,6 +1451,7 @@ impl SceneCompositor {
             queue,
             &self.bind_group_layout,
             &self.sampler_linear,
+            &self.sampler_repeat,
             key,
             width,
             height,
@@ -1314,6 +1502,7 @@ impl SceneCompositor {
             queue,
             &self.bind_group_layout,
             &self.sampler_linear,
+            &self.sampler_repeat,
             key,
             w,
             h,
@@ -1370,6 +1559,7 @@ impl SceneCompositor {
                 queue,
                 &self.bind_group_layout,
                 &self.sampler_linear,
+                &self.sampler_repeat,
                 "ogw-gfx-glyph-atlas",
                 width,
                 height,
@@ -1813,18 +2003,27 @@ impl SceneCompositor {
                     PipelineKind::Multiply2d => &self.pipeline_multiply,
                     PipelineKind::AlphaDepth3d => &self.pipeline_depth_3d,
                     PipelineKind::AlphaDepth3dCulled => &self.pipeline_depth_3d_culled,
+                    PipelineKind::AlphaDepth3dNoWrite => &self.pipeline_depth_3d_nowrite,
+                    PipelineKind::AlphaDepth3dNoWriteCulled => {
+                        &self.pipeline_depth_3d_nowrite_culled
+                    }
+                    PipelineKind::OpaqueDepth3d => &self.pipeline_opaque_3d,
+                    PipelineKind::OpaqueDepth3dCulled => &self.pipeline_opaque_3d_culled,
+                    PipelineKind::AlphaTestDepth3d => &self.pipeline_alphatest_3d,
+                    PipelineKind::AlphaTestDepth3dCulled => &self.pipeline_alphatest_3d_culled,
                 };
                 rpass.set_pipeline(pipeline);
                 active_pipeline = Some(batch.pipeline);
             }
-            let bind_group = match &batch.texture {
-                TextureRef::SolidWhite => &self.white_tex.bind_group,
-                TextureRef::GlyphAtlas => &self.glyph_tex.bind_group,
-                TextureRef::Cached(key) => self
-                    .cached_textures
-                    .get(key)
-                    .map(|e| &e.bind_group)
-                    .unwrap_or(&self.white_tex.bind_group),
+            let tex_entry = match &batch.texture {
+                TextureRef::SolidWhite => &self.white_tex,
+                TextureRef::GlyphAtlas => &self.glyph_tex,
+                TextureRef::Cached(key) => self.cached_textures.get(key).unwrap_or(&self.white_tex),
+            };
+            let bind_group = if batch.wrap_repeat {
+                &tex_entry.repeat_bind_group
+            } else {
+                &tex_entry.bind_group
             };
             rpass.set_bind_group(0, bind_group, &[]);
             rpass.draw_indexed(
@@ -2019,21 +2218,25 @@ fn build_render_steps(
                         pos: [-1.0, 1.0, 0.0],
                         uv: [0.0, 0.0],
                         color: c,
+                        alpha_threshold: 0.0,
                     },
                     CompositorVertex {
                         pos: [1.0, 1.0, 0.0],
                         uv: [1.0, 0.0],
                         color: c,
+                        alpha_threshold: 0.0,
                     },
                     CompositorVertex {
                         pos: [1.0, -1.0, 0.0],
                         uv: [1.0, 1.0],
                         color: c,
+                        alpha_threshold: 0.0,
                     },
                     CompositorVertex {
                         pos: [-1.0, -1.0, 0.0],
                         uv: [0.0, 1.0],
                         color: c,
+                        alpha_threshold: 0.0,
                     },
                 ]);
                 indices.extend_from_slice(&[
@@ -2134,21 +2337,25 @@ fn append_single_command(
                     pos: [p0[0], p0[1], 0.0],
                     uv: [u0, v0],
                     color: c,
+                    alpha_threshold: 0.0,
                 },
                 CompositorVertex {
                     pos: [p1[0], p1[1], 0.0],
                     uv: [u1, v0],
                     color: c,
+                    alpha_threshold: 0.0,
                 },
                 CompositorVertex {
                     pos: [p2[0], p2[1], 0.0],
                     uv: [u1, v1],
                     color: c,
+                    alpha_threshold: 0.0,
                 },
                 CompositorVertex {
                     pos: [p3[0], p3[1], 0.0],
                     uv: [u0, v1],
                     color: c,
+                    alpha_threshold: 0.0,
                 },
             ]);
             indices.extend_from_slice(&[
@@ -2159,7 +2366,14 @@ fn append_single_command(
                 base_v + 2,
                 base_v + 3,
             ]);
-            push_batch(batches, &q.texture, PipelineKind::Alpha2d, idx_start, 6);
+            push_batch(
+                batches,
+                &q.texture,
+                false,
+                PipelineKind::Alpha2d,
+                idx_start,
+                6,
+            );
         }
         DrawCommand::Mesh(m) => {
             if m.color[3] <= 0.0005
@@ -2189,6 +2403,7 @@ fn append_single_command(
                     pos: [ndc[0], ndc[1], z],
                     uv: m.uvs[i],
                     color: c,
+                    alpha_threshold: 0.0,
                 });
             }
 
@@ -2206,7 +2421,13 @@ fn append_single_command(
             }
             if pushed_indices > 0 {
                 let pipeline = if m.depth_test || m.depth_write {
-                    if m.cull_backface {
+                    if m.depth_test && !m.depth_write {
+                        if m.cull_backface {
+                            PipelineKind::AlphaDepth3dNoWriteCulled
+                        } else {
+                            PipelineKind::AlphaDepth3dNoWrite
+                        }
+                    } else if m.cull_backface {
                         PipelineKind::AlphaDepth3dCulled
                     } else {
                         PipelineKind::AlphaDepth3d
@@ -2218,7 +2439,110 @@ fn append_single_command(
                         BlendMode::Multiply => PipelineKind::Multiply2d,
                     }
                 };
-                push_batch(batches, &m.texture, pipeline, idx_start, pushed_indices);
+                push_batch(
+                    batches,
+                    &m.texture,
+                    false,
+                    pipeline,
+                    idx_start,
+                    pushed_indices,
+                );
+            }
+        }
+        DrawCommand::Mesh3d(m) => {
+            if m.color[3] <= 0.0005
+                || m.positions.is_empty()
+                || m.positions.len() != m.uvs.len()
+                || m.positions.len() != m.depths.len()
+                || m.indices.len() < 3
+            {
+                return;
+            }
+            let base_v = vertices.len() as u32;
+            let idx_start = indices.len() as u32;
+            let n_verts = m.positions.len();
+            let vcols = m.vertex_colors.as_deref();
+            let alpha_threshold = match m.alpha_mode {
+                AlphaMode::AlphaTest { threshold } => threshold.clamp(0.0, 1.0),
+                AlphaMode::Opaque | AlphaMode::AlphaBlend => 0.0,
+            };
+
+            for i in 0..n_verts {
+                let mut vpt = m.transform.apply_point(m.positions[i]);
+                if m.apply_camera {
+                    vpt = camera.apply_point(vpt);
+                }
+                let ndc = viewport.virtual_to_ndc(vpt[0], vpt[1]);
+                let z = m.depths[i].clamp(0.0, 1.0);
+                let vc = vcols.and_then(|cs| cs.get(i).copied()).unwrap_or([1.0; 4]);
+                let color = [
+                    vc[0] * m.color[0],
+                    vc[1] * m.color[1],
+                    vc[2] * m.color[2],
+                    vc[3] * m.color[3],
+                ];
+                vertices.push(CompositorVertex {
+                    pos: [ndc[0], ndc[1], z],
+                    uv: m.uvs[i],
+                    color,
+                    alpha_threshold,
+                });
+            }
+
+            let mut pushed_indices = 0u32;
+            for tri in m.indices.as_chunks::<3>().0 {
+                let i0 = usize::from(tri[0]);
+                let i1 = usize::from(tri[1]);
+                let i2 = usize::from(tri[2]);
+                if i0 < n_verts && i1 < n_verts && i2 < n_verts {
+                    indices.push(base_v + i0 as u32);
+                    indices.push(base_v + i1 as u32);
+                    indices.push(base_v + i2 as u32);
+                    pushed_indices += 3;
+                }
+            }
+            if pushed_indices > 0 {
+                let pipeline = match m.alpha_mode {
+                    AlphaMode::Opaque => {
+                        if m.cull_backface {
+                            PipelineKind::OpaqueDepth3dCulled
+                        } else {
+                            PipelineKind::OpaqueDepth3d
+                        }
+                    }
+                    AlphaMode::AlphaTest { .. } => {
+                        if m.cull_backface {
+                            PipelineKind::AlphaTestDepth3dCulled
+                        } else {
+                            PipelineKind::AlphaTestDepth3d
+                        }
+                    }
+                    AlphaMode::AlphaBlend => {
+                        if m.depth_test && !m.depth_write {
+                            if m.cull_backface {
+                                PipelineKind::AlphaDepth3dNoWriteCulled
+                            } else {
+                                PipelineKind::AlphaDepth3dNoWrite
+                            }
+                        } else if m.depth_test || m.depth_write {
+                            if m.cull_backface {
+                                PipelineKind::AlphaDepth3dCulled
+                            } else {
+                                PipelineKind::AlphaDepth3d
+                            }
+                        } else {
+                            PipelineKind::Alpha2d
+                        }
+                    }
+                };
+                push_batch(
+                    batches,
+                    &m.texture,
+                    m.wrap_repeat,
+                    pipeline,
+                    idx_start,
+                    pushed_indices,
+                );
             }
         }
         DrawCommand::AlphaGroup { commands, alpha } => {
@@ -2232,18 +2556,21 @@ fn append_single_command(
 fn push_batch(
     batches: &mut Vec<DrawBatch>,
     texture: &TextureRef,
+    wrap_repeat: bool,
     pipeline: PipelineKind,
     index_start: u32,
     index_count: u32,
 ) {
     if let Some(last) = batches.last_mut() {
-        if last.texture == *texture && last.pipeline == pipeline {
+        if last.texture == *texture && last.wrap_repeat == wrap_repeat && last.pipeline == pipeline
+        {
             last.index_count += index_count;
             return;
         }
     }
     batches.push(DrawBatch {
         texture: texture.clone(),
+        wrap_repeat,
         pipeline,
         index_start,
         index_count,
@@ -2258,8 +2585,9 @@ fn create_blend_pipeline(
     surface_format: wgpu::TextureFormat,
     label: &str,
     frag_entry: &str,
-    blend: wgpu::BlendState,
-    depth_enabled: bool,
+    blend: Option<wgpu::BlendState>,
+    depth_test: bool,
+    depth_write: bool,
     cull_mode: Option<wgpu::Face>,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -2288,6 +2616,11 @@ fn create_blend_pipeline(
                         offset: 20,
                         shader_location: 2,
                     },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32,
+                        offset: 36,
+                        shader_location: 3,
+                    },
                 ],
             }],
         },
@@ -2297,7 +2630,7 @@ fn create_blend_pipeline(
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: surface_format,
-                blend: Some(blend),
+                blend,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
@@ -2312,8 +2645,8 @@ fn create_blend_pipeline(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: depth_enabled,
-            depth_compare: if depth_enabled {
+            depth_write_enabled: depth_write,
+            depth_compare: if depth_test {
                 wgpu::CompareFunction::LessEqual
             } else {
                 wgpu::CompareFunction::Always
@@ -2332,7 +2665,8 @@ fn create_gpu_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     layout: &wgpu::BindGroupLayout,
-    sampler: &wgpu::Sampler,
+    sampler_clamp: &wgpu::Sampler,
+    sampler_repeat: &wgpu::Sampler,
     label: &str,
     width: u32,
     height: u32,
@@ -2382,13 +2716,28 @@ fn create_gpu_texture(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
+                resource: wgpu::BindingResource::Sampler(sampler_clamp),
+            },
+        ],
+    });
+    let repeat_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler_repeat),
             },
         ],
     });
     GpuTextureEntry {
         _texture: texture,
         bind_group,
+        repeat_bind_group,
         width: w,
         height: h,
     }
@@ -2612,5 +2961,54 @@ mod tests {
         let o_steps = build_render_steps(vp, cam, &opaque_cmds, &mut o_verts, &mut o_idxs);
         assert_eq!(o_steps.len(), 1);
         assert!(matches!(o_steps[0], RenderStep::Batches(ref bs) if bs.len() == 4));
+    }
+
+    #[test]
+    fn batches_mesh3d_opaque_alphatest_alphablend_and_repeat_sampler() {
+        let vp = ViewportRect::fit_aspect(960, 544);
+        let cam = CameraTransform::default();
+        let make = |alpha_mode: AlphaMode, wrap_repeat: bool, depth_write: bool| {
+            DrawCommand::Mesh3d(Mesh3dCommand {
+                texture: TextureRef::Cached("char".into()),
+                positions: vec![[10.0, 10.0], [50.0, 10.0], [30.0, 60.0]],
+                depths: vec![0.2, 0.3, 0.4],
+                uvs: vec![[0.0, 0.0], [2.5, 0.0], [1.2, 1.8]],
+                vertex_colors: Some(vec![
+                    [0.8, 0.8, 0.8, 1.0],
+                    [0.9, 0.9, 0.9, 1.0],
+                    [1.0, 1.0, 1.0, 1.0],
+                ]),
+                indices: vec![0, 1, 2],
+                color: [1.0, 1.0, 1.0, 1.0],
+                alpha_mode,
+                wrap_repeat,
+                transform: MeshTransform::IDENTITY,
+                apply_camera: false,
+                depth_test: true,
+                depth_write,
+                cull_backface: false,
+            })
+        };
+
+        let cmds = vec![
+            make(AlphaMode::Opaque, true, true),
+            make(AlphaMode::Opaque, true, true),  // merges
+            make(AlphaMode::Opaque, false, true), // splits on wrap_repeat
+            make(AlphaMode::AlphaTest { threshold: 0.2 }, true, true),
+            make(AlphaMode::AlphaBlend, true, false),
+        ];
+
+        let (verts, _idxs, batches) = build_indexed_batches(vp, cam, &cmds);
+        assert_eq!(batches.len(), 4);
+        assert_eq!(batches[0].pipeline, PipelineKind::OpaqueDepth3d);
+        assert!(batches[0].wrap_repeat);
+        assert_eq!(batches[0].index_count, 6);
+        assert_eq!(batches[1].pipeline, PipelineKind::OpaqueDepth3d);
+        assert!(!batches[1].wrap_repeat);
+        assert_eq!(batches[2].pipeline, PipelineKind::AlphaTestDepth3d);
+        assert_eq!(batches[3].pipeline, PipelineKind::AlphaDepth3dNoWrite);
+        assert!((verts[9].alpha_threshold - 0.2).abs() < 1e-5);
+        assert!((verts[0].color[0] - 0.8).abs() < 1e-5);
+        assert!((verts[2].color[0] - 1.0).abs() < 1e-5);
     }
 }

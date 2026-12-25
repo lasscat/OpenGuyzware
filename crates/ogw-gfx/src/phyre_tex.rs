@@ -142,7 +142,7 @@ pub fn decode_phyre_texture_with_header(
     let w = hdr.width as usize;
     let h = hdr.height as usize;
 
-    let rgba = match hdr.gcm_format {
+    let mut rgba = match hdr.gcm_format {
         CELL_GCM_TEXTURE_A8R8G8B8_LINEAR => decode_argb8_linear(vram, w, h, hdr.pitch, hdr.remap)?,
         CELL_GCM_TEXTURE_A8R8G8B8_SWIZZLED => decode_argb8_swizzled(vram, w, h, hdr.remap)?,
         CELL_GCM_TEXTURE_COMPRESSED_DXT1 | CELL_GCM_TEXTURE_COMPRESSED_DXT1_LINEAR => {
@@ -155,6 +155,10 @@ pub fn decode_phyre_texture_with_header(
             return Err(GfxError::UnsupportedFormat(u16::from(other)));
         }
     };
+    // PS3 PhyreEngine `PTexture2D` (`GCM\0`) stores rows bottom-up (row 0 = bottom);
+    // flip vertically into standard top-down RGBA8888 so all 2D textures and FONT.GF
+    // atlases render right-side up (3D meshes pair with `flip_v = true`).
+    flip_rgba_vertical_in_place(&mut rgba, w, h);
 
     Ok((
         hdr,
@@ -164,6 +168,20 @@ pub fn decode_phyre_texture_with_header(
             rgba,
         },
     ))
+}
+
+#[inline]
+fn flip_rgba_vertical_in_place(rgba: &mut [u8], width: usize, height: usize) {
+    if height <= 1 || width == 0 {
+        return;
+    }
+    let row_bytes = width * 4;
+    for y in 0..height / 2 {
+        let top = y * row_bytes;
+        let bot = (height - 1 - y) * row_bytes;
+        let (head, tail) = rgba.split_at_mut(bot);
+        head[top..top + row_bytes].swap_with_slice(&mut tail[..row_bytes]);
+    }
 }
 
 /// Decodes a Sony PhyreEngine `PHYR` (`GCM\0`) `PTexture2D` asset (raw or gzipped)
@@ -601,8 +619,8 @@ mod tests {
         assert_eq!(
             img.rgba,
             vec![
-                30, 20, 10, 255, 60, 50, 40, 128, // row 0 RGBA
-                90, 80, 70, 200, 120, 110, 100, 255, // row 1 RGBA
+                90, 80, 70, 200, 120, 110, 100, 255, // top row (from GCM row 1)
+                30, 20, 10, 255, 60, 50, 40, 128, // bottom row (from GCM row 0)
             ]
         );
     }
@@ -626,7 +644,7 @@ mod tests {
                 vram_bgra[m..m + 4].copy_from_slice(&[b, g, r, a]);
                 vram_rgba[m..m + 4].copy_from_slice(&[r, g, b, a]);
                 vram_argb[m..m + 4].copy_from_slice(&[a, r, g, b]);
-                let d = (y * w + x) * 4;
+                let d = ((h - 1 - y) * w + x) * 4;
                 expected[d..d + 4].copy_from_slice(&[r, g, b, a]);
             }
         }
@@ -692,13 +710,24 @@ mod tests {
         let img = decode_phyre_texture(&raw).unwrap();
         assert_eq!(img.width, 6);
         assert_eq!(img.height, 3);
-        assert_eq!(&img.rgba[0..4], &[255, 0, 0, 255]);
-        assert_eq!(&img.rgba[4..8], &[0, 0, 255, 255]);
-        assert_eq!(&img.rgba[8..12], &[170, 0, 85, 255]);
-        assert_eq!(&img.rgba[12..16], &[85, 0, 170, 255]);
-        // Second block row 0: x=4 (idx 0), x=5 (idx 1)
-        assert_eq!(&img.rgba[16..20], &[0, 0, 0, 255]);
-        assert_eq!(&img.rgba[20..24], &[0, 255, 0, 255]);
+        // GCM row 0 lands at top-down row `height - 1 = 2` (byte offset 2 * 6 * 4 = 48).
+        let row_bottom = 2 * 6 * 4;
+        assert_eq!(&img.rgba[row_bottom..row_bottom + 4], &[255, 0, 0, 255]);
+        assert_eq!(&img.rgba[row_bottom + 4..row_bottom + 8], &[0, 0, 255, 255]);
+        assert_eq!(
+            &img.rgba[row_bottom + 8..row_bottom + 12],
+            &[170, 0, 85, 255]
+        );
+        assert_eq!(
+            &img.rgba[row_bottom + 12..row_bottom + 16],
+            &[85, 0, 170, 255]
+        );
+        // Second block GCM row 0 -> bottom row x=4 (idx 0), x=5 (idx 1)
+        assert_eq!(&img.rgba[row_bottom + 16..row_bottom + 20], &[0, 0, 0, 255]);
+        assert_eq!(
+            &img.rgba[row_bottom + 20..row_bottom + 24],
+            &[0, 255, 0, 255]
+        );
     }
 
     #[test]
@@ -757,16 +786,18 @@ mod tests {
         let img = decode_phyre_texture(&gz).unwrap();
         assert_eq!(img.width, 8);
         assert_eq!(img.height, 4);
-        assert_eq!(&img.rgba[0..4], &[0, 0, 0, 255]);
-        assert_eq!(&img.rgba[4..8], &[255, 255, 255, 0]);
+        // GCM row 0 lands at top-down row `height - 1 = 3` (byte offset 3 * 8 * 4 = 96).
+        let rb = 3 * 8 * 4;
+        assert_eq!(&img.rgba[rb..rb + 4], &[0, 0, 0, 255]);
+        assert_eq!(&img.rgba[rb + 4..rb + 8], &[255, 255, 255, 0]);
         // idx 2 in 4-color mode between 0 and 255 -> 85; alpha idx 2 -> (6*255+3)/7 = 219
-        assert_eq!(&img.rgba[8..12], &[85, 85, 85, 219]);
+        assert_eq!(&img.rgba[rb + 8..rb + 12], &[85, 85, 85, 219]);
         // idx 3 in 4-color mode between 0 and 255 -> 170
-        assert_eq!(&img.rgba[12..16], &[170, 170, 170, 255]);
-        // Block 1 at x=4,5,6 (byte offsets 16,20,24)
-        assert_eq!(&img.rgba[16..20], &[255, 0, 0, 0]);
-        assert_eq!(&img.rgba[20..24], &[255, 0, 0, 255]);
-        assert_eq!(&img.rgba[24..28], &[255, 0, 0, 70]);
+        assert_eq!(&img.rgba[rb + 12..rb + 16], &[170, 170, 170, 255]);
+        // Block 1 at x=4,5,6 (byte offsets rb+16, rb+20, rb+24)
+        assert_eq!(&img.rgba[rb + 16..rb + 20], &[255, 0, 0, 0]);
+        assert_eq!(&img.rgba[rb + 20..rb + 24], &[255, 0, 0, 255]);
+        assert_eq!(&img.rgba[rb + 24..rb + 28], &[255, 0, 0, 70]);
     }
 
     #[test]

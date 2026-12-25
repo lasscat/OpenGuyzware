@@ -324,6 +324,124 @@ pub enum Gen3Event {
     },
 }
 
+/// Decoded Gen 3.0 `OP 721` (`ROUTE_UI_721`) Yes/No confirmation payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gen3RouteUiConfirm<'a> {
+    pub prompt: &'a str,
+    pub title: &'a str,
+    pub var_expr: &'a str,
+    pub extra_i32: &'a [i32],
+}
+
+impl Gen3Event {
+    /// Returns the stage name when this event is Gen 3.0 `OP 1009` (`STAGE_LOAD`).
+    pub fn stage_load_name(&self) -> Option<&str> {
+        match self {
+            Self::ActorCmd {
+                opcode: 1009,
+                actor,
+                ..
+            } => Some(actor.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns `(actor, motion_name, is_behave)` when this event is Gen 3.0 `OP 1007`.
+    ///
+    /// `is_behave` is `false` for `IDLE` (looping, `ints[0] == 0`) and `true` for `BEHAVE`
+    /// (one-shot, `ints[0] == 1`).
+    pub fn motion_cmd(&self) -> Option<(&str, &str, bool)> {
+        match self {
+            Self::ActorCmd {
+                opcode: 1007,
+                actor,
+                secondary: Some(motion_name),
+                ints,
+                ..
+            } => Some((
+                actor.as_str(),
+                motion_name.as_str(),
+                ints.first() == Some(&1),
+            )),
+            _ => None,
+        }
+    }
+
+    /// Returns `(actor, expr_name)` when this event is Gen 3.0 `OP 1023`.
+    pub fn face_expr_cmd(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::ActorCmd {
+                opcode: 1023,
+                actor,
+                secondary: Some(expr_name),
+                ..
+            } => Some((actor.as_str(), expr_name.as_str())),
+            _ => None,
+        }
+    }
+
+    /// Returns the decoded confirmation dialog fields when this event is Gen 3.0 `OP 721`.
+    pub fn route_ui_confirm(&self) -> Option<Gen3RouteUiConfirm<'_>> {
+        match self {
+            Self::RouteUi {
+                text_a,
+                text_b,
+                var_expr,
+                extra_i32,
+            } => Some(Gen3RouteUiConfirm {
+                prompt: text_a.as_str(),
+                title: text_b.as_str(),
+                var_expr: var_expr.as_str(),
+                extra_i32: extra_i32.as_slice(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Returns the exact raw 32-bit words of Gen 3.0 `OP 1705` without float interpretation.
+    pub fn camera_raw_words(&self) -> Option<[u32; 5]> {
+        match self {
+            Self::Camera { params, .. } => Some(params.map(f32::to_bits)),
+            _ => None,
+        }
+    }
+
+    /// Returns the raw integer tween/shake duration in milliseconds for `OP 1705` `subcmd` `0` or `4`.
+    pub fn camera_dur_ms(&self) -> Option<u32> {
+        match self {
+            Self::Camera {
+                subcmd: 0 | 4,
+                params,
+            } => Some(params[3].to_bits()),
+            _ => None,
+        }
+    }
+
+    /// Returns the target camera eye `[x, y, z]` for `OP 1705` `subcmd == 0`.
+    pub fn camera_eye(&self) -> Option<[f32; 3]> {
+        match self {
+            Self::Camera { subcmd: 0, params } => Some([params[0], params[1], params[2]]),
+            _ => None,
+        }
+    }
+
+    /// Returns the relative shake delta `[dx, dy, dz]` for `OP 1705` `subcmd == 4`.
+    pub fn camera_shake_delta(&self) -> Option<[f32; 3]> {
+        match self {
+            Self::Camera { subcmd: 4, params } => Some([params[0], params[1], params[2]]),
+            _ => None,
+        }
+    }
+
+    /// Returns the vertical field-of-view in degrees for `OP 1705` `subcmd == 8`.
+    pub fn camera_fov_deg(&self) -> Option<f32> {
+        match self {
+            Self::Camera { subcmd: 8, params } => Some(params[0]),
+            _ => None,
+        }
+    }
+}
+
 /// Host interface allowing Milestone 3's renderer/UI or headless test harnesses to drive `ScriptVm`.
 pub trait VmHost {
     /// Loads and returns the lowered `IrScript` for `script_id`.
@@ -3277,5 +3395,95 @@ mod tests {
                 ..
             } if sec == "ayase_grumpiness"
         )));
+    }
+
+    #[test]
+    fn gen3_event_helpers_preserve_stage_motion_face_route_and_camera_raw_bits() {
+        let stage = Gen3Event::ActorCmd {
+            opcode: 1009,
+            actor: "STAGE_A".into(),
+            secondary: None,
+            mode: None,
+            floats: Vec::new(),
+            ints: Vec::new(),
+            labels: Vec::new(),
+        };
+        assert_eq!(stage.stage_load_name(), Some("STAGE_A"));
+
+        let idle_motion = Gen3Event::ActorCmd {
+            opcode: 1007,
+            actor: "ACTOR_A".into(),
+            secondary: Some("ACT_A1".into()),
+            mode: None,
+            floats: Vec::new(),
+            ints: vec![0],
+            labels: Vec::new(),
+        };
+        assert_eq!(idle_motion.motion_cmd(), Some(("ACTOR_A", "ACT_A1", false)));
+
+        let behave_motion = Gen3Event::ActorCmd {
+            opcode: 1007,
+            actor: "ACTOR_A".into(),
+            secondary: Some("ACT_A1_B".into()),
+            mode: None,
+            floats: Vec::new(),
+            ints: vec![1],
+            labels: Vec::new(),
+        };
+        assert_eq!(
+            behave_motion.motion_cmd(),
+            Some(("ACTOR_A", "ACT_A1_B", true))
+        );
+
+        let face = Gen3Event::ActorCmd {
+            opcode: 1023,
+            actor: "ACTOR_A".into(),
+            secondary: Some("actor_smile".into()),
+            mode: None,
+            floats: Vec::new(),
+            ints: Vec::new(),
+            labels: Vec::new(),
+        };
+        assert_eq!(face.face_expr_cmd(), Some(("ACTOR_A", "actor_smile")));
+
+        let route = Gen3Event::RouteUi {
+            text_a: "Proceed?".into(),
+            text_b: "Confirm".into(),
+            var_expr: "?L41".into(),
+            extra_i32: vec![1, 1, -1, -1, 0, 0],
+        };
+        let confirm = route.route_ui_confirm().expect("route confirm");
+        assert_eq!(confirm.prompt, "Proceed?");
+        assert_eq!(confirm.title, "Confirm");
+        assert_eq!(confirm.var_expr, "?L41");
+        assert_eq!(confirm.extra_i32, &[1, 1, -1, -1, 0, 0]);
+
+        let cam_pos = Gen3Event::Camera {
+            subcmd: 0,
+            params: [0.33, 1.23, 8.0, f32::from_bits(500), f32::from_bits(1)],
+        };
+        assert_eq!(cam_pos.camera_eye(), Some([0.33, 1.23, 8.0]));
+        assert_eq!(cam_pos.camera_dur_ms(), Some(500));
+        assert_eq!(cam_pos.camera_raw_words().unwrap()[4], 1);
+
+        let cam_shake = Gen3Event::Camera {
+            subcmd: 4,
+            params: [-0.09, -0.09, -0.02, f32::from_bits(80), f32::from_bits(0)],
+        };
+        assert_eq!(cam_shake.camera_shake_delta(), Some([-0.09, -0.09, -0.02]));
+        assert_eq!(cam_shake.camera_dur_ms(), Some(80));
+
+        let cam_fov = Gen3Event::Camera {
+            subcmd: 8,
+            params: [7.5, 0.0, f32::from_bits(1), 0.0, 0.0],
+        };
+        assert_eq!(cam_fov.camera_fov_deg(), Some(7.5));
+        assert_eq!(cam_fov.camera_dur_ms(), None);
+
+        // Verify JSON round-trip preserves subnormal integer duration bits identically.
+        let json = serde_json::to_string(&cam_pos).unwrap();
+        let decoded: Gen3Event = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.camera_dur_ms(), Some(500));
+        assert_eq!(decoded.camera_raw_words().unwrap()[4], 1);
     }
 }

@@ -5,8 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ogw_audio::DecodedAudio;
 use ogw_gfx::{
-    push_backlog_overlay_ui, push_banner_ui, push_cg_fullscreen_ui, push_cg_gallery_grid_ui,
-    push_choice_menu_ui, push_dialogue_box_ui, push_flowchart_overlay_ui, push_gallery_header_ui,
+    compose_phyre_scene_commands, mat4_from_offset_yaw_scale, mat4_mul, push_backlog_overlay_ui,
+    push_banner_ui, push_cg_fullscreen_ui, push_cg_gallery_grid_ui, push_choice_menu_ui,
+    push_dialogue_box_ui, push_flowchart_overlay_ui, push_gallery_header_ui,
     push_mobile_touch_hud_ui, push_movie_handoff_ui, push_movie_theater_ui, push_mp_topic_menu_ui,
     push_music_gallery_ui, push_ois_choice_ui, push_ois_hit_indicator_ui, push_oreimo_document_ui,
     push_save_load_slot_overlay_ui, push_settings_overlay_ui, push_title_screen_ui,
@@ -16,18 +17,18 @@ use ogw_gfx::{
     FlowchartNodeView, FlowchartOverlayView, GalleryListItemView, GlyphAtlas, InventoryItemView,
     JapaneseFont, LoadSlotRowView, MeshCommand, MobileTouchHudView, MpTopicItemView,
     MpTopicMenuView, MpTopicOptionView, MusicDeckView, OisChoiceButtonView, OreimoDocumentView,
-    QuadCommand, SceneCompositor, SettingsRowView, TextureRef, TitleMenuItemView, TitleScreenView,
-    ToradoraClockView, ToradoraHudView, TouchHudButton, TouchHudHitRect, TownMapPinView,
-    TsukkomiHudView, UiHitRect, ViewportRect, HIT_ACTION_A, HIT_ACTION_B, HIT_ACTION_C,
-    HIT_ACTION_D, HIT_ACTION_E, HIT_ACTION_F, HIT_BACK, HIT_SUBTAB_BASE, HIT_TAB_BASE,
-    VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
+    PhyreRenderOptions, PhyreScenePart, PhyreSubmesh, QuadCommand, SceneCompositor,
+    SettingsRowView, TextureRef, TitleMenuItemView, TitleScreenView, ToradoraClockView,
+    ToradoraHudView, TouchHudButton, TouchHudHitRect, TownMapPinView, TsukkomiHudView, UiHitRect,
+    ViewportRect, HIT_ACTION_A, HIT_ACTION_B, HIT_ACTION_C, HIT_ACTION_D, HIT_ACTION_E,
+    HIT_ACTION_F, HIT_BACK, HIT_SUBTAB_BASE, HIT_TAB_BASE, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
 };
 use ogw_live2d::BlendMode as Live2dBlendMode;
 use ogw_motionportrait::{Fgeo2Geometry, MotionPortraitInstance, FGEO2_SOLID_TEXTURE_KEY};
 use ogw_script::LayerSlot;
 use ogw_vfs::MultiDiscMount;
 
-use crate::assets::{DecodedTextureMap, ResolvedGimAsset, UiSfxKind};
+use crate::assets::{DecodedTextureMap, Gen3PhyrePartRole, ResolvedGimAsset, UiSfxKind};
 use crate::fingerprint::Result;
 use crate::flowchart::{FlowchartGraph, FlowchartNodeKind};
 use crate::gallery::GalleryCatalog;
@@ -3944,32 +3945,109 @@ impl VnPlayerCore {
             )));
         } else {
             // 1. Background & Event CG layers (world space, behind portraits)
+            let gen3_chat_mode = self.runtime.host().state.gen3.chat_mode;
             {
                 let state = self.runtime.state();
-                let generation = self.runtime.host().generation();
-                let bg_slots = background_layer_slots(generation);
-                for slot in bg_slots {
-                    if let Some(layer) = state.layers.get(&slot) {
-                        if layer.visible && layer.alpha > 0.001 {
-                            if let (Some(ref path), Some(ref textures)) =
-                                (&layer.asset_path, &layer.textures)
+                if gen3_chat_mode {
+                    // Clean themed backdrop behind 2D Chat-ADV panels (`DSCH_*`/`GMINISCH_*`/`IMINIACH_*`/`JMINIBCH_*`).
+                    commands.push(DrawCommand::Quad(QuadCommand::solid_hud(
+                        [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
+                        [0.06, 0.07, 0.13, 1.0],
+                    )));
+                    let dlg_top = if state.window_open && state.dialogue.is_some() {
+                        184.0f32
+                    } else {
+                        VIRTUAL_HEIGHT
+                    };
+                    if let Some(ref bg_panel) = state.gen3.chat_bg_slot {
+                        if bg_panel.visible && bg_panel.alpha > 0.001 {
+                            if let (Some(ref path), Some(ref layers)) =
+                                (&bg_panel.texture_path, &bg_panel.texture)
                             {
-                                if let Some(img) = textures.first() {
-                                    let key = format!("{path}#0");
+                                if let Some(img) = layers.first() {
+                                    let key = format!("{path}#chatbg");
                                     compositor.ensure_texture(
                                         device, queue, &key, img.width, img.height, &img.rgba,
                                     );
-                                    let w = VIRTUAL_WIDTH * layer.scale;
-                                    let h = VIRTUAL_HEIGHT * layer.scale;
-                                    let x = (VIRTUAL_WIDTH - w) * 0.5;
-                                    let y = (VIRTUAL_HEIGHT - h) * 0.5;
+                                    let mut rect = bg_panel.rect_virtual();
+                                    let uv = layer_source_uv(img);
+                                    if img.width == 512 && img.height == 272 {
+                                        let cx = rect[0] + rect[2] * 0.5;
+                                        rect[2] *= uv[2];
+                                        rect[0] = cx - rect[2] * 0.5;
+                                    }
+                                    if rect[1] + rect[3] > dlg_top {
+                                        rect[1] = (dlg_top - rect[3]).max(8.0);
+                                    }
+                                    commands.push(DrawCommand::Quad(QuadCommand::solid_hud(
+                                        [
+                                            rect[0] - 2.0,
+                                            rect[1] - 2.0,
+                                            rect[2] + 4.0,
+                                            rect[3] + 4.0,
+                                        ],
+                                        [0.92, 0.94, 1.0, 0.25 * bg_panel.alpha],
+                                    )));
                                     let mut quad = QuadCommand::textured_world(
                                         key,
-                                        [x, y, w, h],
-                                        [1.0, 1.0, 1.0, layer.alpha],
+                                        rect,
+                                        [1.0, 1.0, 1.0, bg_panel.alpha],
                                     );
-                                    quad.uv = layer_source_uv(img);
+                                    quad.uv = uv;
                                     commands.push(DrawCommand::Quad(quad));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ref ch_panel) = state.gen3.chat_portrait_slot {
+                        if ch_panel.visible && ch_panel.alpha > 0.001 {
+                            if let (Some(ref path), Some(ref layers)) =
+                                (&ch_panel.texture_path, &ch_panel.texture)
+                            {
+                                if let Some(img) = layers.first() {
+                                    let key = format!("{path}#chatsp");
+                                    compositor.ensure_texture(
+                                        device, queue, &key, img.width, img.height, &img.rgba,
+                                    );
+                                    let mut rect = ch_panel.rect_virtual();
+                                    if rect[1] + rect[3] > dlg_top + 2.0 {
+                                        rect[1] = (dlg_top + 2.0 - rect[3]).max(6.0);
+                                    }
+                                    commands.push(DrawCommand::Quad(QuadCommand::textured_world(
+                                        key,
+                                        rect,
+                                        [1.0, 1.0, 1.0, ch_panel.alpha],
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let generation = self.runtime.host().generation();
+                    let bg_slots = background_layer_slots(generation);
+                    for slot in bg_slots {
+                        if let Some(layer) = state.layers.get(&slot) {
+                            if layer.visible && layer.alpha > 0.001 {
+                                if let (Some(ref path), Some(ref textures)) =
+                                    (&layer.asset_path, &layer.textures)
+                                {
+                                    if let Some(img) = textures.first() {
+                                        let key = format!("{path}#0");
+                                        compositor.ensure_texture(
+                                            device, queue, &key, img.width, img.height, &img.rgba,
+                                        );
+                                        let w = VIRTUAL_WIDTH * layer.scale;
+                                        let h = VIRTUAL_HEIGHT * layer.scale;
+                                        let x = (VIRTUAL_WIDTH - w) * 0.5;
+                                        let y = (VIRTUAL_HEIGHT - h) * 0.5;
+                                        let mut quad = QuadCommand::textured_world(
+                                            key,
+                                            [x, y, w, h],
+                                            [1.0, 1.0, 1.0, layer.alpha],
+                                        );
+                                        quad.uv = layer_source_uv(img);
+                                        commands.push(DrawCommand::Quad(quad));
+                                    }
                                 }
                             }
                         }
@@ -4113,49 +4191,166 @@ impl VnPlayerCore {
                 }
             }
 
-            // 2b-gen3. PS3 PhyreEngine 3D actors (`OP 1003..1028`, `OP 1705` camera in Gen 3.0)
-            let gen3_cam = self.runtime.host().state.gen3.camera;
-            for actor in self.runtime.host().state.gen3.actors.values() {
-                if !actor.visible {
-                    continue;
-                }
-                let Some(ref bundle) = actor.bundle else {
-                    continue;
-                };
-                if bundle.meshes.is_empty() {
-                    continue;
-                }
-                for (key, img) in &bundle.textures {
-                    compositor.ensure_texture(device, queue, key, img.width, img.height, &img.rgba);
-                }
-                let mut total_cmds = 0usize;
-                for (_mesh_name, mesh, tex_key_opt) in &bundle.meshes {
-                    let Some(tex_key) = tex_key_opt else {
-                        continue;
-                    };
-                    for sub in &mesh.submeshes {
-                        let mcs = sub.project_to_mesh_commands(
-                            tex_key.clone(),
-                            &gen3_cam,
+            // 2b-gen3. PS3 PhyreEngine 3D stage (`OP 1009`) + multi-part skinned actors (`OP 1003..1028`, `OP 1705`)
+            {
+                let gen3_state = &self.runtime.host().state.gen3;
+                let mouth_open = self
+                    .runtime
+                    .state()
+                    .dialogue
+                    .as_ref()
+                    .map(|d| d.sample_mouth_open(self.runtime.external_voice_rms()))
+                    .unwrap_or(0.0);
+                let has_stage = gen3_state.stage_bundle.is_some();
+                let has_actors = gen3_state
+                    .actors
+                    .values()
+                    .any(|a| a.visible && a.bundle.is_some());
+
+                if !gen3_chat_mode && (has_stage || has_actors) {
+                    type SegTexResolver<'a> = Box<dyn Fn(&PhyreSubmesh) -> Option<String> + 'a>;
+                    let gen3_cam = gen3_state.effective_camera();
+                    let mut resolver_fns: Vec<SegTexResolver<'_>> = Vec::new();
+                    let mut part_specs: Vec<(
+                        &ogw_gfx::PhyreMesh,
+                        Option<Vec<ogw_gfx::Mat4>>,
+                        PhyreRenderOptions,
+                        usize,
+                    )> = Vec::new();
+
+                    // Upload stage textures and queue static 3D stage geometry (`stage_opaque`).
+                    if let Some(ref stage_bundle) = gen3_state.stage_bundle {
+                        for (key, img) in &stage_bundle.textures {
+                            compositor.ensure_texture(
+                                device, queue, key, img.width, img.height, &img.rgba,
+                            );
+                        }
+                        for part in &stage_bundle.parts {
+                            let mesh_ptr = &*part.mesh;
+                            let seg_textures = part.segment_textures.clone();
+                            let default_tex = part.default_texture_key.clone();
+                            let resolver_idx = resolver_fns.len();
+                            resolver_fns.push(Box::new(move |sub: &PhyreSubmesh| {
+                                mesh_ptr
+                                    .submeshes
+                                    .iter()
+                                    .position(|s| std::ptr::eq(s, sub))
+                                    .and_then(|i| seg_textures.get(i).and_then(|o| o.clone()))
+                                    .or_else(|| default_tex.clone())
+                            }));
+                            part_specs.push((
+                                &*part.mesh,
+                                None,
+                                PhyreRenderOptions::stage_opaque(),
+                                resolver_idx,
+                            ));
+                        }
+                    }
+
+                    // Upload character + accessory textures and evaluate hierarchical FK rigs.
+                    let mut total_rig_parts = 0usize;
+                    let mut total_tex = 0usize;
+                    for actor in gen3_state.actors.values() {
+                        if !actor.visible {
+                            continue;
+                        }
+                        let Some(ref bundle) = actor.bundle else {
+                            continue;
+                        };
+                        if bundle.parts.is_empty() {
+                            continue;
+                        }
+                        for (key, img) in &bundle.textures {
+                            compositor.ensure_texture(
+                                device, queue, key, img.width, img.height, &img.rgba,
+                            );
+                        }
+                        total_tex += bundle.textures.len();
+                        let eval_rig = actor.evaluate_rig_poses(mouth_open);
+                        let actor_world = mat4_from_offset_yaw_scale(
                             [actor.x_offset, 0.0, 0.0],
                             actor.yaw_rad,
                             actor.scale,
-                            true,
                         );
-                        total_cmds += mcs.len();
-                        for mc in mcs {
-                            commands.push(DrawCommand::Mesh(mc));
+                        let mut char_opts = PhyreRenderOptions::character();
+                        char_opts.model_matrix = actor_world;
+
+                        for part in &bundle.parts {
+                            let world_mats = match part.role {
+                                Gen3PhyrePartRole::Body => eval_rig.body_world.clone(),
+                                Gen3PhyrePartRole::Hair => eval_rig.hair_world.clone(),
+                                Gen3PhyrePartRole::Face => eval_rig.face_world.clone(),
+                                _ => None,
+                            };
+                            let mesh_ptr = &*part.mesh;
+                            let seg_textures = part.segment_textures.clone();
+                            let default_tex = part.default_texture_key.clone();
+                            let resolver_idx = resolver_fns.len();
+                            resolver_fns.push(Box::new(move |sub: &PhyreSubmesh| {
+                                mesh_ptr
+                                    .submeshes
+                                    .iter()
+                                    .position(|s| std::ptr::eq(s, sub))
+                                    .and_then(|i| seg_textures.get(i).and_then(|o| o.clone()))
+                                    .or_else(|| default_tex.clone())
+                            }));
+                            part_specs.push((&*part.mesh, world_mats, char_opts, resolver_idx));
+                            total_rig_parts += 1;
+                        }
+
+                        for (acc_idx, acc) in actor.accessories.iter().enumerate() {
+                            for (key, img) in &acc.textures {
+                                compositor.ensure_texture(
+                                    device, queue, key, img.width, img.height, &img.rgba,
+                                );
+                            }
+                            let acc_root = eval_rig
+                                .accessory_roots
+                                .get(acc_idx)
+                                .copied()
+                                .unwrap_or_else(ogw_gfx::mat4_identity);
+                            let mut acc_opts = PhyreRenderOptions::character();
+                            acc_opts.model_matrix = mat4_mul(&acc_root, &actor_world);
+                            for part in &acc.parts {
+                                let mesh_ptr = &*part.mesh;
+                                let seg_textures = part.segment_textures.clone();
+                                let default_tex = part.default_texture_key.clone();
+                                let resolver_idx = resolver_fns.len();
+                                resolver_fns.push(Box::new(move |sub: &PhyreSubmesh| {
+                                    mesh_ptr
+                                        .submeshes
+                                        .iter()
+                                        .position(|s| std::ptr::eq(s, sub))
+                                        .and_then(|i| seg_textures.get(i).and_then(|o| o.clone()))
+                                        .or_else(|| default_tex.clone())
+                                }));
+                                part_specs.push((&*part.mesh, None, acc_opts, resolver_idx));
+                            }
                         }
                     }
-                }
-                if self.debug_overlay_visible {
-                    actor_rows.push(format!(
-                        "Phyre3D {} ({:.2},0.0) {} mesh {} tex",
-                        actor.name,
-                        actor.x_offset,
-                        total_cmds,
-                        bundle.textures.len(),
-                    ));
+
+                    let scene_parts: Vec<PhyreScenePart<'_>> = part_specs
+                        .iter()
+                        .map(|(mesh, wm, opts, r_idx)| PhyreScenePart {
+                            mesh,
+                            world_mats: wm.as_deref(),
+                            options: *opts,
+                            resolve_texture: resolver_fns[*r_idx].as_ref(),
+                        })
+                        .collect();
+                    let phyre_cmds = compose_phyre_scene_commands(&scene_parts, &gen3_cam);
+                    let total_cmds = phyre_cmds.len();
+                    commands.extend(phyre_cmds);
+
+                    if self.debug_overlay_visible {
+                        actor_rows.push(format!(
+                            "Phyre3D stage={} parts={} cmds={} tex={}",
+                            gen3_state.stage_bundle_name.as_deref().unwrap_or("none"),
+                            total_rig_parts,
+                            total_cmds,
+                            total_tex,
+                        ));
+                    }
                 }
             }
 
@@ -4166,8 +4361,12 @@ impl VnPlayerCore {
                 ogw_vfs::PortraitBackend::LayeredSprite2d
                     | ogw_vfs::PortraitBackend::Live2dAndLayeredSprite2d
             );
+            let gen3_chat_mode = self.runtime.host().state.gen3.chat_mode;
             for portrait in self.runtime.host_mut().state.portraits.values_mut() {
                 if !portrait.visible || portrait.alpha <= 0.001 {
+                    continue;
+                }
+                if gen3_chat_mode && matches!(portrait.slot, 0 | 99) {
                     continue;
                 }
                 if self.debug_overlay_visible {
@@ -4471,6 +4670,18 @@ impl VnPlayerCore {
             }
 
             if let Some(ref dlg) = state.dialogue {
+                let win_face = if state.window_open && state.window_alpha > 0.01 {
+                    match (
+                        &state.gen3.window_face_path,
+                        &state.gen3.window_face_texture,
+                    ) {
+                        (Some(path), Some(layers)) => layers.first().map(|img| (path, img)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let text_left_inset = if win_face.is_some() { 92.0 } else { 0.0 };
                 let mouth = dlg.sample_mouth_open(self.runtime.external_voice_rms());
                 push_dialogue_box_ui(
                     ui_quads,
@@ -4486,10 +4697,23 @@ impl VnPlayerCore {
                         auto_mode: self.runtime.auto_mode,
                         skip_read_mode: self.runtime.skip_read_mode,
                         voice_mouth_open: mouth,
+                        text_left_inset,
                     },
                     vp_scale,
                     self.elapsed_secs,
                 );
+                // Gen 3.0 transparent dialogue-window face inset (`script_window_face.dat`, 384×280 aspect ratio).
+                if let Some((path, img)) = win_face {
+                    let key = format!("{path}#winface");
+                    compositor
+                        .ensure_texture(device, queue, &key, img.width, img.height, &img.rgba);
+                    let alpha = state.window_alpha.clamp(0.0, 1.0);
+                    ui_quads.push(QuadCommand::textured_hud(
+                        key,
+                        [14.0, 198.0, 89.0, 65.0],
+                        [1.0, 1.0, 1.0, alpha],
+                    ));
+                }
             }
 
             if let Some(ref ch) = state.choice {

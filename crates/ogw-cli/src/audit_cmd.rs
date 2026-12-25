@@ -112,19 +112,27 @@ fn parse_severity(s: &str) -> AuditSeverity {
     }
 }
 
-/// Headless wgpu renderer that captures crisp 960×544 PNG frames from [`VnPlayerCore`]
+/// Headless wgpu renderer that captures crisp PNG frames from [`VnPlayerCore`]
 /// without opening a window.
-struct HeadlessFrameCapturer {
+pub(crate) struct HeadlessFrameCapturer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     compositor: SceneCompositor,
     target: wgpu::Texture,
     staging: wgpu::Buffer,
     stride: u32,
+    width: u32,
+    height: u32,
 }
 
 impl HeadlessFrameCapturer {
-    fn try_new() -> Option<Self> {
+    pub(crate) fn try_new() -> Option<Self> {
+        Self::try_new_with_size(SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT)
+    }
+
+    pub(crate) fn try_new_with_size(width: u32, height: u32) -> Option<Self> {
+        let width = width.max(16);
+        let height = height.max(16);
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
@@ -133,7 +141,7 @@ impl HeadlessFrameCapturer {
         }))?;
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
-                label: Some("ogw-audit-headless-device"),
+                label: Some("ogw-headless-device"),
                 ..Default::default()
             },
             None,
@@ -143,12 +151,12 @@ impl HeadlessFrameCapturer {
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let compositor = SceneCompositor::new(&device, &queue, format);
         let size = wgpu::Extent3d {
-            width: SCREENSHOT_WIDTH,
-            height: SCREENSHOT_HEIGHT,
+            width,
+            height,
             depth_or_array_layers: 1,
         };
         let target = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ogw-audit-screenshot-rt"),
+            label: Some("ogw-headless-screenshot-rt"),
             size,
             mip_level_count: 1,
             sample_count: 1,
@@ -158,10 +166,10 @@ impl HeadlessFrameCapturer {
             view_formats: &[],
         });
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let stride = (SCREENSHOT_WIDTH * 4).div_ceil(align) * align;
+        let stride = (width * 4).div_ceil(align) * align;
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ogw-audit-screenshot-staging"),
-            size: u64::from(stride) * u64::from(SCREENSHOT_HEIGHT),
+            label: Some("ogw-headless-screenshot-staging"),
+            size: u64::from(stride) * u64::from(height),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -173,17 +181,19 @@ impl HeadlessFrameCapturer {
             target,
             staging,
             stride,
+            width,
+            height,
         })
     }
 
-    fn capture_png(&mut self, player: &mut VnPlayerCore) -> Option<Vec<u8>> {
+    pub(crate) fn capture_png(&mut self, player: &mut VnPlayerCore) -> Option<Vec<u8>> {
         let view = self
             .target
             .create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("ogw-audit-screenshot-encoder"),
+                label: Some("ogw-headless-screenshot-encoder"),
             });
         player.render_scene(
             &self.device,
@@ -191,8 +201,8 @@ impl HeadlessFrameCapturer {
             &mut encoder,
             &view,
             &mut self.compositor,
-            SCREENSHOT_WIDTH,
-            SCREENSHOT_HEIGHT,
+            self.width,
+            self.height,
             0.0,
         );
         encoder.copy_texture_to_buffer(
@@ -219,14 +229,14 @@ impl HeadlessFrameCapturer {
             return None;
         }
         let mapped = slice.get_mapped_range();
-        let row_bytes = (SCREENSHOT_WIDTH * 4) as usize;
-        let mut rgba = Vec::with_capacity(row_bytes * SCREENSHOT_HEIGHT as usize);
+        let row_bytes = (self.width * 4) as usize;
+        let mut rgba = Vec::with_capacity(row_bytes * self.height as usize);
         for row in mapped.chunks_exact(self.stride as usize) {
             rgba.extend_from_slice(&row[..row_bytes]);
         }
         drop(mapped);
         self.staging.unmap();
-        ogw_gfx::encode_png_rgba(SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT, &rgba).ok()
+        ogw_gfx::encode_png_rgba(self.width, self.height, &rgba).ok()
     }
 }
 

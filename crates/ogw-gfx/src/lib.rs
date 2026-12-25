@@ -4,6 +4,8 @@ pub mod compositor;
 pub mod gim;
 pub mod hub_ui;
 pub mod image_io;
+pub mod phyre_anim;
+mod phyre_common;
 pub mod phyre_mesh;
 pub mod phyre_tex;
 pub mod pkg;
@@ -19,9 +21,9 @@ pub use bitmap_font::{
 };
 pub use bustup::{build_synthetic_bustup_bundle, BustUpBundle, BustUpRect};
 pub use compositor::{
-    BlendMode, CameraTransform, ColorFilterKind, DrawCommand, MeshCommand, MeshTransform,
-    PostEffectState, PostEffectUniforms, QuadCommand, SceneCompositor, TextureRef, TransitionKind,
-    ViewportRect, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
+    AlphaMode, BlendMode, CameraTransform, ColorFilterKind, DrawCommand, Mesh3dCommand,
+    MeshCommand, MeshTransform, PostEffectState, PostEffectUniforms, QuadCommand, SceneCompositor,
+    TextureRef, TransitionKind, ViewportRect, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
 };
 pub use gim::{decode_gim, DecodedGim, GfxError, GimPixelFormat, Result, GIM_MAGIC};
 pub use hub_ui::{
@@ -37,9 +39,22 @@ pub use hub_ui::{
 pub use image_io::{
     decode_image_rgba, decode_png_rgba, downscale_rgba_bilinear, encode_png_rgba, DecodedRgbaImage,
 };
+pub use phyre_anim::{
+    blend_pose_layer, blend_poses, blend_poses_into, build_synthetic_phyre_anim, decode_phyre_anim,
+    is_phyre_anim, PhyreAnimChannel, PhyreAnimConstantChannel, PhyreAnimEase, PhyreAnimInterp,
+    PhyreAnimSlotIndex, PhyreAnimTarget, PhyreAnimationClip, PhyreAnimationSet, PhyreBoneMask,
+    PhyreKeyType, SyntheticAnimClipDesc,
+};
+pub use phyre_common::{
+    decompose_mat4_to_trs, mat4_from_offset_yaw_scale, mat4_from_trs, mat4_identity, mat4_mul,
+    mat4_transform_point, mat4_transform_vector, quat_normalize, quat_slerp, quat_to_mat4_row,
+    vec3_lerp, Mat4, PhyreTransform,
+};
 pub use phyre_mesh::{
-    build_synthetic_phyre_mesh, decode_phyre_mesh, is_phyre_mesh, PhyreCameraParams, PhyreMesh,
-    PhyreProjectedVertex, PhyreSubmesh,
+    build_synthetic_phyre_mesh, compose_phyre_scene_commands, decode_phyre_mesh, is_phyre_mesh,
+    phyre_model_matrix, sample_rgba_repeat, PhyreCamera, PhyreCameraParams, PhyreMaterialBinding,
+    PhyreMesh, PhyreNode, PhyreProjectedVertex, PhyreRenderOptions, PhyreScenePart, PhyreSkeleton,
+    PhyreSkinBoneRemap, PhyreSubmesh,
 };
 pub use phyre_tex::{
     build_synthetic_phyre_texture, decode_phyre_texture, decode_phyre_texture_as_gim,

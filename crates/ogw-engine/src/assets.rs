@@ -1,15 +1,16 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::{Arc, Mutex};
 
 use ogw_audio::{
     decode_audio, decode_yakusoku_voice_dat, inspect_audio, is_yakusoku_voice_dat,
-    parse_yakusoku_voice_dat, AcbCueTable, AfsReader, AudioInfo, AwbReader, DecodedAudio,
-    VolEnvelope,
+    parse_yakusoku_voice_dat, AcbCueTable, AfsEntry, AfsReader, AudioInfo, AwbEntry, AwbReader,
+    DecodedAudio, VolEnvelope,
 };
 use ogw_gfx::{
-    decode_gim, decode_phyre_mesh, decode_phyre_texture_as_gim, decode_psp_tex, is_phyre,
-    is_phyre_mesh, BustUpBundle, DecodedGim, DecodedPspTex, FontGfAtlasSet, GimPixelFormat,
-    PhyreMesh, SbdStrip, SupSprite, GIM_MAGIC,
+    decode_gim, decode_phyre_anim, decode_phyre_mesh, decode_phyre_texture_as_gim, decode_psp_tex,
+    is_phyre, is_phyre_anim, is_phyre_mesh, BustUpBundle, DecodedGim, DecodedPspTex,
+    FontGfAtlasSet, GimPixelFormat, PhyreAnimationSet, PhyreMesh, SbdStrip, SupSprite, GIM_MAGIC,
 };
 use ogw_live2d::{HitMask, LbdBundle, MocModel, MotionClip};
 use ogw_motionportrait::{
@@ -94,14 +95,63 @@ pub enum UiSfxKind {
     Cancel,
 }
 
-/// Decoded Gen 3.0 PS3 PhyreEngine 3D character bundle (`RESOURCE.DAT/model.dat/<bundle>.dat`).
+/// Attachment role inferred for one `.dae.phyre` mesh inside a Gen 3.0 model/stage bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Gen3PhyrePartRole {
+    Body,
+    Hair,
+    Face,
+    /// Accessory mesh encoding its attachment bone after `+` (e.g. `+head_top`, `+head`, `+palm_r`).
+    Accessory {
+        attach_bone: String,
+    },
+    Stage,
+    Other,
+}
+
+/// Decoded Gen 3.0 `.dae.phyre` part with per-segment texture bindings aligned with `mesh.submeshes`.
+#[derive(Debug, Clone)]
+pub struct Gen3PhyrePart {
+    pub mesh_name: String,
+    pub role: Gen3PhyrePartRole,
+    pub mesh: Arc<PhyreMesh>,
+    /// Resolved GPU texture key for each `PMeshSegment` (`segment_textures[i]` matches `mesh.submeshes[i]`).
+    pub segment_textures: Vec<Option<String>>,
+    /// Best fallback texture key for legacy single-texture callers.
+    pub default_texture_key: Option<String>,
+}
+
+/// Decoded Gen 3.0 PS3 PhyreEngine 3D character or stage bundle (`model.dat` / `stage.dat`).
 #[derive(Debug, Clone)]
 pub struct Gen3PhyreModelBundle {
     pub bundle_name: String,
-    /// Decoded `(mesh_entry_name, PhyreMesh, matched_texture_key)` triples in draw order.
+    /// Decoded `(mesh_entry_name, PhyreMesh, matched_texture_key)` triples in draw order (filtered).
     pub meshes: Vec<(String, Arc<PhyreMesh>, Option<String>)>,
+    /// Filtered parts with exact per-segment texture bindings and attachment roles.
+    pub parts: Vec<Gen3PhyrePart>,
     /// All decoded `.dds.phyre` textures from the bundle keyed by unique GPU texture ID.
     pub textures: HashMap<String, Arc<DecodedGim>>,
+}
+
+/// Decoded Gen 3.0 `.ags.phyre` animation bundle (`RESOURCE.DAT/motion.dat/<bundle>.dat`).
+#[derive(Debug, Clone)]
+pub struct Gen3PhyreMotionBundle {
+    pub bundle_name: String,
+    pub body_anim: Option<Arc<PhyreAnimationSet>>,
+    pub hair_anim: Option<Arc<PhyreAnimationSet>>,
+    pub face_anim: Option<Arc<PhyreAnimationSet>>,
+}
+
+enum CachedBankKind {
+    Afs(Vec<AfsEntry>),
+    Awb {
+        entries: Vec<AwbEntry>,
+        cue_to_idx: HashMap<u32, usize>,
+    },
+}
+
+struct CachedBankIndex {
+    kind: CachedBankKind,
 }
 
 /// Decoded visual asset resolved from the seekmap or resident `first.dat` archive.
@@ -190,10 +240,16 @@ pub struct SceneAssetResolver {
     se_bank: Option<AudioBankRef>,
     voice_bank: Option<AudioBankRef>,
     gen3_model_bundles: HashMap<String, SeekmapEntry>,
+    gen3_stage_bundles: HashMap<String, SeekmapEntry>,
+    gen3_motion_bundles: HashMap<String, SeekmapEntry>,
     gen3_script_dat_by_stem: HashMap<String, SeekmapEntry>,
     gen3_model_cache: HashMap<String, Arc<Gen3PhyreModelBundle>>,
+    gen3_stage_cache: HashMap<String, Arc<Gen3PhyreModelBundle>>,
+    gen3_motion_cache: HashMap<String, Arc<Gen3PhyreMotionBundle>>,
     gen3_se_bank_cache: HashMap<String, Vec<(String, Vec<u8>)>>,
     gen3_font_gf: Option<Arc<FontGfAtlasSet>>,
+    bank_index_cache: Mutex<HashMap<String, Arc<CachedBankIndex>>>,
+    verified_audio_headers: Mutex<HashMap<(String, u32), ResolvedAudioHeader>>,
     gim_cache: HashMap<AssetCacheKey, ResolvedGimAsset>,
     portrait_bundle_cache: HashMap<usize, ResolvedPortraitAsset>,
     loose_gim_cache: HashMap<String, ResolvedGimAsset>,
@@ -225,6 +281,8 @@ impl SceneAssetResolver {
         let mut union_csv_entries: Vec<SeekmapEntry> = Vec::new();
         let mut seekmap_gim_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
         let mut gen3_model_bundles: HashMap<String, SeekmapEntry> = HashMap::new();
+        let mut gen3_stage_bundles: HashMap<String, SeekmapEntry> = HashMap::new();
+        let mut gen3_motion_bundles: HashMap<String, SeekmapEntry> = HashMap::new();
         let mut gen3_script_dat_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
         let mut fskl_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
         let mut fmdl_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
@@ -251,6 +309,10 @@ impl SceneAssetResolver {
                         let stripped = norm.strip_suffix(".dat").unwrap_or(&norm).to_string();
                         if current_top.as_deref() == Some("model") {
                             gen3_model_bundles.insert(stripped.clone(), entry.clone());
+                        } else if current_top.as_deref() == Some("stage") {
+                            gen3_stage_bundles.insert(stripped.clone(), entry.clone());
+                        } else if current_top.as_deref() == Some("motion") {
+                            gen3_motion_bundles.insert(stripped.clone(), entry.clone());
                         } else if current_top.as_deref() == Some("script") {
                             gen3_script_dat_by_stem.insert(stripped.clone(), entry.clone());
                         }
@@ -266,6 +328,10 @@ impl SceneAssetResolver {
                             if let Some(stripped) = norm.strip_suffix(".dat") {
                                 if top == "model" {
                                     gen3_model_bundles.insert(stripped.to_string(), entry.clone());
+                                } else if top == "stage" {
+                                    gen3_stage_bundles.insert(stripped.to_string(), entry.clone());
+                                } else if top == "motion" {
+                                    gen3_motion_bundles.insert(stripped.to_string(), entry.clone());
                                 } else if top == "script" {
                                     gen3_script_dat_by_stem
                                         .insert(stripped.to_string(), entry.clone());
@@ -690,10 +756,16 @@ impl SceneAssetResolver {
             se_bank,
             voice_bank,
             gen3_model_bundles,
+            gen3_stage_bundles,
+            gen3_motion_bundles,
             gen3_script_dat_by_stem,
             gen3_model_cache: HashMap::new(),
+            gen3_stage_cache: HashMap::new(),
+            gen3_motion_cache: HashMap::new(),
             gen3_se_bank_cache: HashMap::new(),
             gen3_font_gf: None,
+            bank_index_cache: Mutex::new(HashMap::new()),
+            verified_audio_headers: Mutex::new(HashMap::new()),
             gim_cache: HashMap::new(),
             portrait_bundle_cache: HashMap::new(),
             loose_gim_cache: HashMap::new(),
@@ -2305,11 +2377,60 @@ impl SceneAssetResolver {
         names
     }
 
+    /// Lists available Gen 3.0 3D stage bundle stems indexed from `RESOURCE.DAT/stage.dat`.
+    pub fn gen3_stage_bundle_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.gen3_stage_bundles.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Lists available Gen 3.0 `.ags.phyre` motion bundle stems indexed from `RESOURCE.DAT/motion.dat`.
+    pub fn gen3_motion_bundle_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.gen3_motion_bundles.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Resolves a Gen 3.0 `script_window_face.dat` entry matching an `OP 1023` `*_FACE` label
+    /// such as `KYO_01_FACE` -> `ADV_KYO_01.dds.phyre`.
+    pub fn resolve_gen3_window_face_by_code(
+        &mut self,
+        vfs: &mut MountedVfs,
+        expr_name: &str,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        let stem = expr_name.trim().to_ascii_lowercase();
+        let trimmed = stem.strip_suffix("_face").unwrap_or(&stem);
+        let candidate = format!("adv_{trimmed}");
+        let found = self
+            .containers
+            .get("script_window_face")
+            .and_then(|entries| {
+                entries.iter().enumerate().find(|(_, e)| {
+                    let en = e
+                        .name
+                        .trim()
+                        .to_ascii_lowercase()
+                        .trim_end_matches(".phyre")
+                        .trim_end_matches(".dds")
+                        .to_string();
+                    en == candidate || en == trimmed
+                })
+            })
+            .map(|(idx, e)| (idx, e.clone()));
+        let Some((idx, entry)) = found else {
+            return Ok(None);
+        };
+        self.load_indexed_gim(vfs, "script_window_face", idx, &entry)
+            .map(Some)
+    }
+
     /// Loads and caches a Gen 3.0 3D PhyreEngine character bundle from `RESOURCE.DAT/model.dat/<bundle>.dat`.
     ///
-    /// Handles duplicate `.dds.phyre` filenames inside one bundle (such as multiple
-    /// `kirino_base_face.dds.phyre` entries) by matching each mesh's `texture_refs` against
-    /// the embedded subpath inside each decompressed `PHYR` header before falling back to filename.
+    /// Filters `.dae.phyre` entries to the requested costume (`<bundle>_body`, `<bundle>_hair`,
+    /// `<prefix>_base_face`, or accessory `+<bone>`) so embedded fallback costumes (e.g. `uni_b`
+    /// inside `kirino_uni_a.dat` or `kanako_whi` inside `kanako_bla.dat`) are never stacked.
+    /// Textures are bound per `PMeshSegment` using `sub.resolved_texture_ref` matched against
+    /// each decompressed `.dds.phyre` header subpath (disambiguating duplicate `*_base_face` entries).
     pub fn resolve_gen3_phyre_bundle(
         &mut self,
         vfs: &mut MountedVfs,
@@ -2344,130 +2465,117 @@ impl SceneAssetResolver {
         if !GpdaArchive::is_gpda(&dec_bundle) {
             return Ok(None);
         }
-        let gpda = GpdaArchive::parse(&dec_bundle)?;
+        let bundle = decode_gen3_phyre_gpda_bundle(&norm, &dec_bundle, false)?;
+        let Some(bundle) = bundle else {
+            return Ok(None);
+        };
+        let bundle = Arc::new(bundle);
+        self.gen3_model_cache.insert(norm, Arc::clone(&bundle));
+        Ok(Some(bundle))
+    }
 
-        struct DecodedBundleTex {
-            key: String,
-            name_low: String,
-            header_low: String,
-            img: Arc<DecodedGim>,
+    /// Loads and caches a Gen 3.0 3D stage bundle from `RESOURCE.DAT/stage.dat/<stage>.dat`.
+    pub fn resolve_gen3_stage_bundle(
+        &mut self,
+        vfs: &mut MountedVfs,
+        stage_name: &str,
+    ) -> Result<Option<Arc<Gen3PhyreModelBundle>>> {
+        let norm = stage_name
+            .trim()
+            .trim_end_matches(".dat")
+            .to_ascii_lowercase();
+        if norm.is_empty() {
+            return Ok(None);
         }
-        let mut tex_entries: Vec<DecodedBundleTex> = Vec::new();
-        let mut raw_meshes: Vec<(String, Arc<PhyreMesh>)> = Vec::new();
+        if let Some(cached) = self.gen3_stage_cache.get(&norm) {
+            return Ok(Some(Arc::clone(cached)));
+        }
+        let entry = self
+            .gen3_stage_bundles
+            .get(&norm)
+            .or_else(|| {
+                self.gen3_stage_bundles
+                    .iter()
+                    .find(|(k, _)| k.starts_with(&norm))
+                    .map(|(_, v)| v)
+            })
+            .cloned();
+        let Some(bundle_entry) = entry else {
+            return Ok(None);
+        };
+        let raw_bundle = vfs.read_seekmap_entry(&bundle_entry)?;
+        let dec_bundle = maybe_gunzip(&raw_bundle)?;
+        if !GpdaArchive::is_gpda(&dec_bundle) {
+            return Ok(None);
+        }
+        let bundle = decode_gen3_phyre_gpda_bundle(&norm, &dec_bundle, true)?;
+        let Some(bundle) = bundle else {
+            return Ok(None);
+        };
+        let bundle = Arc::new(bundle);
+        self.gen3_stage_cache.insert(norm, Arc::clone(&bundle));
+        Ok(Some(bundle))
+    }
 
+    /// Loads and caches a Gen 3.0 `.ags.phyre` motion bundle from `RESOURCE.DAT/motion.dat/<bundle>.dat`.
+    pub fn resolve_gen3_motion_bundle(
+        &mut self,
+        vfs: &mut MountedVfs,
+        motion_bundle_name: &str,
+    ) -> Result<Option<Arc<Gen3PhyreMotionBundle>>> {
+        let norm = motion_bundle_name
+            .trim()
+            .trim_end_matches(".dat")
+            .to_ascii_lowercase();
+        if norm.is_empty() {
+            return Ok(None);
+        }
+        if let Some(cached) = self.gen3_motion_cache.get(&norm) {
+            return Ok(Some(Arc::clone(cached)));
+        }
+        let Some(bundle_entry) = self.gen3_motion_bundles.get(&norm).cloned() else {
+            return Ok(None);
+        };
+        let raw_bundle = vfs.read_seekmap_entry(&bundle_entry)?;
+        let dec_bundle = maybe_gunzip(&raw_bundle)?;
+        if !GpdaArchive::is_gpda(&dec_bundle) {
+            return Ok(None);
+        }
+        let gpda = GpdaArchive::parse(&dec_bundle)?;
+        let mut body_anim = None;
+        let mut hair_anim = None;
+        let mut face_anim = None;
         for (idx, e) in gpda.entries().iter().enumerate() {
+            let low = e.name.to_ascii_lowercase();
+            if !low.ends_with(".ags.phyre") {
+                continue;
+            }
             let payload = gpda.entry_bytes(idx)?;
             if payload.is_empty() {
                 continue;
             }
             let dec = maybe_gunzip(payload)?;
-            let name_low = e.name.to_ascii_lowercase();
-            if name_low.ends_with(".dds.phyre") || name_low.ends_with(".tga.phyre") {
-                if let Ok(gim) = decode_phyre_texture_as_gim(&dec) {
-                    let meta_len = dec.len().min(4096);
-                    let header_low = String::from_utf8_lossy(&dec[..meta_len])
-                        .replace('\\', "/")
-                        .to_ascii_lowercase();
-                    let key = format!("phyre:{norm}:{idx}:{}", e.name);
-                    tex_entries.push(DecodedBundleTex {
-                        key,
-                        name_low,
-                        header_low,
-                        img: Arc::new(gim),
-                    });
-                }
-            } else if name_low.ends_with(".dae.phyre") || is_phyre_mesh(&dec) {
-                if let Ok(mesh) = decode_phyre_mesh(&dec) {
-                    if !mesh.submeshes.is_empty() {
-                        raw_meshes.push((e.name.clone(), Arc::new(mesh)));
-                    }
-                }
-            } else if is_phyre(&dec) {
-                if let Ok(gim) = decode_phyre_texture_as_gim(&dec) {
-                    let meta_len = dec.len().min(4096);
-                    let header_low = String::from_utf8_lossy(&dec[..meta_len])
-                        .replace('\\', "/")
-                        .to_ascii_lowercase();
-                    let key = format!("phyre:{norm}:{idx}:{}", e.name);
-                    tex_entries.push(DecodedBundleTex {
-                        key,
-                        name_low,
-                        header_low,
-                        img: Arc::new(gim),
-                    });
-                } else if let Ok(mesh) = decode_phyre_mesh(&dec) {
-                    if !mesh.submeshes.is_empty() {
-                        raw_meshes.push((e.name.clone(), Arc::new(mesh)));
-                    }
+            if !is_phyre_anim(&dec) {
+                continue;
+            }
+            if let Ok(set) = decode_phyre_anim(&dec) {
+                let arc = Arc::new(set);
+                if low.contains("_body") {
+                    body_anim = Some(arc);
+                } else if low.contains("_hair") {
+                    hair_anim = Some(arc);
+                } else if low.contains("_face") {
+                    face_anim = Some(arc);
                 }
             }
         }
-
-        // Match each decoded PhyreMesh to the best `.dds.phyre` texture inside this bundle.
-        let mut meshes = Vec::with_capacity(raw_meshes.len());
-        for (mesh_name, mesh) in raw_meshes {
-            let mesh_low = mesh_name.to_ascii_lowercase();
-            let mut matched_key: Option<String> = None;
-
-            // 1. Subpath match inside decompressed PHYR header for each referenced texture string.
-            for tex_ref in &mesh.texture_refs {
-                let ref_norm = tex_ref.replace('\\', "/").to_ascii_lowercase();
-                let ref_stem = ref_norm
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&ref_norm)
-                    .trim_end_matches(".dds")
-                    .trim_end_matches(".tga")
-                    .trim_end_matches(".png");
-                if let Some(found) = tex_entries
-                    .iter()
-                    .find(|t| t.header_low.contains(&ref_norm))
-                {
-                    matched_key = Some(found.key.clone());
-                    break;
-                }
-                if let Some(found) = tex_entries.iter().find(|t| {
-                    let t_stem = t
-                        .name_low
-                        .trim_end_matches(".phyre")
-                        .trim_end_matches(".dds")
-                        .trim_end_matches(".tga");
-                    t_stem == ref_stem || t.header_low.contains(ref_stem)
-                }) {
-                    matched_key = Some(found.key.clone());
-                    break;
-                }
-            }
-
-            // 2. Fallback: match by mesh part keyword (`face`, `hair`, `body`, `eye`).
-            if matched_key.is_none() {
-                for kw in ["hair", "face", "eye", "body", "cloth", "uni", "clo"] {
-                    if mesh_low.contains(kw) {
-                        if let Some(found) = tex_entries.iter().find(|t| t.name_low.contains(kw)) {
-                            matched_key = Some(found.key.clone());
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // 3. Final fallback: first decoded texture in the bundle.
-            if matched_key.is_none() {
-                matched_key = tex_entries.first().map(|t| t.key.clone());
-            }
-
-            meshes.push((mesh_name, mesh, matched_key));
-        }
-
-        let textures: HashMap<String, Arc<DecodedGim>> =
-            tex_entries.into_iter().map(|t| (t.key, t.img)).collect();
-
-        let bundle = Arc::new(Gen3PhyreModelBundle {
+        let bundle = Arc::new(Gen3PhyreMotionBundle {
             bundle_name: norm.clone(),
-            meshes,
-            textures,
+            body_anim,
+            hair_anim,
+            face_anim,
         });
-        self.gen3_model_cache.insert(norm, Arc::clone(&bundle));
+        self.gen3_motion_cache.insert(norm, Arc::clone(&bundle));
         Ok(Some(bundle))
     }
 
@@ -2567,7 +2675,14 @@ impl SceneAssetResolver {
             }));
         }
         if let Some(ref bank) = self.se_bank {
-            return inspect_bank_entry(vfs, bank, se_id as usize, label.as_deref());
+            return inspect_bank_entry_cached(
+                vfs,
+                bank,
+                se_id as usize,
+                label.as_deref(),
+                &self.bank_index_cache,
+                &self.verified_audio_headers,
+            );
         }
         Ok(None)
     }
@@ -2605,7 +2720,13 @@ impl SceneAssetResolver {
             }));
         }
         if let Some(ref bank) = self.se_bank {
-            return decode_bank_entry(vfs, bank, se_id as usize, label.as_deref());
+            return decode_bank_entry_cached(
+                vfs,
+                bank,
+                se_id as usize,
+                label.as_deref(),
+                &self.bank_index_cache,
+            );
         }
         Ok(None)
     }
@@ -2619,7 +2740,7 @@ impl SceneAssetResolver {
         let Some(ref bank) = self.gen3_comment_bank else {
             return Ok(None);
         };
-        decode_bank_entry(vfs, bank, track_id as usize, None)
+        decode_bank_entry_cached(vfs, bank, track_id as usize, None, &self.bank_index_cache)
     }
 
     /// Decodes (and caches) the GIM texture(s) for a visual layer command (`OP 204..220`).
@@ -3235,41 +3356,43 @@ impl SceneAssetResolver {
     }
 
     /// Resolves the real Title Screen logo GIM (`sg_title_logo.gim.gz`, `image_block_title.dat/logo.gim.gz`,
-    /// `first.dat/image_sharing/sg_logo.gim.gz`, `first.dat/logo/tt_guyzware.gim`, or Gen 3.0 `logo.dat`).
+    /// `first.dat/image_sharing/sg_logo.gim.gz`, `first.dat/logo/tt_guyzware.gim`, or Gen 3.0 `title.dat/title_unique_image.dat/title_logo_*.dds.phyre`).
     pub fn resolve_title_logo(&mut self, vfs: &mut MountedVfs) -> Result<Option<ResolvedGimAsset>> {
         if self.generation == EngineGeneration::Gen3_0 {
-            if let Some(entries) = self.containers.get("logo").cloned() {
-                if let Some((idx, entry)) = entries.iter().enumerate().find(|(_, e)| {
-                    let low = e.name.to_ascii_lowercase();
-                    low.contains("logo") || low.contains("title")
-                }) {
-                    if let Ok(asset) = self.load_indexed_gim(vfs, "logo", idx, entry) {
-                        return Ok(Some(asset));
-                    }
-                }
-            }
-            if let Ok(first) = vfs.first_dat() {
-                if let Ok(logo) = first.open_nested("logo") {
-                    for (i, e) in logo.entries().iter().enumerate() {
-                        let low = e.name.to_ascii_lowercase();
-                        if low.ends_with(".dds.phyre")
-                            || low.ends_with(".tga.phyre")
-                            || low.ends_with(".gim")
-                            || low.ends_with(".gim.gz")
-                        {
-                            let raw = logo.entry_bytes(i)?.to_vec();
-                            if let Ok(layers) = decode_gim_or_bundle(&e.name, &raw) {
-                                if !layers.is_empty() {
-                                    return Ok(Some(ResolvedGimAsset {
-                                        path: format!("first.dat/logo/{}", e.name),
-                                        layers: Arc::new(layers),
-                                    }));
-                                }
-                            }
+            let found_title_logo: Option<SeekmapEntry> = vfs.seekmap().and_then(|map| {
+                let mut candidates: Vec<SeekmapEntry> = map
+                    .leaf_entries()
+                    .filter(|e| {
+                        let path = e.path.to_ascii_lowercase();
+                        let name = e.name.to_ascii_lowercase();
+                        path.contains("title.dat/")
+                            && name.starts_with("title_logo")
+                            && (name.ends_with(".dds.phyre") || name.ends_with(".tga.phyre"))
+                    })
+                    .cloned()
+                    .collect();
+                candidates.sort_by(|a, b| a.name.cmp(&b.name));
+                candidates
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case("title_logo_1.dds.phyre"))
+                    .cloned()
+                    .or_else(|| candidates.into_iter().next())
+            });
+            if let Some(entry) = found_title_logo {
+                if let Ok(raw) = vfs.read_seekmap_entry(&entry) {
+                    if let Ok(layers) = decode_gim_or_bundle(&entry.name, &raw) {
+                        if !layers.is_empty() {
+                            return Ok(Some(ResolvedGimAsset {
+                                path: entry.path,
+                                layers: Arc::new(layers),
+                            }));
                         }
                     }
                 }
             }
+            // Never fall back to `first.dat/logo` on Gen 3.0 — it contains opaque splash/warning
+            // cards (`cero`, `tt00_bannamu`, ..., `tt04_attention`) rather than a game logo.
+            return Ok(None);
         }
         let preferred_seekmap = ["sg_title_logo.gim.gz", "logo.gim.gz"];
         let found_entry: Option<SeekmapEntry> = vfs.seekmap().and_then(|map| {
@@ -3380,7 +3503,7 @@ impl SceneAssetResolver {
             umd_path: bank_path.to_string(),
             is_afs,
         };
-        decode_bank_entry(vfs, &bank, index, label)
+        decode_bank_entry_cached(vfs, &bank, index, label, &self.bank_index_cache)
     }
 
     /// Decodes a GIM (or GPDA GIM bundle) by exact seekmap path (used by Gallery CG viewer, Card Album, Clock Mode).
@@ -3450,7 +3573,14 @@ impl SceneAssetResolver {
         let Some(bank) = bank else {
             return Ok(None);
         };
-        inspect_bank_entry(vfs, bank, track_id as usize, None)
+        inspect_bank_entry_cached(
+            vfs,
+            bank,
+            track_id as usize,
+            None,
+            &self.bank_index_cache,
+            &self.verified_audio_headers,
+        )
     }
 
     /// Decodes a BGM track to interleaved PCM16 with sample-accurate loop points.
@@ -3464,7 +3594,7 @@ impl SceneAssetResolver {
         let Some(bank) = bank else {
             return Ok(None);
         };
-        decode_bank_entry(vfs, bank, track_id as usize, None)
+        decode_bank_entry_cached(vfs, bank, track_id as usize, None, &self.bank_index_cache)
     }
 
     /// Inspects the CRI audio header for a sound effect (`OP 604`) via `selist.txt` + `se.afs`/`se.awb`/`first.dat/systemse` (or `SE.CPK` for `CpkAno`).
@@ -3482,7 +3612,14 @@ impl SceneAssetResolver {
             .cloned();
 
         if let Some(ref bank) = self.se_bank {
-            if let Some(hdr) = inspect_bank_entry(vfs, bank, se_id as usize, label.as_deref())? {
+            if let Some(hdr) = inspect_bank_entry_cached(
+                vfs,
+                bank,
+                se_id as usize,
+                label.as_deref(),
+                &self.bank_index_cache,
+                &self.verified_audio_headers,
+            )? {
                 return Ok(Some(hdr));
             }
         }
@@ -3512,7 +3649,13 @@ impl SceneAssetResolver {
             .cloned();
 
         if let Some(ref bank) = self.se_bank {
-            if let Some(track) = decode_bank_entry(vfs, bank, se_id as usize, label.as_deref())? {
+            if let Some(track) = decode_bank_entry_cached(
+                vfs,
+                bank,
+                se_id as usize,
+                label.as_deref(),
+                &self.bank_index_cache,
+            )? {
                 return Ok(Some(track));
             }
         }
@@ -3536,7 +3679,14 @@ impl SceneAssetResolver {
         let Some(ref bank) = self.voice_bank else {
             return Ok(None);
         };
-        inspect_bank_entry(vfs, bank, voice_id as usize, None)
+        inspect_bank_entry_cached(
+            vfs,
+            bank,
+            voice_id as usize,
+            None,
+            &self.bank_index_cache,
+            &self.verified_audio_headers,
+        )
     }
 
     /// Decodes a voiced dialogue clip (`voice_id` -> `voice.afs`/`voice.awb`) to PCM16.
@@ -3548,7 +3698,7 @@ impl SceneAssetResolver {
         let Some(ref bank) = self.voice_bank else {
             return Ok(None);
         };
-        decode_bank_entry(vfs, bank, voice_id as usize, None)
+        decode_bank_entry_cached(vfs, bank, voice_id as usize, None, &self.bank_index_cache)
     }
 
     fn pick_bgm_bank(&self, channel: u8) -> Option<&AudioBankRef> {
@@ -4099,6 +4249,458 @@ pub fn decode_gim_bundle_with_layout(
     }
 }
 
+struct DecodedBundleTex {
+    key: String,
+    name_low: String,
+    header_low: String,
+    raw_len: usize,
+    img: Arc<DecodedGim>,
+}
+
+fn infer_gen3_part_role(mesh_name: &str, is_stage: bool) -> Gen3PhyrePartRole {
+    if is_stage {
+        return Gen3PhyrePartRole::Stage;
+    }
+    let stem = mesh_name
+        .trim()
+        .trim_end_matches(".phyre")
+        .trim_end_matches(".dae");
+    if let Some((_, bone)) = stem.split_once('+') {
+        let bone = bone.trim();
+        if !bone.is_empty() {
+            return Gen3PhyrePartRole::Accessory {
+                attach_bone: bone.to_string(),
+            };
+        }
+    }
+    let low = stem.to_ascii_lowercase();
+    if low.ends_with("_body") || low.contains("_body_") {
+        Gen3PhyrePartRole::Body
+    } else if low.ends_with("_hair") || low.contains("_hair_") {
+        Gen3PhyrePartRole::Hair
+    } else if low.ends_with("_face") || low.contains("_base_face") {
+        Gen3PhyrePartRole::Face
+    } else {
+        Gen3PhyrePartRole::Other
+    }
+}
+
+fn should_keep_gen3_mesh(bundle_norm: &str, mesh_name: &str, is_stage: bool) -> bool {
+    if is_stage {
+        return true;
+    }
+    let stem = mesh_name
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches(".phyre")
+        .trim_end_matches(".dae")
+        .to_string();
+    if stem.contains('+') {
+        return true;
+    }
+    // Exact bundle prefix matches (e.g. `kirino_uni_a_body`, `kirino_uni_a_hair`).
+    if stem == format!("{bundle_norm}_body") || stem == format!("{bundle_norm}_hair") {
+        return true;
+    }
+    // Bare-foot `_h` suffix bundles (e.g. `kanako_clo_b_h` matching `kanako_clo_b_body`/`_hair`).
+    if let Some(base) = bundle_norm.strip_suffix("_h") {
+        if stem == format!("{base}_body") || stem == format!("{base}_hair") {
+            return true;
+        }
+    }
+    // Shared heroine face mesh (e.g. `kirino_base_face` for `kirino_*`).
+    if let Some(heroine_prefix) = bundle_norm.split('_').next() {
+        if stem == format!("{heroine_prefix}_base_face") || stem == format!("{heroine_prefix}_face")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn match_gen3_texture_key(tex_ref: &str, tex_entries: &[DecodedBundleTex]) -> Option<String> {
+    let ref_norm = tex_ref.trim().replace('\\', "/").to_ascii_lowercase();
+    let ref_clean = ref_norm.trim_start_matches("./").trim_start_matches("../");
+    if ref_clean.is_empty() {
+        return None;
+    }
+    // 1. Exact embedded subpath match (disambiguates duplicate `kirino_base_face.dds.phyre`).
+    if let Some(found) = tex_entries
+        .iter()
+        .filter(|t| t.header_low.contains(ref_clean))
+        .max_by_key(|t| t.raw_len)
+    {
+        return Some(found.key.clone());
+    }
+    // 2. Match trailing filename + parent dir hint (e.g. `kirino_face/sourceimages/kirino_base_face.dds`).
+    let ref_tail = ref_clean
+        .rsplit_once('/')
+        .map(|(dir, file)| {
+            let parent = dir.rsplit('/').next().unwrap_or(dir);
+            format!("{parent}/{file}")
+        })
+        .unwrap_or_else(|| ref_clean.to_string());
+    if let Some(found) = tex_entries
+        .iter()
+        .filter(|t| t.header_low.contains(&ref_tail))
+        .max_by_key(|t| t.raw_len)
+    {
+        return Some(found.key.clone());
+    }
+    // 3. Stem match, preferring highest-resolution/mip count entry when duplicated.
+    let ref_stem = ref_clean
+        .rsplit('/')
+        .next()
+        .unwrap_or(ref_clean)
+        .trim_end_matches(".phyre")
+        .trim_end_matches(".dds")
+        .trim_end_matches(".tga")
+        .trim_end_matches(".png");
+    if let Some(found) = tex_entries
+        .iter()
+        .filter(|t| {
+            let t_stem = t
+                .name_low
+                .trim_end_matches(".phyre")
+                .trim_end_matches(".dds")
+                .trim_end_matches(".tga")
+                .trim_end_matches(".png");
+            t_stem == ref_stem
+        })
+        .max_by_key(|t| t.raw_len)
+    {
+        return Some(found.key.clone());
+    }
+    tex_entries
+        .iter()
+        .filter(|t| t.header_low.contains(ref_stem))
+        .max_by_key(|t| t.raw_len)
+        .map(|t| t.key.clone())
+}
+
+fn decode_gen3_phyre_gpda_bundle(
+    norm: &str,
+    dec_bundle: &[u8],
+    is_stage: bool,
+) -> Result<Option<Gen3PhyreModelBundle>> {
+    let gpda = GpdaArchive::parse(dec_bundle)?;
+    let mut tex_entries: Vec<DecodedBundleTex> = Vec::new();
+    let mut all_meshes: Vec<(String, Arc<PhyreMesh>)> = Vec::new();
+
+    for (idx, e) in gpda.entries().iter().enumerate() {
+        let payload = gpda.entry_bytes(idx)?;
+        if payload.is_empty() {
+            continue;
+        }
+        let dec = maybe_gunzip(payload)?;
+        let name_low = e.name.to_ascii_lowercase();
+        if name_low.ends_with(".dds.phyre") || name_low.ends_with(".tga.phyre") {
+            if let Ok(gim) = decode_phyre_texture_as_gim(&dec) {
+                let meta_len = dec.len().min(8192);
+                let header_low = String::from_utf8_lossy(&dec[..meta_len])
+                    .replace('\\', "/")
+                    .to_ascii_lowercase();
+                let key = format!("phyre:{norm}:{idx}:{}", e.name);
+                tex_entries.push(DecodedBundleTex {
+                    key,
+                    name_low,
+                    header_low,
+                    raw_len: dec.len(),
+                    img: Arc::new(gim),
+                });
+            }
+        } else if name_low.ends_with(".dae.phyre") || is_phyre_mesh(&dec) {
+            if let Ok(mesh) = decode_phyre_mesh(&dec) {
+                if !mesh.submeshes.is_empty() {
+                    all_meshes.push((e.name.clone(), Arc::new(mesh)));
+                }
+            }
+        } else if is_phyre(&dec) {
+            if let Ok(gim) = decode_phyre_texture_as_gim(&dec) {
+                let meta_len = dec.len().min(8192);
+                let header_low = String::from_utf8_lossy(&dec[..meta_len])
+                    .replace('\\', "/")
+                    .to_ascii_lowercase();
+                let key = format!("phyre:{norm}:{idx}:{}", e.name);
+                tex_entries.push(DecodedBundleTex {
+                    key,
+                    name_low,
+                    header_low,
+                    raw_len: dec.len(),
+                    img: Arc::new(gim),
+                });
+            } else if let Ok(mesh) = decode_phyre_mesh(&dec) {
+                if !mesh.submeshes.is_empty() {
+                    all_meshes.push((e.name.clone(), Arc::new(mesh)));
+                }
+            }
+        }
+    }
+
+    if all_meshes.is_empty() {
+        return Ok(None);
+    }
+
+    // Filter out embedded fallback costumes (e.g. `uni_b` in `kirino_uni_a.dat`, `whi` in `kanako_bla.dat`).
+    let mut raw_meshes: Vec<(String, Arc<PhyreMesh>)> = all_meshes
+        .iter()
+        .filter(|(name, _)| should_keep_gen3_mesh(norm, name, is_stage))
+        .cloned()
+        .collect();
+    if raw_meshes.is_empty() {
+        raw_meshes = all_meshes;
+    }
+
+    // Ensure deterministic draw order: Body -> Hair -> Face -> Accessory -> Stage -> Other.
+    raw_meshes.sort_by_key(|(name, _)| match infer_gen3_part_role(name, is_stage) {
+        Gen3PhyrePartRole::Stage => 0u8,
+        Gen3PhyrePartRole::Body => 1,
+        Gen3PhyrePartRole::Hair => 2,
+        Gen3PhyrePartRole::Face => 3,
+        Gen3PhyrePartRole::Accessory { .. } => 4,
+        Gen3PhyrePartRole::Other => 5,
+    });
+
+    let mut meshes = Vec::with_capacity(raw_meshes.len());
+    let mut parts = Vec::with_capacity(raw_meshes.len());
+    for (mesh_name, mesh) in raw_meshes {
+        let role = infer_gen3_part_role(&mesh_name, is_stage);
+        let mesh_low = mesh_name.to_ascii_lowercase();
+
+        // Fallback default texture key for legacy callers or segments missing resolved refs.
+        let mut default_texture_key: Option<String> = None;
+        for tex_ref in &mesh.texture_refs {
+            if let Some(k) = match_gen3_texture_key(tex_ref, &tex_entries) {
+                default_texture_key = Some(k);
+                break;
+            }
+        }
+        if default_texture_key.is_none() {
+            for kw in ["hair", "face", "eye", "body", "cloth", "uni", "clo"] {
+                if mesh_low.contains(kw) {
+                    if let Some(found) = tex_entries
+                        .iter()
+                        .filter(|t| t.name_low.contains(kw))
+                        .max_by_key(|t| t.raw_len)
+                    {
+                        default_texture_key = Some(found.key.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        if default_texture_key.is_none() {
+            default_texture_key = tex_entries.first().map(|t| t.key.clone());
+        }
+
+        // Exact per-segment texture binding via `sub.resolved_texture_ref`.
+        let mut segment_textures = Vec::with_capacity(mesh.submeshes.len());
+        for sub in &mesh.submeshes {
+            let seg_key = sub
+                .resolved_texture_ref
+                .as_deref()
+                .and_then(|r| match_gen3_texture_key(r, &tex_entries))
+                .or_else(|| {
+                    mesh.materials
+                        .iter()
+                        .find(|m| m.material_index == sub.material_index)
+                        .and_then(|m| m.texture_ref.as_deref())
+                        .and_then(|r| match_gen3_texture_key(r, &tex_entries))
+                })
+                .or_else(|| default_texture_key.clone());
+            segment_textures.push(seg_key);
+        }
+
+        meshes.push((
+            mesh_name.clone(),
+            Arc::clone(&mesh),
+            default_texture_key.clone(),
+        ));
+        parts.push(Gen3PhyrePart {
+            mesh_name,
+            role,
+            mesh,
+            segment_textures,
+            default_texture_key,
+        });
+    }
+
+    let textures: HashMap<String, Arc<DecodedGim>> =
+        tex_entries.into_iter().map(|t| (t.key, t.img)).collect();
+
+    Ok(Some(Gen3PhyreModelBundle {
+        bundle_name: norm.to_string(),
+        meshes,
+        parts,
+        textures,
+    }))
+}
+
+fn load_cached_bank_index(
+    vfs: &MountedVfs,
+    bank: &AudioBankRef,
+    cache: &Mutex<HashMap<String, Arc<CachedBankIndex>>>,
+) -> Result<Arc<CachedBankIndex>> {
+    if let Ok(guard) = cache.lock() {
+        if let Some(idx) = guard.get(&bank.umd_path) {
+            return Ok(Arc::clone(idx));
+        }
+    }
+    let reader = vfs.open_umd_reader(&bank.umd_path)?;
+    let kind = if bank.is_afs {
+        let afs = AfsReader::open(reader)?;
+        CachedBankKind::Afs(afs.entries().to_vec())
+    } else {
+        let awb = AwbReader::open(reader)?;
+        let entries = awb.entries().to_vec();
+        let mut cue_to_idx = HashMap::with_capacity(entries.len());
+        for (i, e) in entries.iter().enumerate() {
+            cue_to_idx.entry(e.cue_id).or_insert(i);
+        }
+        CachedBankKind::Awb {
+            entries,
+            cue_to_idx,
+        }
+    };
+    let index = Arc::new(CachedBankIndex { kind });
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(bank.umd_path.clone(), Arc::clone(&index));
+    }
+    Ok(index)
+}
+
+fn read_reader_range<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    len: usize,
+) -> std::io::Result<Vec<u8>> {
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn resolve_cached_awb_index(
+    entries: &[AwbEntry],
+    cue_to_idx: &HashMap<u32, usize>,
+    id: usize,
+) -> Option<usize> {
+    if id < entries.len() && entries[id].cue_id as usize == id {
+        return Some(id);
+    }
+    if let Ok(cue) = u32::try_from(id) {
+        if let Some(&idx) = cue_to_idx.get(&cue) {
+            return Some(idx);
+        }
+    }
+    if id < entries.len() {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+fn inspect_bank_entry_cached(
+    vfs: &MountedVfs,
+    bank: &AudioBankRef,
+    id: usize,
+    override_label: Option<&str>,
+    index_cache: &Mutex<HashMap<String, Arc<CachedBankIndex>>>,
+    header_cache: &Mutex<HashMap<(String, u32), ResolvedAudioHeader>>,
+) -> Result<Option<ResolvedAudioHeader>> {
+    if let Ok(cue_u32) = u32::try_from(id) {
+        if let Ok(guard) = header_cache.lock() {
+            if let Some(cached) = guard.get(&(bank.umd_path.clone(), cue_u32)) {
+                return Ok(Some(cached.clone()));
+            }
+        }
+    }
+    let idx = load_cached_bank_index(vfs, bank, index_cache)?;
+    let (offset, read_len, label) = match &idx.kind {
+        CachedBankKind::Afs(entries) => {
+            let Some(e) = entries.get(id) else {
+                return Ok(None);
+            };
+            let label = override_label
+                .map(str::to_string)
+                .or_else(|| e.name.clone())
+                .unwrap_or_else(|| format!("track_{id:05}"));
+            (e.offset as u64, (e.size as usize).min(2048), label)
+        }
+        CachedBankKind::Awb {
+            entries,
+            cue_to_idx,
+        } => {
+            let Some(entry_idx) = resolve_cached_awb_index(entries, cue_to_idx, id) else {
+                return Ok(None);
+            };
+            let e = &entries[entry_idx];
+            let label = override_label
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("cue_{:05}", e.cue_id));
+            (e.offset, (e.size as usize).min(2048), label)
+        }
+    };
+    let mut reader = vfs.open_umd_reader(&bank.umd_path)?;
+    let prefix = read_reader_range(&mut reader, offset, read_len)?;
+    let info = inspect_audio(&prefix)?;
+    let resolved = ResolvedAudioHeader {
+        bank_path: bank.umd_path.clone(),
+        track_label: label,
+        info,
+    };
+    if let Ok(cue_u32) = u32::try_from(id) {
+        if let Ok(mut guard) = header_cache.lock() {
+            guard.insert((bank.umd_path.clone(), cue_u32), resolved.clone());
+        }
+    }
+    Ok(Some(resolved))
+}
+
+fn decode_bank_entry_cached(
+    vfs: &MountedVfs,
+    bank: &AudioBankRef,
+    id: usize,
+    override_label: Option<&str>,
+    index_cache: &Mutex<HashMap<String, Arc<CachedBankIndex>>>,
+) -> Result<Option<ResolvedAudioTrack>> {
+    let idx = load_cached_bank_index(vfs, bank, index_cache)?;
+    let (offset, read_len, label) = match &idx.kind {
+        CachedBankKind::Afs(entries) => {
+            let Some(e) = entries.get(id) else {
+                return Ok(None);
+            };
+            let label = override_label
+                .map(str::to_string)
+                .or_else(|| e.name.clone())
+                .unwrap_or_else(|| format!("track_{id:05}"));
+            (e.offset as u64, e.size as usize, label)
+        }
+        CachedBankKind::Awb {
+            entries,
+            cue_to_idx,
+        } => {
+            let Some(entry_idx) = resolve_cached_awb_index(entries, cue_to_idx, id) else {
+                return Ok(None);
+            };
+            let e = &entries[entry_idx];
+            let label = override_label
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("cue_{:05}", e.cue_id));
+            (e.offset, e.size as usize, label)
+        }
+    };
+    let mut reader = vfs.open_umd_reader(&bank.umd_path)?;
+    let raw = read_reader_range(&mut reader, offset, read_len)?;
+    let decoded = decode_audio(&raw)?;
+    Ok(Some(ResolvedAudioTrack {
+        bank_path: bank.umd_path.clone(),
+        track_label: label,
+        decoded,
+    }))
+}
+
+#[allow(dead_code)]
 fn inspect_bank_entry(
     vfs: &MountedVfs,
     bank: &AudioBankRef,
@@ -4142,6 +4744,7 @@ fn inspect_bank_entry(
     }
 }
 
+#[allow(dead_code)]
 fn decode_bank_entry(
     vfs: &MountedVfs,
     bank: &AudioBankRef,
@@ -4538,5 +5141,135 @@ mod ano_tests {
             &p2.layers[e1_b2].rgba[0..4],
             &[152, 344u32 as u8, 0xAA, 0xFF]
         );
+    }
+
+    #[test]
+    fn gen3_bundle_filter_and_duplicate_face_texture_disambiguation() {
+        // Fallback costumes embedded inside `kirino_uni_a.dat` and `kanako_bla.dat` must be excluded.
+        assert!(should_keep_gen3_mesh(
+            "kirino_uni_a",
+            "kirino_uni_a_body.dae.phyre",
+            false
+        ));
+        assert!(should_keep_gen3_mesh(
+            "kirino_uni_a",
+            "kirino_uni_a_hair.dae.phyre",
+            false
+        ));
+        assert!(should_keep_gen3_mesh(
+            "kirino_uni_a",
+            "kirino_base_face.dae.phyre",
+            false
+        ));
+        assert!(!should_keep_gen3_mesh(
+            "kirino_uni_a",
+            "kirino_uni_b_body.dae.phyre",
+            false
+        ));
+        assert!(!should_keep_gen3_mesh(
+            "kirino_uni_a",
+            "kirino_uni_b_hair.dae.phyre",
+            false
+        ));
+        assert!(should_keep_gen3_mesh(
+            "kanako_bla",
+            "kanako_bla_body.dae.phyre",
+            false
+        ));
+        assert!(!should_keep_gen3_mesh(
+            "kanako_bla",
+            "kanako_whi_body.dae.phyre",
+            false
+        ));
+        assert!(should_keep_gen3_mesh(
+            "kanako_clo_b_h",
+            "kanako_clo_b_body.dae.phyre",
+            false
+        ));
+        assert!(should_keep_gen3_mesh(
+            "kirino_uni_a",
+            "kirino_acce_headphone+head_top.dae.phyre",
+            false
+        ));
+        assert_eq!(
+            infer_gen3_part_role("kanako_mel_stick+palm_r.dae.phyre", false),
+            Gen3PhyrePartRole::Accessory {
+                attach_bone: "palm_r".to_string()
+            }
+        );
+
+        let dummy_img = Arc::new(DecodedGim {
+            width: 1,
+            height: 1,
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            rgba: vec![255, 255, 255, 255],
+            file_info: None,
+        });
+        let textures = vec![
+            DecodedBundleTex {
+                key: "uni_b_face".into(),
+                name_low: "kirino_base_face.dds.phyre".into(),
+                header_low: "mysis/chara/kirino/kirino_uni_b/sourceimages/kirino_base_face.dds"
+                    .into(),
+                raw_len: 10_000,
+                img: Arc::clone(&dummy_img),
+            },
+            DecodedBundleTex {
+                key: "main_face".into(),
+                name_low: "kirino_base_face.dds.phyre".into(),
+                header_low: "mysis/chara/kirino/kirino_face/sourceimages/kirino_base_face.dds"
+                    .into(),
+                raw_len: 1_000_000,
+                img: Arc::clone(&dummy_img),
+            },
+            DecodedBundleTex {
+                key: "facial_face".into(),
+                name_low: "kirino_base_face.dds.phyre".into(),
+                header_low: "mysis/chara/kirino/kirino_facial/sourceimages/kirino_base_face.dds"
+                    .into(),
+                raw_len: 10_000,
+                img: dummy_img,
+            },
+        ];
+        assert_eq!(
+            match_gen3_texture_key(
+                "mysis/chara/kirino/kirino_face/sourceimages/kirino_base_face.dds",
+                &textures
+            )
+            .as_deref(),
+            Some("main_face")
+        );
+        // Stem fallback prefers highest-resolution entry.
+        assert_eq!(
+            match_gen3_texture_key("kirino_base_face.dds", &textures).as_deref(),
+            Some("main_face")
+        );
+    }
+
+    #[test]
+    fn cached_awb_index_lookup_matches_cue_id_and_positional_fallback() {
+        let entries = vec![
+            AwbEntry {
+                index: 0,
+                cue_id: 10,
+                offset: 128,
+                size: 64,
+            },
+            AwbEntry {
+                index: 1,
+                cue_id: 25,
+                offset: 192,
+                size: 64,
+            },
+        ];
+        let mut cue_to_idx = HashMap::new();
+        for (i, e) in entries.iter().enumerate() {
+            cue_to_idx.entry(e.cue_id).or_insert(i);
+        }
+        assert_eq!(resolve_cached_awb_index(&entries, &cue_to_idx, 25), Some(1));
+        assert_eq!(resolve_cached_awb_index(&entries, &cue_to_idx, 10), Some(0));
+        assert_eq!(resolve_cached_awb_index(&entries, &cue_to_idx, 1), Some(1));
+        assert_eq!(resolve_cached_awb_index(&entries, &cue_to_idx, 99), None);
     }
 }

@@ -88,6 +88,33 @@ impl UsmChunkKind {
     }
 }
 
+/// Parsed `@ALP` alpha-plane stream metadata from its `VIDEO_HDRINFO` `@UTF` header chunk.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct UsmAlphaInfo {
+    pub width: u32,
+    pub height: u32,
+    pub fps_num: u32,
+    pub fps_den: u32,
+    pub total_frames: u32,
+    pub codec: Option<UsmVideoCodec>,
+    /// `alpha_type` column from `@ALP` `VIDEO_HDRINFO` (`1` = separate matte/alpha stream).
+    pub alpha_type: u8,
+    /// `color_space` column from `@ALP` `VIDEO_HDRINFO`.
+    pub color_space: u8,
+    pub channel: u8,
+}
+
+impl UsmAlphaInfo {
+    /// Returns the alpha stream frame rate in frames per second (`0.0` when unset).
+    pub fn fps(&self) -> f64 {
+        if self.fps_num > 0 && self.fps_den > 0 {
+            f64::from(self.fps_num) / f64::from(self.fps_den)
+        } else {
+            0.0
+        }
+    }
+}
+
 /// Parsed container and stream metadata gathered from CRI Sofdec2 header chunks.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct UsmInfo {
@@ -103,6 +130,8 @@ pub struct UsmInfo {
     pub audio_channels: u8,
     pub audio_total_samples: u32,
     pub has_alpha: bool,
+    #[serde(default)]
+    pub alpha_info: Option<UsmAlphaInfo>,
     pub filenames: Vec<String>,
 }
 
@@ -208,6 +237,10 @@ struct ChunkEntry {
     next_pos: u64,
 }
 
+/// Concatenated elementary streams extracted from a CRI Sofdec2 container:
+/// `(video_bytes, audio_bytes, optional_alpha_bytes)`.
+pub type UsmStreamsWithAlpha = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+
 /// Streaming demuxer for CRI Sofdec2 `.usm` (`CRID`) video containers.
 pub struct UsmDemuxer<R: Read + Seek> {
     reader: BufReader<R>,
@@ -247,7 +280,9 @@ impl<R: Read + Seek> UsmDemuxer<R> {
         let mut pos = 0u64;
         let mut saw_sfv = false;
         let mut saw_sfa = false;
+        let mut saw_alp = false;
         let mut crid_lists_sfa = false;
+        let mut crid_lists_alp = false;
         let mut first_video_frame_rate = 0u32;
 
         while pos < file_len && pos < HEADER_SCAN_LIMIT {
@@ -270,7 +305,7 @@ impl<R: Read + Seek> UsmDemuxer<R> {
                 if hdr.magic == *b"@SFV" && first_video_frame_rate == 0 && hdr.frame_rate != 0 {
                     first_video_frame_rate = hdr.frame_rate;
                 }
-                if saw_sfv && (saw_sfa || !crid_lists_sfa) {
+                if saw_sfv && (saw_sfa || !crid_lists_sfa) && (saw_alp || !crid_lists_alp) {
                     break;
                 }
                 reader.seek(SeekFrom::Start(next_pos))?;
@@ -301,6 +336,7 @@ impl<R: Read + Seek> UsmDemuxer<R> {
                                     if (stmid as u32).to_be_bytes() == *b"@SFA" {
                                         crid_lists_sfa = true;
                                     } else if (stmid as u32).to_be_bytes() == *b"@ALP" {
+                                        crid_lists_alp = true;
                                         info.has_alpha = true;
                                     }
                                 }
@@ -320,9 +356,16 @@ impl<R: Read + Seek> UsmDemuxer<R> {
                         }
                         b"@ALP" => {
                             info.has_alpha = true;
+                            saw_alp = true;
+                            if let Some(row) = rows.first() {
+                                apply_alp_metadata(&mut info, row, hdr.channel_number);
+                            }
                         }
                         _ => {}
                     }
+                } else if hdr.magic == *b"@ALP" {
+                    info.has_alpha = true;
+                    saw_alp = true;
                 }
             }
 
@@ -425,16 +468,41 @@ impl<R: Read + Seek> UsmDemuxer<R> {
         self.extract_single_stream(b"@SFA")
     }
 
+    /// Extracts concatenated elementary stream bytes for the first alpha (`@ALP`) channel,
+    /// returning `Ok(None)` when the container has no `@ALP` elementary stream payload.
+    /// Resets the cursor to `0` before scanning.
+    pub fn extract_alpha_stream(&mut self) -> Result<Option<Vec<u8>>> {
+        let bytes = self.extract_single_stream(b"@ALP")?;
+        if bytes.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(bytes))
+        }
+    }
+
     /// Extracts `(video_bytes, audio_bytes)` in a single streaming pass over the container.
     ///
     /// Resets the cursor to `0` before scanning and keeps only the first seen channel for each
     /// stream kind so multi-track containers are not interleaved.
     pub fn extract_elementary_streams(&mut self) -> Result<(Vec<u8>, Vec<u8>)> {
+        let (video, audio, _alpha) = self.extract_elementary_streams_with_alpha()?;
+        Ok((video, audio))
+    }
+
+    /// Extracts `(video_bytes, audio_bytes, alpha_bytes)` in a single streaming pass over the
+    /// container.
+    ///
+    /// Resets the cursor to `0` before scanning and keeps only the first seen channel for each
+    /// stream kind so multi-track containers are not interleaved. `alpha_bytes` is `None` when
+    /// no `@ALP` payload chunks are present.
+    pub fn extract_elementary_streams_with_alpha(&mut self) -> Result<UsmStreamsWithAlpha> {
         self.reset()?;
         let mut video = Vec::new();
         let mut audio = Vec::new();
+        let mut alpha = Vec::new();
         let mut video_ch: Option<u8> = None;
         let mut audio_ch: Option<u8> = None;
+        let mut alpha_ch: Option<u8> = None;
 
         while let Some(entry) = self.read_next_header()? {
             if entry.hdr.payload_type() == 0 && entry.payload_len > 0 {
@@ -446,6 +514,10 @@ impl<R: Read + Seek> UsmDemuxer<R> {
                     && *audio_ch.get_or_insert(entry.hdr.channel_number) == entry.hdr.channel_number
                 {
                     Some(&mut audio)
+                } else if entry.hdr.magic == *b"@ALP"
+                    && *alpha_ch.get_or_insert(entry.hdr.channel_number) == entry.hdr.channel_number
+                {
+                    Some(&mut alpha)
                 } else {
                     None
                 };
@@ -464,7 +536,8 @@ impl<R: Read + Seek> UsmDemuxer<R> {
             self.pos = entry.next_pos;
         }
 
-        Ok((video, audio))
+        let alpha_opt = if alpha.is_empty() { None } else { Some(alpha) };
+        Ok((video, audio, alpha_opt))
     }
 
     fn extract_single_stream(&mut self, magic: &[u8; 4]) -> Result<Vec<u8>> {
@@ -555,6 +628,84 @@ fn apply_sfa_metadata(info: &mut UsmInfo, row: &UtfRow) {
     }
     if let Some(samples) = utf_get_u64(row, "total_samples") {
         info.audio_total_samples = samples as u32;
+    }
+}
+
+fn apply_alp_metadata(info: &mut UsmInfo, row: &UtfRow, channel: u8) {
+    let mut alpha = UsmAlphaInfo {
+        channel,
+        ..UsmAlphaInfo::default()
+    };
+    if let Some(w) = utf_get_u64(row, "width")
+        .filter(|&v| v > 0)
+        .or_else(|| utf_get_u64(row, "mat_width").filter(|&v| v > 0))
+    {
+        alpha.width = w as u32;
+    }
+    if let Some(h) = utf_get_u64(row, "height")
+        .filter(|&v| v > 0)
+        .or_else(|| utf_get_u64(row, "mat_height").filter(|&v| v > 0))
+    {
+        alpha.height = h as u32;
+    }
+    if let Some(frames) = utf_get_u64(row, "total_frames") {
+        alpha.total_frames = frames as u32;
+    }
+    if let Some(n) = utf_get_u64(row, "framerate_n") {
+        alpha.fps_num = n as u32;
+    }
+    if let Some(d) = utf_get_u64(row, "framerate_d") {
+        alpha.fps_den = d as u32;
+    }
+    if let Some(codec) = utf_get_u64(row, "mpeg_codec") {
+        alpha.codec = Some(UsmVideoCodec::from_code(codec as u8));
+    }
+    if let Some(alpha_type) = utf_get_u64(row, "alpha_type") {
+        alpha.alpha_type = alpha_type as u8;
+    }
+    if let Some(color_space) = utf_get_u64(row, "color_space") {
+        alpha.color_space = color_space as u8;
+    }
+    info.has_alpha = true;
+    info.alpha_info = Some(alpha);
+}
+
+#[inline]
+fn scale_alpha_sample(y: u8, full_range: bool) -> u8 {
+    if full_range {
+        y
+    } else {
+        ((u32::from(y.saturating_sub(16)) * 255) / 219).min(255) as u8
+    }
+}
+
+/// Applies a decoded 8-bit grayscale luma plane (`@ALP` `Y` channel) into the alpha channel
+/// of an RGBA8 frame buffer.
+///
+/// When `full_range` is `true`, luma samples map directly `[0..=255]`.
+/// When `false`, studio/broadcast range `[16..=235]` is expanded to `[0..=255]`.
+pub fn apply_luma_alpha_to_rgba(rgba: &mut [u8], y_alpha: &[u8], full_range: bool) {
+    let pixels = (rgba.len() / 4).min(y_alpha.len());
+    for i in 0..pixels {
+        rgba[i * 4 + 3] = scale_alpha_sample(y_alpha[i], full_range);
+    }
+}
+
+/// Applies a decoded RGBA8 `@ALP` matte frame onto a destination RGBA8 video frame by converting
+/// each alpha-frame pixel's RGB channels to Rec.601 luma and writing the result into `dst_rgba`
+/// alpha.
+///
+/// For grayscale `@ALP` frames (`R == G == B == Y`), Rec.601 luma matches the raw channel value
+/// identically.
+pub fn apply_rgba_alpha_plane(dst_rgba: &mut [u8], alpha_rgba: &[u8], full_range: bool) {
+    let pixels = (dst_rgba.len() / 4).min(alpha_rgba.len() / 4);
+    for i in 0..pixels {
+        let base = i * 4;
+        let r = u32::from(alpha_rgba[base]);
+        let g = u32::from(alpha_rgba[base + 1]);
+        let b = u32::from(alpha_rgba[base + 2]);
+        let y = ((77 * r + 150 * g + 29 * b + 128) >> 8).min(255) as u8;
+        dst_rgba[base + 3] = scale_alpha_sample(y, full_range);
     }
 }
 
@@ -1139,6 +1290,128 @@ mod tests {
         assert_eq!(info.audio_sample_rate, 48000);
         assert_eq!(info.audio_channels, 2);
         assert!(info.has_alpha);
+    }
+
+    #[test]
+    fn extracts_alpha_stream_metadata_and_composites_rgba() {
+        let crid_utf = build_utf_table_with_strings(
+            "CRIUSF_DIR_STREAM",
+            &[("filename", 0x5A, &[]), ("stmid", 0x54, &[])],
+            Some(("filename", "ending.usm")),
+            u32::from_be_bytes(*b"@ALP").to_be_bytes().to_vec(),
+        );
+
+        let mut sfv_row = Vec::new();
+        sfv_row.extend_from_slice(&1280u32.to_be_bytes());
+        sfv_row.extend_from_slice(&720u32.to_be_bytes());
+        sfv_row.extend_from_slice(&29970u32.to_be_bytes());
+        sfv_row.extend_from_slice(&1000u32.to_be_bytes());
+        sfv_row.extend_from_slice(&2u32.to_be_bytes());
+        sfv_row.push(1u8); // MPEG-1
+        sfv_row.push(0u8); // alpha_type = 0
+        let sfv_utf = build_utf_table(
+            "VIDEO_HDRINFO",
+            &[
+                ("width", 0x54, &[]),
+                ("height", 0x54, &[]),
+                ("framerate_n", 0x54, &[]),
+                ("framerate_d", 0x54, &[]),
+                ("total_frames", 0x54, &[]),
+                ("mpeg_codec", 0x50, &[]),
+                ("alpha_type", 0x50, &[]),
+            ],
+            &sfv_row,
+        );
+
+        let mut alp_row = Vec::new();
+        alp_row.extend_from_slice(&1280u32.to_be_bytes());
+        alp_row.extend_from_slice(&720u32.to_be_bytes());
+        alp_row.extend_from_slice(&29970u32.to_be_bytes());
+        alp_row.extend_from_slice(&1000u32.to_be_bytes());
+        alp_row.extend_from_slice(&2u32.to_be_bytes());
+        alp_row.push(1u8); // MPEG-1
+        alp_row.push(1u8); // alpha_type = 1
+        alp_row.push(0u8); // color_space = 0
+        let alp_utf = build_utf_table(
+            "VIDEO_HDRINFO",
+            &[
+                ("width", 0x54, &[]),
+                ("height", 0x54, &[]),
+                ("framerate_n", 0x54, &[]),
+                ("framerate_d", 0x54, &[]),
+                ("total_frames", 0x54, &[]),
+                ("mpeg_codec", 0x50, &[]),
+                ("alpha_type", 0x50, &[]),
+                ("color_space", 0x50, &[]),
+            ],
+            &alp_row,
+        );
+
+        let mut usm = Vec::new();
+        usm.extend_from_slice(&build_usm_chunk(b"CRID", 0, 1, 0, 30, &crid_utf, 0));
+        usm.extend_from_slice(&build_usm_chunk(b"@SFV", 0, 1, 0, 2997, &sfv_utf, 0));
+        // Put an @SFV payload chunk BEFORE @ALP header to confirm CRID @ALP keeps scanning alive.
+        usm.extend_from_slice(&build_usm_chunk(b"@SFV", 0, 0, 0, 2997, &[0x00, 0x01], 0));
+        usm.extend_from_slice(&build_usm_chunk(b"@ALP", 0, 1, 0, 2997, &alp_utf, 0));
+        usm.extend_from_slice(&build_usm_chunk(b"@ALP", 0, 0, 0, 2997, &[0xAA, 0xBB], 2));
+        usm.extend_from_slice(&build_usm_chunk(b"@SFA", 0, 0, 0, 2997, &[0x80, 0x00], 0));
+        usm.extend_from_slice(&build_usm_chunk(b"@SFV", 0, 0, 100, 2997, &[0x02, 0x03], 0));
+        usm.extend_from_slice(&build_usm_chunk(b"@ALP", 0, 0, 100, 2997, &[0xCC, 0xDD], 0));
+        // Second @ALP channel should be ignored.
+        usm.extend_from_slice(&build_usm_chunk(b"@ALP", 1, 0, 100, 2997, &[0xEE, 0xFF], 0));
+
+        let mut demux = UsmDemuxer::open(Cursor::new(usm)).unwrap();
+        let info = demux.info();
+        assert!(info.has_alpha);
+        let alpha_info = info.alpha_info.as_ref().expect("alpha_info parsed");
+        assert_eq!(alpha_info.width, 1280);
+        assert_eq!(alpha_info.height, 720);
+        assert_eq!(alpha_info.fps_num, 29970);
+        assert_eq!(alpha_info.fps_den, 1000);
+        assert!((alpha_info.fps() - 29.97).abs() < 1e-4);
+        assert_eq!(alpha_info.total_frames, 2);
+        assert_eq!(alpha_info.codec, Some(UsmVideoCodec::Mpeg1));
+        assert_eq!(alpha_info.alpha_type, 1);
+        assert_eq!(alpha_info.color_space, 0);
+        assert_eq!(alpha_info.channel, 0);
+
+        let alpha = demux.extract_alpha_stream().unwrap().expect("alpha bytes");
+        assert_eq!(alpha, vec![0xAA, 0xBB, 0xCC, 0xDD]);
+
+        let (v, a, alp) = demux.extract_elementary_streams_with_alpha().unwrap();
+        assert_eq!(v, vec![0x00, 0x01, 0x02, 0x03]);
+        assert_eq!(a, vec![0x80, 0x00]);
+        assert_eq!(alp.as_deref(), Some([0xAA, 0xBB, 0xCC, 0xDD].as_slice()));
+
+        // Existing USM without @ALP yields None.
+        let mut no_alpha = UsmDemuxer::open(Cursor::new(build_synthetic_usm())).unwrap();
+        assert!(no_alpha.info().alpha_info.is_none());
+        assert!(no_alpha.extract_alpha_stream().unwrap().is_none());
+        let (_, _, none_alp) = no_alpha.extract_elementary_streams_with_alpha().unwrap();
+        assert!(none_alp.is_none());
+
+        // Full-range and studio-range luma compositing.
+        let mut rgba = vec![10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255];
+        apply_luma_alpha_to_rgba(&mut rgba, &[0, 128, 255], true);
+        assert_eq!(rgba[3], 0);
+        assert_eq!(rgba[7], 128);
+        assert_eq!(rgba[11], 255);
+
+        apply_luma_alpha_to_rgba(&mut rgba, &[16, 126, 235], false);
+        assert_eq!(rgba[3], 0);
+        assert!((rgba[7] as i32 - 128).abs() <= 1);
+        assert_eq!(rgba[11], 255);
+
+        let matte = [0, 0, 0, 255, 128, 128, 128, 255, 255, 255, 255, 255];
+        apply_rgba_alpha_plane(&mut rgba, &matte, true);
+        assert_eq!(rgba[3], 0);
+        assert_eq!(rgba[7], 128);
+        assert_eq!(rgba[11], 255);
+
+        let matte_studio = [16, 16, 16, 255, 235, 235, 235, 255];
+        apply_rgba_alpha_plane(&mut rgba, &matte_studio, false);
+        assert_eq!(rgba[3], 0);
+        assert_eq!(rgba[7], 255);
     }
 
     #[test]

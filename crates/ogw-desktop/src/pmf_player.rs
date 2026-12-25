@@ -8,8 +8,8 @@ use std::thread::{self, JoinHandle};
 
 use ogw_vfs::MountedVfs;
 use ogw_video::{
-    is_usm, wrap_psp_atrac3plus_as_oma, PsmfDemuxer, StreamKind, UsmAudioCodec, UsmDemuxer,
-    UsmVideoCodec, PTS_CLOCK_HZ, USM_CHUNK_HEADER_SIZE,
+    apply_luma_alpha_to_rgba, is_usm, wrap_psp_atrac3plus_as_oma, PsmfDemuxer, StreamKind,
+    UsmAlphaInfo, UsmAudioCodec, UsmDemuxer, UsmVideoCodec, PTS_CLOCK_HZ, USM_CHUNK_HEADER_SIZE,
 };
 
 use crate::audio_player::AudioPlayer;
@@ -306,6 +306,7 @@ impl PmfVideoPlayer {
             let height = info.height;
             let fps_arg = format!("{fps_num}/{fps_den}");
             let audio_codec = info.audio_codec;
+            let alpha_info = info.alpha_info.clone();
             let duration_secs = info.duration_secs;
 
             let worker = thread::spawn(move || {
@@ -317,6 +318,7 @@ impl PmfVideoPlayer {
                     width,
                     height,
                     audio_codec,
+                    alpha_info,
                     frame_tx,
                     audio_tx,
                     cancel_worker,
@@ -565,6 +567,7 @@ fn run_usm_decode_pipeline<R: Read + std::io::Seek + Send + 'static>(
     width: u32,
     height: u32,
     audio_codec: Option<UsmAudioCodec>,
+    alpha_info: Option<UsmAlphaInfo>,
     frame_tx: mpsc::SyncSender<DecodedVideoFrame>,
     audio_tx: mpsc::SyncSender<DecodedMovieAudio>,
     cancel: Arc<PmfCancelState>,
@@ -573,8 +576,10 @@ fn run_usm_decode_pipeline<R: Read + std::io::Seek + Send + 'static>(
         return;
     }
 
-    // Extract `@SFV` video and `@SFA` audio elementary streams in a single streaming pass.
-    let Ok((video_es, audio_es)) = demuxer.extract_elementary_streams() else {
+    // Extract `@SFV` video, `@SFA` audio, and optional `@ALP` matte elementary streams
+    // in a single streaming pass.
+    let Ok((video_es, audio_es, alpha_es_opt)) = demuxer.extract_elementary_streams_with_alpha()
+    else {
         return;
     };
     if cancel.is_cancelled() || video_es.is_empty() {
@@ -596,6 +601,45 @@ fn run_usm_decode_pipeline<R: Read + std::io::Seek + Send + 'static>(
         None
     };
 
+    // When an `@ALP` matte stream is present alongside `alpha_info`, decode its luma (`Y`) plane
+    // concurrently via FFmpeg and composite per-pixel alpha onto each `@SFV` RGBA frame.
+    let alpha_pipe = match (alpha_es_opt, alpha_info.as_ref()) {
+        (Some(alpha_es), Some(info)) if !alpha_es.is_empty() => {
+            let alpha_fmt = usm_video_ffmpeg_format(info.codec).unwrap_or(ffmpeg_input_fmt);
+            let alpha_w = if info.width > 0 { info.width } else { width };
+            let alpha_h = if info.height > 0 { info.height } else { height };
+            let alpha_fps = if info.fps_num > 0 && info.fps_den > 0 {
+                format!("{}/{}", info.fps_num, info.fps_den)
+            } else {
+                fps_arg.clone()
+            };
+            // CRI Sofdec2 color_space == 0 carries full-range luma when alpha_type == 1.
+            let full_range = info.color_space == 0;
+            let (alpha_tx, alpha_rx) = mpsc::sync_channel::<Vec<u8>>(8);
+            let ff_alpha = ffmpeg.clone();
+            let cancel_alp = Arc::clone(&cancel);
+            let handle = thread::spawn(move || {
+                pipe_alpha_es_to_ffmpeg(
+                    &ff_alpha,
+                    alpha_fmt,
+                    &alpha_fps,
+                    alpha_es,
+                    alpha_w,
+                    alpha_h,
+                    alpha_tx,
+                    &cancel_alp,
+                );
+            });
+            Some((alpha_rx, full_range, handle))
+        }
+        _ => None,
+    };
+
+    let (alpha_rx, alpha_full_range, alpha_handle) = match alpha_pipe {
+        Some((rx, full_range, h)) => (Some(rx), full_range, Some(h)),
+        None => (None, true, None),
+    };
+
     pipe_video_es_to_ffmpeg(
         &ffmpeg,
         ffmpeg_input_fmt,
@@ -603,10 +647,15 @@ fn run_usm_decode_pipeline<R: Read + std::io::Seek + Send + 'static>(
         video_es,
         width,
         height,
+        alpha_rx,
+        alpha_full_range,
         frame_tx,
         &cancel,
     );
 
+    if let Some(h) = alpha_handle {
+        let _ = h.join();
+    }
     if let Some(h) = audio_handle {
         let _ = h.join();
     }
@@ -694,12 +743,100 @@ fn run_pmf_decode_pipeline<R: Read + std::io::Seek + Send + 'static>(
         h264_es,
         width,
         height,
+        None,
+        true,
         frame_tx,
         &cancel,
     );
     if let Some(h) = audio_handle {
         let _ = h.join();
     }
+}
+
+/// Composites an optional decoded `@ALP` grayscale luma plane onto an RGBA8 video frame.
+/// Leaves the frame untouched (opaque) when `alpha_y` is absent or empty.
+fn composite_usm_alpha_plane(rgba: &mut [u8], alpha_y: Option<&[u8]>, full_range: bool) {
+    if let Some(plane) = alpha_y {
+        if !plane.is_empty() {
+            apply_luma_alpha_to_rgba(rgba, plane, full_range);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pipe_alpha_es_to_ffmpeg(
+    ffmpeg: &Path,
+    input_fmt: &str,
+    fps_arg: &str,
+    alpha_es: Vec<u8>,
+    width: u32,
+    height: u32,
+    alpha_tx: mpsc::SyncSender<Vec<u8>>,
+    cancel: &Arc<PmfCancelState>,
+) {
+    let mut child = match Command::new(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            input_fmt,
+            "-r",
+            fps_arg,
+            "-i",
+            "pipe:0",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "-s",
+            &format!("{width}x{height}"),
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+
+    let mut stdin = child.stdin.take();
+    let mut stdout = child.stdout.take();
+    let Some(child_slot) = cancel.register_child(child) else {
+        drop(stdin);
+        drop(stdout);
+        return;
+    };
+    let cancel_w = Arc::clone(cancel);
+
+    let writer = thread::spawn(move || {
+        if let Some(ref mut sin) = stdin {
+            for chunk in alpha_es.chunks(64 * 1024) {
+                if cancel_w.is_cancelled() || sin.write_all(chunk).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let frame_bytes = (width as usize) * (height as usize);
+    if let Some(ref mut sout) = stdout {
+        while !cancel.is_cancelled() {
+            let mut buf = vec![0u8; frame_bytes];
+            if read_exact_or_eof(sout, &mut buf, cancel).unwrap_or(false) {
+                if alpha_tx.send(buf).is_err() {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    finish_child(&child_slot, true);
+    let _ = writer.join();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -710,6 +847,8 @@ fn pipe_video_es_to_ffmpeg(
     video_es: Vec<u8>,
     width: u32,
     height: u32,
+    mut alpha_rx: Option<Receiver<Vec<u8>>>,
+    alpha_full_range: bool,
     frame_tx: mpsc::SyncSender<DecodedVideoFrame>,
     cancel: &Arc<PmfCancelState>,
 ) {
@@ -766,6 +905,17 @@ fn pipe_video_es_to_ffmpeg(
         while !cancel.is_cancelled() {
             let mut buf = vec![0u8; frame_bytes];
             if read_exact_or_eof(sout, &mut buf, cancel).unwrap_or(false) {
+                if let Some(rx) = alpha_rx.as_ref() {
+                    match rx.recv() {
+                        Ok(plane) => {
+                            composite_usm_alpha_plane(&mut buf, Some(&plane), alpha_full_range);
+                        }
+                        Err(_) => {
+                            // `@ALP` stream ended or failed to decode; continue opaque cleanly.
+                            alpha_rx = None;
+                        }
+                    }
+                }
                 if frame_tx
                     .send(DecodedVideoFrame {
                         width,
@@ -783,6 +933,7 @@ fn pipe_video_es_to_ffmpeg(
         }
     }
 
+    drop(alpha_rx);
     if receiver_closed || cancel.is_cancelled() {
         cancel.cancel();
     }
@@ -1040,5 +1191,24 @@ mod tests {
         assert_eq!(usm_video_ffmpeg_format(Some(UsmVideoCodec::Vp9)), None);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn composites_usm_alpha_luma_plane_and_falls_back_opaque() {
+        let mut rgba = vec![10, 20, 30, 255, 40, 50, 60, 255];
+        composite_usm_alpha_plane(&mut rgba, None, true);
+        assert_eq!(rgba[3], 255);
+        assert_eq!(rgba[7], 255);
+
+        composite_usm_alpha_plane(&mut rgba, Some(&[0, 128]), true);
+        assert_eq!(rgba[3], 0);
+        assert_eq!(rgba[7], 128);
+        assert_eq!(&rgba[0..3], &[10, 20, 30]);
+        assert_eq!(&rgba[4..7], &[40, 50, 60]);
+
+        // Studio range (16..=235) maps 16 -> 0 and 235 -> 255
+        composite_usm_alpha_plane(&mut rgba, Some(&[16, 235]), false);
+        assert_eq!(rgba[3], 0);
+        assert_eq!(rgba[7], 255);
     }
 }

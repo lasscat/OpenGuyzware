@@ -76,7 +76,13 @@ pub fn prepare_android_movie_outcome(
     prepare_from_demuxer(demuxer, movie_filename, cache_dir).map(AndroidMovieOutcome::Ready)
 }
 
-/// Formats a concise skippable handoff message for a CRI Sofdec2 `.usm` cutscene.
+/// Returns `true` when `info` advertises an `@ALP` alpha-matte stream.
+pub fn usm_has_alpha_stream(info: &UsmInfo) -> bool {
+    info.has_alpha || info.alpha_info.is_some()
+}
+
+/// Formats a concise skippable handoff message for a CRI Sofdec2 `.usm` cutscene,
+/// including `@ALP` alpha-matte stream metadata when present.
 pub fn format_usm_handoff_message(movie_filename: &str, info: &UsmInfo) -> String {
     let label = info
         .filenames
@@ -86,6 +92,15 @@ pub fn format_usm_handoff_message(movie_filename: &str, info: &UsmInfo) -> Strin
     let mut parts = Vec::new();
     if info.width > 0 && info.height > 0 {
         parts.push(format!("{}x{}", info.width, info.height));
+    }
+    if let Some(ref alp) = info.alpha_info {
+        if alp.width > 0 && alp.height > 0 {
+            parts.push(format!("+@ALP {}x{}", alp.width, alp.height));
+        } else {
+            parts.push("+@ALP".to_string());
+        }
+    } else if info.has_alpha {
+        parts.push("+@ALP".to_string());
     }
     if info.duration_secs > 0.0 {
         parts.push(format!("{:.1}s", info.duration_secs));
@@ -359,5 +374,27 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn formats_usm_handoff_message_with_alpha_stream_metadata() {
+        let info = UsmInfo {
+            width: 1280,
+            height: 720,
+            duration_secs: 263.5,
+            has_alpha: true,
+            alpha_info: Some(ogw_video::UsmAlphaInfo {
+                width: 1280,
+                height: 720,
+                alpha_type: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(usm_has_alpha_stream(&info));
+        let msg = format_usm_handoff_message("ENDING00.USM", &info);
+        assert!(msg.contains("1280x720"));
+        assert!(msg.contains("+@ALP 1280x720"));
+        assert!(msg.contains("263.5s"));
     }
 }

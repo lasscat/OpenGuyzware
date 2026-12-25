@@ -9,6 +9,7 @@ pub use psmf::{
     PsmfHeader, PsmfStreamDescriptor, StreamKind, PSMF_MAGIC, PTS_CLOCK_HZ,
 };
 pub use usm::{
-    is_usm, UsmAudioCodec, UsmChunk, UsmChunkKind, UsmDemuxer, UsmInfo, UsmVideoCodec,
+    apply_luma_alpha_to_rgba, apply_rgba_alpha_plane, is_usm, UsmAlphaInfo, UsmAudioCodec,
+    UsmChunk, UsmChunkKind, UsmDemuxer, UsmInfo, UsmStreamsWithAlpha, UsmVideoCodec,
     USM_CHUNK_HEADER_SIZE, USM_MAGIC,
 };

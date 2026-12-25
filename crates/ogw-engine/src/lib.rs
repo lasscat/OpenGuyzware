@@ -4,6 +4,7 @@ pub mod diagnostics;
 pub mod fingerprint;
 pub mod flowchart;
 pub mod gallery;
+pub mod gen3_catalog;
 pub mod library;
 pub mod player;
 pub mod portrait;
@@ -18,7 +19,8 @@ pub use library::{GameLibrary, GameLibraryEntry, LibraryDiscEntry, LibraryScanRe
 
 pub use assets::{
     decode_gim_or_bundle, infer_live2d_textures_for_model, mp_bundle_name_for_model_id,
-    DecodedTextureMap, MpBundleIndex, MpV1RigIndex, ResolvedAudioHeader, ResolvedAudioTrack,
+    DecodedTextureMap, Gen3PhyreModelBundle, Gen3PhyreMotionBundle, Gen3PhyrePart,
+    Gen3PhyrePartRole, MpBundleIndex, MpV1RigIndex, ResolvedAudioHeader, ResolvedAudioTrack,
     ResolvedGimAsset, SceneAssetResolver, UiSfxKind,
 };
 pub use audit::{
@@ -48,6 +50,11 @@ pub use gallery::{
     GalleryCatalog, MovieEntry, MusicTrackEntry, ToradoraCardEntry, ToradoraClockVoice,
     ToradoraExtrasIndex, ToradoraVoiceEntry,
 };
+pub use gen3_catalog::{
+    load_gen3_ending_script, load_gen3_free_photo_catalog, load_gen3_sns_catalog,
+    Gen3AccessoryCatalogEntry, Gen3CostumeCatalogEntry, Gen3FreePhotoCatalog, Gen3SnsCatalog,
+    Gen3SnsRouteCatalog, Gen3StageCatalogEntry,
+};
 pub use player::{
     dispatch_audio_cues, AudioOutputBackend, GalleryTab, NullAudioBackend, PlayerAction,
     PlayerOverlayMode, TitleMenuItem, ToradoraExtraTab, VnPlayerCore,
@@ -69,13 +76,15 @@ pub use save::{
     ToaruSubsystemState, TownMapPin, SAVE_THUMB_HEIGHT, SAVE_THUMB_WIDTH,
 };
 pub use scene::{
-    character_key_for_mp_bundle, count_visible_chars, decode_fade_rgb, haganai_speaker_name,
-    toaru_speaker_name, AaaChoicePresentation, AssetResolutionStats, AudioCue, CameraState,
-    ChoiceItemView, ChoicePresentation, ColorGradingState, DialoguePresentation,
-    HaganaiKeywordToast, Live2dHitResult, MapSelectPlaceView, MapSelectPresentation, MovieHandoff,
-    MpTopicPresentation, OisChoiceItemView, OisChoicePresentation, RuntimeBlock, SceneHost,
-    SceneRuntime, SceneState, SceneTransitionState, ScreenOverlayState, TopicMenuDispatch,
-    TsukkomiPresentation, VisualLayerState,
+    character_key_for_mp_bundle, count_visible_chars, decode_fade_rgb, gen3_face_expr_alias,
+    gen3_motion_name_alias, gen3_stage_bundle_for_name, haganai_speaker_name, toaru_speaker_name,
+    AaaChoicePresentation, AssetResolutionStats, AudioCue, CameraState, ChoiceItemView,
+    ChoicePresentation, ColorGradingState, DialoguePresentation, EvaluatedGen3ActorRig,
+    Gen3ActorState, Gen3ChatPanelState, Gen3SubsystemState, HaganaiKeywordToast, Live2dHitResult,
+    MapSelectPlaceView, MapSelectPresentation, MovieHandoff, MpTopicPresentation,
+    OisChoiceItemView, OisChoicePresentation, RuntimeBlock, SceneHost, SceneRuntime, SceneState,
+    SceneTransitionState, ScreenOverlayState, TopicMenuDispatch, TsukkomiPresentation,
+    VisualLayerState,
 };
 pub use script_host::{
     load_disc_text_tables, ookami_speaker_name, parse_tsuisou_charaname_csv,

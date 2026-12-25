@@ -1,4 +1,5 @@
 mod audit_cmd;
+mod capture_cmd;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -154,6 +155,8 @@ enum Commands {
     },
     /// Automatically crawl one game or a folder of ROMs, capture screenshots, write a triage report, and optionally file deduplicated GitHub issues
     Audit(audit_cmd::AuditArgs),
+    /// Capture live headless GPU PNG frames for the Title Screen and/or selected scripts
+    CaptureFrames(capture_cmd::CaptureFramesArgs),
     /// File deduplicated GitHub issues (with optional screenshots) from a saved `ogw-cli audit` JSON report
     FileIssues(audit_cmd::FileIssuesArgs),
     /// Mount a multi-disc title (e.g. Oreimo Tsuzuku Disc 1 + Disc 2) and verify cross-disc hot-switching & shared system.json persistence
@@ -285,6 +288,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::SceneSmoke(scene) => cmd_scene_smoke(scene),
         Commands::Diagnose { scene, json_out } => cmd_diagnose(scene, json_out),
         Commands::Audit(audit) => audit_cmd::cmd_audit(audit),
+        Commands::CaptureFrames(capture) => capture_cmd::cmd_capture_frames(capture),
         Commands::FileIssues(file_issues) => audit_cmd::cmd_file_issues(file_issues),
         Commands::MultiDiscSmoke {
             disc1,
@@ -764,6 +768,21 @@ fn print_usm_report(label: &str, info: &ogw_video::UsmInfo) {
         info.video_codec,
         info.has_alpha
     );
+    if let Some(ref alp) = info.alpha_info {
+        println!(
+            "Alpha (@ALP): {}x{} @ {:.3} fps ({}/{}, {} frames, codec={:?}, alpha_type={}, color_space={}, ch={})",
+            alp.width,
+            alp.height,
+            alp.fps(),
+            alp.fps_num,
+            alp.fps_den,
+            alp.total_frames,
+            alp.codec,
+            alp.alpha_type,
+            alp.color_space,
+            alp.channel
+        );
+    }
     println!(
         "Audio:        {} ch @ {} Hz ({} samples, codec={:?})",
         info.audio_channels, info.audio_sample_rate, info.audio_total_samples, info.audio_codec

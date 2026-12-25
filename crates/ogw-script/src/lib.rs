@@ -1,6 +1,7 @@
 pub mod ano_vm;
 pub mod dialogue;
 pub mod error;
+pub mod gen3_tables;
 pub mod ir;
 pub mod obj;
 pub mod obj_v1;
@@ -17,6 +18,16 @@ pub use ano_vm::{
 };
 pub use dialogue::{strip_toaru_wait_markers, DialogueLine, TextSegment};
 pub use error::{Result, ScriptError};
+pub use gen3_tables::{
+    strip_ruby_tags, EnvFreePhotoSession, EnvSnsData, FreePhotoCostumeCsv, FreePhotoCostumeEntry,
+    FreePhotoHeroineDefault, FreePhotoStageCsv, FreePhotoStageEntry, FreePhotoStageEntryBin,
+    FreeViewAccCsv, FreeViewAccEntry, FreeViewCharaCsv, FreeViewCharaEntry, MotionArchiveCsv,
+    MotionArchiveEntry, MotionChangeEntry, MotionChangeListCsv, MotionComplementCsv,
+    MotionComplementEntry, MotionEasing, MotionKind, MotionListCsv, MotionListEntry,
+    MovieOverlayCommand, MovieOverlayLayerState, MovieOverlayScriptCsv, PhotoIndexCsv,
+    PhotoIndexEntry, SnsAccountEntry, SnsEventTriggerEntry, SnsLevelEntry, SnsPostEntry,
+    SnsRecordKind, SnsScheduleEntry, SnsTweetCsv,
+};
 pub use ir::{IrInstruction, IrOp, IrScript, LayerSlot, PortraitOp};
 pub use obj::{
     build_synthetic_obj, eval_gen22_expr, AssignOp, ChoiceOption, CompareOp, CondClause, ObjHeader,
@@ -47,8 +58,8 @@ pub use text::{
     VlFlagTable,
 };
 pub use vm::{
-    AaaChoiceEntry, CallFrame, Gen3Event, LayerImageCmd, PendingBranch, ScriptVm, VmHost, VmState,
-    VmYield,
+    AaaChoiceEntry, CallFrame, Gen3Event, Gen3RouteUiConfirm, LayerImageCmd, PendingBranch,
+    ScriptVm, VmHost, VmState, VmYield,
 };
 pub use voicepack::{VoiceEnvelope, VoicePack, VoicePackEntry};
 pub use zz::{Zz1Table, Zz2Table, Zz3Table, ZzSummary};

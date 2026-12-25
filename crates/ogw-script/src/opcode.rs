@@ -1220,7 +1220,7 @@ pub const ALL_OPCODES: &[OpcodeSpec] = &[
         mnemonic: "MANPU_OVERLAY",
         category: OpcodeCategory::Portrait,
         format: OperandFormat::ManpuOverlay,
-        description: "Gen 2.2 Manpu anime emoticon overlay (manpu_id 0..18, slot, ox, oy, flag)",
+        description: "Gen 2.2 Manpu anime emoticon overlay (manpu_id 0..18, slot, ox, oy, flag); Gen 3.0 3D stage load (stage_name via Gen3ActorCmd)",
     },
     OpcodeSpec {
         code: 1080,

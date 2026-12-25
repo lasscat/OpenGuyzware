@@ -6,11 +6,11 @@ use ogw_script::{
     HaganaiMapCsv, HaganaiMapSettings, HennekoAlbumList, HennekoCharaFaceTable, HennekoCharaLinq,
     HennekoFlowchartCsv, HennekoManpuMap, HennekoMapSelectCsv, HennekoNameTable,
     HennekoNekogamiCsv, IrScript, ItemListEntry, ItemListTable, LayerImageCmd,
-    LoadScriptImageTable, ModelCsv, ObjScript, ObjV1Script, OokamiActpedia, OokamiActpediaLayout,
-    OokamiActpediaLinks, OokamiActpediaMap, OokamiAlbumList, PlaceNameTable, PortraitOp,
-    SceneListCsv, ScriptError, ScriptList, ScriptListEntry, ScriptVm, SeList, SsbScript,
-    TmkMapData, ToaruAlbumTable, Utf16Table, Utf8Table, VlFlagTable, VmHost, VmYield, VoicePack,
-    Zz1Table, Zz2Table, Zz3Table,
+    LoadScriptImageTable, ModelCsv, MotionChangeListCsv, MotionComplementCsv, MotionListCsv,
+    ObjScript, ObjV1Script, OokamiActpedia, OokamiActpediaLayout, OokamiActpediaLinks,
+    OokamiActpediaMap, OokamiAlbumList, PlaceNameTable, PortraitOp, SceneListCsv, ScriptError,
+    ScriptList, ScriptListEntry, ScriptVm, SeList, SsbScript, TmkMapData, ToaruAlbumTable,
+    Utf16Table, Utf8Table, VlFlagTable, VmHost, VmYield, VoicePack, Zz1Table, Zz2Table, Zz3Table,
 };
 use ogw_vfs::{maybe_gunzip, CpkArchive, EngineGeneration, GpdaArchive, MountedVfs, SeekmapEntry};
 
@@ -195,6 +195,12 @@ pub struct DiscTextTables {
     pub gen3_model_csv: Option<ModelCsv>,
     /// Gen 3.0 `EventList_01..05.csv` calendar event tables.
     pub gen3_event_lists: Vec<EventListCsv>,
+    /// Gen 3.0 `first.dat/text.dat/motion_change_list.csv` (costume -> `ADV_*` motion bundle).
+    pub gen3_motion_change_list: Option<MotionChangeListCsv>,
+    /// Gen 3.0 `first.dat/motion_list.dat/*.csv` keyed by lowercase bundle stem (e.g. `adv_c_kiri_uni_a`).
+    pub gen3_motion_lists: BTreeMap<String, MotionListCsv>,
+    /// Gen 3.0 `first.dat/motion_complement.dat/*.csv` keyed by lowercase filename stem.
+    pub gen3_motion_complements: BTreeMap<String, MotionComplementCsv>,
 }
 
 /// Resolved script location (seekmap entry or Gen 1.0 loose UMD path) and optional voicepack.
@@ -946,6 +952,9 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
             gen3_scene_list: None,
             gen3_model_csv: None,
             gen3_event_lists: Vec::new(),
+            gen3_motion_change_list: None,
+            gen3_motion_lists: BTreeMap::new(),
+            gen3_motion_complements: BTreeMap::new(),
         });
     }
 
@@ -1047,6 +1056,9 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
             gen3_scene_list: None,
             gen3_model_csv: None,
             gen3_event_lists: Vec::new(),
+            gen3_motion_change_list: None,
+            gen3_motion_lists: BTreeMap::new(),
+            gen3_motion_complements: BTreeMap::new(),
         });
     }
 
@@ -1179,6 +1191,9 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
             gen3_scene_list: None,
             gen3_model_csv: None,
             gen3_event_lists: Vec::new(),
+            gen3_motion_change_list: None,
+            gen3_motion_lists: BTreeMap::new(),
+            gen3_motion_complements: BTreeMap::new(),
         });
     }
 
@@ -1230,6 +1245,9 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
         gen3_scene_list,
         gen3_model_csv,
         gen3_event_lists,
+        gen3_motion_change_list,
+        gen3_motion_lists,
+        gen3_motion_complements,
     ) = {
         let first = vfs.first_dat()?;
         let text_gpda = first.open_nested("text")?;
@@ -1365,6 +1383,51 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
                 }
             }
         }
+        let gen3_motion_change_list = if generation == EngineGeneration::Gen3_0 {
+            read_opt(&["motion_change_list.csv"]).and_then(|b| MotionChangeListCsv::parse(&b).ok())
+        } else {
+            None
+        };
+        let mut gen3_motion_lists = BTreeMap::new();
+        let mut gen3_motion_complements = BTreeMap::new();
+        if generation == EngineGeneration::Gen3_0 {
+            if let Ok(ml_gpda) = first.open_nested("motion_list") {
+                for (idx, entry) in ml_gpda.entries().iter().enumerate() {
+                    if let Ok(raw) = ml_gpda.entry_bytes(idx) {
+                        if let Ok(parsed) = MotionListCsv::parse(raw) {
+                            let stem = entry
+                                .name
+                                .trim()
+                                .to_ascii_lowercase()
+                                .trim_end_matches(".gz")
+                                .trim_end_matches(".csv")
+                                .to_string();
+                            if !stem.is_empty() {
+                                gen3_motion_lists.insert(stem, parsed);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(mc_gpda) = first.open_nested("motion_complement") {
+                for (idx, entry) in mc_gpda.entries().iter().enumerate() {
+                    if let Ok(raw) = mc_gpda.entry_bytes(idx) {
+                        if let Ok(parsed) = MotionComplementCsv::parse(raw) {
+                            let stem = entry
+                                .name
+                                .trim()
+                                .to_ascii_lowercase()
+                                .trim_end_matches(".gz")
+                                .trim_end_matches(".csv")
+                                .to_string();
+                            if !stem.is_empty() {
+                                gen3_motion_complements.insert(stem, parsed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         (
             utf8_table,
             utf16_table,
@@ -1391,6 +1454,9 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
             gen3_scene_list,
             gen3_model_csv,
             gen3_event_lists,
+            gen3_motion_change_list,
+            gen3_motion_lists,
+            gen3_motion_complements,
         )
     };
 
@@ -1562,6 +1628,9 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
         gen3_scene_list,
         gen3_model_csv,
         gen3_event_lists,
+        gen3_motion_change_list,
+        gen3_motion_lists,
+        gen3_motion_complements,
     })
 }
 

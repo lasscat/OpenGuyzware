@@ -8,8 +8,9 @@ use ogw_engine::{
     SceneAssetResolver,
 };
 use ogw_gfx::{
-    decode_gim, decode_phyre_texture, decode_png_rgba, decode_psp_tex, BustUpBundle, DecodedGim,
-    GimPixelFormat, SbdStrip, SupSprite, GIM_MAGIC,
+    decode_gim, decode_phyre_anim, decode_phyre_mesh, decode_phyre_texture, decode_png_rgba,
+    decode_psp_tex, BustUpBundle, DecodedGim, GimPixelFormat, PhyreAnimationSet, PhyreCamera,
+    PhyreMesh, PhyreSubmesh, SbdStrip, SupSprite, GIM_MAGIC, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
 };
 use ogw_live2d::{LbdBundle, MocModel, MotionClip};
 use ogw_motionportrait::{
@@ -75,6 +76,13 @@ pub struct LoadedLive2dModel {
     pub name: String,
     pub model: Arc<MocModel>,
     pub textures: Vec<(String, DecodedGim)>,
+}
+
+/// Decoded `.dae.phyre` mesh plus matching sibling `.dds.phyre`/`.tga.phyre` textures.
+pub struct LoadedPhyreMesh {
+    pub mesh: PhyreMesh,
+    pub textures: Vec<(String, DecodedGim)>,
+    pub from_override: bool,
 }
 
 /// Summary of an assembled 3D character rig entry from `act.res` / `aim.res` / `amm.res` / `card.res`.
@@ -854,6 +862,126 @@ impl AssetCatalog {
         Ok((layers, from_override))
     }
 
+    /// Loads and decodes a `.dae.phyre` 3D mesh together with matching sibling `.dds.phyre` /
+    /// `.tga.phyre` textures from the same seekmap container directory.
+    pub fn load_phyre_mesh_with_textures(
+        &mut self,
+        entry: &SeekmapEntry,
+    ) -> Result<LoadedPhyreMesh, String> {
+        let from_override = matches!(
+            self.vfs.locate(&entry.path),
+            Some(AssetLocation::Override(_))
+        );
+        let raw = self.read_catalog_entry_bytes(entry)?;
+        let dec = maybe_gunzip(&raw).map_err(|e| e.to_string())?;
+        let mesh = decode_phyre_mesh(&dec).map_err(|e| e.to_string())?;
+
+        // Collect sibling `.dds.phyre` / `.tga.phyre` entries in the same container directory.
+        let parent_dir = entry
+            .path
+            .rsplit_once('/')
+            .map(|(dir, _)| dir.to_ascii_lowercase())
+            .unwrap_or_default();
+        let wanted_stems: HashSet<String> = mesh
+            .texture_refs
+            .iter()
+            .chain(mesh.import_refs.iter())
+            .map(|r| phyre_asset_stem(r))
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let sibling_entries: Vec<SeekmapEntry> = self
+            .seekmap_groups
+            .iter()
+            .flat_map(|g| g.entries.iter())
+            .filter(|e| {
+                let low = e.name.to_ascii_lowercase();
+                if !low.ends_with(".dds.phyre") && !low.ends_with(".tga.phyre") {
+                    return false;
+                }
+                let e_dir = e
+                    .path
+                    .rsplit_once('/')
+                    .map(|(d, _)| d.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let same_dir = !parent_dir.is_empty() && e_dir == parent_dir;
+                same_dir
+                    && (wanted_stems.is_empty()
+                        || wanted_stems.contains(&phyre_asset_stem(&e.name)))
+            })
+            .take(64)
+            .cloned()
+            .collect();
+
+        let mut textures = Vec::new();
+        for sib in sibling_entries {
+            let Ok(sraw) = self.read_catalog_entry_bytes(&sib) else {
+                continue;
+            };
+            let Ok(sdec) = maybe_gunzip(&sraw) else {
+                continue;
+            };
+            if let Ok(tex) = decode_phyre_texture(&sdec) {
+                let key = sib.path.to_ascii_lowercase();
+                textures.push((
+                    key,
+                    DecodedGim {
+                        width: tex.width,
+                        height: tex.height,
+                        rgba: tex.rgba,
+                        pixel_format: GimPixelFormat::Rgba8888,
+                        swizzled: false,
+                        file_info: Some(sib.name),
+                    },
+                ));
+            }
+        }
+
+        Ok(LoadedPhyreMesh {
+            mesh,
+            textures,
+            from_override,
+        })
+    }
+
+    /// Loads and decodes a `.ags.phyre` skeletal animation set.
+    pub fn load_phyre_anim(
+        &mut self,
+        entry: &SeekmapEntry,
+    ) -> Result<(PhyreAnimationSet, bool), String> {
+        let from_override = matches!(
+            self.vfs.locate(&entry.path),
+            Some(AssetLocation::Override(_))
+        );
+        let raw = self.read_catalog_entry_bytes(entry)?;
+        let dec = maybe_gunzip(&raw).map_err(|e| e.to_string())?;
+        let anim = decode_phyre_anim(&dec).map_err(|e| e.to_string())?;
+        Ok((anim, from_override))
+    }
+
+    fn read_catalog_entry_bytes(&mut self, entry: &SeekmapEntry) -> Result<Vec<u8>, String> {
+        if let Some((cpk_path, entry_name)) = entry.path.split_once("::") {
+            let cpk = CpkArchive::open_from_umd(self.vfs.umd_mut(), cpk_path)
+                .map_err(|e| e.to_string())?;
+            let ce = cpk
+                .find(entry_name)
+                .cloned()
+                .ok_or_else(|| format!("CPK entry {entry_name} not found in {cpk_path}"))?;
+            return cpk
+                .read_entry_decompressed_from_umd(self.vfs.umd_mut(), &ce)
+                .map_err(|e| e.to_string());
+        }
+        if self.vfs.features().is_loose_filesystem {
+            self.vfs
+                .read_virtual(&entry.path)
+                .map_err(|e| e.to_string())
+        } else {
+            self.vfs
+                .read_seekmap_entry(entry)
+                .map_err(|e| e.to_string())
+        }
+    }
+
     /// Loads and decodes a resident `first.dat` GIM entry.
     pub fn load_resident_gim(
         &mut self,
@@ -938,12 +1066,107 @@ pub fn is_previewable_asset_name(name: &str) -> bool {
         || low.ends_with(".gim.gz")
         || low.ends_with(".dds.phyre")
         || low.ends_with(".tga.phyre")
+        || low.ends_with(".dae.phyre")
+        || low.ends_with(".ags.phyre")
         || low.ends_with(".psp")
         || low.ends_with(".sup")
         || low.ends_with(".sbd")
         || low.ends_with(".png")
         || low.ends_with(".lbd")
         || low.ends_with(".gmo")
+}
+
+/// Normalizes a Phyre texture or asset path down to its lowercase basename without `.phyre`/`.dds`/`.tga` suffixes.
+pub fn phyre_asset_stem(path: &str) -> String {
+    let base = path
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    let base = base.strip_suffix(".gz").unwrap_or(&base);
+    let base = base.strip_suffix(".phyre").unwrap_or(base);
+    base.strip_suffix(".dds")
+        .or_else(|| base.strip_suffix(".tga"))
+        .or_else(|| base.strip_suffix(".png"))
+        .or_else(|| base.strip_suffix(".gim"))
+        .unwrap_or(base)
+        .to_string()
+}
+
+/// Matches a [`PhyreSubmesh`]'s resolved texture reference against available sibling texture keys
+/// (normalized exact path suffix first, then stem fallback).
+pub fn resolve_phyre_submesh_texture_key<'a>(
+    sub: &PhyreSubmesh,
+    mesh: &PhyreMesh,
+    available_keys: &'a [String],
+) -> Option<&'a str> {
+    if available_keys.is_empty() {
+        return None;
+    }
+    let candidate = sub
+        .resolved_texture_ref
+        .as_deref()
+        .or_else(|| mesh.texture_refs.first().map(String::as_str));
+    if let Some(cand) = candidate {
+        let cand_norm = cand.replace('\\', "/").to_ascii_lowercase();
+        let cand_file = cand_norm.rsplit('/').next().unwrap_or(&cand_norm);
+        if let Some(exact) = available_keys
+            .iter()
+            .find(|k| k.ends_with(&cand_norm) || k.ends_with(cand_file))
+        {
+            return Some(exact.as_str());
+        }
+        let stem = phyre_asset_stem(cand);
+        if !stem.is_empty() {
+            if let Some(by_stem) = available_keys.iter().find(|k| phyre_asset_stem(k) == stem) {
+                return Some(by_stem.as_str());
+            }
+        }
+    }
+    None
+}
+
+/// Computes an auto-framed right-handed Y-up [`PhyreCamera`] orbiting a [`PhyreMesh`]'s bounding box.
+pub fn auto_frame_phyre_camera(
+    mesh: &PhyreMesh,
+    orbit_yaw_rad: f32,
+    orbit_pitch_rad: f32,
+    zoom: f32,
+) -> PhyreCamera {
+    let min = mesh.bounds_min;
+    let max = mesh.bounds_max;
+    let center = [
+        (min[0] + max[0]) * 0.5,
+        (min[1] + max[1]) * 0.5,
+        (min[2] + max[2]) * 0.5,
+    ];
+    let dx = (max[0] - min[0]).abs();
+    let dy = (max[1] - min[1]).abs();
+    let dz = (max[2] - min[2]).abs();
+    let radius = (dx * dx + dy * dy + dz * dz).sqrt().max(0.2) * 0.5;
+    let fov_y_deg = 36.0f32;
+    let half_tan = (fov_y_deg * 0.5).to_radians().tan().max(0.05);
+    let base_dist = (radius / half_tan) * 1.15;
+    let dist = (base_dist / zoom.clamp(0.25, 6.0)).max(0.25);
+
+    let pitch = orbit_pitch_rad.clamp(-1.35, 1.35);
+    let (sp, cp) = pitch.sin_cos();
+    let (sy, cy) = orbit_yaw_rad.sin_cos();
+    let eye = [
+        center[0] + dist * cp * sy,
+        center[1] + dist * sp,
+        center[2] + dist * cp * cy,
+    ];
+    PhyreCamera {
+        eye,
+        target: center,
+        up: [0.0, 1.0, 0.0],
+        fov_y_deg,
+        aspect: VIRTUAL_WIDTH / VIRTUAL_HEIGHT,
+        near: (dist * 0.01).clamp(0.01, 0.25),
+        far: (dist * 10.0).max(50.0),
+    }
 }
 
 /// Decodes any previewable image/sprite/bundle/model-texture asset (`.gim`, bust-up bundles,
@@ -1191,5 +1414,47 @@ mod tests {
         assert_eq!(phyre_layers.len(), 1);
         assert_eq!(phyre_layers[0].image.width, 4);
         assert_eq!(phyre_layers[0].image.height, 4);
+
+        // PS3 PhyreEngine 3D meshes & animations are previewable in Asset Explorer
+        assert!(is_previewable_asset_name("kirino_uni_a_body.dae.phyre"));
+        assert!(is_previewable_asset_name("ADV_C_KIRI_UNI_A_body.ags.phyre"));
+        assert_eq!(
+            phyre_asset_stem("mysis/chara/kirino/kirino_base_face.dds.phyre"),
+            "kirino_base_face"
+        );
+
+        let syn_mesh = ogw_gfx::build_synthetic_phyre_mesh(
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
+            &[[0.0, 0.0, 1.0]; 3],
+            &[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            &[0, 1, 2],
+            &["mysis/chara/sample/body_tex.dds"],
+        );
+        let decoded_mesh = decode_phyre_mesh(&syn_mesh).unwrap();
+        let cam = auto_frame_phyre_camera(&decoded_mesh, 0.0, 0.0, 1.0);
+        assert!(cam.eye[2] > cam.target[2]);
+        assert!((cam.target[1] - 1.0).abs() < 1e-4);
+
+        let ch = ogw_gfx::PhyreAnimChannel {
+            target_bone_index: 2,
+            key_type: ogw_gfx::PhyreKeyType::Translation,
+            interp: ogw_gfx::PhyreAnimInterp::Linear,
+            times: vec![0.0, 0.5, 1.0],
+            values: vec![
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+            ],
+        };
+        let syn_anim = ogw_gfx::build_synthetic_phyre_anim(&[ogw_gfx::SyntheticAnimClipDesc {
+            name: "./ADV/exp/TEST_CLIP",
+            start_time: 0.0,
+            end_time: 1.0,
+            channels: &[ch],
+            constant_channels: &[],
+        }]);
+        let decoded_anim = decode_phyre_anim(&syn_anim).unwrap();
+        assert_eq!(decoded_anim.clips.len(), 1);
+        assert_eq!(decoded_anim.clips[0].short_name(), "TEST_CLIP");
     }
 }

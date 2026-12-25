@@ -1,14 +1,182 @@
+//! Sony PhyreEngine `.dae.phyre` (`PHYR` `GCM\0`) 3D mesh, skeleton, skinning, material,
+//! and multi-part scene projection module.
+
 use std::collections::BTreeSet;
 
-use ogw_vfs::maybe_gunzip;
-
-use crate::compositor::{MeshCommand, VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
-use crate::gim::{GfxError, Result};
+use crate::compositor::{
+    AlphaMode, DrawCommand, Mesh3dCommand, MeshCommand, MeshTransform, TextureRef, VIRTUAL_HEIGHT,
+    VIRTUAL_WIDTH,
+};
+use crate::gim::Result;
+use crate::phyre_common::{
+    cross3, decode_array_fixups, dot3, mat4_from_offset_yaw_scale, mat4_identity, mat4_mul,
+    mat4_transform_point, mat4_transform_vector, normalize3, parse_phyr_container, read_cstr_at,
+    read_f32_be, read_i32_be, read_mat4_be, read_u16_be, read_u32_be, read_uleb128,
+    ArrayFixupField, Mat4, PhyrContainer, PhyrInstanceList, PhyreTransform,
+    INSTANCE_LIST_HEADER_SIZE,
+};
 use crate::phyre_tex::{PHYR_HEADER_MIN_SIZE, PHYR_MAGIC, PHYR_PLATFORM_GCM};
 
-const INSTANCE_LIST_HEADER_SIZE: usize = 36;
 const MESH_SEGMENT_MIN_SIZE: usize = 104;
 const DATA_BLOCK_GCM_MIN_SIZE: usize = 80;
+const PNODE_SIZE: usize = 96;
+const PSKIN_BONE_REMAP_SIZE: usize = 4;
+
+/// Bone index remap entry from `PSkinBoneRemap` (4 bytes, big-endian).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhyreSkinBoneRemap {
+    /// Index into `PMesh::m_defaultPose` / `m_currentPose` / FK `world` array.
+    pub hierarchy_matrix_index: u16,
+    /// Index into `PMesh::m_skeletonMatrices` (Inverse Bind Matrices).
+    pub skeleton_matrix_index: u16,
+}
+
+/// Scene-graph node decoded from `PNode` (96 bytes, big-endian).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhyreNode {
+    pub name: String,
+    pub parent_index: Option<usize>,
+    pub first_child_index: Option<usize>,
+    pub next_index: Option<usize>,
+    /// Local transform matrix in row-major, row-vector layout (`v' = v * M`).
+    pub local_matrix: Mat4,
+}
+
+/// Skeletal bind pose, inverse bind matrices, names, and parent hierarchy decoded from `PMesh`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhyreSkeleton {
+    /// Inverse Bind Matrices (`m_skeletonMatrices`, length `n_skel`).
+    pub inverse_bind_matrices: Vec<Mat4>,
+    /// Local bind-pose matrices (`m_defaultPose`, length `n_def`).
+    pub default_pose: Vec<Mat4>,
+    /// Runtime local pose buffers (`m_currentPose`, length `n_def`, initialized from file).
+    pub current_pose: Vec<Mat4>,
+    /// Bone names ordered via `PString` `array_fixups` (index `0` is empty `""` root sentinel).
+    pub matrix_names: Vec<String>,
+    /// Parent bone indices (`-1` = root), length `n_def`.
+    pub matrix_parents: Vec<i32>,
+}
+
+impl PhyreSkeleton {
+    /// Decomposes every bone's `default_pose` matrix into local TRS transforms.
+    pub fn default_trs(&self) -> Vec<PhyreTransform> {
+        self.default_pose
+            .iter()
+            .map(PhyreTransform::from_mat4)
+            .collect()
+    }
+
+    /// Computes hierarchical world matrices (`world[i] = local[i] * world[parent[i]]`) using
+    /// row-major, row-vector multiplication, optionally rooted at `root_world` (e.g. attaching
+    /// `hair`/`face` to `body::world[head]` or accessories to `+<bone>`).
+    pub fn compute_world_matrices(
+        &self,
+        local_poses: Option<&[PhyreTransform]>,
+        root_world: Option<&Mat4>,
+    ) -> Vec<Mat4> {
+        let n = self.default_pose.len();
+        let mut locals = Vec::with_capacity(n);
+        for i in 0..n {
+            let m = if let Some(poses) = local_poses.and_then(|p| p.get(i)) {
+                poses.to_mat4()
+            } else {
+                self.default_pose[i]
+            };
+            locals.push(m);
+        }
+        self.compute_world_matrices_from_local_mats(&locals, root_world)
+    }
+
+    /// Computes hierarchical world matrices directly from local row-major matrices.
+    pub fn compute_world_matrices_from_local_mats(
+        &self,
+        local_mats: &[Mat4],
+        root_world: Option<&Mat4>,
+    ) -> Vec<Mat4> {
+        let n = self.default_pose.len().min(local_mats.len());
+        let mut world = vec![mat4_identity(); n];
+        let mut resolved = vec![false; n];
+        let mut visiting = vec![false; n];
+
+        fn resolve_bone(
+            i: usize,
+            parents: &[i32],
+            locals: &[Mat4],
+            root_world: Option<&Mat4>,
+            world: &mut [Mat4],
+            resolved: &mut [bool],
+            visiting: &mut [bool],
+        ) -> Mat4 {
+            if resolved[i] {
+                return world[i];
+            }
+            if visiting[i] {
+                return locals[i];
+            }
+            visiting[i] = true;
+            let p_idx = parents.get(i).copied().unwrap_or(-1);
+            let m = if p_idx >= 0 && (p_idx as usize) < world.len() && (p_idx as usize) != i {
+                let pm = resolve_bone(
+                    p_idx as usize,
+                    parents,
+                    locals,
+                    root_world,
+                    world,
+                    resolved,
+                    visiting,
+                );
+                mat4_mul(&locals[i], &pm)
+            } else if let Some(rw) = root_world {
+                mat4_mul(&locals[i], rw)
+            } else {
+                locals[i]
+            };
+            visiting[i] = false;
+            world[i] = m;
+            resolved[i] = true;
+            m
+        }
+
+        for i in 0..n {
+            resolve_bone(
+                i,
+                &self.matrix_parents,
+                local_mats,
+                root_world,
+                &mut world,
+                &mut resolved,
+                &mut visiting,
+            );
+        }
+        world
+    }
+
+    /// Finds a bone index by name (exact match first, then ASCII case-insensitive fallback
+    /// for assets like `palm_r` vs `palm_R`).
+    pub fn find_bone_index(&self, name: &str) -> Option<usize> {
+        if let Some(idx) = self.matrix_names.iter().position(|n| n == name) {
+            return Some(idx);
+        }
+        let target_low = name.to_ascii_lowercase();
+        self.matrix_names
+            .iter()
+            .position(|n| n.to_ascii_lowercase() == target_low)
+    }
+
+    /// Queries a named bone's world matrix from an evaluated FK `world_mats` slice.
+    pub fn find_bone_world_matrix(&self, world_mats: &[Mat4], name: &str) -> Option<Mat4> {
+        let idx = self.find_bone_index(name)?;
+        world_mats.get(idx).copied()
+    }
+}
+
+/// Resolved material binding linking a material slot to its exact imported texture/shader paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhyreMaterialBinding {
+    pub material_index: u32,
+    pub texture_ref: Option<String>,
+    pub shader_ref: Option<String>,
+}
 
 /// Single parsed submesh (`PMeshSegment` + matched `PDataBlockGCM` streams) from a `.dae.phyre`.
 #[derive(Debug, Clone, PartialEq)]
@@ -21,6 +189,14 @@ pub struct PhyreSubmesh {
     pub indices: Vec<u16>,
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
+    pub material_index: u32,
+    pub matrix_index: i32,
+    pub skin_bones: Vec<PhyreSkinBoneRemap>,
+    pub skin_weights: Vec<[f32; 4]>,
+    pub skin_indices: Vec<[u8; 4]>,
+    /// Exact imported texture subpath resolved via `material_index` -> `PMaterial` -> `PParameterBuffer`
+    /// -> `PUserFixup` -> `PAssetReferenceImport`.
+    pub resolved_texture_ref: Option<String>,
 }
 
 /// Parsed Sony PhyreEngine `.dae.phyre` (`PHYR` `GCM\0`) 3D mesh asset.
@@ -33,6 +209,68 @@ pub struct PhyreMesh {
     pub texture_refs: Vec<String>,
     /// All deduplicated `PAssetReference` / `PAssetReferenceImport` asset strings.
     pub asset_refs: Vec<String>,
+    /// Parsed `PMesh` skeleton (IBMs, default/current poses, names, parents) if present.
+    pub skeleton: Option<PhyreSkeleton>,
+    /// Parsed `PNode` scene hierarchy (names via `array_fixups`, parent/child/next links).
+    pub nodes: Vec<PhyreNode>,
+    /// Per-material texture/shader bindings resolved from `PMaterial` / `PParameterBuffer` / `PUserFixup`.
+    pub materials: Vec<PhyreMaterialBinding>,
+    /// Exact `PAssetReferenceImport` paths in `array_fixups` order.
+    pub import_refs: Vec<String>,
+}
+
+impl PhyreMesh {
+    /// Queries a named node's world matrix by walking `PNode` parent links (exact match first,
+    /// then ASCII case-insensitive fallback).
+    pub fn find_node_world_matrix(&self, name: &str) -> Option<Mat4> {
+        let idx = self.nodes.iter().position(|n| n.name == name).or_else(|| {
+            let low = name.to_ascii_lowercase();
+            self.nodes
+                .iter()
+                .position(|n| n.name.to_ascii_lowercase() == low)
+        })?;
+        let mut m = self.nodes[idx].local_matrix;
+        let mut p = self.nodes[idx].parent_index;
+        let mut steps = 0usize;
+        while let Some(pi) = p {
+            if pi >= self.nodes.len() || steps > self.nodes.len() {
+                break;
+            }
+            m = mat4_mul(&m, &self.nodes[pi].local_matrix);
+            p = self.nodes[pi].parent_index;
+            steps += 1;
+        }
+        Some(m)
+    }
+
+    /// Evaluates optional skeletal skinning and emits [`DrawCommand::Mesh3d`] commands for every
+    /// submesh whose `texture_resolver` yields a GPU texture cache key.
+    pub fn render_to_commands<F>(
+        &self,
+        world_mats: Option<&[Mat4]>,
+        camera: &PhyreCamera,
+        opts: &PhyreRenderOptions,
+        mut texture_resolver: F,
+    ) -> Vec<DrawCommand>
+    where
+        F: FnMut(&PhyreSubmesh) -> Option<String>,
+    {
+        let mut out = Vec::new();
+        for sub in &self.submeshes {
+            let Some(tex_key) = texture_resolver(sub) else {
+                continue;
+            };
+            let (positions, normals) = match (self.skeleton.as_ref(), world_mats) {
+                (Some(skel), Some(wm)) => sub.skin_vertices(skel, wm),
+                _ => (sub.positions.clone(), sub.normals.clone()),
+            };
+            let mcs = sub.project_skinned_to_mesh3d(tex_key, &positions, &normals, camera, opts);
+            for mc in mcs {
+                out.push(DrawCommand::Mesh3d(mc));
+            }
+        }
+        out
+    }
 }
 
 /// Perspective camera parameters used when projecting a [`PhyreSubmesh`] into virtual `480×272`.
@@ -55,6 +293,233 @@ impl Default for PhyreCameraParams {
     }
 }
 
+/// Full right-handed Y-up perspective camera supporting explicit `up`, `near`, and `far` planes
+/// (including telephoto VN lenses such as `fov_y_deg = 6.5°–9.0°` at `z = 8.0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhyreCamera {
+    pub eye: [f32; 3],
+    pub target: [f32; 3],
+    pub up: [f32; 3],
+    pub fov_y_deg: f32,
+    pub aspect: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+impl Default for PhyreCamera {
+    fn default() -> Self {
+        Self {
+            eye: [0.0, 1.23, 8.0],
+            target: [0.0, 1.23, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_deg: 7.5,
+            aspect: VIRTUAL_WIDTH / VIRTUAL_HEIGHT,
+            near: 0.05,
+            far: 500.0,
+        }
+    }
+}
+
+impl From<&PhyreCameraParams> for PhyreCamera {
+    fn from(p: &PhyreCameraParams) -> Self {
+        Self {
+            eye: p.eye,
+            target: p.target,
+            up: [0.0, 1.0, 0.0],
+            fov_y_deg: p.fov_y_deg,
+            aspect: p.aspect,
+            near: 0.05,
+            far: 500.0,
+        }
+    }
+}
+
+impl PhyreCamera {
+    /// Projects a world-space point into virtual `480×272` screen space together with
+    /// `(view_z, ndc_depth)`.
+    pub fn project_world_point(&self, world: [f32; 3]) -> ([f32; 2], f32, f32) {
+        let view = LookAtBasis::from_eye_target_up(self.eye, self.target, self.up);
+        let near = self.near.max(0.001);
+        let far = self.far.max(near + 0.01);
+        let fov_rad = self.fov_y_deg.clamp(0.5, 170.0).to_radians();
+        let f = 1.0 / (fov_rad * 0.5).tan();
+        let aspect = self.aspect.max(0.01);
+
+        let rel = [
+            world[0] - self.eye[0],
+            world[1] - self.eye[1],
+            world[2] - self.eye[2],
+        ];
+        let vx = dot3(rel, view.right);
+        let vy = dot3(rel, view.up);
+        let vz = dot3(rel, view.forward);
+
+        let safe_z = vz.max(near);
+        let ndc_x = (vx * f / aspect) / safe_z;
+        let ndc_y = (vy * f) / safe_z;
+        let sx = (ndc_x * 0.5 + 0.5) * VIRTUAL_WIDTH;
+        let sy = (0.5 - ndc_y * 0.5) * VIRTUAL_HEIGHT;
+        // Perspective-correct NDC depth in [0, 1] matching wgpu / Direct3D depth range.
+        let ndc_z = (far / (far - near)) * (1.0 - near / safe_z);
+        ([sx, sy], vz, ndc_z.clamp(0.0, 1.0))
+    }
+}
+
+/// Rendering options for [`PhyreSubmesh::project_skinned_to_mesh3d`] and [`PhyreMesh::render_to_commands`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhyreRenderOptions {
+    /// World transform matrix applied to vertices & normals (`row-major, row-vector`).
+    pub model_matrix: Mat4,
+    /// When `true` (default for PhyreEngine PS3 textures decoded top-down), flips `v` to `1.0 - v`
+    /// so OpenGL/GCM `v = 0` (bottom) maps to the bottom row of the top-down RGBA texture.
+    pub flip_v: bool,
+    /// When `true` (default for PhyreEngine), uses hardware `AddressMode::Repeat`.
+    pub wrap_repeat: bool,
+    /// Alpha handling mode (default [`AlphaMode::Opaque`] so character DXT5 mask alpha does not erase pixels).
+    pub alpha_mode: AlphaMode,
+    pub depth_test: bool,
+    pub depth_write: bool,
+    pub cull_backface: bool,
+    /// Normalized directional light vector pointing toward the light source.
+    pub light_dir: [f32; 3],
+    /// Constant RGBA tint multiplier.
+    pub tint: [f32; 4],
+    /// When `true`, sorts triangles back-to-front by average view-space Z.
+    pub painter_sort: bool,
+}
+
+impl Default for PhyreRenderOptions {
+    fn default() -> Self {
+        Self::character()
+    }
+}
+
+impl PhyreRenderOptions {
+    /// Recommended options for PhyreEngine character parts (`body`, `hair`, `face`, accessories):
+    /// `flip_v = true`, `wrap_repeat = true`, `AlphaMode::Opaque` (ignores DXT5 lighting mask alpha).
+    pub fn character() -> Self {
+        Self {
+            model_matrix: mat4_identity(),
+            flip_v: true,
+            wrap_repeat: true,
+            alpha_mode: AlphaMode::Opaque,
+            depth_test: true,
+            depth_write: true,
+            cull_backface: false,
+            light_dir: normalize3([0.35, 0.65, 0.67]),
+            tint: [1.0, 1.0, 1.0, 1.0],
+            painter_sort: true,
+        }
+    }
+
+    /// Recommended options for opaque static stage geometry.
+    pub fn stage_opaque() -> Self {
+        Self {
+            model_matrix: mat4_identity(),
+            flip_v: true,
+            wrap_repeat: true,
+            alpha_mode: AlphaMode::Opaque,
+            depth_test: true,
+            depth_write: true,
+            cull_backface: false,
+            light_dir: normalize3([0.35, 0.65, 0.67]),
+            tint: [1.0, 1.0, 1.0, 1.0],
+            painter_sort: false,
+        }
+    }
+
+    /// Recommended options for depth-tested, non-depth-writing transparent stage overlays.
+    pub fn stage_transparent() -> Self {
+        Self {
+            model_matrix: mat4_identity(),
+            flip_v: true,
+            wrap_repeat: true,
+            alpha_mode: AlphaMode::AlphaBlend,
+            depth_test: true,
+            depth_write: false,
+            cull_backface: false,
+            light_dir: normalize3([0.35, 0.65, 0.67]),
+            tint: [1.0, 1.0, 1.0, 1.0],
+            painter_sort: true,
+        }
+    }
+}
+
+/// One mesh + optional FK pose + rendering options entry for multi-mesh scene compositing.
+pub struct PhyreScenePart<'a> {
+    pub mesh: &'a PhyreMesh,
+    pub world_mats: Option<&'a [Mat4]>,
+    pub options: PhyreRenderOptions,
+    pub resolve_texture: &'a dyn Fn(&PhyreSubmesh) -> Option<String>,
+}
+
+/// Composes multiple meshes (e.g., stage + multi-part skinned character rigs + accessories)
+/// into an ordered list of [`DrawCommand`]s sharing the compositor's `Depth32Float` buffer:
+/// all opaque and alpha-tested draws are emitted first, followed by depth-sorted alpha-blended draws.
+pub fn compose_phyre_scene_commands(
+    parts: &[PhyreScenePart<'_>],
+    camera: &PhyreCamera,
+) -> Vec<DrawCommand> {
+    let mut opaque = Vec::new();
+    let mut transparent: Vec<(f32, DrawCommand)> = Vec::new();
+    let view = LookAtBasis::from_eye_target_up(camera.eye, camera.target, camera.up);
+
+    for part in parts {
+        for sub in &part.mesh.submeshes {
+            let Some(tex_key) = (part.resolve_texture)(sub) else {
+                continue;
+            };
+            let (positions, normals) = match (part.mesh.skeleton.as_ref(), part.world_mats) {
+                (Some(skel), Some(wm)) => sub.skin_vertices(skel, wm),
+                _ => (sub.positions.clone(), sub.normals.clone()),
+            };
+            let mcs =
+                sub.project_skinned_to_mesh3d(tex_key, &positions, &normals, camera, &part.options);
+            match part.options.alpha_mode {
+                AlphaMode::Opaque | AlphaMode::AlphaTest { .. } => {
+                    for mc in mcs {
+                        opaque.push(DrawCommand::Mesh3d(mc));
+                    }
+                }
+                AlphaMode::AlphaBlend => {
+                    let center = [
+                        (sub.bounds_min[0] + sub.bounds_max[0]) * 0.5,
+                        (sub.bounds_min[1] + sub.bounds_max[1]) * 0.5,
+                        (sub.bounds_min[2] + sub.bounds_max[2]) * 0.5,
+                    ];
+                    let wc = mat4_transform_point(&part.options.model_matrix, center);
+                    let rel = [
+                        wc[0] - camera.eye[0],
+                        wc[1] - camera.eye[1],
+                        wc[2] - camera.eye[2],
+                    ];
+                    let view_z = dot3(rel, view.forward);
+                    for mc in mcs {
+                        transparent.push((view_z, DrawCommand::Mesh3d(mc)));
+                    }
+                }
+            }
+        }
+    }
+
+    transparent.sort_by(|a, b| b.0.total_cmp(&a.0));
+    opaque.extend(transparent.into_iter().map(|(_, cmd)| cmd));
+    opaque
+}
+
+/// CPU helper for sampling an RGBA8888 texture with `Repeat` UV addressing (`rem_euclid(1.0)`).
+pub fn sample_rgba_repeat(rgba: &[u8], width: u32, height: u32, u: f32, v: f32) -> [u8; 4] {
+    if width == 0 || height == 0 || rgba.len() < (width as usize) * (height as usize) * 4 {
+        return [0, 0, 0, 0];
+    }
+    let wu = u.rem_euclid(1.0);
+    let wv = v.rem_euclid(1.0);
+    let x = ((wu * width as f32).floor() as u32).min(width - 1) as usize;
+    let y = ((wv * height as f32).floor() as u32).min(height - 1) as usize;
+    let off = (y * width as usize + x) * 4;
+    [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
+}
+
 /// Projected 2D virtual-space vertex with depth, UV, and soft half-Lambert lighting tint.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PhyreProjectedVertex {
@@ -65,6 +530,244 @@ pub struct PhyreProjectedVertex {
 }
 
 impl PhyreSubmesh {
+    /// Applies row-vector linear blend skinning (`skin[b] = ibm[skel] * world[hier]`,
+    /// `p' = p * M_v`, `n' = normalize(n * M_v)`) using `world_mats` computed from FK.
+    ///
+    /// Falls back gracefully to a rigid transform (`world_mats[self.matrix_index]`) for
+    /// static/unskinned meshes attached to a bone, or raw bind-pose geometry if unskinned.
+    pub fn skin_vertices(
+        &self,
+        skeleton: &PhyreSkeleton,
+        world_mats: &[Mat4],
+    ) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
+        if self.skin_bones.is_empty()
+            || self.skin_weights.len() != self.positions.len()
+            || self.skin_indices.len() != self.positions.len()
+        {
+            if self.matrix_index >= 0 && (self.matrix_index as usize) < world_mats.len() {
+                let m = &world_mats[self.matrix_index as usize];
+                let pos = self
+                    .positions
+                    .iter()
+                    .map(|&p| mat4_transform_point(m, p))
+                    .collect();
+                let nrm = self
+                    .normals
+                    .iter()
+                    .map(|&n| normalize3(mat4_transform_vector(m, n)))
+                    .collect();
+                return (pos, nrm);
+            }
+            return (self.positions.clone(), self.normals.clone());
+        }
+
+        // Build per-segment skinning matrix palette: skin[b] = ibm[skel_idx] * world[hier_idx].
+        let mut palette = Vec::with_capacity(self.skin_bones.len());
+        for remap in &self.skin_bones {
+            let hi = remap.hierarchy_matrix_index as usize;
+            let si = remap.skeleton_matrix_index as usize;
+            let ibm = skeleton
+                .inverse_bind_matrices
+                .get(si)
+                .copied()
+                .unwrap_or_else(mat4_identity);
+            let wm = world_mats.get(hi).copied().unwrap_or_else(mat4_identity);
+            palette.push(mat4_mul(&ibm, &wm));
+        }
+
+        let n_verts = self.positions.len();
+        let has_normals = self.normals.len() == n_verts;
+        let mut out_pos = Vec::with_capacity(n_verts);
+        let mut out_nrm = Vec::with_capacity(if has_normals { n_verts } else { 0 });
+
+        for vi in 0..n_verts {
+            let p = self.positions[vi];
+            let w = self.skin_weights[vi];
+            let idx = self.skin_indices[vi];
+
+            let mut mv = [0.0f32; 16];
+            let mut wsum = 0.0f32;
+            for k in 0..4 {
+                let wk = w[k];
+                if wk.abs() <= 1e-8 {
+                    continue;
+                }
+                let bi = idx[k] as usize;
+                let mat = palette.get(bi).copied().unwrap_or_else(mat4_identity);
+                for (dst, &src) in mv.iter_mut().zip(mat.iter()) {
+                    *dst += wk * src;
+                }
+                wsum += wk;
+            }
+            if wsum <= 1e-6 {
+                mv = mat4_identity();
+            }
+
+            out_pos.push(mat4_transform_point(&mv, p));
+            if has_normals {
+                out_nrm.push(normalize3(mat4_transform_vector(&mv, self.normals[vi])));
+            }
+        }
+
+        (out_pos, out_nrm)
+    }
+
+    /// Projects skinned (or static) world vertices using `camera` and `opts`, returning one or
+    /// more [`Mesh3dCommand`]s (chunked if vertex count exceeds `u16::MAX`).
+    pub fn project_skinned_to_mesh3d(
+        &self,
+        texture_key: impl Into<String>,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        camera: &PhyreCamera,
+        opts: &PhyreRenderOptions,
+    ) -> Vec<Mesh3dCommand> {
+        if positions.is_empty() || self.indices.len() < 3 {
+            return Vec::new();
+        }
+        let key = texture_key.into();
+        let near = camera.near.max(0.001);
+        let far = camera.far.max(near + 0.01);
+        let view = LookAtBasis::from_eye_target_up(camera.eye, camera.target, camera.up);
+        let fov_rad = camera.fov_y_deg.clamp(0.5, 170.0).to_radians();
+        let f = 1.0 / (fov_rad * 0.5).tan();
+        let aspect = camera.aspect.max(0.01);
+        let light_dir = normalize3(opts.light_dir);
+
+        let mut screen_pos = Vec::with_capacity(positions.len());
+        let mut depths = Vec::with_capacity(positions.len());
+        let mut view_z_list = Vec::with_capacity(positions.len());
+        let mut uvs = Vec::with_capacity(positions.len());
+        let mut vcolors = Vec::with_capacity(positions.len());
+
+        for (vi, &p) in positions.iter().enumerate() {
+            let world = mat4_transform_point(&opts.model_matrix, p);
+            let rel = [
+                world[0] - camera.eye[0],
+                world[1] - camera.eye[1],
+                world[2] - camera.eye[2],
+            ];
+            let vx = dot3(rel, view.right);
+            let vy = dot3(rel, view.up);
+            let vz = dot3(rel, view.forward);
+            view_z_list.push(vz);
+
+            let safe_z = vz.max(near);
+            let ndc_x = (vx * f / aspect) / safe_z;
+            let ndc_y = (vy * f) / safe_z;
+            let sx = (ndc_x * 0.5 + 0.5) * VIRTUAL_WIDTH;
+            let sy = (0.5 - ndc_y * 0.5) * VIRTUAL_HEIGHT;
+            let ndc_z = (far / (far - near)) * (1.0 - near / safe_z);
+
+            screen_pos.push([sx, sy]);
+            depths.push(ndc_z.clamp(0.0, 1.0));
+
+            let uv_raw = self.uvs.get(vi).copied().unwrap_or([0.0, 0.0]);
+            uvs.push([
+                uv_raw[0],
+                if opts.flip_v {
+                    1.0 - uv_raw[1]
+                } else {
+                    uv_raw[1]
+                },
+            ]);
+
+            let shade = if let Some(&n) = normals.get(vi) {
+                let rn = normalize3(mat4_transform_vector(&opts.model_matrix, n));
+                let half_lambert = (dot3(rn, light_dir) * 0.5 + 0.5).clamp(0.0, 1.0);
+                0.68 + 0.32 * half_lambert
+            } else {
+                1.0
+            };
+            vcolors.push([shade, shade, shade, 1.0]);
+        }
+
+        let mut tris: Vec<(f32, [u32; 3])> = Vec::with_capacity(self.indices.len() / 3);
+        for tri in self.indices.as_chunks::<3>().0 {
+            let i0 = tri[0] as usize;
+            let i1 = tri[1] as usize;
+            let i2 = tri[2] as usize;
+            if i0 >= screen_pos.len() || i1 >= screen_pos.len() || i2 >= screen_pos.len() {
+                continue;
+            }
+            let z0 = view_z_list[i0];
+            let z1 = view_z_list[i1];
+            let z2 = view_z_list[i2];
+            if z0 <= near || z1 <= near || z2 <= near {
+                continue;
+            }
+            tris.push(((z0 + z1 + z2) / 3.0, [i0 as u32, i1 as u32, i2 as u32]));
+        }
+        if tris.is_empty() {
+            return Vec::new();
+        }
+        if opts.painter_sort {
+            tris.sort_by(|a, b| b.0.total_cmp(&a.0));
+        }
+
+        if screen_pos.len() <= usize::from(u16::MAX) {
+            let mut idx_u16 = Vec::with_capacity(tris.len() * 3);
+            for (_, t) in tris {
+                idx_u16.push(t[0] as u16);
+                idx_u16.push(t[1] as u16);
+                idx_u16.push(t[2] as u16);
+            }
+            return vec![Mesh3dCommand {
+                texture: TextureRef::Cached(key),
+                positions: screen_pos,
+                depths,
+                uvs,
+                vertex_colors: Some(vcolors),
+                indices: idx_u16,
+                color: opts.tint,
+                alpha_mode: opts.alpha_mode,
+                wrap_repeat: opts.wrap_repeat,
+                transform: MeshTransform::IDENTITY,
+                apply_camera: false,
+                depth_test: opts.depth_test,
+                depth_write: opts.depth_write,
+                cull_backface: opts.cull_backface,
+            }];
+        }
+
+        let max_tris = usize::from(u16::MAX) / 3;
+        let mut commands = Vec::new();
+        for chunk in tris.chunks(max_tris) {
+            let mut c_pos = Vec::with_capacity(chunk.len() * 3);
+            let mut c_dep = Vec::with_capacity(chunk.len() * 3);
+            let mut c_uv = Vec::with_capacity(chunk.len() * 3);
+            let mut c_col = Vec::with_capacity(chunk.len() * 3);
+            let mut c_idx = Vec::with_capacity(chunk.len() * 3);
+            for (_, t) in chunk {
+                for &vi in t {
+                    let u = vi as usize;
+                    c_idx.push(c_pos.len() as u16);
+                    c_pos.push(screen_pos[u]);
+                    c_dep.push(depths[u]);
+                    c_uv.push(uvs[u]);
+                    c_col.push(vcolors[u]);
+                }
+            }
+            commands.push(Mesh3dCommand {
+                texture: TextureRef::Cached(key.clone()),
+                positions: c_pos,
+                depths: c_dep,
+                uvs: c_uv,
+                vertex_colors: Some(c_col),
+                indices: c_idx,
+                color: opts.tint,
+                alpha_mode: opts.alpha_mode,
+                wrap_repeat: opts.wrap_repeat,
+                transform: MeshTransform::IDENTITY,
+                apply_camera: false,
+                depth_test: opts.depth_test,
+                depth_write: opts.depth_write,
+                cull_backface: opts.cull_backface,
+            });
+        }
+        commands
+    }
+
     /// Projects this submesh into virtual `480×272` screen space, painter-sorts triangles
     /// back-to-front, computes soft half-Lambert lighting (`0.68 + 0.32 * n_dot_l`),
     /// and returns `(vertices, indices)` ready for [`crate::compositor::SceneCompositor`].
@@ -82,7 +785,7 @@ impl PhyreSubmesh {
 
         let near = 0.05f32;
         let far = 500.0f32;
-        let view = LookAtBasis::from_camera(camera);
+        let view = LookAtBasis::from_eye_target_up(camera.eye, camera.target, [0.0, 1.0, 0.0]);
         let fov_rad = camera.fov_y_deg.clamp(1.0, 170.0).to_radians();
         let f = 1.0 / (fov_rad * 0.5).tan();
         let aspect = camera.aspect.max(0.01);
@@ -141,7 +844,6 @@ impl PhyreSubmesh {
             });
         }
 
-        // Collect visible triangles and sort back-to-front (painter's algorithm).
         let tri_count = self.indices.len() / 3;
         let mut tris: Vec<(f32, [u32; 3])> = Vec::with_capacity(tri_count);
         for tri in self.indices.as_chunks::<3>().0 {
@@ -189,7 +891,6 @@ impl PhyreSubmesh {
             return Vec::new();
         }
 
-        // Fast path: fits directly in a single u16-indexed MeshCommand.
         if verts.len() <= usize::from(u16::MAX) {
             let avg_shade =
                 verts.iter().map(|v| v.color[0]).sum::<f32>() / (verts.len().max(1) as f32);
@@ -211,8 +912,7 @@ impl PhyreSubmesh {
             )];
         }
 
-        // Fallback chunking for high-poly submeshes (> 65535 vertices).
-        let max_tris = (usize::from(u16::MAX)) / 3;
+        let max_tris = usize::from(u16::MAX) / 3;
         let mut commands = Vec::new();
         for chunk in indices.chunks(max_tris * 3) {
             let mut positions = Vec::with_capacity(chunk.len());
@@ -255,16 +955,11 @@ pub fn is_phyre_mesh(data: &[u8]) -> bool {
 }
 
 #[derive(Debug, Clone)]
-struct InstanceList {
-    class_id: u32,
-    count: u32,
-    size: usize,
-    objects_size: usize,
-    data_offset: usize,
-}
-
-#[derive(Debug, Clone)]
 struct RawMeshSegment {
+    material_index: u32,
+    matrix_index: i32,
+    skin_bone_count: u32,
+    vertex_data_count: u32,
     vertex_count: u32,
     index_count: u32,
     index_byte_size: u32,
@@ -275,110 +970,65 @@ struct RawMeshSegment {
 struct RawDataBlockGcm {
     stride: u32,
     element_count: u32,
-    #[allow(dead_code)]
-    data_size: u32,
     vram_offset: u32,
 }
 
-/// Parses a Sony PhyreEngine `.dae.phyre` (`PHYR` `GCM\0`) 3D mesh file (raw or gzipped).
+/// Parses a Sony PhyreEngine `.dae.phyre` (`PHYR` `GCM\0`) 3D mesh file (raw or gzipped),
+/// including `PMesh` skeleton (`IBMs`, `defaultPose`, `currentPose`, `PString` names, parent
+/// indices), `PNode` hierarchy, `PSkinBoneRemap`, `SkinWeights`/`SkinIndices`, and per-material
+/// `PAssetReferenceImport` texture resolution.
 pub fn decode_phyre_mesh(data: &[u8]) -> Result<PhyreMesh> {
-    let dec = maybe_gunzip(data)?;
-    if dec.len() < PHYR_HEADER_MIN_SIZE || &dec[0..4] != PHYR_MAGIC {
-        return Err(GfxError::InvalidGim("missing PHYR magic header".into()));
-    }
-    let header_size = read_u32_be(&dec, 0x04) as usize;
-    if header_size < PHYR_HEADER_MIN_SIZE || header_size > dec.len() {
-        return Err(GfxError::InvalidGim(format!(
-            "invalid PHYR header_size 0x{header_size:x}"
-        )));
-    }
-    let namespace_size = read_u32_be(&dec, 0x08) as usize;
-    if &dec[0x0c..0x10] != PHYR_PLATFORM_GCM {
-        return Err(GfxError::InvalidGim(format!(
-            "unsupported PHYR platform {:?} (expected GCM\\0)",
-            &dec[0x0c..0x10]
-        )));
-    }
-    let instance_list_count = read_u32_be(&dec, 0x10) as usize;
-    let vram_buffer_size = read_u32_be(&dec, 0x48) as usize;
-
-    let ns_end = header_size
-        .checked_add(namespace_size)
-        .ok_or_else(|| GfxError::InvalidGim("PHYR namespace overflow".into()))?;
-    if ns_end > dec.len() {
-        return Err(GfxError::InvalidGim("PHYR namespace truncated".into()));
-    }
-    if vram_buffer_size > dec.len() - ns_end {
-        return Err(GfxError::InvalidGim(format!(
-            "PHYR vram_buffer_size {vram_buffer_size} out of range"
-        )));
-    }
-    let vram_start = dec.len() - vram_buffer_size;
-    let vram = &dec[vram_start..];
-
-    let class_names = parse_packed_namespace_classes(&dec[header_size..ns_end])?;
-
-    let table_bytes = instance_list_count
-        .checked_mul(INSTANCE_LIST_HEADER_SIZE)
-        .ok_or_else(|| GfxError::InvalidGim("PHYR instance list table overflow".into()))?;
-    let inst_table_end = ns_end
-        .checked_add(table_bytes)
-        .ok_or_else(|| GfxError::InvalidGim("PHYR instance list table overflow".into()))?;
-    if inst_table_end > vram_start {
-        return Err(GfxError::InvalidGim(
-            "PHYR instance list headers truncated".into(),
-        ));
-    }
-
-    let mut lists = Vec::with_capacity(instance_list_count);
-    let mut cursor = inst_table_end;
-    for i in 0..instance_list_count {
-        let base = ns_end + i * INSTANCE_LIST_HEADER_SIZE;
-        let class_id = read_u32_be(&dec, base);
-        let count = read_u32_be(&dec, base + 0x04);
-        let size = read_u32_be(&dec, base + 0x08) as usize;
-        let objects_size = read_u32_be(&dec, base + 0x0c) as usize;
-        let data_offset = cursor;
-        cursor = cursor.saturating_add(size);
-        if cursor > vram_start {
-            // Allow graceful clamp only if malformed tail; otherwise stop parsing lists.
-            break;
-        }
-        lists.push(InstanceList {
-            class_id,
-            count,
-            size,
-            objects_size,
-            data_offset,
-        });
-    }
+    let container = parse_phyr_container(data)?;
+    let af_decoded = decode_array_fixups(container.array_fixups(), &container.lists);
+    let vram = container.vram();
 
     let mut asset_refs_set = BTreeSet::new();
     let mut texture_refs_set = BTreeSet::new();
+    let mut import_refs = Vec::new();
     let mut segments = Vec::new();
     let mut data_blocks = Vec::new();
+    let mut all_remaps = Vec::new();
 
-    for list in &lists {
-        let class_name = list
-            .class_id
-            .checked_sub(1)
-            .and_then(|idx| class_names.get(idx as usize))
-            .map(String::as_str)
-            .unwrap_or("");
-        let slice_end = (list.data_offset + list.size).min(vram_start);
-        let slice = &dec[list.data_offset..slice_end];
+    for list in &container.lists {
+        let obj_slice = list.objects(&container.data);
+        let arr_slice = list.arrays(&container.data);
 
-        match class_name {
-            "PAssetReference" | "PAssetReferenceImport" => {
-                for s in extract_asset_strings(slice) {
+        match list.class_name.as_str() {
+            "PAssetReference" => {
+                let full_slice = &container.data[list.objects_range.0..list.arrays_range.1];
+                for s in extract_asset_strings(full_slice) {
                     if is_texture_asset_ref(&s) {
                         texture_refs_set.insert(s.clone());
                     }
                     asset_refs_set.insert(s);
                 }
             }
+            "PAssetReferenceImport" => {
+                let id_field = find_af_field(&af_decoded[list.index], 0x04);
+                if let Some(field) = id_field {
+                    for i in 0..list.count {
+                        if let Some(s) =
+                            field.offset_for(i).and_then(|o| read_cstr_at(arr_slice, o))
+                        {
+                            if is_texture_asset_ref(&s) {
+                                texture_refs_set.insert(s.clone());
+                            }
+                            asset_refs_set.insert(s.clone());
+                            import_refs.push(s);
+                        }
+                    }
+                } else {
+                    for s in extract_asset_strings(arr_slice) {
+                        if is_texture_asset_ref(&s) {
+                            texture_refs_set.insert(s.clone());
+                        }
+                        asset_refs_set.insert(s.clone());
+                        import_refs.push(s);
+                    }
+                }
+            }
             "PMeshSegment" => {
-                let count = list.count as usize;
+                let count = list.count;
                 if count == 0 {
                     continue;
                 }
@@ -391,26 +1041,32 @@ pub fn decode_phyre_mesh(data: &[u8]) -> Result<PhyreMesh> {
                 };
                 for idx in 0..count {
                     let off = idx * elem_size;
-                    if off + 0x40 > slice.len() {
+                    if off + 0x40 > obj_slice.len() {
                         break;
                     }
-                    let raw_vc = read_u32_be(slice, off + 0x20);
-                    let index_count = read_u32_be(slice, off + 0x24);
-                    let index_byte_size = read_u32_be(slice, off + 0x34);
-                    let index_vram_offset = read_u32_be(slice, off + 0x3c);
+                    let material_index = read_u32_be(obj_slice, off);
+                    let matrix_index = read_i32_be(obj_slice, off + 0x04);
+                    let skin_bone_count = read_u32_be(obj_slice, off + 0x08);
+                    let vertex_data_count = read_u32_be(obj_slice, off + 0x14);
+                    let raw_vc = read_u32_be(obj_slice, off + 0x20);
+                    let index_count = read_u32_be(obj_slice, off + 0x24);
+                    let index_byte_size = read_u32_be(obj_slice, off + 0x34);
+                    let index_vram_offset = read_u32_be(obj_slice, off + 0x3c);
                     let vertex_count = raw_vc.saturating_add(1);
-                    if index_count > 0 {
-                        segments.push(RawMeshSegment {
-                            vertex_count,
-                            index_count,
-                            index_byte_size,
-                            index_vram_offset,
-                        });
-                    }
+                    segments.push(RawMeshSegment {
+                        material_index,
+                        matrix_index,
+                        skin_bone_count,
+                        vertex_data_count,
+                        vertex_count,
+                        index_count,
+                        index_byte_size,
+                        index_vram_offset,
+                    });
                 }
             }
             "PDataBlockGCM" => {
-                let count = list.count as usize;
+                let count = list.count;
                 if count == 0 {
                     continue;
                 }
@@ -423,112 +1079,153 @@ pub fn decode_phyre_mesh(data: &[u8]) -> Result<PhyreMesh> {
                 };
                 for idx in 0..count {
                     let off = idx * elem_size;
-                    if off + 0x2c > slice.len() {
+                    if off + 0x2c > obj_slice.len() {
                         break;
                     }
-                    let stride = read_u32_be(slice, off);
-                    let element_count = read_u32_be(slice, off + 0x04);
-                    let data_size = read_u32_be(slice, off + 0x1c);
-                    let vram_offset = read_u32_be(slice, off + 0x24);
+                    let stride = read_u32_be(obj_slice, off);
+                    let element_count = read_u32_be(obj_slice, off + 0x04);
+                    let vram_offset = read_u32_be(obj_slice, off + 0x24);
                     if stride > 0 && element_count > 0 {
                         data_blocks.push(RawDataBlockGcm {
                             stride,
                             element_count,
-                            data_size,
                             vram_offset,
                         });
                     }
+                }
+            }
+            "PSkinBoneRemap" => {
+                for idx in 0..list.count {
+                    let off = idx * PSKIN_BONE_REMAP_SIZE;
+                    if off + PSKIN_BONE_REMAP_SIZE > obj_slice.len() {
+                        break;
+                    }
+                    all_remaps.push(PhyreSkinBoneRemap {
+                        hierarchy_matrix_index: read_u16_be(obj_slice, off),
+                        skeleton_matrix_index: read_u16_be(obj_slice, off + 2),
+                    });
                 }
             }
             _ => {}
         }
     }
 
-    let mut used = vec![false; data_blocks.len()];
-    let mut blk_cursor = 0usize;
-    let mut submeshes = Vec::new();
-    let mut global_min = [f32::INFINITY; 3];
-    let mut global_max = [f32::NEG_INFINITY; 3];
+    // Parse skeleton (`PMesh` + `PMatrix4` + `PString`), `PNode` tree, and exact material chain
+    // (`PMeshSegment` -> `PMaterial` -> `PParameterBuffer` -> `PUserFixup` -> `PAssetReferenceImport`).
+    let skeleton = decode_skeleton(&container, &af_decoded);
+    let nodes = decode_pnodes(&container, &af_decoded);
+    let (materials, seg_to_mat_idx) =
+        decode_material_bindings_and_segment_map(&container, &import_refs, segments.len());
+
+    // Check whether exact sequential `vertex_data_count` slicing matches `data_blocks.len()`.
+    let total_vd: usize = segments.iter().map(|s| s.vertex_data_count as usize).sum();
+    let use_exact_vd = !segments.is_empty()
+        && segments.iter().all(|s| s.vertex_data_count > 0)
+        && total_vd == data_blocks.len();
 
     let is_valid_block = |blk: &RawDataBlockGcm| -> bool {
         let needed = (blk.element_count as usize).saturating_mul(blk.stride as usize);
         (blk.vram_offset as usize).saturating_add(needed) <= vram.len()
     };
 
-    for seg in &segments {
-        // Prefer sequential matching starting at blk_cursor so consecutive segments
-        // sharing the same vertex_count (e.g. stage meshes) stay aligned with their
-        // own [POS(12), NRM(12), UV(8), TAN(12), BINORM(12), ...] block group.
-        let start = (blk_cursor..data_blocks.len())
-            .find(|&bi| {
-                !used[bi]
-                    && data_blocks[bi].element_count == seg.vertex_count
-                    && data_blocks[bi].stride == 12
-                    && is_valid_block(&data_blocks[bi])
-            })
-            .or_else(|| {
-                (0..data_blocks.len()).find(|&bi| {
+    let mut used = vec![false; data_blocks.len()];
+    let mut blk_cursor = 0usize;
+    let mut remap_cursor = 0usize;
+    let mut submeshes = Vec::new();
+    let mut global_min = [f32::INFINITY; 3];
+    let mut global_max = [f32::NEG_INFINITY; 3];
+
+    for (seg_idx, seg) in segments.iter().enumerate() {
+        let seg_remap_end = remap_cursor
+            .saturating_add(seg.skin_bone_count as usize)
+            .min(all_remaps.len());
+        let seg_remaps = all_remaps[remap_cursor..seg_remap_end].to_vec();
+        remap_cursor = seg_remap_end;
+
+        let (blk_range, next_cursor) = if use_exact_vd {
+            let start = blk_cursor;
+            let end = start + seg.vertex_data_count as usize;
+            (start..end, end)
+        } else {
+            let start_opt = (blk_cursor..data_blocks.len())
+                .find(|&bi| {
                     !used[bi]
                         && data_blocks[bi].element_count == seg.vertex_count
                         && data_blocks[bi].stride == 12
                         && is_valid_block(&data_blocks[bi])
                 })
-            });
-
-        let Some(pi) = start else {
-            continue;
-        };
-        used[pi] = true;
-        let mut scan = pi + 1;
-
-        let mut nrm_idx = None;
-        let mut uv_idx = None;
-        while scan < data_blocks.len()
-            && !used[scan]
-            && data_blocks[scan].element_count == seg.vertex_count
-        {
-            let blk = &data_blocks[scan];
-            if nrm_idx.is_none() && blk.stride == 12 && is_valid_block(blk) {
-                nrm_idx = Some(scan);
-                used[scan] = true;
-                scan += 1;
+                .or_else(|| {
+                    (0..data_blocks.len()).find(|&bi| {
+                        !used[bi]
+                            && data_blocks[bi].element_count == seg.vertex_count
+                            && data_blocks[bi].stride == 12
+                            && is_valid_block(&data_blocks[bi])
+                    })
+                });
+            let Some(pi) = start_opt else {
                 continue;
-            }
-            if uv_idx.is_none() && blk.stride == 8 && is_valid_block(blk) {
-                uv_idx = Some(scan);
-                used[scan] = true;
-                scan += 1;
-                break;
-            }
-            // Stop before stepping into a new [12, 12, 8] segment stream.
-            if nrm_idx.is_none() && uv_idx.is_none() {
-                break;
-            }
-            scan += 1;
-        }
-
-        // Skip trailing extra vertex attribute blocks (tangent, binormal, weights, color,
-        // skin indices) belonging to this same segment, stopping as soon as the next
-        // [12, 12, 8] segment start or a different element_count is reached.
-        if uv_idx.is_some() {
-            while scan < data_blocks.len()
-                && !used[scan]
-                && data_blocks[scan].element_count == seg.vertex_count
+            };
+            let mut end = pi + 1;
+            let mut found_uv = false;
+            while end < data_blocks.len()
+                && !used[end]
+                && data_blocks[end].element_count == seg.vertex_count
             {
-                let looks_like_next_seg = scan + 2 < data_blocks.len()
-                    && data_blocks[scan].stride == 12
-                    && data_blocks[scan + 1].stride == 12
-                    && data_blocks[scan + 2].stride == 8
-                    && data_blocks[scan + 1].element_count == seg.vertex_count
-                    && data_blocks[scan + 2].element_count == seg.vertex_count;
+                let looks_like_next_seg = found_uv
+                    && end + 2 < data_blocks.len()
+                    && data_blocks[end].stride == 12
+                    && data_blocks[end + 1].stride == 12
+                    && data_blocks[end + 2].stride == 8
+                    && data_blocks[end + 1].element_count == seg.vertex_count
+                    && data_blocks[end + 2].element_count == seg.vertex_count;
                 if looks_like_next_seg {
                     break;
                 }
-                used[scan] = true;
-                scan += 1;
+                if data_blocks[end].stride == 8 {
+                    found_uv = true;
+                }
+                end += 1;
+            }
+            (pi..end, blk_cursor.max(end))
+        };
+        blk_cursor = next_cursor;
+
+        if seg.index_count == 0 {
+            continue;
+        }
+
+        // Select vertex streams inside `blk_range` cleanly (handles stage segments whose
+        // stride-16 color stream sits between Normal(12) and ST(8)!).
+        let mut pos_idx = None;
+        let mut nrm_idx = None;
+        let mut uv_idx = None;
+        let mut weights_idx = None;
+        let mut skin_idx_blk = None;
+
+        for bi in blk_range {
+            let blk = &data_blocks[bi];
+            if !is_valid_block(blk) || blk.element_count != seg.vertex_count {
+                continue;
+            }
+            used[bi] = true;
+            match blk.stride {
+                12 if pos_idx.is_none() => pos_idx = Some(bi),
+                12 if nrm_idx.is_none() => nrm_idx = Some(bi),
+                8 if uv_idx.is_none() => uv_idx = Some(bi),
+                16 if seg.skin_bone_count > 0 => weights_idx = Some(bi),
+                4 if seg.skin_bone_count > 0 => skin_idx_blk = Some(bi),
+                _ => {}
             }
         }
-        blk_cursor = blk_cursor.max(scan);
+
+        let Some(pi) = pos_idx else {
+            continue;
+        };
+
+        let indices = read_indices_u16_be(vram, seg);
+        if indices.is_empty() {
+            continue;
+        }
 
         let positions = read_vec3_be(vram, &data_blocks[pi]);
         let normals = nrm_idx
@@ -537,17 +1234,37 @@ pub fn decode_phyre_mesh(data: &[u8]) -> Result<PhyreMesh> {
         let uvs = uv_idx
             .map(|ui| read_vec2_be(vram, &data_blocks[ui]))
             .unwrap_or_default();
-
-        let indices = read_indices_u16_be(vram, seg);
-        if indices.is_empty() {
-            continue;
-        }
+        let skin_weights = weights_idx
+            .map(|wi| read_vec4_be(vram, &data_blocks[wi]))
+            .unwrap_or_default();
+        let skin_indices = skin_idx_blk
+            .map(|si| read_u8x4(vram, &data_blocks[si]))
+            .unwrap_or_default();
 
         let (bounds_min, bounds_max) = compute_bounds(&positions);
         for c in 0..3 {
             global_min[c] = global_min[c].min(bounds_min[c]);
             global_max[c] = global_max[c].max(bounds_max[c]);
         }
+
+        let resolved_mat_idx = seg_to_mat_idx
+            .get(seg_idx)
+            .copied()
+            .flatten()
+            .map(|m| m as u32)
+            .unwrap_or(seg.material_index);
+
+        let resolved_texture_ref = materials
+            .iter()
+            .find(|m| m.material_index == resolved_mat_idx)
+            .and_then(|m| m.texture_ref.clone())
+            .or_else(|| {
+                if texture_refs_set.len() == 1 {
+                    texture_refs_set.iter().next().cloned()
+                } else {
+                    None
+                }
+            });
 
         submeshes.push(PhyreSubmesh {
             vertex_count: seg.vertex_count,
@@ -558,6 +1275,12 @@ pub fn decode_phyre_mesh(data: &[u8]) -> Result<PhyreMesh> {
             indices,
             bounds_min,
             bounds_max,
+            material_index: resolved_mat_idx,
+            matrix_index: seg.matrix_index,
+            skin_bones: seg_remaps,
+            skin_weights,
+            skin_indices,
+            resolved_texture_ref,
         });
     }
 
@@ -572,128 +1295,427 @@ pub fn decode_phyre_mesh(data: &[u8]) -> Result<PhyreMesh> {
         bounds_max: global_max,
         texture_refs: texture_refs_set.into_iter().collect(),
         asset_refs: asset_refs_set.into_iter().collect(),
+        skeleton,
+        nodes,
+        materials,
+        import_refs,
     })
 }
 
-/// Parses `PPackedNamespace` and returns the ordered class name list (0-based; `class_id` is 1-based).
-fn parse_packed_namespace_classes(ns: &[u8]) -> Result<Vec<String>> {
-    // Primary verified PS3 PhyreEngine GCM layout:
-    // 32-byte header: (magic=0x01020304, ns_size, type_count, class_count,
-    //                  data_member_count, string_table_size, db_count, db_size)
-    // Followed by type_count*4, class_count*36 (name_off at +0x08), member_count*24, string_table.
-    if ns.len() >= 32 && read_u32_be(ns, 0x00) == 0x0102_0304 {
-        let type_count = read_u32_be(ns, 0x08) as usize;
-        let class_count = read_u32_be(ns, 0x0c) as usize;
-        let member_count = read_u32_be(ns, 0x10) as usize;
-        let string_table_size = read_u32_be(ns, 0x14) as usize;
-        if let Some(names) = try_parse_ns_table(
-            ns,
-            32,
-            type_count,
-            4,
-            class_count,
-            36,
-            8,
-            member_count,
-            24,
-            string_table_size,
-        ) {
-            return Ok(names);
-        }
+fn decode_skeleton(
+    container: &PhyrContainer,
+    af_decoded: &[Vec<ArrayFixupField>],
+) -> Option<PhyreSkeleton> {
+    let pmesh = container.find_list("PMesh")?;
+    let pmat4 = container.find_list("PMatrix4")?;
+    if pmesh.count == 0 || pmesh.objects_size < 0x34 {
+        return None;
     }
 
-    // Fallback layouts for older/variant PhyreEngine headers without the 8-byte magic/size prefix.
-    const LAYOUTS: &[(usize, usize, usize, usize, usize)] = &[
-        (24, 4, 36, 8, 24),
-        (24, 8, 36, 8, 24),
-        (24, 4, 32, 8, 24),
-        (24, 4, 36, 8, 20),
-        (16, 4, 36, 8, 24),
-        (16, 4, 28, 8, 20),
-    ];
+    let pm_obj = pmesh.objects(&container.data);
+    let pm_arr = pmesh.arrays(&container.data);
+    let n_skel = read_u32_be(pm_obj, 0x0c) as usize;
+    let n_def = read_u32_be(pm_obj, 0x1c) as usize;
+    let n_names = read_u32_be(pm_obj, 0x24) as usize;
+    let n_parents = read_u32_be(pm_obj, 0x2c) as usize;
 
-    for &(hdr_len, type_sz, class_sz, name_field_off, member_sz) in LAYOUTS {
-        if ns.len() < hdr_len {
+    let total_expected = n_skel.saturating_add(n_def.saturating_mul(2));
+    if n_def == 0 || pmat4.count < n_skel.saturating_add(n_def) {
+        return None;
+    }
+
+    let m_objs = pmat4.objects(&container.data);
+    let read_mat_slice = |start: usize, count: usize| -> Vec<Mat4> {
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = (start + i) * 64;
+            if off + 64 <= m_objs.len() {
+                out.push(read_mat4_be(m_objs, off));
+            } else {
+                out.push(mat4_identity());
+            }
+        }
+        out
+    };
+
+    let inverse_bind_matrices = read_mat_slice(0, n_skel);
+    let default_pose = read_mat_slice(n_skel, n_def);
+    let current_pose = if pmat4.count >= total_expected {
+        read_mat_slice(n_skel + n_def, n_def)
+    } else {
+        default_pose.clone()
+    };
+
+    // Parent array stored as big-endian `i32`s in `PMesh.arrays`.
+    let parent_off = find_af_field(&af_decoded[pmesh.index], 0x30)
+        .and_then(|f| f.offset_for(0))
+        .unwrap_or(0);
+    let p_count = n_parents.min(pm_arr.len().saturating_sub(parent_off) / 4);
+    let mut matrix_parents = Vec::with_capacity(n_def);
+    for i in 0..p_count {
+        matrix_parents.push(read_i32_be(pm_arr, parent_off + i * 4));
+    }
+    matrix_parents.resize(n_def, -1);
+
+    // Bone names from `PString` strictly in `array_fixups` order (index 0 = NULL -> "").
+    let mut matrix_names = vec![String::new(); n_names.max(n_def)];
+    if let Some(pstr) = container.find_list("PString") {
+        let str_arr = pstr.arrays(&container.data);
+        if let Some(field) = af_decoded[pstr.index].first() {
+            for (i, slot) in matrix_names.iter_mut().enumerate().take(pstr.count) {
+                if let Some(off) = field.offset_for(i) {
+                    if let Some(name) = read_cstr_at(str_arr, off) {
+                        *slot = name;
+                    }
+                }
+            }
+        }
+    }
+    matrix_names.truncate(n_def);
+
+    Some(PhyreSkeleton {
+        inverse_bind_matrices,
+        default_pose,
+        current_pose,
+        matrix_names,
+        matrix_parents,
+    })
+}
+
+fn decode_pnodes(container: &PhyrContainer, af_decoded: &[Vec<ArrayFixupField>]) -> Vec<PhyreNode> {
+    let Some(plist) = container.find_list("PNode") else {
+        return Vec::new();
+    };
+    if plist.count == 0 {
+        return Vec::new();
+    }
+    let objs = plist.objects(&container.data);
+    let arrs = plist.arrays(&container.data);
+    let name_field = find_af_field(&af_decoded[plist.index], 0x50);
+
+    let links = decode_pnode_links(container, plist);
+
+    let mut nodes = Vec::with_capacity(plist.count);
+    for i in 0..plist.count {
+        let off = i * PNODE_SIZE;
+        if off + PNODE_SIZE > objs.len() {
+            break;
+        }
+        let local_matrix = read_mat4_be(objs, off + 0x10);
+        let name = name_field
+            .and_then(|f| f.offset_for(i))
+            .and_then(|o| read_cstr_at(arrs, o))
+            .unwrap_or_default();
+        nodes.push(PhyreNode {
+            name,
+            parent_index: links.parents.get(i).copied().flatten(),
+            first_child_index: links.first_children.get(i).copied().flatten(),
+            next_index: links.nexts.get(i).copied().flatten(),
+            local_matrix,
+        });
+    }
+    nodes
+}
+
+struct PNodeLinks {
+    parents: Vec<Option<usize>>,
+    first_children: Vec<Option<usize>>,
+    nexts: Vec<Option<usize>>,
+}
+
+/// Extracts `PNode::{m_parent, m_firstChild, m_next}` links from the `0x7b`/`0x7c` records in
+/// `pointer_fixups` (matching `target_list == pnode.index` and verifying parent/child consistency).
+fn decode_pnode_links(container: &PhyrContainer, plist: &PhyrInstanceList) -> PNodeLinks {
+    let pf = container.pointer_fixups();
+    let cnt = plist.count;
+    let mut parents = vec![None; cnt];
+    let mut first_children = vec![None; cnt];
+    let mut nexts = vec![None; cnt];
+    if pf.is_empty() || cnt == 0 {
+        return PNodeLinks {
+            parents,
+            first_children,
+            nexts,
+        };
+    }
+
+    let bm_len = cnt.div_ceil(8);
+    for start in 0..pf.len() {
+        if pf[start] != 0x7b {
             continue;
         }
-        let type_count = read_u32_be(ns, 0x00) as usize;
-        let class_count = read_u32_be(ns, 0x04) as usize;
-        let member_count = read_u32_be(ns, 0x08) as usize;
-        let string_table_size = read_u32_be(ns, 0x0c) as usize;
-        if let Some(names) = try_parse_ns_table(
-            ns,
-            hdr_len,
-            type_count,
-            type_sz,
-            class_count,
-            class_sz,
-            name_field_off,
-            member_count,
-            member_sz,
-            string_table_size,
-        ) {
-            return Ok(names);
+        let mut pos = start + 1;
+        let Ok(_field_uleb) = read_uleb128(pf, &mut pos) else {
+            continue;
+        };
+        let Ok(target_list) = read_uleb128(pf, &mut pos) else {
+            continue;
+        };
+        if target_list as usize != plist.index {
+            continue;
+        }
+        if pos + 2 > pf.len() || pf[pos] != 0x01 || pf[pos + 1] != 0x00 {
+            continue;
+        }
+        pos += 2;
+        if pos + cnt.saturating_sub(1) > pf.len() {
+            continue;
+        }
+        let mut cand_parents = vec![None; cnt];
+        let mut valid = true;
+        for (i, slot) in cand_parents.iter_mut().enumerate().skip(1) {
+            let p = pf[pos + i - 1] as usize;
+            if p >= cnt {
+                valid = false;
+                break;
+            }
+            *slot = Some(p);
+        }
+        if !valid {
+            continue;
+        }
+        pos += cnt.saturating_sub(1);
+        parents = cand_parents;
+
+        for dst in [&mut first_children, &mut nexts] {
+            if pos >= pf.len() || pf[pos] != 0x7c {
+                break;
+            }
+            pos += 1;
+            let Ok(_fd) = read_uleb128(pf, &mut pos) else {
+                break;
+            };
+            let Ok(tl) = read_uleb128(pf, &mut pos) else {
+                break;
+            };
+            if tl as usize != plist.index || pos + bm_len > pf.len() {
+                break;
+            }
+            let bm = &pf[pos..pos + bm_len];
+            pos += bm_len;
+            for (i, slot) in dst.iter_mut().enumerate() {
+                if (bm[i >> 3] >> (i & 7)) & 1 != 0 {
+                    let Ok(idx) = read_uleb128(pf, &mut pos) else {
+                        break;
+                    };
+                    if (idx as usize) < cnt {
+                        *slot = Some(idx as usize);
+                    }
+                }
+            }
+        }
+        break;
+    }
+
+    PNodeLinks {
+        parents,
+        first_children,
+        nexts,
+    }
+}
+
+/// Resolves per-material `texture_ref` and per-`PMeshSegment` material index by following the
+/// real PhyreEngine pointer chain in `pointer_fixups`:
+/// `PMeshSegment[seg_idx] -> PMaterial[mat_idx] -> PParameterBuffer (list_idx) -> PUserFixup -> PAssetReferenceImport[imp_idx]`.
+fn decode_material_bindings_and_segment_map(
+    container: &PhyrContainer,
+    import_refs: &[String],
+    seg_count: usize,
+) -> (Vec<PhyreMaterialBinding>, Vec<Option<usize>>) {
+    let pf = container.pointer_fixups();
+    if pf.is_empty() || import_refs.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    // 1. Decode `PParameterBuffer` index -> imported texture path (`58 31 <pb_idx> <target> 48 39 <uf_idx>`).
+    let pb_list_indices: Vec<usize> = container
+        .lists
+        .iter()
+        .filter(|l| l.class_name == "PParameterBuffer")
+        .map(|l| l.index)
+        .collect();
+    let mut pb_tex_by_idx: std::collections::BTreeMap<u32, String> =
+        std::collections::BTreeMap::new();
+    let mut pb_tex_by_list: std::collections::BTreeMap<usize, String> =
+        std::collections::BTreeMap::new();
+
+    let mut pos = 0usize;
+    while pos + 5 < pf.len() {
+        if pf[pos] == 0x58 && pf[pos + 1] == 0x31 {
+            let mut p = pos + 2;
+            if let (Ok(pb_idx), Ok(_target)) = (read_uleb128(pf, &mut p), read_uleb128(pf, &mut p))
+            {
+                if p + 2 < pf.len() && pf[p] == 0x48 && pf[p + 1] == 0x39 {
+                    p += 2;
+                    if let Ok(uf_idx) = read_uleb128(pf, &mut p) {
+                        if let Some(imp_idx) = container.user_fixup_import_index(uf_idx) {
+                            if let Some(path) = import_refs.get(imp_idx as usize) {
+                                if is_texture_asset_ref(path) {
+                                    pb_tex_by_idx.insert(pb_idx, path.clone());
+                                    if let Some(&list_idx) = pb_list_indices.get(pb_idx as usize) {
+                                        pb_tex_by_list.insert(list_idx, path.clone());
+                                    }
+                                    pos = p;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos += 1;
+    }
+
+    // 2. Decode `PMaterial[m] -> PParameterBuffer` list index (`0x58 <field> [(0, pb_list); mat_count]`).
+    let mut out = Vec::new();
+    let mut seg_to_mat = Vec::new();
+    if let Some(mat_list) = container.find_list("PMaterial") {
+        let mat_count = mat_list.count;
+        if mat_count > 0 && !pb_list_indices.is_empty() {
+            let pb_set: BTreeSet<usize> = pb_list_indices.iter().copied().collect();
+            let mut mat_to_pb: Option<Vec<usize>> = None;
+            for start in 0..pf.len().saturating_sub(2) {
+                if pf[start] != 0x58 {
+                    continue;
+                }
+                let mut p = start + 1;
+                if read_uleb128(pf, &mut p).is_err() {
+                    continue;
+                }
+                let mut targets = Vec::with_capacity(mat_count);
+                let mut ok = true;
+                for _ in 0..mat_count {
+                    let (Ok(obj_idx), Ok(tgt_list)) =
+                        (read_uleb128(pf, &mut p), read_uleb128(pf, &mut p))
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    if obj_idx != 0 || !pb_set.contains(&(tgt_list as usize)) {
+                        ok = false;
+                        break;
+                    }
+                    targets.push(tgt_list as usize);
+                }
+                if ok && targets.len() == mat_count {
+                    mat_to_pb = Some(targets);
+                    break;
+                }
+            }
+
+            if let Some(mapping) = mat_to_pb {
+                for (m_idx, pb_list_idx) in mapping.into_iter().enumerate() {
+                    let tex_ref = pb_tex_by_list
+                        .get(&pb_list_idx)
+                        .cloned()
+                        .or_else(|| pb_tex_by_idx.get(&(m_idx as u32)).cloned());
+                    if let Some(t) = tex_ref {
+                        out.push(PhyreMaterialBinding {
+                            material_index: m_idx as u32,
+                            texture_ref: Some(t),
+                            shader_ref: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3. Decode `PMeshSegment[seg_idx] -> PMaterial[mat_idx]` (`0x75` sparse pairs or `0x78` dense list).
+        if mat_count > 0 && seg_count > 0 {
+            let mut best: Option<(u8, usize, Vec<Option<usize>>)> = None;
+            for start in 0..pf.len().saturating_sub(2) {
+                let tag = pf[start];
+                if tag != 0x75 && tag != 0x78 {
+                    continue;
+                }
+                let mut p = start + 1;
+                let Ok(field_tag) = read_uleb128(pf, &mut p) else {
+                    continue;
+                };
+                let Ok(target_list) = read_uleb128(pf, &mut p) else {
+                    continue;
+                };
+                if target_list as usize != mat_list.index {
+                    continue;
+                }
+                let field_score = u8::from(field_tag == 0x79);
+                if tag == 0x78 {
+                    let mut map = vec![None; seg_count];
+                    let mut ok = true;
+                    for slot in &mut map {
+                        let Ok(mat_idx) = read_uleb128(pf, &mut p) else {
+                            ok = false;
+                            break;
+                        };
+                        if mat_idx as usize >= mat_count {
+                            ok = false;
+                            break;
+                        }
+                        *slot = Some(mat_idx as usize);
+                    }
+                    if ok {
+                        let key = (field_score, seg_count);
+                        if best.as_ref().is_none_or(|(bs, bc, _)| key > (*bs, *bc)) {
+                            best = Some((field_score, seg_count, map));
+                        }
+                    }
+                } else {
+                    let Ok(pair_count) = read_uleb128(pf, &mut p) else {
+                        continue;
+                    };
+                    let pc = pair_count as usize;
+                    if pc == 0 || pc > seg_count {
+                        continue;
+                    }
+                    let mut map = vec![None; seg_count];
+                    let mut ok = true;
+                    for _ in 0..pc {
+                        let (Ok(mat_idx), Ok(seg_idx)) =
+                            (read_uleb128(pf, &mut p), read_uleb128(pf, &mut p))
+                        else {
+                            ok = false;
+                            break;
+                        };
+                        let mi = mat_idx as usize;
+                        let si = seg_idx as usize;
+                        if mi >= mat_count || si >= seg_count || map[si].is_some() {
+                            ok = false;
+                            break;
+                        }
+                        map[si] = Some(mi);
+                    }
+                    if ok {
+                        let key = (field_score, pc);
+                        if best.as_ref().is_none_or(|(bs, bc, _)| key > (*bs, *bc)) {
+                            best = Some((field_score, pc, map));
+                        }
+                    }
+                }
+            }
+            if let Some((_, _, map)) = best {
+                seg_to_mat = map;
+            }
         }
     }
 
-    Err(GfxError::InvalidGim(
-        "failed to parse PHYR packed namespace class table".into(),
-    ))
+    if out.is_empty() {
+        for (pb_idx, tex) in pb_tex_by_idx {
+            out.push(PhyreMaterialBinding {
+                material_index: pb_idx,
+                texture_ref: Some(tex),
+                shader_ref: None,
+            });
+        }
+    }
+
+    out.sort_by_key(|m| m.material_index);
+    out.dedup_by_key(|m| m.material_index);
+    (out, seg_to_mat)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_parse_ns_table(
-    ns: &[u8],
-    hdr_len: usize,
-    type_count: usize,
-    type_sz: usize,
-    class_count: usize,
-    class_sz: usize,
-    name_field_off: usize,
-    member_count: usize,
-    member_sz: usize,
-    string_table_size: usize,
-) -> Option<Vec<String>> {
-    let types_end = hdr_len.checked_add(type_count.checked_mul(type_sz)?)?;
-    let classes_end = types_end.checked_add(class_count.checked_mul(class_sz)?)?;
-    let members_end = classes_end.checked_add(member_count.checked_mul(member_sz)?)?;
-    let str_end = members_end.checked_add(string_table_size)?;
-    if str_end > ns.len() || class_count == 0 {
-        return None;
-    }
-    let str_table = &ns[members_end..str_end];
-    let mut names = Vec::with_capacity(class_count);
-    for ci in 0..class_count {
-        let off = types_end + ci * class_sz;
-        let name_off = read_u32_be(ns, off + name_field_off) as usize;
-        names.push(read_cstr_ident(str_table, name_off)?);
-    }
-    Some(names)
-}
-
-fn read_cstr_ident(str_table: &[u8], off: usize) -> Option<String> {
-    if off >= str_table.len() {
-        return None;
-    }
-    if off > 0 && str_table[off - 1] != 0 {
-        return None;
-    }
-    let rest = &str_table[off..];
-    let end = rest.iter().position(|&b| b == 0)?;
-    if end == 0 || end > 128 {
-        return None;
-    }
-    let slice = &rest[..end];
-    if !slice.iter().all(|b| {
-        b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'_' | b':' | b'<' | b'>' | b'.' | b' ' | b'*' | b',' | b'&'
-            )
-    }) {
-        return None;
-    }
-    Some(String::from_utf8_lossy(slice).into_owned())
+fn find_af_field(fields: &[ArrayFixupField], byte_offset: usize) -> Option<&ArrayFixupField> {
+    fields.iter().find(|f| f.field_offset() == byte_offset)
 }
 
 fn extract_asset_strings(slice: &[u8]) -> Vec<String> {
@@ -762,6 +1784,35 @@ fn read_vec2_be(vram: &[u8], blk: &RawDataBlockGcm) -> Vec<[f32; 2]> {
     out
 }
 
+fn read_vec4_be(vram: &[u8], blk: &RawDataBlockGcm) -> Vec<[f32; 4]> {
+    let count = blk.element_count as usize;
+    let stride = blk.stride as usize;
+    let base = blk.vram_offset as usize;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = base + i * stride;
+        out.push([
+            read_f32_be(vram, off),
+            read_f32_be(vram, off + 4),
+            read_f32_be(vram, off + 8),
+            read_f32_be(vram, off + 12),
+        ]);
+    }
+    out
+}
+
+fn read_u8x4(vram: &[u8], blk: &RawDataBlockGcm) -> Vec<[u8; 4]> {
+    let count = blk.element_count as usize;
+    let stride = blk.stride as usize;
+    let base = blk.vram_offset as usize;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = base + i * stride;
+        out.push([vram[off], vram[off + 1], vram[off + 2], vram[off + 3]]);
+    }
+    out
+}
+
 fn read_indices_u16_be(vram: &[u8], seg: &RawMeshSegment) -> Vec<u16> {
     let base = seg.index_vram_offset as usize;
     let count = seg.index_count as usize;
@@ -814,16 +1865,12 @@ struct LookAtBasis {
 }
 
 impl LookAtBasis {
-    fn from_camera(cam: &PhyreCameraParams) -> Self {
-        let forward = normalize3([
-            cam.target[0] - cam.eye[0],
-            cam.target[1] - cam.eye[1],
-            cam.target[2] - cam.eye[2],
-        ]);
-        let world_up = if forward[1].abs() > 0.99 {
+    fn from_eye_target_up(eye: [f32; 3], target: [f32; 3], up_hint: [f32; 3]) -> Self {
+        let forward = normalize3([target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]]);
+        let world_up = if dot3(forward, normalize3(up_hint)).abs() > 0.99 {
             [0.0, 0.0, 1.0]
         } else {
-            [0.0, 1.0, 0.0]
+            normalize3(up_hint)
         };
         let right = normalize3(cross3(forward, world_up));
         let up = cross3(right, forward);
@@ -831,43 +1878,9 @@ impl LookAtBasis {
     }
 }
 
-#[inline]
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
-fn normalize3(v: [f32; 3]) -> [f32; 3] {
-    let len = dot3(v, v).sqrt();
-    if len <= 1e-6 {
-        [0.0, 0.0, 1.0]
-    } else {
-        [v[0] / len, v[1] / len, v[2] / len]
-    }
-}
-
-#[inline]
-fn read_u16_be(data: &[u8], off: usize) -> u16 {
-    u16::from_be_bytes([data[off], data[off + 1]])
-}
-
-#[inline]
-fn read_u32_be(data: &[u8], off: usize) -> u32 {
-    u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
-}
-
-#[inline]
-fn read_f32_be(data: &[u8], off: usize) -> f32 {
-    f32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+/// Convenience helper converting `(offset, yaw_rad, scale)` into a row-major `Mat4`.
+pub fn phyre_model_matrix(offset: [f32; 3], yaw_rad: f32, scale: f32) -> Mat4 {
+    mat4_from_offset_yaw_scale(offset, yaw_rad, scale)
 }
 
 /// Builds a synthetic `PHYR` (`GCM\0`) `.dae.phyre` buffer for ROM-free unit tests.
@@ -889,15 +1902,14 @@ pub fn build_synthetic_phyre_mesh(
 
     let mut ns = Vec::new();
     let ns_total_size = 32u32 + (class_names.len() as u32) * 36 + (str_table.len() as u32);
-    // PPackedNamespaceHeader (32 bytes, verified PS3 PhyreEngine GCM layout)
-    ns.extend_from_slice(&0x0102_0304u32.to_be_bytes()); // magic
-    ns.extend_from_slice(&ns_total_size.to_be_bytes()); // ns_size
-    ns.extend_from_slice(&0u32.to_be_bytes()); // type_count
-    ns.extend_from_slice(&(class_names.len() as u32).to_be_bytes()); // class_count
-    ns.extend_from_slice(&0u32.to_be_bytes()); // member_count
-    ns.extend_from_slice(&(str_table.len() as u32).to_be_bytes()); // string_table_size
-    ns.extend_from_slice(&0u32.to_be_bytes()); // default_buffer_count
-    ns.extend_from_slice(&0u32.to_be_bytes()); // default_buffer_size
+    ns.extend_from_slice(&0x0102_0304u32.to_be_bytes());
+    ns.extend_from_slice(&ns_total_size.to_be_bytes());
+    ns.extend_from_slice(&0u32.to_be_bytes());
+    ns.extend_from_slice(&(class_names.len() as u32).to_be_bytes());
+    ns.extend_from_slice(&0u32.to_be_bytes());
+    ns.extend_from_slice(&(str_table.len() as u32).to_be_bytes());
+    ns.extend_from_slice(&0u32.to_be_bytes());
+    ns.extend_from_slice(&0u32.to_be_bytes());
     for &noff in &name_offsets {
         let mut desc = [0u8; 36];
         desc[8..12].copy_from_slice(&noff.to_be_bytes());
@@ -905,7 +1917,6 @@ pub fn build_synthetic_phyre_mesh(
     }
     ns.extend_from_slice(&str_table);
 
-    // Build VRAM buffer: positions, normals, uvs, indices.
     let mut vram = Vec::new();
     let pos_off = vram.len() as u32;
     for p in positions {
@@ -937,7 +1948,6 @@ pub fn build_synthetic_phyre_mesh(
     }
     let idx_size = vram.len() as u32 - idx_off;
 
-    // Build instance lists.
     let mut asset_data = Vec::new();
     for &s in asset_refs {
         asset_data.extend_from_slice(s.as_bytes());
@@ -945,6 +1955,7 @@ pub fn build_synthetic_phyre_mesh(
     }
 
     let mut seg_data = vec![0u8; MESH_SEGMENT_MIN_SIZE];
+    seg_data[0x04..0x08].copy_from_slice(&(-1i32).to_be_bytes());
     seg_data[0x20..0x24].copy_from_slice(&(positions.len() as u32 - 1).to_be_bytes());
     seg_data[0x24..0x28].copy_from_slice(&(indices.len() as u32).to_be_bytes());
     seg_data[0x34..0x38].copy_from_slice(&idx_size.to_be_bytes());
@@ -968,21 +1979,23 @@ pub fn build_synthetic_phyre_mesh(
         blk_data.extend_from_slice(&blk);
     }
 
-    let push_list_hdr = |out: &mut Vec<u8>, class_id: u32, count: u32, size: u32, obj_size: u32| {
-        let mut h = [0u8; INSTANCE_LIST_HEADER_SIZE];
-        h[0x00..0x04].copy_from_slice(&class_id.to_be_bytes());
-        h[0x04..0x08].copy_from_slice(&count.to_be_bytes());
-        h[0x08..0x0c].copy_from_slice(&size.to_be_bytes());
-        h[0x0c..0x10].copy_from_slice(&obj_size.to_be_bytes());
-        out.extend_from_slice(&h);
-    };
+    let push_list_hdr =
+        |out: &mut Vec<u8>, class_id: u32, count: u32, size: u32, obj_size: u32, arr_size: u32| {
+            let mut h = [0u8; INSTANCE_LIST_HEADER_SIZE];
+            h[0x00..0x04].copy_from_slice(&class_id.to_be_bytes());
+            h[0x04..0x08].copy_from_slice(&count.to_be_bytes());
+            h[0x08..0x0c].copy_from_slice(&size.to_be_bytes());
+            h[0x0c..0x10].copy_from_slice(&obj_size.to_be_bytes());
+            h[0x10..0x14].copy_from_slice(&arr_size.to_be_bytes());
+            out.extend_from_slice(&h);
+        };
 
     let mut hdr = vec![0u8; PHYR_HEADER_MIN_SIZE];
     hdr[0x00..0x04].copy_from_slice(PHYR_MAGIC);
     hdr[0x04..0x08].copy_from_slice(&(PHYR_HEADER_MIN_SIZE as u32).to_be_bytes());
     hdr[0x08..0x0c].copy_from_slice(&(ns.len() as u32).to_be_bytes());
     hdr[0x0c..0x10].copy_from_slice(PHYR_PLATFORM_GCM);
-    hdr[0x10..0x14].copy_from_slice(&3u32.to_be_bytes()); // 3 instance lists
+    hdr[0x10..0x14].copy_from_slice(&3u32.to_be_bytes());
     hdr[0x48..0x4c].copy_from_slice(&(vram.len() as u32).to_be_bytes());
 
     let mut out = hdr;
@@ -993,14 +2006,23 @@ pub fn build_synthetic_phyre_mesh(
         asset_refs.len() as u32,
         asset_data.len() as u32,
         0,
+        asset_data.len() as u32,
     );
-    push_list_hdr(&mut out, 2, 1, seg_data.len() as u32, seg_data.len() as u32);
+    push_list_hdr(
+        &mut out,
+        2,
+        1,
+        seg_data.len() as u32,
+        seg_data.len() as u32,
+        0,
+    );
     push_list_hdr(
         &mut out,
         3,
         blk_specs.len() as u32,
         blk_data.len() as u32,
         blk_data.len() as u32,
+        0,
     );
     out.extend_from_slice(&asset_data);
     out.extend_from_slice(&seg_data);
@@ -1012,6 +2034,8 @@ pub fn build_synthetic_phyre_mesh(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::phyre_common::mat4_from_trs;
+    use std::f32::consts::FRAC_PI_2;
 
     #[test]
     fn parses_synthetic_phyre_mesh_and_projects_quad() {
@@ -1048,14 +2072,11 @@ mod tests {
         let (verts, proj_idx) = sub.project_to_mesh_draw_call(&cam, [0.0; 3], 0.0, 1.0, true);
         assert_eq!(verts.len(), 4);
         assert_eq!(proj_idx.len(), 6);
-        // Flip V turned v=0 into 1.0 and v=1 into 0.0
         assert!((verts[0].uv[1] - 1.0).abs() < 1e-5);
         assert!((verts[2].uv[1] - 0.0).abs() < 1e-5);
-        // Soft half-Lambert shading stays bright in [0.68, 1.0]
         assert!(verts[0].color[0] >= 0.68 && verts[0].color[0] <= 1.0);
-        // Screen-space X should be symmetric around VIRTUAL_WIDTH / 2 = 240
         assert!((verts[0].position[0] + verts[1].position[0] - VIRTUAL_WIDTH).abs() < 0.01);
-        assert!(verts[2].position[1] < verts[0].position[1]); // y=1.5 is above y=0.5
+        assert!(verts[2].position[1] < verts[0].position[1]);
 
         let cmds = sub.project_to_mesh_commands("char_body", &cam, [0.0; 3], 0.0, 1.0, true);
         assert_eq!(cmds.len(), 1);
@@ -1066,7 +2087,6 @@ mod tests {
 
     #[test]
     fn painter_sorts_triangles_back_to_front() {
-        // Two triangles: near at z = 1.0, far at z = -1.0 (camera at z = 3.0 looking at z = 0.0)
         let positions = [
             [-0.2, 0.8, 1.0],
             [0.2, 0.8, 1.0],
@@ -1081,7 +2101,174 @@ mod tests {
         let cam = PhyreCameraParams::default();
         let (_, proj_idx) =
             mesh.submeshes[0].project_to_mesh_draw_call(&cam, [0.0; 3], 0.0, 1.0, true);
-        // Far triangle (3,4,5) must come before near triangle (0,1,2)
         assert_eq!(proj_idx, vec![3, 4, 5, 0, 1, 2]);
+    }
+
+    #[test]
+    fn row_vector_fk_ibm_identity_and_skin_bone_remap() {
+        // 3-bone chain: 0=root (y=0), 1=neck (y=+1.0), 2=head (y=+0.25)
+        let def_root = mat4_from_trs([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
+        let def_neck = mat4_from_trs([0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
+        let def_head = mat4_from_trs([0.0, 0.25, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
+        let ibm_head = mat4_from_trs([0.0, -1.25, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
+
+        let skel = PhyreSkeleton {
+            inverse_bind_matrices: vec![ibm_head],
+            default_pose: vec![def_root, def_neck, def_head],
+            current_pose: vec![mat4_identity(); 3],
+            matrix_names: vec![String::new(), "neck".into(), "head".into()],
+            matrix_parents: vec![-1, 0, 1],
+        };
+
+        // Case-insensitive lookup (`HEAD` == `head`).
+        assert_eq!(skel.find_bone_index("HEAD"), Some(2));
+
+        // Bind-pose FK world[head] * ibm[0] == I (exact row-vector skinning identity).
+        let bind_world = skel.compute_world_matrices(None, None);
+        let head_w = skel.find_bone_world_matrix(&bind_world, "head").unwrap();
+        assert!((head_w[13] - 1.25).abs() < 1e-6);
+        let skin_bind = mat4_mul(&ibm_head, &head_w);
+        let id = mat4_identity();
+        for i in 0..16 {
+            assert!((skin_bind[i] - id[i]).abs() < 1e-6);
+        }
+
+        // Submesh mapped via PSkinBoneRemap(hier=2, skel=0) skinned with head rotated +90° Y!
+        let sub = PhyreSubmesh {
+            vertex_count: 1,
+            index_count: 0,
+            positions: vec![[1.0, 1.25, 0.0]], // 1m right of head joint
+            normals: vec![[1.0, 0.0, 0.0]],
+            uvs: vec![[0.0, 0.0]],
+            indices: Vec::new(),
+            bounds_min: [1.0, 1.25, 0.0],
+            bounds_max: [1.0, 1.25, 0.0],
+            material_index: 0,
+            matrix_index: -1,
+            skin_bones: vec![PhyreSkinBoneRemap {
+                hierarchy_matrix_index: 2,
+                skeleton_matrix_index: 0,
+            }],
+            skin_weights: vec![[1.0, 0.0, 0.0, 0.0]],
+            skin_indices: vec![[0, 0, 0, 0]],
+            resolved_texture_ref: None,
+        };
+
+        // Bind pose leaves vertex at [1.0, 1.25, 0.0].
+        let (bp, bn) = sub.skin_vertices(&skel, &bind_world);
+        assert!((bp[0][0] - 1.0).abs() < 1e-5 && (bp[0][1] - 1.25).abs() < 1e-5);
+        assert!((bn[0][0] - 1.0).abs() < 1e-5);
+
+        // Rotate head +90° around Y: (1, 0, 0) -> (0, 0, -1).
+        let mut animated = skel.default_trs();
+        animated[2].rotation = [0.0, (FRAC_PI_2 * 0.5).sin(), 0.0, (FRAC_PI_2 * 0.5).cos()];
+        let anim_world = skel.compute_world_matrices(Some(&animated), None);
+        let (ap, an) = sub.skin_vertices(&skel, &anim_world);
+        assert!(
+            ap[0][0].abs() < 1e-5
+                && (ap[0][1] - 1.25).abs() < 1e-5
+                && (ap[0][2] + 1.0).abs() < 1e-5
+        );
+        assert!(an[0][0].abs() < 1e-5 && (an[0][2] + 1.0).abs() < 1e-5);
+
+        // Multi-part attachment: hair rooted at `body::world[head]` inherits position + rotation!
+        let hair_skel = PhyreSkeleton {
+            inverse_bind_matrices: vec![mat4_identity()],
+            default_pose: vec![mat4_from_trs(
+                [0.0, 0.2, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+            )],
+            current_pose: vec![mat4_identity()],
+            matrix_names: vec!["head_top".into()],
+            matrix_parents: vec![-1],
+        };
+        let attached_world = hair_skel.compute_world_matrices(None, Some(&anim_world[2]));
+        let top = mat4_transform_point(&attached_world[0], [0.0, 0.0, 0.0]);
+        assert!((top[1] - 1.45).abs() < 1e-5);
+    }
+
+    #[test]
+    fn repeat_uv_sampling_and_telephoto_camera_framing_and_scene_compositing() {
+        // 2x2 RGBA checker: (0,0)=Red, (1,0)=Green, (0,1)=Blue, (1,1)=White
+        let rgba = [
+            255, 0, 0, 255, 0, 255, 0, 255, //
+            0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        assert_eq!(
+            sample_rgba_repeat(&rgba, 2, 2, 2.75, -0.25),
+            [255, 255, 255, 255]
+        );
+        assert_eq!(sample_rgba_repeat(&rgba, 2, 2, 1.1, 2.1), [255, 0, 0, 255]);
+
+        // Telephoto VN portrait lens: eye=(0, 1.23, 8.0), target=(0, 1.23, 0.0), fov=6.5°
+        let cam = PhyreCamera {
+            eye: [0.0, 1.23, 8.0],
+            target: [0.0, 1.23, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_deg: 6.5,
+            aspect: VIRTUAL_WIDTH / VIRTUAL_HEIGHT,
+            near: 0.05,
+            far: 500.0,
+        };
+        let half_h = 8.0 * (3.25f32.to_radians()).tan();
+        let (top_pt, _, _) = cam.project_world_point([0.0, 1.23 + half_h, 0.0]);
+        let (bot_pt, _, _) = cam.project_world_point([0.0, 1.23 - half_h, 0.0]);
+        assert!(top_pt[1].abs() < 0.05);
+        assert!((bot_pt[1] - VIRTUAL_HEIGHT).abs() < 0.05);
+
+        // Multi-mesh scene compositing emits opaque parts before transparent overlays.
+        let make_mesh = |z: f32, tex: &str| {
+            let raw = build_synthetic_phyre_mesh(
+                &[[-0.2, 1.0, z], [0.2, 1.0, z], [0.0, 1.4, z]],
+                &[[0.0, 0.0, 1.0]; 3],
+                &[[0.0, 0.0], [2.5, 0.0], [1.2, 1.5]],
+                &[0, 1, 2],
+                &[tex],
+            );
+            decode_phyre_mesh(&raw).unwrap()
+        };
+        let stage_opaque = make_mesh(-2.0, "stage.dds");
+        let char_opaque = make_mesh(0.0, "char.dds");
+        let stage_glass = make_mesh(0.5, "glass.dds");
+
+        let resolve_stage = |_: &PhyreSubmesh| Some("stage".to_string());
+        let resolve_char = |_: &PhyreSubmesh| Some("char".to_string());
+        let resolve_glass = |_: &PhyreSubmesh| Some("glass".to_string());
+
+        let parts = [
+            PhyreScenePart {
+                mesh: &stage_glass,
+                world_mats: None,
+                options: PhyreRenderOptions::stage_transparent(),
+                resolve_texture: &resolve_glass,
+            },
+            PhyreScenePart {
+                mesh: &stage_opaque,
+                world_mats: None,
+                options: PhyreRenderOptions::stage_opaque(),
+                resolve_texture: &resolve_stage,
+            },
+            PhyreScenePart {
+                mesh: &char_opaque,
+                world_mats: None,
+                options: PhyreRenderOptions::character(),
+                resolve_texture: &resolve_char,
+            },
+        ];
+
+        let cmds = compose_phyre_scene_commands(&parts, &cam);
+        assert_eq!(cmds.len(), 3);
+        match (&cmds[0], &cmds[1], &cmds[2]) {
+            (DrawCommand::Mesh3d(m0), DrawCommand::Mesh3d(m1), DrawCommand::Mesh3d(m2)) => {
+                assert_eq!(m0.alpha_mode, AlphaMode::Opaque);
+                assert_eq!(m1.alpha_mode, AlphaMode::Opaque);
+                assert_eq!(m2.alpha_mode, AlphaMode::AlphaBlend);
+                assert!(!m2.depth_write);
+                assert!(m1.wrap_repeat);
+                assert!((m1.uvs[2][1] - (-0.5)).abs() < 1e-5);
+            }
+            _ => panic!("expected three DrawCommand::Mesh3d entries"),
+        }
     }
 }

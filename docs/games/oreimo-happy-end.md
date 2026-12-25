@@ -50,13 +50,17 @@
   - `0x88` — BC3 / DXT5
 - **Shaders**: `INIT.DAT` (148 KB) provides PhyreEngine shader binaries.
 - **Font Atlas (`FONT.GF`)**: **13 × `512×512` `PHYR` DXT5** pages with **3,770** glyph entries.
-- **3D Models & Animation**:
-  - `.dae.phyre` — 3D heroine models and stage geometry (PhyreEngine COLLADA-compiled assets).
-  - `.ags.phyre` — animation assets.
+- **3D Models & Skeletal Animation**:
+  - `.dae.phyre` — 3D heroine rigs and **27** stage geometry archives (`RESOURCE.DAT/stage.dat/*.dae.phyre`, `238.6 MB` total; `W9GCM`, `a¨GCM`, and `[!GCM` class-table revisions). Decodes `PNode` scene graphs, `PMesh` skeletons (`m_skeletonMatrices` IBMs, `m_defaultPose`, `m_currentPose`, `m_matrixParents`, `m_matrixNames` ordered via `PString` `array_fixups`), `PMeshSegment` material indices, `PSkinBoneRemap`, `SkinWeights` (`4×f32`), and `SkinIndices` (`4×u8`) for row-vector linear blend skinning (`skin[b] = ibm[skel] * world[hier]`, `v' = v * M_v`).
+  - **Multi-part heroine rigging**: `model.dat/*.dat` bundles may contain fallback costumes; assets resolve strictly to `<bundle>_body`, `<bundle>_hair`, and `<prefix>_base_face`, attaching `hair` and `face` to `body::world[head]` and `+<bone>` accessories (`+head_top`, `+head`, `+palm_r`) to their corresponding parent bone (case-insensitive lookup).
+  - **Materials, UVs & Alpha-Mask Rendering**: Character DXT5 textures (`fmt=0x88`) encode a cel-shade/outline lighting mask in the alpha channel rather than opacity, so character meshes render opaque (`AlphaMode::Opaque`) with `flip_v = false` (`v = 0` at top of texture), `AddressMode::Repeat` UV wrapping, and per-segment texture disambiguation via `PAssetReferenceImport` subpath matching.
+  - `.ags.phyre` — **1,023** skeletal motion files (`PAnimationSet` / `PAnimationClip` / `PAnimationChannel` / `PAnimationConstantChannel` / `PAnimationChannelTimes`), with clip names ordered strictly via `array_fixups`, LSB-first `m_keyType` bitmap decoding (`pointer_fixups`), `+4` float SIMD padding stripped from `3K+4` (T/S linear) and `4K+4` (R `xyzw` slerp) buffers, and `motion_list.dat` / `motion_complement.dat` blending (`150/400/500 ms` easing curves).
+  - **Telephoto VN Camera (`OP 1705`)**: `subcmd=0` positions the eye/target `(x, y, z)` with `dur_ms` tweening (`z ∈ {5.0, 8.0}`, `y ∈ [1.15, 1.28]`), `subcmd=4` applies relative camera shake impulses, and `subcmd=8` sets `fov_y_deg` (`6.5°–9.0°` telephoto bust-up/two-shot framing); `subcmd=2` provides an initial preset without overriding `subcmd=8`.
   - **No Live2D (`.moc`/`.mtn`) and no MotionPortrait (`.mpb`/`.fmdl`) assets are present.**
-- **2D Character & UI Sprites**:
+- **2D Chat-ADV & UI Sprites**:
+  - `script_chat_bg.dat` — 2D Chat-ADV backgrounds paired with character & window face layers.
   - `script_character.dat` — **280** 2D character sprites.
-  - `script_window_face.dat` — **264** dialogue-window face icons.
+  - `script_window_face.dat` — **264** dialogue-window face icons (`ADV_<PREFIX>_<NN>.dds.phyre`, 24 prefixes).
 
 ---
 
@@ -70,10 +74,14 @@
   - **Entry script**: `APR_NONE0000`.
 - **Global Index Tables**: `zz1.tmp`, `zz2.tmp`, and `zz3.tmp` match the 605 script bundles exactly.
 - **Per-Script Audio Bundles**: Nested `GPDA64BY` voicepacks paired with per-script SE `.dat` banks.
-- **Scene, Event & Gallery Tables**:
+- **Scene, Event, Route & Subsystem Tables**:
   - `scene_list.csv` — **192** scenes.
   - `EventList_01.csv`..`EventList_05.csv` — 5 event table CSVs.
+  - `OP 1009` — loads 3D stages from the **27** `stage.dat/*.dae.phyre` archives (with explicit filename mapping for `stage004_city_n_w`, `stage005_sea_e_w`, `Stage007_maunten`, and renumbered stages `Stage14..17` → `stage012..016`).
+  - `OP 721` — route confirmation dialog (`VL_DLOG` / `?L41`), appearing 5 times in `APR_NONE0000` (once per heroine route, `0..=4`).
   - `ENV/ENV_EXTRA_*.DAT` — binary gallery and extras tables.
+  - **SNS Subsystem (`sns.dat` & `ENV/ENV_SNS.DAT`)**: 5 route CSV folders (`SELECT`, `GOOD`, `STICK`, `THROUGH`, `TABLE`, `CHAT`, `C_TABLE`, `PHOTO`, `BAD`), 20 speaker codes matching `character_icon.dat/tweeticon_00..19.dds.phyre`, 60 status-frame thumbnails, and `ENV_SNS.DAT` (`25,980` B; 27 accounts, 11 level/multiplier tiers `1.0..=3.0`, 251 UTF-16LE UI template strings).
+  - **Free Photo Session (`ENV/ENV_FREE_PHOTO_SESSION.DAT` & `free_photo_csv.dat`)**: `4,470` B config defining 5 heroine defaults (`y_off` & BG thumbnails), 27 stage entries, and `[9,9,9,10,9]` = **46** costume labels paired with `free_photo_costume.csv` (46×27 stage allow matrix), `free_photo_stage.csv` (27), `photo_data.dat` (`costume_data.csv` 22 / `stage_data.csv` 28), `free_view_chara.csv` (46), and `free_view_acc.csv` (14).
 
 ---
 
@@ -92,11 +100,12 @@
 | `systemse.dat` | 69 | Resident/system sound effects (`HCA\0`) |
 | `system_voices.dat` | 205 | System voice clips (`HCA\0`) |
 
-### Video (CRI Sofdec2 `.USM`)
+### Video (CRI Sofdec2 `.USM` + `@ALP` Alpha Matte)
 - **6 unencrypted `.USM` cutscenes** under `PS3_GAME/USRDIR/MOVIE/*.USM` using CRI Sofdec2 **`CRID`** containers:
-  - Video (`@SFV`): `1280×720` MPEG-1.
-  - Alpha mask (`@ALP`): optional alpha-channel plane present on ending cutscenes.
-  - Audio (`@SFA`): CRI ADX v4.
+  - Video (`@SFV`): `1280×720` @ `29.97` fps MPEG-1 (`2,698` frames on `OP.USM`; `7,898` frames on `ENDING00..04.USM`).
+  - Alpha matte (`@ALP`): separate `1280×720` MPEG-1 luma stream (`alpha_type = 1`, `color_space = 0`, 1:1 timestamp-locked with `@SFV`) present on all 5 ending movies (`ENDING00..04.USM`), absent on `OP.USM`.
+  - Audio (`@SFA`): CRI ADX v4 (`44.1 kHz`, 2 ch).
+  - **Ending Slideshow Overlay (`ending_movie_script.dat/ending1..5.csv`)**: keyframed `LAYER`, `ALPHA`, `POSITION` (3×3 anchor grid in `1280×720`), `SCALE`, `ROTATE` (tenths of a degree), and `ADD_*` commands compositing 10–15 Event CGs (`ending_event_cg.dat/00..14.dds.phyre`) behind/with the `@ALP`-masked ending movie (`102,069 ms` .. `249,584 ms`).
 
 ---
 

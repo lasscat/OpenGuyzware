@@ -14,8 +14,9 @@ use clap::Parser;
 use egui::{Color32, RichText, TextureId, Vec2};
 use ogw_engine::{GameLibrary, PlayerAction, PlayerOverlayMode, RuntimeBlock};
 use ogw_gfx::{
-    BlendMode, CameraTransform, DrawCommand, MeshCommand, MeshTransform, SceneCompositor,
-    TextureRef, ViewportRect,
+    compose_phyre_scene_commands, BlendMode, CameraTransform, DrawCommand, MeshCommand,
+    MeshTransform, PhyreAnimationSet, PhyreMesh, PhyreRenderOptions, PhyreScenePart,
+    SceneCompositor, TextureRef, ViewportRect,
 };
 use ogw_live2d::{BlendMode as Live2dBlendMode, Live2dModelInstance};
 use ogw_motionportrait::{AimScene, Fgeo2Geometry, MotionPortraitInstance, MotionPortraitSource};
@@ -29,7 +30,10 @@ use winit::window::{Window, WindowId};
 use crate::audio_player::AudioPlayer;
 use crate::gamepad::GamepadController;
 use crate::library_ui::{render_library_ui, LibraryAction, LibraryCoverTextures};
-use crate::model::{filter_seekmap_entries, is_previewable_asset_name, AssetCatalog, DecodedLayer};
+use crate::model::{
+    auto_frame_phyre_camera, filter_seekmap_entries, is_previewable_asset_name,
+    resolve_phyre_submesh_texture_key, AssetCatalog, DecodedLayer,
+};
 use crate::vn_player::VnSession;
 
 #[derive(Parser)]
@@ -181,6 +185,27 @@ struct ActivePreview {
     active_layer: usize,
     texture_id: Option<TextureId>,
     _gpu_texture: Option<wgpu::Texture>,
+}
+
+const PHYRE_WHITE_TEXTURE_KEY: &str = "__ogw_phyre_white__";
+
+struct PhyreMeshPreviewState {
+    source_path: String,
+    from_override: bool,
+    mesh: Arc<PhyreMesh>,
+    texture_keys: Vec<String>,
+    orbit_yaw_deg: f32,
+    orbit_pitch_deg: f32,
+    zoom: f32,
+    desired_px: (u32, u32),
+    last_cmd_count: usize,
+}
+
+struct PhyreAnimPreviewState {
+    source_path: String,
+    from_override: bool,
+    anim: PhyreAnimationSet,
+    clip_filter: String,
 }
 
 struct GpuState {
@@ -458,6 +483,8 @@ struct DesktopApp {
     fit_to_window: bool,
     nearest_filter: bool,
     preview: Option<ActivePreview>,
+    phyre_mesh_preview: Option<PhyreMeshPreviewState>,
+    phyre_anim_preview: Option<PhyreAnimPreviewState>,
     live2d_preview: Option<Live2dPreviewState>,
     mp_preview: Option<MotionPortraitPreviewState>,
     mp_subtab: MpSidebarSubtab,
@@ -538,6 +565,8 @@ impl DesktopApp {
             fit_to_window: true,
             nearest_filter: false,
             preview: None,
+            phyre_mesh_preview: None,
+            phyre_anim_preview: None,
             live2d_preview: None,
             mp_preview: None,
             mp_subtab: MpSidebarSubtab::Mp25d,
@@ -817,6 +846,52 @@ impl DesktopApp {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("ogw-desktop-library-encoder"),
             });
+        // Pass 0c (when Seekmap tab previews a `.dae.phyre` 3D mesh): render via PhyreRenderOptions::character()
+        if self.tab == SidebarTab::Seekmap {
+            if let (Some(ref mut pmesh), Some(ref rt)) =
+                (&mut self.phyre_mesh_preview, &gpu.mp_target)
+            {
+                let vp = ViewportRect::fit_aspect(rt.width, rt.height);
+                let cam = auto_frame_phyre_camera(
+                    &pmesh.mesh,
+                    pmesh.orbit_yaw_deg.to_radians(),
+                    pmesh.orbit_pitch_deg.to_radians(),
+                    pmesh.zoom,
+                );
+                let opts = PhyreRenderOptions::character();
+                let mesh_ref = &*pmesh.mesh;
+                let tex_keys = &pmesh.texture_keys;
+                let resolve_tex = |sub: &ogw_gfx::PhyreSubmesh| {
+                    let key = resolve_phyre_submesh_texture_key(sub, mesh_ref, tex_keys)
+                        .unwrap_or(PHYRE_WHITE_TEXTURE_KEY);
+                    Some(key.to_string())
+                };
+                let part = PhyreScenePart {
+                    mesh: mesh_ref,
+                    world_mats: None,
+                    options: opts,
+                    resolve_texture: &resolve_tex,
+                };
+                let cmds = compose_phyre_scene_commands(&[part], &cam);
+                pmesh.last_cmd_count = cmds.len();
+                gpu.mp_compositor.render_commands(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    &rt.view,
+                    vp,
+                    CameraTransform::default(),
+                    &cmds,
+                    wgpu::Color {
+                        r: 0.11,
+                        g: 0.12,
+                        b: 0.16,
+                        a: 1.0,
+                    },
+                );
+            }
+        }
+
         gpu.egui_renderer.update_buffers(
             &gpu.device,
             &gpu.queue,
@@ -1377,6 +1452,52 @@ impl DesktopApp {
         }
 
         // Pass 2: Slim egui HUD bar & optional Save/Chapter modals layered on top (`LoadOp::Load`)
+        // Pass 0c (when Seekmap tab previews a `.dae.phyre` 3D mesh): render via PhyreRenderOptions::character()
+        if self.tab == SidebarTab::Seekmap {
+            if let (Some(ref mut pmesh), Some(ref rt)) =
+                (&mut self.phyre_mesh_preview, &gpu.mp_target)
+            {
+                let vp = ViewportRect::fit_aspect(rt.width, rt.height);
+                let cam = auto_frame_phyre_camera(
+                    &pmesh.mesh,
+                    pmesh.orbit_yaw_deg.to_radians(),
+                    pmesh.orbit_pitch_deg.to_radians(),
+                    pmesh.zoom,
+                );
+                let opts = PhyreRenderOptions::character();
+                let mesh_ref = &*pmesh.mesh;
+                let tex_keys = &pmesh.texture_keys;
+                let resolve_tex = |sub: &ogw_gfx::PhyreSubmesh| {
+                    let key = resolve_phyre_submesh_texture_key(sub, mesh_ref, tex_keys)
+                        .unwrap_or(PHYRE_WHITE_TEXTURE_KEY);
+                    Some(key.to_string())
+                };
+                let part = PhyreScenePart {
+                    mesh: mesh_ref,
+                    world_mats: None,
+                    options: opts,
+                    resolve_texture: &resolve_tex,
+                };
+                let cmds = compose_phyre_scene_commands(&[part], &cam);
+                pmesh.last_cmd_count = cmds.len();
+                gpu.mp_compositor.render_commands(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    &rt.view,
+                    vp,
+                    CameraTransform::default(),
+                    &cmds,
+                    wgpu::Color {
+                        r: 0.11,
+                        g: 0.12,
+                        b: 0.16,
+                        a: 1.0,
+                    },
+                );
+            }
+        }
+
         gpu.egui_renderer.update_buffers(
             &gpu.device,
             &gpu.queue,
@@ -1533,6 +1654,16 @@ impl DesktopApp {
                 l2d.instance.update(dt);
                 let (rw, rh) = l2d.desired_px;
                 Some(gpu.ensure_live2d_target(rw, rh))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let phyre_tex_id = if self.tab == SidebarTab::Seekmap {
+            if let Some(ref pmesh) = self.phyre_mesh_preview {
+                let (rw, rh) = pmesh.desired_px;
+                Some(gpu.ensure_mp_target(rw, rh))
             } else {
                 None
             }
@@ -2078,7 +2209,19 @@ impl DesktopApp {
                                                 let selected = self
                                                     .preview
                                                     .as_ref()
-                                                    .is_some_and(|p| p.source_path == entry.path);
+                                                    .is_some_and(|p| p.source_path == entry.path)
+                                                    || self
+                                                        .phyre_mesh_preview
+                                                        .as_ref()
+                                                        .is_some_and(|p| {
+                                                            p.source_path == entry.path
+                                                        })
+                                                    || self
+                                                        .phyre_anim_preview
+                                                        .as_ref()
+                                                        .is_some_and(|p| {
+                                                            p.source_path == entry.path
+                                                        });
                                                 let is_previewable =
                                                     is_previewable_asset_name(&entry.name);
                                                 let label =
@@ -2200,6 +2343,24 @@ impl DesktopApp {
                                                 u.audio_sample_rate,
                                                 u.duration_secs
                                             ));
+                                            if let Some(ref alp) = u.alpha_info {
+                                                ui.colored_label(
+                                                    Color32::from_rgb(130, 215, 255),
+                                                    format!(
+                                                        "@ALP matte: {}x{} ({} frames, alpha_type={}, color_space={})",
+                                                        alp.width,
+                                                        alp.height,
+                                                        alp.total_frames,
+                                                        alp.alpha_type,
+                                                        alp.color_space
+                                                    ),
+                                                );
+                                            } else if u.has_alpha {
+                                                ui.colored_label(
+                                                    Color32::from_rgb(130, 215, 255),
+                                                    "@ALP alpha stream present",
+                                                );
+                                            }
                                         }
                                         ui.label(
                                             RichText::new(format!(
@@ -2609,6 +2770,144 @@ impl DesktopApp {
                             );
                         });
                     }
+                } else if let Some(ref mut pmesh) = self.phyre_mesh_preview {
+                    let mesh = &pmesh.mesh;
+                    let total_verts: usize = mesh.submeshes.iter().map(|s| s.positions.len()).sum();
+                    let total_tris: usize = mesh.submeshes.iter().map(|s| s.indices.len() / 3).sum();
+                    let bone_count = mesh
+                        .skeleton
+                        .as_ref()
+                        .map_or(0, |s| s.default_pose.len());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&pmesh.source_path).strong());
+                        if pmesh.from_override {
+                            ui.colored_label(Color32::from_rgb(120, 220, 140), "[OVERRIDE]");
+                        }
+                        ui.separator();
+                        ui.label(format!(
+                            "{} submeshes | {} verts | {} tris | {} bones | {} nodes | {} mats | {} tex",
+                            mesh.submeshes.len(),
+                            total_verts,
+                            total_tris,
+                            bone_count,
+                            mesh.nodes.len(),
+                            mesh.materials.len(),
+                            pmesh.texture_keys.len()
+                        ));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!(
+                            "BBox [{:.2}, {:.2}, {:.2}] .. [{:.2}, {:.2}, {:.2}]",
+                            mesh.bounds_min[0],
+                            mesh.bounds_min[1],
+                            mesh.bounds_min[2],
+                            mesh.bounds_max[0],
+                            mesh.bounds_max[1],
+                            mesh.bounds_max[2]
+                        ));
+                        ui.separator();
+                        ui.add(
+                            egui::Slider::new(&mut pmesh.orbit_yaw_deg, -180.0..=180.0)
+                                .text("Yaw"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut pmesh.orbit_pitch_deg, -75.0..=75.0)
+                                .text("Pitch"),
+                        );
+                        ui.add(egui::Slider::new(&mut pmesh.zoom, 0.35..=4.0).text("Zoom"));
+                        if ui.button("Reset").clicked() {
+                            pmesh.orbit_yaw_deg = 0.0;
+                            pmesh.orbit_pitch_deg = 8.0;
+                            pmesh.zoom = 1.0;
+                        }
+                    });
+                    if !mesh.texture_refs.is_empty() {
+                        egui::CollapsingHeader::new(format!(
+                            "Texture references ({}) | {} draw cmds",
+                            mesh.texture_refs.len(),
+                            pmesh.last_cmd_count
+                        ))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for tref in mesh.texture_refs.iter().take(48) {
+                                ui.label(RichText::new(tref).monospace().small());
+                            }
+                        });
+                    }
+                    ui.separator();
+
+                    let avail = ui.available_size();
+                    let px_w = ((avail.x * ppp).round() as u32).clamp(256, 2048);
+                    let px_h = ((avail.y * ppp).round() as u32).clamp(256, 2048);
+                    pmesh.desired_px = (px_w, px_h);
+
+                    if let Some(tex_id) = phyre_tex_id {
+                        ui.centered_and_justified(|ui| {
+                            ui.image(egui::load::SizedTexture::new(tex_id, avail));
+                        });
+                    }
+                } else if let Some(ref mut panim) = self.phyre_anim_preview {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&panim.source_path).strong());
+                        if panim.from_override {
+                            ui.colored_label(Color32::from_rgb(120, 220, 140), "[OVERRIDE]");
+                        }
+                        ui.separator();
+                        ui.label(format!(
+                            "{} clips | {} target bones",
+                            panim.anim.clips.len(),
+                            panim.anim.targets.len()
+                        ));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Clip filter:");
+                        ui.text_edit_singleline(&mut panim.clip_filter);
+                    });
+                    ui.separator();
+                    let q = panim.clip_filter.trim().to_ascii_lowercase();
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        egui::Grid::new("phyre_anim_clip_grid")
+                            .striped(true)
+                            .min_col_width(60.0)
+                            .show(ui, |ui| {
+                                ui.strong("Clip");
+                                ui.strong("Duration");
+                                ui.strong("Anim Ch");
+                                ui.strong("Const Ch");
+                                ui.strong("Bone Range");
+                                ui.end_row();
+                                for clip in &panim.anim.clips {
+                                    let short = clip.short_name();
+                                    if !q.is_empty()
+                                        && !clip.name.to_ascii_lowercase().contains(&q)
+                                        && !short.to_ascii_lowercase().contains(&q)
+                                    {
+                                        continue;
+                                    }
+                                    let mut min_b = u32::MAX;
+                                    let mut max_b = 0u32;
+                                    for ch in &clip.channels {
+                                        min_b = min_b.min(ch.target_bone_index);
+                                        max_b = max_b.max(ch.target_bone_index);
+                                    }
+                                    for cc in &clip.constant_channels {
+                                        min_b = min_b.min(cc.target_bone_index);
+                                        max_b = max_b.max(cc.target_bone_index);
+                                    }
+                                    let bone_range = if min_b <= max_b {
+                                        format!("{min_b}..={max_b}")
+                                    } else {
+                                        "-".to_string()
+                                    };
+                                    ui.label(short).on_hover_text(&clip.name);
+                                    ui.label(format!("{:.3}s", clip.duration()));
+                                    ui.label(clip.channels.len().to_string());
+                                    ui.label(clip.constant_channels.len().to_string());
+                                    ui.label(bone_range);
+                                    ui.end_row();
+                                }
+                            });
+                    });
                 } else if let Some(ref mut prev) = self.preview {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(&prev.source_path).strong());
@@ -2829,6 +3128,52 @@ impl DesktopApp {
             }
         }
 
+        // Pass 0c (when Seekmap tab previews a `.dae.phyre` 3D mesh): render via PhyreRenderOptions::character()
+        if self.tab == SidebarTab::Seekmap {
+            if let (Some(ref mut pmesh), Some(ref rt)) =
+                (&mut self.phyre_mesh_preview, &gpu.mp_target)
+            {
+                let vp = ViewportRect::fit_aspect(rt.width, rt.height);
+                let cam = auto_frame_phyre_camera(
+                    &pmesh.mesh,
+                    pmesh.orbit_yaw_deg.to_radians(),
+                    pmesh.orbit_pitch_deg.to_radians(),
+                    pmesh.zoom,
+                );
+                let opts = PhyreRenderOptions::character();
+                let mesh_ref = &*pmesh.mesh;
+                let tex_keys = &pmesh.texture_keys;
+                let resolve_tex = |sub: &ogw_gfx::PhyreSubmesh| {
+                    let key = resolve_phyre_submesh_texture_key(sub, mesh_ref, tex_keys)
+                        .unwrap_or(PHYRE_WHITE_TEXTURE_KEY);
+                    Some(key.to_string())
+                };
+                let part = PhyreScenePart {
+                    mesh: mesh_ref,
+                    world_mats: None,
+                    options: opts,
+                    resolve_texture: &resolve_tex,
+                };
+                let cmds = compose_phyre_scene_commands(&[part], &cam);
+                pmesh.last_cmd_count = cmds.len();
+                gpu.mp_compositor.render_commands(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    &rt.view,
+                    vp,
+                    CameraTransform::default(),
+                    &cmds,
+                    wgpu::Color {
+                        r: 0.11,
+                        g: 0.12,
+                        b: 0.16,
+                        a: 1.0,
+                    },
+                );
+            }
+        }
+
         gpu.egui_renderer.update_buffers(
             &gpu.device,
             &gpu.queue,
@@ -2879,13 +3224,89 @@ impl DesktopApp {
             return;
         }
         if let Some(entry) = pending_seekmap_gim {
-            match catalog.load_seekmap_gim(&entry) {
-                Ok((layers, from_ov)) => {
-                    self.status_message =
-                        format!("Decoded {} ({} layer(s))", entry.path, layers.len());
-                    self.set_preview(entry.path, from_ov, layers);
+            let low = entry.name.to_ascii_lowercase();
+            if low.ends_with(".dae.phyre") {
+                match catalog.load_phyre_mesh_with_textures(&entry) {
+                    Ok(loaded) => {
+                        let mesh = loaded.mesh;
+                        let textures = loaded.textures;
+                        let from_ov = loaded.from_override;
+                        let mut texture_keys = Vec::with_capacity(textures.len());
+                        if let Some(ref mut gpu) = self.gpu {
+                            let white = [235u8, 235u8, 240u8, 255u8];
+                            gpu.mp_compositor.upsert_texture(
+                                &gpu.device,
+                                &gpu.queue,
+                                PHYRE_WHITE_TEXTURE_KEY,
+                                1,
+                                1,
+                                &white,
+                            );
+                            for (key, img) in textures {
+                                gpu.mp_compositor.upsert_texture(
+                                    &gpu.device,
+                                    &gpu.queue,
+                                    &key,
+                                    img.width,
+                                    img.height,
+                                    &img.rgba,
+                                );
+                                texture_keys.push(key);
+                            }
+                        }
+                        self.status_message = format!(
+                            "Loaded 3D mesh {} ({} submesh(es), {} sibling tex)",
+                            entry.path,
+                            mesh.submeshes.len(),
+                            texture_keys.len()
+                        );
+                        self.preview = None;
+                        self.phyre_anim_preview = None;
+                        self.phyre_mesh_preview = Some(PhyreMeshPreviewState {
+                            source_path: entry.path,
+                            from_override: from_ov,
+                            mesh: Arc::new(mesh),
+                            texture_keys,
+                            orbit_yaw_deg: 0.0,
+                            orbit_pitch_deg: 8.0,
+                            zoom: 1.0,
+                            desired_px: (960, 544),
+                            last_cmd_count: 0,
+                        });
+                    }
+                    Err(err) => self.status_message = format!("Phyre mesh error: {err}"),
                 }
-                Err(err) => self.status_message = format!("GIM error: {err}"),
+            } else if low.ends_with(".ags.phyre") {
+                match catalog.load_phyre_anim(&entry) {
+                    Ok((anim, from_ov)) => {
+                        self.status_message = format!(
+                            "Loaded animation {} ({} clip(s), {} target bone(s))",
+                            entry.path,
+                            anim.clips.len(),
+                            anim.targets.len()
+                        );
+                        self.preview = None;
+                        self.phyre_mesh_preview = None;
+                        self.phyre_anim_preview = Some(PhyreAnimPreviewState {
+                            source_path: entry.path,
+                            from_override: from_ov,
+                            anim,
+                            clip_filter: String::new(),
+                        });
+                    }
+                    Err(err) => self.status_message = format!("Phyre anim error: {err}"),
+                }
+            } else {
+                match catalog.load_seekmap_gim(&entry) {
+                    Ok((layers, from_ov)) => {
+                        self.status_message =
+                            format!("Decoded {} ({} layer(s))", entry.path, layers.len());
+                        self.phyre_mesh_preview = None;
+                        self.phyre_anim_preview = None;
+                        self.set_preview(entry.path, from_ov, layers);
+                    }
+                    Err(err) => self.status_message = format!("GIM error: {err}"),
+                }
             }
         }
         if let Some(asset) = pending_resident_gim {
@@ -2893,6 +3314,8 @@ impl DesktopApp {
                 Ok(layers) => {
                     let path = format!("first.dat/{}/{}", asset.container, asset.name);
                     self.status_message = format!("Decoded {path}");
+                    self.phyre_mesh_preview = None;
+                    self.phyre_anim_preview = None;
                     self.set_preview(path, false, layers);
                 }
                 Err(err) => self.status_message = format!("GIM error: {err}"),

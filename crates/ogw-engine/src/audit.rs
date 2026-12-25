@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    dispatch_audio_cues, DiagnosticCategory, DiagnosticConfig, DiagnosticEvent, DiagnosticSeverity,
-    FlowchartGraph, NullAudioBackend, PlayerOverlayMode, RuntimeBlock, SaveSnapshot, SceneRuntime,
-    VmTraceEntry, VnPlayerCore,
+    DiagnosticCategory, DiagnosticConfig, DiagnosticEvent, DiagnosticSeverity, FlowchartGraph,
+    NullAudioBackend, PlayerOverlayMode, RuntimeBlock, SaveSnapshot, SceneRuntime, VmTraceEntry,
+    VnPlayerCore,
 };
 
 /// Marker prefix embedded as an HTML comment inside generated GitHub issue bodies
@@ -537,7 +537,7 @@ fn run_game_audit_target<T: AuditTarget>(
             .map(|r| r.stem.clone())
             .unwrap_or_else(|| format!("script_{script_id}"));
 
-        if let Err(err) = target.runtime_mut().start_script_id(script_id) {
+        if let Err(err) = target.runtime_mut().reset_for_standalone_script(script_id) {
             let new_keys = drain_new_journal_events(
                 target.runtime(),
                 &mut journal_cursor,
@@ -602,6 +602,23 @@ fn run_game_audit_target<T: AuditTarget>(
 
     let findings = accumulator.into_findings(config);
 
+    let stats = &target.runtime().state().stats;
+    let audio_bgm_verified = if config.verify_audio_headers {
+        stats.bgm_headers_ok
+    } else {
+        audio.bgm_started
+    };
+    let audio_se_verified = if config.verify_audio_headers {
+        stats.se_headers_ok
+    } else {
+        audio.se_started
+    };
+    let audio_voice_verified = if config.verify_audio_headers {
+        stats.voice_headers_ok
+    } else {
+        audio.voice_started
+    };
+
     GameAuditReport {
         disc_id,
         game_title,
@@ -612,9 +629,9 @@ fn run_game_audit_target<T: AuditTarget>(
         scripts_crawled,
         branches_explored,
         total_yields,
-        audio_bgm_verified: audio.bgm_started,
-        audio_se_verified: audio.se_started,
-        audio_voice_verified: audio.voice_started,
+        audio_bgm_verified,
+        audio_se_verified,
+        audio_voice_verified,
         save_roundtrip_checked,
         save_roundtrip_ok,
         flowchart_nodes,
@@ -857,7 +874,7 @@ fn crawl_script_with_branches<T: AuditTarget>(
                 maybe_capture_screenshots(target, accumulator, &new_keys, screenshot_dir);
                 break;
             }
-            dispatch_audio_cues(target.runtime_mut(), audio);
+            drain_and_verify_audio_cues(target.runtime_mut(), audio);
             let mut step_new_keys = drain_new_journal_events_deferred(
                 target.runtime(),
                 journal_cursor,
@@ -1165,7 +1182,7 @@ fn crawl_script_with_branches<T: AuditTarget>(
             }
             maybe_capture_screenshots(target, accumulator, &post_keys, screenshot_dir);
         }
-        dispatch_audio_cues(target.runtime_mut(), audio);
+        drain_and_verify_audio_cues(target.runtime_mut(), audio);
         let mut tail_keys = drain_new_journal_events_deferred(
             target.runtime(),
             journal_cursor,
@@ -1185,6 +1202,58 @@ fn crawl_script_with_branches<T: AuditTarget>(
     CrawlStats {
         branches_explored,
         yields: total_yields,
+    }
+}
+
+/// Drains queued `AudioCue`s during headless audit without running full software HCA/ADX/AT3
+/// PCM16 decoding into `NullAudioBackend`, while still validating bank existence and headers
+/// via `SceneAssetResolver`'s cached bank index and memoized header table.
+fn drain_and_verify_audio_cues(rt: &mut SceneRuntime, audio: &mut NullAudioBackend) {
+    let cues = rt.drain_audio_cues();
+    if rt.host().verify_audio_headers {
+        return;
+    }
+    for cue in cues {
+        let res = match &cue {
+            crate::AudioCue::PlayBgm {
+                channel, track_id, ..
+            } => rt
+                .host()
+                .inspect_bgm_header(*channel, *track_id)
+                .inspect(|o| {
+                    if o.is_some() {
+                        audio.bgm_started += 1;
+                    }
+                }),
+            crate::AudioCue::PlaySe { se_id, .. } => {
+                rt.host_mut().inspect_se_header(*se_id).inspect(|o| {
+                    if o.is_some() {
+                        audio.se_started += 1;
+                    }
+                })
+            }
+            crate::AudioCue::PlayVoice { voice_id, .. } => {
+                rt.host().inspect_voice_header(*voice_id).inspect(|o| {
+                    if o.is_some() {
+                        audio.voice_started += 1;
+                    }
+                })
+            }
+            crate::AudioCue::PlayNamedBgm { .. }
+            | crate::AudioCue::PlayNamedSe { .. }
+            | crate::AudioCue::PlayNamedVoice { .. }
+            | crate::AudioCue::StopBgm { .. }
+            | crate::AudioCue::StopSe { .. }
+            | crate::AudioCue::StopVoice => continue,
+        };
+        if let Err(err) = res {
+            rt.diagnostics_mut().emit(
+                DiagnosticSeverity::Error,
+                DiagnosticCategory::Audio,
+                "audio_header_error",
+                format!("Audio header inspect failed: {err}"),
+            );
+        }
     }
 }
 
