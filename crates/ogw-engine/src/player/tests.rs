@@ -458,3 +458,364 @@ fn confirm_dialog_settings_sliders_backlog_replay_and_delete_slot_work() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn gen3_free_photo_studio_costume_stage_filter_camera_and_hide_hud() {
+    use crate::gen3_catalog::{
+        Gen3CostumeCatalogEntry, Gen3FreePhotoCatalog, Gen3StageCatalogEntry,
+    };
+    use crate::save::SaveSnapshot;
+    use ogw_gfx::{HIT_ACTION_M, HIT_ACTION_N, HIT_ACTION_O};
+    use ogw_script::{MotionKind, MotionListCsv, MotionListEntry};
+    use std::collections::BTreeMap;
+
+    let base = std::env::temp_dir().join(format!(
+        "ogw_m18_fp_test_{}_{}",
+        std::process::id(),
+        SaveSnapshot::now_unix()
+    ));
+    let disc = base.join("disc1");
+    let save_dir = base.join("saves");
+    build_m7_synthetic_disc(&disc);
+
+    let mount = MultiDiscMount::open_discs(&[disc], &[], false).unwrap();
+    let mut core = VnPlayerCore::open(mount, None, Some(&save_dir), false).unwrap();
+    let mut audio = NullAudioBackend::default();
+
+    let mut motion_lists = BTreeMap::new();
+    motion_lists.insert(
+        "adv_kiri_a".to_string(),
+        MotionListCsv {
+            entries: vec![
+                MotionListEntry {
+                    motion_name: "KIR_IDLE_A".into(),
+                    kind: MotionKind::Idle,
+                    clip_stem: "kir_idle_a".into(),
+                },
+                MotionListEntry {
+                    motion_name: "KIR_WAVE_B".into(),
+                    kind: MotionKind::Behave,
+                    clip_stem: "kir_wave_b".into(),
+                },
+            ],
+        },
+    );
+    motion_lists.insert(
+        "adv_ayas_a".to_string(),
+        MotionListCsv {
+            entries: vec![MotionListEntry {
+                motion_name: "AYA_IDLE_A".into(),
+                kind: MotionKind::Idle,
+                clip_stem: "aya_idle_a".into(),
+            }],
+        },
+    );
+
+    core.gen3_free_photo_catalog = Some(Gen3FreePhotoCatalog {
+        costumes: vec![
+            Gen3CostumeCatalogEntry {
+                heroine_name: "Kirino".into(),
+                costume_name: "School Uniform".into(),
+                call_name: "kir_uni".into(),
+                model_bundle_stem: Some("kirino_uni_a".into()),
+                motion_bundle_stem: Some("adv_kiri_a".into()),
+                thumbnail_name: None,
+                // Only stages 0 and 2 allowed
+                stage_allowed: vec![true, false, true],
+            },
+            Gen3CostumeCatalogEntry {
+                heroine_name: "Ayase".into(),
+                costume_name: "Casual Dress".into(),
+                call_name: "aya_clo".into(),
+                model_bundle_stem: Some("ayase_clo_a".into()),
+                motion_bundle_stem: Some("adv_ayas_a".into()),
+                thumbnail_name: None,
+                // All false -> gracefully allow all stages
+                stage_allowed: vec![false, false, false],
+            },
+            Gen3CostumeCatalogEntry {
+                heroine_name: "Kuroneko".into(),
+                costume_name: "Gothic".into(),
+                call_name: "kur_gos".into(),
+                model_bundle_stem: Some("kuroneko_clo_a".into()),
+                motion_bundle_stem: None,
+                thumbnail_name: None,
+                // Empty -> gracefully allow all stages
+                stage_allowed: vec![],
+            },
+        ],
+        stages: vec![
+            Gen3StageCatalogEntry {
+                index: 0,
+                display_name: "Classroom".into(),
+                call_name: "st0".into(),
+                bg_texture: None,
+                stage_bundle_stem: Some("stage001_classroom".into()),
+            },
+            Gen3StageCatalogEntry {
+                index: 1,
+                display_name: "Beach".into(),
+                call_name: "st1".into(),
+                bg_texture: None,
+                stage_bundle_stem: Some("stage005_sea".into()),
+            },
+            Gen3StageCatalogEntry {
+                index: 2,
+                display_name: "Park".into(),
+                call_name: "st2".into(),
+                bg_texture: None,
+                stage_bundle_stem: Some("stage003_park".into()),
+            },
+        ],
+        accessories: Vec::new(),
+        heroine_defaults: Vec::new(),
+        motion_lists,
+    });
+
+    assert!(core.gen3_free_photo_catalog().is_some());
+    assert!(core
+        .available_gallery_tabs()
+        .contains(&GalleryTab::FreePhoto));
+
+    core.open_gallery_tab(GalleryTab::FreePhoto, PlayerOverlayMode::TitleMenu);
+    assert_eq!(core.overlay_mode, PlayerOverlayMode::Gallery);
+    assert_eq!(core.active_gallery_tab(), GalleryTab::FreePhoto);
+    assert_eq!(core.gallery_ui.free_photo.costume_index, 0);
+    assert_eq!(core.gallery_ui.free_photo.stage_index, 0);
+    assert_eq!(core.gallery_ui.free_photo.active_motions.len(), 2);
+
+    // Stage cycling skips disallowed index 1 for costume 0 (0 -> 2 -> 0)
+    core.step_gen3_free_photo_stage(1);
+    assert_eq!(core.gallery_ui.free_photo.stage_index, 2);
+    core.step_gen3_free_photo_stage(1);
+    assert_eq!(core.gallery_ui.free_photo.stage_index, 0);
+
+    // Motion clip & facial expression cycling drive actor state
+    core.step_gen3_free_photo_motion(1);
+    assert_eq!(
+        core.gallery_ui
+            .free_photo
+            .actor
+            .as_ref()
+            .unwrap()
+            .motion_name
+            .as_deref(),
+        Some("KIR_WAVE_B")
+    );
+    core.step_gen3_free_photo_expression(2);
+    assert_eq!(
+        core.gallery_ui
+            .free_photo
+            .actor
+            .as_ref()
+            .unwrap()
+            .expression
+            .as_deref(),
+        Some("Happy")
+    );
+    assert_eq!(
+        core.gallery_ui
+            .free_photo
+            .actor
+            .as_ref()
+            .unwrap()
+            .face_clip_name
+            .as_deref(),
+        Some("kirino_laugh")
+    );
+
+    // Switch to costume 1 (all-false stage_allowed -> all 3 stages allowed)
+    core.step_gen3_free_photo_costume(1);
+    assert_eq!(core.gallery_ui.free_photo.costume_index, 1);
+    core.step_gen3_free_photo_stage(1);
+    assert_eq!(core.gallery_ui.free_photo.stage_index, 1);
+    assert_eq!(
+        core.gallery_ui
+            .free_photo
+            .actor
+            .as_ref()
+            .unwrap()
+            .motion_name
+            .as_deref(),
+        Some("AYA_IDLE_A")
+    );
+
+    // Switch to costume 2 (empty stage_allowed -> all 3 stages allowed)
+    core.step_gen3_free_photo_costume(1);
+    assert_eq!(core.gallery_ui.free_photo.costume_index, 2);
+    core.step_gen3_free_photo_stage(1);
+    assert_eq!(core.gallery_ui.free_photo.stage_index, 2);
+
+    // Camera orbit, pan, pinch zoom, mouse wheel zoom, auto-turntable tick, and reset
+    let initial_yaw = core.gallery_ui.free_photo.yaw_deg;
+    let initial_pitch = core.gallery_ui.free_photo.pitch_deg;
+    assert!(core.handle_pointer_drag(40.0, 20.0, false));
+    assert!((core.gallery_ui.free_photo.yaw_deg - initial_yaw).abs() > 1.0);
+    assert!((core.gallery_ui.free_photo.pitch_deg - initial_pitch).abs() > 1.0);
+
+    assert!(core.handle_pointer_drag(50.0, -30.0, true));
+    assert!(core.gallery_ui.free_photo.pan_x.abs() > 0.01);
+    assert!(core.gallery_ui.free_photo.pan_y.abs() > 0.01);
+
+    let zoom_before = core.gallery_ui.free_photo.zoom_distance;
+    assert!(core.handle_pinch_zoom(0.25));
+    assert!(core.gallery_ui.free_photo.zoom_distance < zoom_before);
+    let zoom_after_pinch = core.gallery_ui.free_photo.zoom_distance;
+    core.handle_mouse_wheel(-2, &mut audio);
+    assert!(core.gallery_ui.free_photo.zoom_distance > zoom_after_pinch);
+
+    // Auto-turntable advances yaw + actor clip time during tick()
+    core.handle_gen3_free_photo_action_button(HIT_ACTION_N, &mut audio);
+    assert!(core.gallery_ui.free_photo.auto_turntable);
+    let yaw_t0 = core.gallery_ui.free_photo.yaw_deg;
+    core.tick(0.05, &mut audio).unwrap();
+    assert!((core.gallery_ui.free_photo.yaw_deg - yaw_t0).abs() > 0.1);
+    assert!(
+        core.gallery_ui
+            .free_photo
+            .actor
+            .as_ref()
+            .unwrap()
+            .clip_time_secs
+            > 0.0
+    );
+
+    // Reset camera restores defaults
+    core.handle_gen3_free_photo_action_button(HIT_ACTION_O, &mut audio);
+    assert!((core.gallery_ui.free_photo.yaw_deg - 0.0).abs() < 1e-4);
+    assert!((core.gallery_ui.free_photo.pan_x - 0.0).abs() < 1e-4);
+    assert!((core.gallery_ui.free_photo.pan_y - 0.0).abs() < 1e-4);
+    assert!((core.gallery_ui.free_photo.zoom_distance - 2.65).abs() < 1e-4);
+
+    // Hide HUD photo mode toggles via H key, CancelOrHideUi restores without leaving Gallery,
+    // and HIT_ACTION_M button toggles it cleanly too.
+    assert!(!core.gallery_ui.free_photo.hud_hidden);
+    core.handle_action(PlayerAction::ToggleUiHidden, &mut audio);
+    assert!(core.gallery_ui.free_photo.hud_hidden);
+    core.handle_action(PlayerAction::CancelOrHideUi, &mut audio);
+    assert!(!core.gallery_ui.free_photo.hud_hidden);
+    assert_eq!(core.overlay_mode, PlayerOverlayMode::Gallery);
+    core.handle_gen3_free_photo_action_button(HIT_ACTION_M, &mut audio);
+    assert!(core.gallery_ui.free_photo.hud_hidden);
+    core.handle_gen3_free_photo_action_button(HIT_ACTION_M, &mut audio);
+    assert!(!core.gallery_ui.free_photo.hud_hidden);
+
+    // CancelOrHideUi when HUD is visible exits Gallery back to return_mode
+    core.handle_action(PlayerAction::CancelOrHideUi, &mut audio);
+    assert_eq!(core.overlay_mode, PlayerOverlayMode::TitleMenu);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn gen3_sns_timeline_route_switching_and_scrolling_work() {
+    use crate::gen3_catalog::{Gen3SnsCatalog, Gen3SnsRouteCatalog};
+    use crate::save::SaveSnapshot;
+    use ogw_script::{SnsEventTriggerEntry, SnsPostEntry, SnsRecordKind, SnsScheduleEntry};
+
+    let base = std::env::temp_dir().join(format!(
+        "ogw_m18_sns_test_{}_{}",
+        std::process::id(),
+        SaveSnapshot::now_unix()
+    ));
+    let disc = base.join("disc1");
+    let save_dir = base.join("saves");
+    build_m7_synthetic_disc(&disc);
+
+    let mount = MultiDiscMount::open_discs(&[disc], &[], false).unwrap();
+    let mut core = VnPlayerCore::open(mount, None, Some(&save_dir), false).unwrap();
+    let mut audio = NullAudioBackend::default();
+
+    let route_names = [
+        "csv01_kirino",
+        "csv02_kuroneko",
+        "csv03_ayase",
+        "csv04_kanako",
+        "csv05_manami",
+    ];
+    let routes: Vec<Gen3SnsRouteCatalog> = route_names
+        .iter()
+        .enumerate()
+        .map(|(ridx, name)| Gen3SnsRouteCatalog {
+            route_index: ridx,
+            route_name: (*name).to_string(),
+            posts: (0..6)
+                .map(|pidx| SnsPostEntry {
+                    kind: if pidx == 0 {
+                        SnsRecordKind::Select
+                    } else {
+                        SnsRecordKind::Chat
+                    },
+                    thread_id: format!("TH_{ridx}_{pidx}"),
+                    speaker_code: name.split('_').nth(1).unwrap_or("kir").to_string(),
+                    icon_expr_id: pidx as u16,
+                    body_text: format!("Synthetic post {pidx} on route {ridx}"),
+                    extra_tags: vec!["TAG_A".into()],
+                })
+                .collect(),
+            schedule: vec![SnsScheduleEntry {
+                thread_id: format!("TH_{ridx}_0"),
+                slot_or_priority: 1,
+                flag_a: 0,
+                flag_b: 0,
+                month: (ridx + 4) as u8,
+                reserved: 0,
+            }],
+            b_event_triggers: vec![SnsEventTriggerEntry {
+                event_script_stem: format!("TH_{ridx}_0"),
+                param: 0,
+                start_month: 4,
+                start_day: 1,
+                end_month: 4,
+                end_day: 15,
+                reserved: 0,
+                condition_expr: None,
+                unlock_hint: None,
+            }],
+            sa_event_triggers: Vec::new(),
+        })
+        .collect();
+
+    core.gen3_sns_catalog = Some(Gen3SnsCatalog {
+        env: None,
+        routes,
+        avatar_names: vec!["kir_icon_00.dds.phyre".into()],
+    });
+
+    assert!(core.gen3_sns_catalog().is_some());
+    assert!(core.available_gallery_tabs().contains(&GalleryTab::Sns));
+
+    core.open_gallery_tab(GalleryTab::Sns, PlayerOverlayMode::TitleMenu);
+    assert_eq!(core.active_gallery_tab(), GalleryTab::Sns);
+    assert_eq!(core.gallery_ui.sns.route_index, 0);
+    assert_eq!(core.gallery_ui.sns.scroll_index, 0);
+
+    // Keyboard Down/Up scrolling
+    core.handle_action(PlayerAction::NavigateDown, &mut audio);
+    assert_eq!(core.gallery_ui.sns.scroll_index, 1);
+    core.handle_action(PlayerAction::NavigateUp, &mut audio);
+    assert_eq!(core.gallery_ui.sns.scroll_index, 0);
+
+    // Mouse wheel & pointer drag scrolling
+    core.handle_mouse_wheel(-1, &mut audio);
+    assert_eq!(core.gallery_ui.sns.scroll_index, 1);
+    core.last_viewport = ViewportRect::fit_aspect(960, 544);
+    assert!(core.handle_pointer_drag(0.0, -120.0, false));
+    assert!(core.gallery_ui.sns.scroll_index >= 2);
+    assert!(core.handle_pointer_drag(0.0, 200.0, false));
+    assert!(core.gallery_ui.sns.scroll_index <= 1);
+
+    // Route switching via NavigateRight/Left across all 5 routes resets scroll index
+    core.handle_action(PlayerAction::NavigateRight, &mut audio);
+    assert_eq!(core.gallery_ui.sns.route_index, 1);
+    assert_eq!(core.gallery_ui.sns.scroll_index, 0);
+    core.handle_action(PlayerAction::NavigateLeft, &mut audio);
+    core.handle_action(PlayerAction::NavigateLeft, &mut audio);
+    assert_eq!(core.gallery_ui.sns.route_index, 4);
+
+    // Cancel exits back to TitleMenu
+    core.handle_action(PlayerAction::CancelOrHideUi, &mut audio);
+    assert_eq!(core.overlay_mode, PlayerOverlayMode::TitleMenu);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

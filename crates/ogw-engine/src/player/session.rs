@@ -416,31 +416,33 @@ impl VnPlayerCore {
                 self.runtime.update(dt).map_err(|e| e.to_string())?;
                 self.dispatch_audio(audio);
             }
-            PlayerOverlayMode::Gallery => {
-                if self.gallery_ui.tab == GalleryTab::ToradoraExtras {
-                    match self.gallery_ui.toradora_tab {
-                        ToradoraExtraTab::CardAlbum => {
-                            if self.gallery_ui.card_auto_spin {
-                                self.gallery_ui.card_yaw_deg =
-                                    (self.gallery_ui.card_yaw_deg + dt * 26.0) % 360.0;
-                            }
-                            if let Some((_, ref mut inst, _)) = self.gallery_ui.card_rig_preview {
-                                inst.camera.orbit_yaw_deg = self.gallery_ui.card_yaw_deg;
-                                inst.camera.distance = self.gallery_ui.card_zoom_distance;
-                                inst.update(dt);
-                            }
+            PlayerOverlayMode::Gallery => match self.gallery_ui.tab {
+                GalleryTab::ToradoraExtras => match self.gallery_ui.toradora_tab {
+                    ToradoraExtraTab::CardAlbum => {
+                        if self.gallery_ui.card_auto_spin {
+                            self.gallery_ui.card_yaw_deg =
+                                (self.gallery_ui.card_yaw_deg + dt * 26.0) % 360.0;
                         }
-                        ToradoraExtraTab::MpClock => {
-                            let rms = audio.current_voice_rms();
-                            if let Some(ref mut actor) = self.gallery_ui.clock_actor {
-                                actor.set_mouth_open((rms * 3.2).clamp(0.0, 1.0));
-                                actor.update(dt);
-                            }
+                        if let Some((_, ref mut inst, _)) = self.gallery_ui.card_rig_preview {
+                            inst.camera.orbit_yaw_deg = self.gallery_ui.card_yaw_deg;
+                            inst.camera.distance = self.gallery_ui.card_zoom_distance;
+                            inst.update(dt);
                         }
-                        ToradoraExtraTab::VoiceGallery => {}
                     }
+                    ToradoraExtraTab::MpClock => {
+                        let rms = audio.current_voice_rms();
+                        if let Some(ref mut actor) = self.gallery_ui.clock_actor {
+                            actor.set_mouth_open((rms * 3.2).clamp(0.0, 1.0));
+                            actor.update(dt);
+                        }
+                    }
+                    ToradoraExtraTab::VoiceGallery => {}
+                },
+                GalleryTab::FreePhoto => {
+                    self.tick_gen3_free_photo(dt);
                 }
-            }
+                _ => {}
+            },
             PlayerOverlayMode::TitleMenu
             | PlayerOverlayMode::SaveSlot
             | PlayerOverlayMode::LoadSlot

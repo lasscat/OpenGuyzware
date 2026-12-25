@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use ogw_engine::{GameLibrary, PlayerAction, PlayerOverlayMode, SaveManager, SAVE_SLOT_COUNT};
+use ogw_engine::{
+    GalleryTab, GameLibrary, PlayerAction, PlayerOverlayMode, SaveManager, SAVE_SLOT_COUNT,
+};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -74,6 +76,11 @@ pub(crate) struct DesktopApp {
 
     // Pointer tracking in physical pixels
     pub(crate) cursor_physical: (f32, f32),
+    pub(crate) gallery_drag_active: bool,
+    pub(crate) gallery_drag_is_pan: bool,
+    pub(crate) gallery_drag_moved: bool,
+    pub(crate) gallery_drag_start_px: (f32, f32),
+    pub(crate) gallery_drag_last_px: (f32, f32),
 }
 
 impl DesktopApp {
@@ -150,6 +157,11 @@ impl DesktopApp {
             explorer: ExplorerState::new(),
             status_message: status,
             cursor_physical: (0.0, 0.0),
+            gallery_drag_active: false,
+            gallery_drag_is_pan: false,
+            gallery_drag_moved: false,
+            gallery_drag_start_px: (0.0, 0.0),
+            gallery_drag_last_px: (0.0, 0.0),
         };
         app.refresh_saved_series_ids();
         app
@@ -759,6 +771,24 @@ impl ApplicationHandler for DesktopApp {
                             ) {
                                 vn.pan_flowchart(dx_v, dy_v);
                             }
+                        } else if self.gallery_drag_active
+                            && vn.core.overlay_mode == PlayerOverlayMode::Gallery
+                        {
+                            if !self.gallery_drag_moved {
+                                let total_dx =
+                                    self.cursor_physical.0 - self.gallery_drag_start_px.0;
+                                let total_dy =
+                                    self.cursor_physical.1 - self.gallery_drag_start_px.1;
+                                if total_dx.hypot(total_dy) >= 5.0 {
+                                    self.gallery_drag_moved = true;
+                                }
+                            }
+                            if self.gallery_drag_moved {
+                                let dx = self.cursor_physical.0 - self.gallery_drag_last_px.0;
+                                let dy = self.cursor_physical.1 - self.gallery_drag_last_px.1;
+                                self.gallery_drag_last_px = self.cursor_physical;
+                                let _ = vn.handle_pointer_drag(dx, dy, self.gallery_drag_is_pan);
+                            }
                         } else if !egui_wants_ptr {
                             vn.handle_cursor_moved(self.cursor_physical.0, self.cursor_physical.1);
                         }
@@ -774,6 +804,19 @@ impl ApplicationHandler for DesktopApp {
                                     if vn.core.overlay_mode == PlayerOverlayMode::Flowchart {
                                         self.flowchart_drag
                                             .begin(self.cursor_physical.0, self.cursor_physical.1);
+                                    } else if vn.core.overlay_mode == PlayerOverlayMode::Gallery
+                                        && matches!(
+                                            vn.core.active_gallery_tab(),
+                                            GalleryTab::FreePhoto
+                                                | GalleryTab::Sns
+                                                | GalleryTab::ToradoraExtras
+                                        )
+                                    {
+                                        self.gallery_drag_active = true;
+                                        self.gallery_drag_is_pan = false;
+                                        self.gallery_drag_moved = false;
+                                        self.gallery_drag_start_px = self.cursor_physical;
+                                        self.gallery_drag_last_px = self.cursor_physical;
                                     } else {
                                         vn.handle_left_click(
                                             self.cursor_physical.0,
@@ -792,14 +835,70 @@ impl ApplicationHandler for DesktopApp {
                                 if let Some(ref mut vn) = self.vn {
                                     vn.handle_left_click(px, py, &mut self.audio);
                                 }
+                            } else if self.gallery_drag_active && !self.gallery_drag_is_pan {
+                                let was_moved = self.gallery_drag_moved;
+                                self.gallery_drag_active = false;
+                                self.gallery_drag_moved = false;
+                                if !was_moved {
+                                    if let Some(ref mut vn) = self.vn {
+                                        vn.handle_left_click(
+                                            self.cursor_physical.0,
+                                            self.cursor_physical.1,
+                                            &mut self.audio,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        (MouseButton::Middle, ElementState::Pressed)
+                            if !egui_consumed && !egui_wants_ptr =>
+                        {
+                            if let Some(ref vn) = self.vn {
+                                if vn.core.overlay_mode == PlayerOverlayMode::Gallery
+                                    && vn.core.active_gallery_tab() == GalleryTab::FreePhoto
+                                {
+                                    self.gallery_drag_active = true;
+                                    self.gallery_drag_is_pan = true;
+                                    self.gallery_drag_moved = false;
+                                    self.gallery_drag_start_px = self.cursor_physical;
+                                    self.gallery_drag_last_px = self.cursor_physical;
+                                }
+                            }
+                        }
+                        (MouseButton::Middle, ElementState::Released) => {
+                            if self.gallery_drag_active && self.gallery_drag_is_pan {
+                                self.gallery_drag_active = false;
+                                self.gallery_drag_moved = false;
                             }
                         }
                         (MouseButton::Right, ElementState::Pressed)
                             if !egui_consumed && !egui_wants_ptr =>
                         {
                             self.flowchart_drag.cancel();
-                            if let Some(ref mut vn) = self.vn {
+                            let start_pan = self.vn.as_ref().is_some_and(|vn| {
+                                vn.core.overlay_mode == PlayerOverlayMode::Gallery
+                                    && vn.core.active_gallery_tab() == GalleryTab::FreePhoto
+                            });
+                            if start_pan {
+                                self.gallery_drag_active = true;
+                                self.gallery_drag_is_pan = true;
+                                self.gallery_drag_moved = false;
+                                self.gallery_drag_start_px = self.cursor_physical;
+                                self.gallery_drag_last_px = self.cursor_physical;
+                            } else if let Some(ref mut vn) = self.vn {
                                 vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
+                            }
+                        }
+                        (MouseButton::Right, ElementState::Released)
+                            if self.gallery_drag_active && self.gallery_drag_is_pan =>
+                        {
+                            let was_moved = self.gallery_drag_moved;
+                            self.gallery_drag_active = false;
+                            self.gallery_drag_moved = false;
+                            if !was_moved {
+                                if let Some(ref mut vn) = self.vn {
+                                    vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
+                                }
                             }
                         }
                         _ => {}

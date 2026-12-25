@@ -2,7 +2,7 @@
 
 **OpenGuyzware** is an open-source, clean-room cross-platform native reimplementation of the **Guyzware** visual novel & adventure game engine—originally used across PlayStation Portable (PSP), PS3, and PS Vita titles including *Suzumiya Haruhi no Yakusoku*, *Toradora! Portable!*, *Ookami Kakushi*, *Oreimo Portable*, *Suzumiya Haruhi no Tsuisou*, *Haganai Portable*, *Oreimo Portable ga Tsuzuku Wake ga Nai*, *Anohana*, *Toaru Majutsu to Kagaku no Ensemble*, *Hentai Ouji to Warawanai Neko.* (*Henneko*), and *Oreimo Happy End* (PS3).
 
-Target platforms: **Windows**, **macOS** (Apple Silicon & Intel), **Linux** (including Steam Deck), and **Android** (`arm64-v8a` Vulkan/GLES + AAudio + `GameActivity` + native `MediaCodec` `.pmf` cutscenes).
+Target platforms: **Windows**, **macOS** (Apple Silicon & Intel), **Linux** (including Steam Deck), and **Android** (`arm64-v8a` Vulkan/GLES + AAudio + `GameActivity` + native `MediaCodec` `.pmf`/`.usm` cutscenes).
 
 > **Clean-Room & Legal Notice:** OpenGuyzware contains **zero copyrighted game assets, ROMs, ISOs, or proprietary binaries**. You must supply your own legally dumped game files (`.iso` or extracted UMD directory) to play or inspect a title. See [LEGAL.md](LEGAL.md).
 
@@ -35,7 +35,7 @@ Target platforms: **Windows**, **macOS** (Apple Silicon & Intel), **Linux** (inc
 | **CpkAno** | 2012 | *Anohana* (`ULJM-06115`, 5pb.) | CRI `CPK ` (`SCRIPT.cpk`, `GRAPH.CPK`, `SE.CPK` w/ `CRILAYLA`) + `ACB`/`AFS2` HCA `0x0103` + `FONT00.PGF` | Custom Swizzled `.PSP` Sprites (769) + Sony `OMG.00.1PSP` `.gmo` 3D (73) | Playable + Library, Save Thumbnails, GPU FX, Title, 534-node Flowchart, CG (131) + BGM (32) + 3 PMFs, Keyword/Diary (`dat_key*`, 95) & Map (`dat_map.dat`, 348), 534/534 `ANO*_CMD/MES` & 73/73 `.gmo` verified |
 | **CpkSsb** | 2013 | *Toaru Majutsu to Kagaku no Ensemble* (`NPJH-50700`) | CRI `CPK ` (`DATA.cpk`, `STRM.cpk`) + POSIX `.tar` + `TKM\0`/`TMK\0` + `AFS2` & HCA `0x0200`/`ADX` | `.sup` TLV Sprites (983) + `.lbd` Live2D v9 Bundles (10 `.moc`, 180 `.mtn`, 22 `.gim`) | Playable + Library, Save Thumbnails, GPU FX, Title, `MapData.dat` Timeline Flowchart (147 nodes), `albumData.bin` Gallery (97 CGs + 2 PMFs + 18 BGMs), `¶base《reading》` ruby, 220/220 `.ssb` & 1,521/1,521 GIMs verified |
 | **Gen 2.2** | 2013 | *Hentai Ouji to Warawanai Neko.* (*Henneko*, `ULJM-06305`) | `INSDIR/RES.DAT` (GPDA, trailing spaces, `Font.gf`, un-suffixed gzip `.gim`) + 100% `AFS2` HCA `0x0103`/`0x0200` | Hybrid 22-slot GPDA Sprites (181) + Live2D 1.x (`OP 1080`, 18 `.moc`, 78 `.mtn`, 26 `.gim`) | Playable + Library, Save Thumbnails, GPU FX, Title, 7-CSV Route Flowchart (254 nodes), `AlbumList.txt` CG (80) + BGM (93) + `comment.awb` (32) + 7 PMFs, Timed Choice (`OP 1006`), Manpu (`OP 1009`), Map Select (`OP 1003`), Daihinmin (`OP 1004`/`1005`), 322/322 `.obj` scripts & `Font.gf` verified |
-| **Gen 3.0** | 2013 | *Oreimo Happy End* (`BLJS-10238` / `NPJB-00412`, PS3) | ISO9660 Level 3 multi-extent `RESOURCE.DAT` (3 extents, 2.2 GB, `GPDA64BY`, `flags=1` un-suffixed gzip) + `FONT.GF` (13 DXT5 pages) + `ENV/ENV_*.DAT` (44) + unencrypted `AFS2` v1 `HCA\0` + 6 CRI Sofdec2 `.USM` (5 w/ `@ALP` matte) | Sony PhyreEngine `PHYR` `GCM\0` (`1280×720`), `.dae.phyre` skinned 3D heroines & 27 stages, `.ags.phyre` skeletal animation (1,023 files), multi-part bone attachment, `OP 1705` telephoto camera, 2D Chat-ADV & 264 face icons | Playable Gen 3.0 PS3 foundation (Milestone 16): `GPDA64BY`, 2,984 `PHYR` textures, `.ags.phyre` skeletal skinning, `@ALP` `.USM` + `ending1..5.csv` overlay, 3D stages (`OP 1009`), route confirm (`OP 721`), SNS & Free Photo Session data support; see [oreimo-happy-end.md](docs/games/oreimo-happy-end.md). PS Vita *Oregairu* / *Saekano* future |
+| **Gen 3.0** | 2013 | *Oreimo Happy End* (`BLJS-10238` / `NPJB-00412`, PS3) | ISO9660 Level 3 multi-extent `RESOURCE.DAT` (3 extents, 2.2 GB, `GPDA64BY`, `flags=1` un-suffixed gzip) + `FONT.GF` (13 DXT5 pages) + `ENV/ENV_*.DAT` (44) + unencrypted `AFS2` v1 `HCA\0` + 6 CRI Sofdec2 `.USM` (5 w/ `@ALP` matte) | Sony PhyreEngine `PHYR` `GCM\0` (`1280×720`), `.dae.phyre` skinned 3D heroines & 27 stages, `.ags.phyre` skeletal animation (1,023 files), multi-part bone attachment, `OP 1705` telephoto camera, 2D Chat-ADV & 264 face icons | Playable Gen 3.0 PS3 (Milestones 16–18): `GPDA64BY`, 2,984 `PHYR` textures, `.ags.phyre` skeletal skinning, interactive **Free Photo 3D Studio** (`GalleryTab::FreePhoto`), **SNS Timeline Browser** (`GalleryTab::Sns`), `@ALP` `.USM` + PTS-synced `ending1..5.csv` overlays, Android `.USM` playback parity, 3D stages (`OP 1009`), route confirm (`OP 721`); see [oreimo-happy-end.md](docs/games/oreimo-happy-end.md). PS Vita *Oregairu* / *Saekano* future |
 
 See [docs/engine-versions.md](docs/engine-versions.md) for the full version matrix and [docs/games/](docs/games/) for per-title technical dossiers.
 
@@ -43,7 +43,8 @@ See [docs/engine-versions.md](docs/engine-versions.md) for the full version matr
 
 ## Quick Start (`v0.2.0` / Milestone 17 — 12-Disc PSP & PS3 Support, Visual Polish & Release Prep)
 
-> **`v0.2.0` Highlights (Milestones 14–17):**
+> **`v0.2.0` + Milestone 18 Highlights (Milestones 14–18):**
+> - **Gen 3.0 Extras & Android `.USM` parity (Milestone 18)**: Interactive **Free Photo 3D Studio** (46 costumes, 27 `stage_allowed`-filtered stages, motions, expressions, orbit/zoom/pan camera, Hide HUD), **SNS Timeline Browser** (5 heroine routes, avatar icons, event tags, multi-input scroll), PTS-synced desktop **Ending Movie Overlays** (`ending1..5.csv`), Android hardware `MediaCodec` + decoded PCM `.wav` `AudioTrack` `.USM` playback with pause/resume/skip, modularized `ogw-script` (`vm/` and `obj/`), and `UI_FREE_PHOTO`/`UI_SNS` capture targets.
 > - **100% `--all-scripts` 11-disc PSP audit verified** (`ULJS-00124`, `ULJS-00186`, `ULJM-05413`, `ULJS-00358`, `ULJS-00371`, `ULJS-00459`, `NPJH-50568`, `NPJH-50569`, `ULJM-06115`, `NPJH-50700`, `ULJM-06305`; **4,340/4,340 scripts**, **537,725 total yields**) with **0 errors, 0 high-confidence findings, and 0 spurious GitHub issues** (down from `1E / 24H / 13M` at baseline).
 > - **Gen 3.0 PS3 foundation (*Oreimo Happy End*, `BLJS-10238`)**: ISO9660 Level 3 multi-extent `RESOURCE.DAT` (`GPDA64BY`), Sony PhyreEngine `PHYR` `GCM\0` textures, `.dae.phyre` skinned 3D meshes & `.ags.phyre` skeletal animations, CRI Sofdec2 `.USM` demuxing (with `@ALP` alpha-matte support), and fast 605-script automated auditing.
 > - **VN UI/UX & engine polish**: refined compositor/overlay rendering, smooth BGM/SE fade-in/out/crossfade, expanded Desktop & Android controls, modularized `ogw-engine` (`scene/`, `player/`, `assets/`), `ogw-cli`, and `ogw-desktop` structure, and **strict workspace CI green** (`rust-version = "1.88"`, `GPL-3.0-only`, 0 `rustfmt` diffs, 0 `clippy -D warnings` warnings, and Android `aarch64-linux-android` cross-check).
@@ -118,7 +119,7 @@ cargo run --release -p ogw-desktop -- /path/to/game.iso
 - **Drag (Flowchart)**: Continuously pan the **Route Flowchart** canvas.
 - **Audio Engine**: Linearly interpolated resampling with smooth **BGM fade-in/fade-out/crossfade**, **SE fade-out**, per-clip voice gain, and live RMS lip-sync tap over Android NDK **AAudio**.
 - **Hardware Gamepad**: Full D-Pad + Left Analog Stick scrolling (with deadzone & repeat), `A` confirm, `B` / `Back` overlay navigation & Hide UI, `X` Inventory, `Y` Auto, `L1` Backlog, `R1` Skip, `L2` Quick-Load, `R2` Disc Switch, `Start` Save/Load Thumbnail Grid, `Select` Quick Save.
-- **Native `.pmf` Cutscenes**: Pure-Rust `ogw-video::PsmfDemuxer` -> Android hardware `MediaCodec` (`video/avc`) `SurfaceView` + optional `AudioTrack` with tap-to-skip and clean fallback card when unsupported.
+- **Native `.pmf` / `.usm` Cutscenes**: Pure-Rust `PsmfDemuxer` / `UsmDemuxer` -> `OGWV` framed elementary video (with codec metadata) -> Android hardware `MediaCodec` `SurfaceView` + `AudioTrack` (decoded PCM16 `.wav` for `.usm` ADX/HCA) with pause/resume/skip controls and clean fallback card when unsupported.
 - **Pause / Background**: Automatically halts active cutscenes, pauses AAudio playback, and writes an automatic quicksave (+ `160×90` PNG thumbnail) & `system.json`.
 
 ### Find runtime issues
@@ -193,8 +194,8 @@ cargo run --release -p ogw-cli -- capture-frames /path/to/game.iso --title --scr
 # Capture the full UI QA overlay suite (Title, Dialogue, Choice, Backlog, Save/Load w/ live GPU thumbnail, Flowchart, Gallery/Music, Settings, Confirm)
 cargo run --release -p ogw-cli -- capture-frames /path/to/game.iso --ui-screens --touch-hud --out-dir diagnostics/captures
 
-# Capture a specific subset of UI overlays with a persistent save directory and custom font
-cargo run --release -p ogw-cli -- capture-frames /path/to/game.iso --overlays title,saveload,flowchart,confirm --save-dir diagnostics/saves --font /path/to/font.otf --out-dir diagnostics/captures
+# Capture a specific subset of UI overlays with a persistent save directory and custom font (incl. Gen 3.0 free-photo,sns -> UI_FREE_PHOTO, UI_SNS)
+cargo run --release -p ogw-cli -- capture-frames /path/to/game.iso --overlays title,saveload,flowchart,confirm,free-photo,sns --save-dir diagnostics/saves --font /path/to/font.otf --out-dir diagnostics/captures
 
 # Deep-verify 100% of archive GIMs (CRC32), CRI audio banks, PSMF cutscenes, scripts/voicepacks, Live2D, and MotionPortrait/3D rig assets
 cargo run --release -p ogw-cli -- verify --deep /path/to/game.iso

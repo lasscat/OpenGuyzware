@@ -6,6 +6,7 @@
 - **Known Game IDs**: `BLJS-10238` (Retail Disc — verified), `NPJB-00412` (PSN Digital)
 - **Engine Generation**: **Gen 3.0** *(first verified PS3 / PhyreEngine / `GPDA64BY` title)*
 - **Fingerprint Status**: **Verified**
+- **Implementation Status**: **Playable + Milestone 18 Extras & Mobile Parity** *(Interactive Free Photo 3D Studio, SNS Timeline Browser, Desktop Ending Movie Overlays, Android `.USM` playback parity, and `UI_FREE_PHOTO`/`UI_SNS` QA targets)*
 
 > **Clean-Room Scope:** This dossier records structural technical specifications, container formats, asset counts, and bytecode observations only. No copyrighted dialogue strings, media assets, or local filesystem paths are included.
 
@@ -106,6 +107,25 @@
   - Alpha matte (`@ALP`): separate `1280×720` MPEG-1 luma stream (`alpha_type = 1`, `color_space = 0`, 1:1 timestamp-locked with `@SFV`) present on all 5 ending movies (`ENDING00..04.USM`), absent on `OP.USM`.
   - Audio (`@SFA`): CRI ADX v4 (`44.1 kHz`, 2 ch).
   - **Ending Slideshow Overlay (`ending_movie_script.dat/ending1..5.csv`)**: keyframed `LAYER`, `ALPHA`, `POSITION` (3×3 anchor grid in `1280×720`), `SCALE`, `ROTATE` (tenths of a degree), and `ADD_*` commands compositing 10–15 Event CGs (`ending_event_cg.dat/00..14.dds.phyre`) behind/with the `@ALP`-masked ending movie (`102,069 ms` .. `249,584 ms`).
+
+---
+
+## Implemented Gen 3.0 Features & Platform Parity (Milestone 18)
+
+- **Free Photo 3D Studio (`GalleryTab::FreePhoto`)**:
+  - Interactive PhyreEngine 3D studio exposing all **46** costumes and **27** stages with per-costume `stage_allowed` filtering.
+  - Live `.ags.phyre` skeletal **motion clip** switching and **facial expression** presets (mapped through `gen3_face_expr_alias`).
+  - Smooth **orbit / zoom / pan** camera controls (left-drag orbit, middle/right-drag pan, wheel/pinch zoom, optional auto-turntable, keyboard & gamepad controls) and a **Hide HUD** photo mode.
+- **SNS Timeline Browser (`GalleryTab::Sns`)**:
+  - Browses all **5** heroine routes (`csv01_kirino`..`csv05_manami`) sourced from `sns.dat` and `ENV/ENV_SNS.DAT`.
+  - Renders speaker **avatar icons** (`tweeticon_00..19`), **schedule/event tags** (`CHAT`, `PHOTO`, `BAD`, `TABLE`, `EVENT`), and supports **multi-input scrolling** (mouse wheel, drag, keyboard, touch, and gamepad).
+- **Ending Movie Overlays (`ending1..5.csv`)**:
+  - Desktop `.USM` ending movie playback synchronizes keyframed `ending_movie_script.dat/ending1..5.csv` Event CG overlays (`LAYER`, `ALPHA`, `POSITION`, `SCALE`, `ROTATE`) directly to `.USM` playback PTS.
+- **Android `.USM` Cutscene Playback Parity**:
+  - `ogw-android::movie` demuxes CRI Sofdec2 `.USM` streams into framed `OGWV` video packets (carrying `codec_id` metadata at bytes `[22..24]` for H.264/MPEG-2/MPEG-1/VP9) plus decoded PCM16 `.wav` audio (`active_movie.wav`).
+  - Native Kotlin `PmfMediaCodecPlayer` drives hardware `MediaCodec` video on `SurfaceView` synchronized with `AudioTrack` PCM `.wav` playback, including **pause / resume / skip** controls and graceful fallback card handling.
+- **Visual QA Capture Targets (`ogw-cli capture-frames`)**:
+  - Supports `ogw-cli capture-frames <iso> --overlays free-photo,sns` to capture headless `UI_FREE_PHOTO` and `UI_SNS` verification frames.
 
 ---
 

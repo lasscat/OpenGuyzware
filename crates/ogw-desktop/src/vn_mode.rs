@@ -1,11 +1,27 @@
 use std::time::Instant;
 
 use egui::{Color32, RichText};
-use ogw_engine::{PlayerAction, PlayerOverlayMode};
+use ogw_engine::{PlayerAction, PlayerOverlayMode, RuntimeBlock};
 
 use crate::app::{AppMode, DesktopApp};
 use crate::diagnostics;
 use crate::library_ui::truncate_with_ellipsis;
+use crate::pmf_player::{ENDING_OVERLAY_REF_HEIGHT, ENDING_OVERLAY_REF_WIDTH};
+
+/// Fits a 16:9 movie viewport rectangle inside the usable screen area below `top_inset`.
+fn fit_movie_viewport(screen: egui::Rect, top_inset: f32) -> egui::Rect {
+    let usable_w = screen.width().max(1.0);
+    let usable_h = (screen.height() - top_inset).max(1.0);
+    let aspect = ENDING_OVERLAY_REF_WIDTH / ENDING_OVERLAY_REF_HEIGHT;
+    let (w, h) = if usable_w / usable_h > aspect {
+        (usable_h * aspect, usable_h)
+    } else {
+        (usable_w, usable_w / aspect)
+    };
+    let min_x = screen.min.x + (usable_w - w) * 0.5;
+    let min_y = screen.min.y + top_inset + (usable_h - h) * 0.5;
+    egui::Rect::from_min_size(egui::pos2(min_x, min_y), egui::vec2(w, h))
+}
 
 impl DesktopApp {
     pub(crate) fn render_playable_frame(&mut self) {
@@ -298,6 +314,18 @@ impl DesktopApp {
                         {
                             req_toggle_movie_pause = true;
                         }
+                        if let Some(overlay) = vn.pmf_player.ending_overlay_state() {
+                            ui.label(
+                                RichText::new(format!("ED{}", overlay.ending_index))
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(255, 210, 140)),
+                            )
+                            .on_hover_text(format!(
+                                "Ending overlay script ending{}.csv ({} CG textures)",
+                                overlay.ending_index,
+                                overlay.loaded_texture_count()
+                            ));
+                        }
                     }
 
                     // Concise chapter & BGM pills
@@ -331,6 +359,134 @@ impl DesktopApp {
                 });
             });
             measured_hud_h = panel_resp.response.rect.height();
+
+            // PTS-synchronized Gen 3.0 ending movie overlay cues over the fitted 16:9 viewport
+            if vn.core.overlay_mode == PlayerOverlayMode::InGame
+                && *vn.core.runtime.block() == RuntimeBlock::Movie
+            {
+                if let Some(overlay) = vn.pmf_player.ending_overlay_state() {
+                    let cues = vn.pmf_player.active_ending_overlay_cues(&self.audio);
+                    if !cues.is_empty() {
+                        let viewport = fit_movie_viewport(ctx.screen_rect(), measured_hud_h);
+                        let painter = ctx.layer_painter(egui::LayerId::new(
+                            egui::Order::Middle,
+                            egui::Id::new("ending_movie_overlay"),
+                        ));
+                        let sx = viewport.width() / ENDING_OVERLAY_REF_WIDTH;
+                        let sy = viewport.height() / ENDING_OVERLAY_REF_HEIGHT;
+                        let mut max_alpha = 0.0f32;
+
+                        for cue in &cues {
+                            if cue.alpha_norm <= 0.01 {
+                                continue;
+                            }
+                            max_alpha = max_alpha.max(cue.alpha_norm);
+                            // When a decoded Event CG texture is already composited into the
+                            // `@ALP`-masked video frame, keep the artwork unobstructed; draw
+                            // positioned translucent cue cards for unresolved texture layers.
+                            if !cue.has_texture {
+                                let a = (cue.alpha_norm * 200.0).round().clamp(0.0, 200.0) as u8;
+                                let border_a =
+                                    (cue.alpha_norm * 235.0).round().clamp(0.0, 235.0) as u8;
+                                let card_w =
+                                    (220.0 * cue.layer.scale_x.abs().clamp(0.35, 2.5) * sx)
+                                        .clamp(68.0, viewport.width() * 0.65);
+                                let card_h = (52.0 * cue.layer.scale_y.abs().clamp(0.35, 2.5) * sy)
+                                    .clamp(24.0, viewport.height() * 0.35);
+                                let (pu, pv) = if cue.layer.anchor <= 8 {
+                                    (
+                                        f32::from(cue.layer.anchor % 3) * 0.5,
+                                        f32::from(cue.layer.anchor / 3) * 0.5,
+                                    )
+                                } else {
+                                    (0.5, 0.5)
+                                };
+                                let cx = viewport.min.x + cue.layer.x * sx;
+                                let cy = viewport.min.y + cue.layer.y * sy;
+                                let rect = egui::Rect::from_min_size(
+                                    egui::pos2(cx - card_w * pu, cy - card_h * pv),
+                                    egui::vec2(card_w, card_h),
+                                )
+                                .intersect(viewport);
+                                if rect.width() >= 12.0 && rect.height() >= 12.0 {
+                                    let (r, g, b) = if cue.layer.draw_layer <= 0 {
+                                        (26, 38, 66)
+                                    } else {
+                                        (62, 34, 68)
+                                    };
+                                    painter.rect_filled(
+                                        rect,
+                                        6.0,
+                                        Color32::from_rgba_unmultiplied(r, g, b, a),
+                                    );
+                                    painter.rect_stroke(
+                                        rect,
+                                        6.0,
+                                        egui::Stroke::new(
+                                            1.0_f32,
+                                            Color32::from_rgba_unmultiplied(
+                                                220, 232, 255, border_a,
+                                            ),
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    painter.text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        &cue.label,
+                                        egui::FontId::proportional(12.0 * sx.clamp(0.75, 1.3)),
+                                        Color32::from_rgba_unmultiplied(245, 248, 255, border_a),
+                                    );
+                                }
+                            }
+                        }
+
+                        if max_alpha > 0.01 {
+                            let elapsed = vn
+                                .pmf_player
+                                .playback_progress(&self.audio)
+                                .map(|(e, _)| e)
+                                .unwrap_or(0.0);
+                            let badge = format!(
+                                "ED{} • {} layer{} • {:.1}s",
+                                overlay.ending_index,
+                                cues.len(),
+                                if cues.len() == 1 { "" } else { "s" },
+                                elapsed
+                            );
+                            let badge_a = (max_alpha * 210.0).round().clamp(90.0, 210.0) as u8;
+                            let text_pos = egui::pos2(viewport.max.x - 10.0, viewport.max.y - 10.0);
+                            let galley = painter.layout_no_wrap(
+                                badge,
+                                egui::FontId::proportional(11.0),
+                                Color32::from_rgba_unmultiplied(240, 244, 255, badge_a),
+                            );
+                            let pill_rect = egui::Rect::from_min_max(
+                                egui::pos2(
+                                    text_pos.x - galley.size().x - 12.0,
+                                    text_pos.y - galley.size().y - 6.0,
+                                ),
+                                text_pos,
+                            );
+                            painter.rect_filled(
+                                pill_rect,
+                                4.0,
+                                Color32::from_rgba_unmultiplied(
+                                    12,
+                                    16,
+                                    28,
+                                    (badge_a as f32 * 0.72) as u8,
+                                ),
+                            );
+                            painter.galley(
+                                egui::pos2(pill_rect.min.x + 6.0, pill_rect.min.y + 3.0),
+                                galley,
+                                Color32::from_rgba_unmultiplied(240, 244, 255, badge_a),
+                            );
+                        }
+                    }
+                }
+            }
 
             // Optional Chapter / Script Selector modal
             if vn.chapter_picker_open {

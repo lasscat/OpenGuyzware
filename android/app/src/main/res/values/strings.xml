@@ -11,4 +11,7 @@
     <string name="picker_clear_mods">Clear Mod Overrides &amp; Custom Font</string>
     <string name="toast_mods_cleared">Cleared mod overrides and custom font</string>
     <string name="movie_tap_to_skip">Tap to Skip</string>
+    <string name="movie_pause">Pause</string>
+    <string name="movie_resume">Resume</string>
+    <string name="movie_skip">Skip</string>
 </resources>

@@ -4,6 +4,27 @@ All notable changes to OpenGuyzware are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+**Milestone 18**: Gen 3.0 Extras hub, desktop ending movie overlays, Android `.USM` cutscene playback parity, `ogw-script` modularization, visual QA targets, and Asset Leak Guard hardening.
+
+### Added
+- **Gen 3.0 Extras Hub (`ogw-engine::player::gen3_extras`, `ogw-gfx::hub_ui`)**:
+  - Interactive **Free Photo 3D Studio** (`GalleryTab::FreePhoto`): 46 costumes, 27 stages with `stage_allowed` filtering, `.ags.phyre` skeletal motion clips, facial expression presets, orbit/zoom/pan camera controls (mouse drag, wheel, pinch-zoom, keyboard, gamepad), auto-turntable, and Hide HUD photo mode.
+  - Interactive **SNS Timeline Browser** (`GalleryTab::Sns`): 5 heroine routes (`csv01_kirino`..`csv05_manami`), speaker avatar icons, schedule/event badges, and multi-input scrolling.
+- **Desktop Gen 3.0 Ending Movie Overlays**: synchronized `ending_movie_script.dat/ending1..5.csv` keyframed Event CG overlay script playback locked to `.USM` playback PTS on `ogw-desktop`.
+- **Android `.USM` Cutscene Playback Parity (`ogw-android::movie`, `PmfMediaCodecPlayer.kt`)**:
+  - Pure-Rust `UsmDemuxer` staging into the 24-byte `OGWV` container with `codec_id` metadata at bytes `[22..24]` (H.264, MPEG-2, MPEG-1, VP9) plus optional decoded PCM16 RIFF `.wav` audio (`active_movie.wav`).
+  - Hardware `MediaCodec` video rendering on `SurfaceView` synchronized with `AudioTrack` PCM `.wav` playback and interactive pause/resume/skip controls.
+- **Visual QA Targets (`ogw-cli capture-frames`)**: added `UI_FREE_PHOTO` (`free-photo`) and `UI_SNS` (`sns`) overlay capture targets.
+
+### Changed
+- **Modularized `ogw-script` internals**: split monolithic `vm.rs` and `obj.rs` into `crates/ogw-script/src/vm/{mod.rs,dispatch.rs,gen3.rs,expr.rs,tests.rs}` and `crates/ogw-script/src/obj/{mod.rs,parser.rs,disasm.rs,tests.rs}`.
+- **Synced documentation**: updated `README.md`, `docs/architecture.md`, and `docs/games/oreimo-happy-end.md` for Milestone 18 Gen 3.0 Extras, Android `.USM` parity, `ogw-script` layout, and new capture targets.
+
+### Security
+- **Asset Leak Guard hardening (`.github/workflows/asset-guard.yml`)**: added proprietary extensions (`.usm`, `.phyre`, `.gmo`, `.lbd`, `.ssb`, `.funi`, `.psp`) and magic headers (`CRID`, `PHYR`) to CI scanning.
+
 ## [0.2.0] - 2026-12-25
 
 First tagged release covering **Milestones 0–17**: a clean-room cross-platform Rust reimplementation of the Guyzware visual novel engine supporting 11 verified PSP discs and Gen 3.0 PS3 *Oreimo Happy End* (`BLJS-10238`).

@@ -141,6 +141,10 @@ impl VnSession {
                 .as_ref()
                 .map(|m| m.filename.clone())
             {
+                let _ = self.pmf_player.ensure_ending_overlay_loaded(
+                    self.core.runtime.host_mut().vfs_mut(),
+                    &movie_file,
+                );
                 let live = self
                     .pmf_player
                     .ensure_started(self.core.runtime.host().vfs(), &movie_file);
@@ -172,7 +176,10 @@ impl VnSession {
                     self.core.active_video_frame_key = None;
                 }
             }
-        } else if self.pmf_player.is_decoding_live() || self.core.active_video_frame_key.is_some() {
+        } else if self.pmf_player.is_decoding_live()
+            || self.pmf_player.has_ending_overlay()
+            || self.core.active_video_frame_key.is_some()
+        {
             self.pmf_player.stop(audio);
             self.core.active_video_frame_key = None;
         }
@@ -304,6 +311,10 @@ impl VnSession {
 
     pub fn handle_mouse_wheel(&mut self, delta_lines: i32, audio: &mut AudioPlayer) {
         self.core.handle_mouse_wheel(delta_lines, audio);
+    }
+
+    pub fn handle_pointer_drag(&mut self, dx_px: f32, dy_px: f32, is_pan: bool) -> bool {
+        self.core.handle_pointer_drag(dx_px, dy_px, is_pan)
     }
 
     pub fn pan_flowchart(&mut self, dx_virtual: f32, dy_virtual: f32) {

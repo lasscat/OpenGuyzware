@@ -217,16 +217,35 @@ pub fn load_gen3_free_photo_catalog(vfs: &mut MountedVfs) -> Result<Option<Gen3F
     let mut costumes = Vec::new();
     if let Some(c_csv) = costume_csv {
         for e in c_csv.entries {
+            let combo = if !e.heroine_name.is_empty() && !e.costume_name.is_empty() {
+                Some(format!("{}_{}", e.heroine_name, e.costume_name))
+            } else {
+                None
+            };
             let model_bundle_stem = model_csv
                 .as_ref()
-                .and_then(|m| lookup_costume_model(m, &e.costume_name))
+                .and_then(|m| {
+                    lookup_costume_model(m, &e.call_name)
+                        .or_else(|| lookup_costume_model(m, &e.costume_name))
+                        .or_else(|| combo.as_deref().and_then(|c| lookup_costume_model(m, c)))
+                })
                 .map(|s| s.to_ascii_lowercase());
             let motion_bundle_stem = motion_change
                 .as_ref()
-                .and_then(|m| lookup_costume_motion(m, &e.costume_name))
+                .and_then(|m| {
+                    lookup_costume_motion(m, &e.call_name)
+                        .or_else(|| lookup_costume_motion(m, &e.costume_name))
+                        .or_else(|| combo.as_deref().and_then(|c| lookup_costume_motion(m, c)))
+                })
                 .map(|s| s.to_ascii_lowercase());
             let thumbnail_name = thumb_by_costume
-                .get(&e.costume_name.trim().replace('＿', "_"))
+                .get(&e.call_name.trim().replace('＿', "_"))
+                .or_else(|| thumb_by_costume.get(&e.costume_name.trim().replace('＿', "_")))
+                .or_else(|| {
+                    combo
+                        .as_deref()
+                        .and_then(|c| thumb_by_costume.get(&c.trim().replace('＿', "_")))
+                })
                 .cloned();
             costumes.push(Gen3CostumeCatalogEntry {
                 heroine_name: e.heroine_name,

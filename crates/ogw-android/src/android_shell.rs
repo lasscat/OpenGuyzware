@@ -189,7 +189,7 @@ fn call_kotlin_open_library_picker(app: &AndroidApp) {
     });
 }
 
-/// Invokes Kotlin `MainActivity.startPmfMovieFromNative(videoPath, omaPath, width, height, volume)` via JNI.
+/// Invokes Kotlin `MainActivity.startPmfMovieFromNative(videoPath, audioPath, width, height, volume)` via JNI.
 fn call_kotlin_start_pmf_movie(app: &AndroidApp, movie: &PreparedAndroidMovie, volume: f32) {
     let vm_ptr = app.vm_as_ptr();
     let act_ptr = app.activity_as_ptr();
@@ -199,8 +199,7 @@ fn call_kotlin_start_pmf_movie(app: &AndroidApp, movie: &PreparedAndroidMovie, v
     let vm = unsafe { JavaVM::from_raw(vm_ptr.cast()) };
     let video_str = movie.video_packets_path.to_string_lossy().into_owned();
     let audio_str = movie
-        .audio_oma_path
-        .as_ref()
+        .effective_audio_path()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let w = i32::from(movie.width);
@@ -467,9 +466,6 @@ pub fn android_main(app: AndroidApp) {
                         }
                     }
                     MainEvent::Pause | MainEvent::LostFocus => {
-                        if state.is_movie_playing_externally() {
-                            call_kotlin_stop_pmf_movie(&app);
-                        }
                         if let Some(ref g) = gpu {
                             state.refresh_gpu_thumbnail(&g.device, &g.queue, &g.compositor);
                         }

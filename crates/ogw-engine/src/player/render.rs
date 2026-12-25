@@ -242,11 +242,13 @@ impl VnPlayerCore {
         } else {
             // For overlay screens (such as Toradora Card Viewer 3D rig preview), render overlay UI
             // quads first and any preview 3D meshes in `commands` cleanly on top (with depth buffer),
-            // except Clock Mode where `commands` holds the full-screen backdrop + bust behind the HUD!
-            let clock_mode = self.overlay_mode == PlayerOverlayMode::Gallery
-                && self.gallery_ui.tab == GalleryTab::ToradoraExtras
-                && self.gallery_ui.toradora_tab == ToradoraExtraTab::MpClock;
-            let ordered: Vec<DrawCommand> = if clock_mode {
+            // except Clock Mode and Gen 3.0 Free Photo Studio where `commands` holds the full-screen
+            // stage/backdrop + live character render behind the HUD!
+            let scene_behind_hud = self.overlay_mode == PlayerOverlayMode::Gallery
+                && ((self.gallery_ui.tab == GalleryTab::ToradoraExtras
+                    && self.gallery_ui.toradora_tab == ToradoraExtraTab::MpClock)
+                    || self.gallery_ui.tab == GalleryTab::FreePhoto);
+            let ordered: Vec<DrawCommand> = if scene_behind_hud {
                 commands
                     .into_iter()
                     .chain(ui_quads.into_iter().map(DrawCommand::Quad))

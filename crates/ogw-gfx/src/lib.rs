@@ -29,16 +29,19 @@ pub use compositor::{
 pub use gim::{decode_gim, DecodedGim, GfxError, GimPixelFormat, Result, GIM_MAGIC};
 pub use hub_ui::{
     push_cg_fullscreen_ui, push_cg_gallery_grid_ui, push_confirm_dialog_ui,
-    push_flowchart_overlay_ui, push_gallery_header_ui, push_load_slot_overlay_ui,
+    push_flowchart_overlay_ui, push_gallery_header_overlay_ui, push_gallery_header_ui,
+    push_gen3_free_photo_ui, push_gen3_sns_browser_ui, push_load_slot_overlay_ui,
     push_movie_theater_ui, push_music_gallery_ui, push_save_load_slot_overlay_ui,
     push_save_load_slot_overlay_v2, push_settings_overlay_ui, push_title_screen_ui,
     push_toradora_clock_hud_ui, push_toradora_extras_list_ui, CgCardView, CgFullscreenView,
     ConfirmDialogView, FlowchartEdgeView, FlowchartNodeView, FlowchartOverlayView,
-    GalleryListItemView, LoadSlotRowView, MusicDeckView, SaveSlotCardExtras, SettingsRowView,
+    GalleryListItemView, Gen3FreePhotoHudView, Gen3SnsBrowserView, Gen3SnsPostCardView,
+    Gen3SnsRouteTabView, LoadSlotRowView, MusicDeckView, SaveSlotCardExtras, SettingsRowView,
     TitleMenuItemView, TitleScreenView, ToradoraClockView, HIT_ACTION_A, HIT_ACTION_B,
-    HIT_ACTION_C, HIT_ACTION_D, HIT_ACTION_E, HIT_ACTION_F, HIT_BACK, HIT_CONFIRM_CANCEL,
-    HIT_CONFIRM_OK, HIT_DELETE_BASE, HIT_SUBTAB_BASE, HIT_TAB_BASE, SETTINGS_SLIDER_W,
-    SETTINGS_SLIDER_X,
+    HIT_ACTION_C, HIT_ACTION_D, HIT_ACTION_E, HIT_ACTION_F, HIT_ACTION_G, HIT_ACTION_H,
+    HIT_ACTION_I, HIT_ACTION_J, HIT_ACTION_K, HIT_ACTION_L, HIT_ACTION_M, HIT_ACTION_N,
+    HIT_ACTION_O, HIT_ACTION_P, HIT_BACK, HIT_CONFIRM_CANCEL, HIT_CONFIRM_OK, HIT_DELETE_BASE,
+    HIT_SUBTAB_BASE, HIT_TAB_BASE, SETTINGS_SLIDER_W, SETTINGS_SLIDER_X,
 };
 pub use image_io::{
     decode_image_rgba, decode_png_rgba, downscale_rgba_bilinear, encode_png_rgba, DecodedRgbaImage,

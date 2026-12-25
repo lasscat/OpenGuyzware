@@ -14,12 +14,14 @@ use crate::assets::{DecodedTextureMap, ResolvedGimAsset, UiSfxKind};
 use crate::fingerprint::Result;
 use crate::flowchart::FlowchartGraph;
 use crate::gallery::GalleryCatalog;
+use crate::gen3_catalog::{Gen3FreePhotoCatalog, Gen3SnsCatalog};
 use crate::portrait::MotionPortraitActor;
 use crate::save::{SaveManager, SystemSave, SAVE_THUMB_HEIGHT, SAVE_THUMB_WIDTH};
 use crate::scene::SceneRuntime;
 use crate::settings::UserSettings;
 
 mod gallery_ui;
+mod gen3_extras;
 mod input;
 mod overlays;
 mod render;
@@ -184,6 +186,8 @@ pub enum GalleryTab {
     Music,
     Movies,
     ToradoraExtras,
+    FreePhoto,
+    Sns,
 }
 
 /// Active sub-tab inside the Toradora Extras tab (`card.dat`, `albumvoice.dat`, `clock.dat`).
@@ -223,6 +227,8 @@ struct GalleryUiState {
     clock_bg: Option<ResolvedGimAsset>,
     clock_actor: Option<MotionPortraitActor>,
     clock_last_voice_label: Option<String>,
+    free_photo: gen3_extras::Gen3FreePhotoState,
+    sns: gen3_extras::Gen3SnsUiState,
 }
 
 impl Default for GalleryUiState {
@@ -256,6 +262,8 @@ impl Default for GalleryUiState {
             clock_bg: None,
             clock_actor: None,
             clock_last_voice_label: None,
+            free_photo: gen3_extras::Gen3FreePhotoState::default(),
+            sns: gen3_extras::Gen3SnsUiState::default(),
         }
     }
 }
@@ -285,6 +293,8 @@ pub struct VnPlayerCore {
     pub flowchart_scroll: (f32, f32),
     pub flowchart_search_query: String,
     pub gallery_catalog: Option<GalleryCatalog>,
+    pub gen3_free_photo_catalog: Option<Gen3FreePhotoCatalog>,
+    pub gen3_sns_catalog: Option<Gen3SnsCatalog>,
     gallery_ui: GalleryUiState,
     title_backdrop: Option<ResolvedGimAsset>,
     title_logo: Option<ResolvedGimAsset>,
@@ -390,6 +400,8 @@ impl VnPlayerCore {
             flowchart_scroll: (0.0, 0.0),
             flowchart_search_query: String::new(),
             gallery_catalog: None,
+            gen3_free_photo_catalog: None,
+            gen3_sns_catalog: None,
             gallery_ui: GalleryUiState::default(),
             title_backdrop: None,
             title_logo: None,
@@ -491,6 +503,8 @@ impl VnPlayerCore {
         self.ui_sfx_cache.clear();
         self.flowchart = None;
         self.gallery_catalog = None;
+        self.gen3_free_photo_catalog = None;
+        self.gen3_sns_catalog = None;
         self.gallery_ui = GalleryUiState::default();
     }
 
@@ -607,6 +621,7 @@ impl VnPlayerCore {
             let cat = self.runtime.host_mut().build_gallery_catalog();
             self.gallery_catalog = Some(cat);
         }
+        self.ensure_gen3_catalogs_loaded();
         self.gallery_catalog.as_ref().unwrap()
     }
 

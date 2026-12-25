@@ -85,6 +85,16 @@ impl VnPlayerCore {
             return;
         }
 
+        // Gen 3.0 interactive Free Photo 3D Studio & SNS Timeline controls
+        if self.gallery_ui.tab == GalleryTab::FreePhoto {
+            self.handle_gen3_free_photo_action(action, audio);
+            return;
+        }
+        if self.gallery_ui.tab == GalleryTab::Sns {
+            self.handle_gen3_sns_action(action, audio);
+            return;
+        }
+
         match action {
             PlayerAction::CancelOrHideUi => {
                 self.exit_gallery(audio);
@@ -144,7 +154,7 @@ impl VnPlayerCore {
         }
     }
 
-    fn available_gallery_tabs(&self) -> Vec<GalleryTab> {
+    pub(super) fn available_gallery_tabs(&self) -> Vec<GalleryTab> {
         let mut tabs = vec![GalleryTab::Cg, GalleryTab::Music, GalleryTab::Movies];
         if self
             .gallery_catalog
@@ -152,6 +162,12 @@ impl VnPlayerCore {
             .is_some_and(|c| c.toradora.has_any())
         {
             tabs.push(GalleryTab::ToradoraExtras);
+        }
+        if self.has_gen3_free_photo_tab() {
+            tabs.push(GalleryTab::FreePhoto);
+        }
+        if self.has_gen3_sns_tab() {
+            tabs.push(GalleryTab::Sns);
         }
         tabs
     }
@@ -219,6 +235,12 @@ impl VnPlayerCore {
                 }
                 ToradoraExtraTab::MpClock => {}
             },
+            GalleryTab::FreePhoto => {
+                self.step_gen3_free_photo_costume(delta);
+            }
+            GalleryTab::Sns => {
+                self.step_gen3_sns_scroll(delta);
+            }
         }
     }
 
@@ -288,6 +310,10 @@ impl VnPlayerCore {
                     self.play_toradora_clock_voice(audio);
                 }
             },
+            GalleryTab::FreePhoto => {
+                self.step_gen3_free_photo_motion(1);
+            }
+            GalleryTab::Sns => {}
         }
     }
 
@@ -410,7 +436,7 @@ impl VnPlayerCore {
         }
     }
 
-    fn load_selected_toradora_card(&mut self) {
+    pub(super) fn load_selected_toradora_card(&mut self) {
         let Some((char_count, char_id_opt, tex_entry_opt, motions, geo2_props)) =
             self.gallery_catalog.as_ref().map(|cat| {
                 let cc = cat.toradora.card_characters.len();
@@ -595,7 +621,7 @@ impl VnPlayerCore {
         }
     }
 
-    fn exit_gallery(&mut self, audio: &mut impl AudioOutputBackend) {
+    pub(super) fn exit_gallery(&mut self, audio: &mut impl AudioOutputBackend) {
         if self.gallery_bgm_override_active {
             audio.stop_vn_all();
             self.gallery_bgm_override_active = false;
@@ -664,6 +690,10 @@ impl VnPlayerCore {
                     && self.gallery_ui.card_tex_preview.is_none()
                 {
                     self.load_selected_toradora_card();
+                } else if tab == GalleryTab::FreePhoto {
+                    self.ensure_gen3_free_photo_loaded();
+                } else if tab == GalleryTab::Sns {
+                    self.gallery_ui.sns.scroll_index = 0;
                 }
             }
             return;
@@ -687,6 +717,15 @@ impl VnPlayerCore {
                         ToradoraExtraTab::CardAlbum => self.load_selected_toradora_card(),
                         ToradoraExtraTab::MpClock => self.ensure_toradora_clock_ready(),
                         ToradoraExtraTab::VoiceGallery => {}
+                    }
+                }
+                GalleryTab::Sns => {
+                    let route_count = self.gen3_sns_catalog.as_ref().map_or(0, |c| c.routes.len());
+                    if sub < route_count {
+                        self.gallery_ui.sns.route_index = sub;
+                        self.gallery_ui.sns.scroll_index = 0;
+                        self.gallery_ui.sns.drag_accum_px = 0.0;
+                        self.play_ui_sfx(UiSfxKind::Cursor, audio);
                     }
                 }
                 _ => {}
@@ -766,6 +805,20 @@ impl VnPlayerCore {
                         _ => {}
                     }
                 }
+                GalleryTab::FreePhoto => {
+                    self.handle_gen3_free_photo_action_button(idx, audio);
+                }
+                GalleryTab::Sns => match idx {
+                    HIT_ACTION_A => {
+                        self.step_gen3_sns_scroll(-1);
+                        self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                    }
+                    HIT_ACTION_B => {
+                        self.step_gen3_sns_scroll(1);
+                        self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
             return;
@@ -797,6 +850,7 @@ impl VnPlayerCore {
                 }
                 ToradoraExtraTab::MpClock => {}
             },
+            GalleryTab::FreePhoto | GalleryTab::Sns => {}
         }
     }
 
@@ -949,6 +1003,12 @@ impl VnPlayerCore {
                 self.gallery_ui.tab == GalleryTab::ToradoraExtras,
             ));
         }
+        if self.has_gen3_free_photo_tab() {
+            tab_defs.push(("Free Photo", self.gallery_ui.tab == GalleryTab::FreePhoto));
+        }
+        if self.has_gen3_sns_tab() {
+            tab_defs.push(("SNS Timeline", self.gallery_ui.tab == GalleryTab::Sns));
+        }
 
         let unlocked_cgs = self.current_unlocked_cgs();
         let unlock_all = self.settings.unlock_all_gallery;
@@ -964,6 +1024,22 @@ impl VnPlayerCore {
                 )
             })
             .unwrap_or_default();
+
+        // Free Photo 3D Studio draws its live 3D stage + heroine behind a transparent header/HUD
+        // (and hides the header completely in Photo Mode).
+        if self.gallery_ui.tab == GalleryTab::FreePhoto {
+            self.render_gen3_free_photo_overlay(
+                device,
+                queue,
+                compositor,
+                &tab_defs,
+                &status_right,
+                commands,
+                ui_quads,
+                vp_scale,
+            );
+            return;
+        }
 
         let mut hits = push_gallery_header_ui(
             ui_quads,
@@ -1346,6 +1422,12 @@ impl VnPlayerCore {
                         &mut hits,
                     );
                 }
+            }
+            GalleryTab::FreePhoto => {}
+            GalleryTab::Sns => {
+                self.render_gen3_sns_overlay(
+                    device, queue, compositor, ui_quads, vp_scale, &mut hits,
+                );
             }
         }
 

@@ -20,14 +20,17 @@ jobs:
           FORBIDDEN_EXTS = {
               ".iso", ".cso", ".chd", ".7z", ".rar", ".pbp", ".prx", ".sfo",
               ".dat", ".awb", ".afs", ".acb", ".adx", ".ahx", ".hca", ".at3",
-              ".pmf", ".gim", ".pgf", ".ptf", ".moc", ".moc3", ".mtn",
-              ".fmdl", ".fmot", ".fgeo2", ".fskl", ".aim", ".vol", ".obj",
+              ".pmf", ".usm", ".gim", ".pgf", ".ptf", ".psp", ".moc", ".moc3",
+              ".mtn", ".lbd", ".ssb", ".funi", ".fmdl", ".fmot", ".fgeo2",
+              ".fskl", ".gmo", ".phyre", ".aim", ".vol", ".obj",
           }
           FORBIDDEN_MAGIC = [
               b"~PSP",
               b"GPDA",
               b"MIG.00.1PSP",
               b"PSMF",
+              b"CRID",
+              b"PHYR",
               b"AFS2",
               b"HCA\x00",
               b"Live2D",

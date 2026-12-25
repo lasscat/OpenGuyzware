@@ -210,19 +210,24 @@ impl VnPlayerCore {
                     (self.flowchart_scroll.1 - delta_lines as f32 * 24.0).max(0.0);
             }
             PlayerOverlayMode::Gallery => {
-                let step = if self.gallery_ui.tab == GalleryTab::Cg {
-                    if delta_lines > 0 {
-                        -3
-                    } else {
-                        3
-                    }
-                } else if delta_lines > 0 {
-                    -1
+                if self.gallery_ui.tab == GalleryTab::FreePhoto {
+                    self.handle_pinch_zoom((delta_lines as f32 * 0.12).clamp(-0.45, 0.45));
+                    self.play_ui_sfx(UiSfxKind::Cursor, audio);
                 } else {
-                    1
-                };
-                self.step_gallery_selection(step);
-                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                    let step = if self.gallery_ui.tab == GalleryTab::Cg {
+                        if delta_lines > 0 {
+                            -3
+                        } else {
+                            3
+                        }
+                    } else if delta_lines > 0 {
+                        -1
+                    } else {
+                        1
+                    };
+                    self.step_gallery_selection(step);
+                    self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                }
             }
             PlayerOverlayMode::SaveSlot | PlayerOverlayMode::LoadSlot => {
                 let total_pages = SAVE_TOTAL_ROWS.div_ceil(6) as i32;

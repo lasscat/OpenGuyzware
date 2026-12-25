@@ -69,6 +69,9 @@ class MainActivity : GameActivity() {
     @Volatile
     private var activeMoviePlayer: PmfMediaCodecPlayer? = null
 
+    @Volatile
+    private var moviePausedByLifecycle: Boolean = false
+
     private val pickDisc1Iso =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) {
@@ -141,8 +144,21 @@ class MainActivity : GameActivity() {
     }
 
     override fun onPause() {
-        stopPmfMovieFromNative()
+        activeMoviePlayer?.let { player ->
+            if (!player.isPaused()) {
+                moviePausedByLifecycle = true
+                player.pause()
+            }
+        }
         super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (moviePausedByLifecycle) {
+            moviePausedByLifecycle = false
+            activeMoviePlayer?.resume()
+        }
     }
 
     override fun onDestroy() {
@@ -158,27 +174,30 @@ class MainActivity : GameActivity() {
     }
 
     /**
-     * Invoked from Rust (`ogw-android`) to play a demuxed `.pmf` cutscene (`OGWV` H.264 stream +
-     * optional Sony OpenMG `EA3` `.oma` audio) via Android's native `MediaCodec` + `AudioTrack`.
+     * Invoked from Rust (`ogw-android`) to play a demuxed `.pmf` or `.usm` cutscene (`OGWV`
+     * video stream + optional `.wav` PCM16 or Sony OpenMG `EA3` `.oma` audio) via Android's
+     * native `MediaCodec` + `AudioTrack`.
      */
     @Keep
     fun startPmfMovieFromNative(
         videoPath: String,
-        audioOmaPath: String,
+        audioPath: String,
         width: Int,
         height: Int,
         volume: Float,
     ) {
         runOnUiThread {
+            moviePausedByLifecycle = false
             activeMoviePlayer?.stop(completed = true)
             val player = PmfMediaCodecPlayer(
                 activity = this,
                 videoPacketsPath = videoPath,
-                audioOmaPath = audioOmaPath,
+                audioPath = audioPath,
                 videoWidth = width,
                 videoHeight = height,
                 volume = volume,
             ) { completed ->
+                moviePausedByLifecycle = false
                 activeMoviePlayer = null
                 nativeOnMovieFinished(completed)
                 enableImmersiveFullscreen()
@@ -191,6 +210,7 @@ class MainActivity : GameActivity() {
     /** Invoked from Rust (`ogw-android`) on pause/destroy to halt any active cutscene cleanly. */
     @Keep
     fun stopPmfMovieFromNative() {
+        moviePausedByLifecycle = false
         val player = activeMoviePlayer
         activeMoviePlayer = null
         player?.stop(completed = true)

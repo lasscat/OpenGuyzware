@@ -11,12 +11,15 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.util.Log
 import android.util.TypedValue
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
 import java.io.BufferedInputStream
 import java.io.DataInputStream
@@ -26,22 +29,26 @@ import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Native Android `.pmf` cutscene player backed by hardware `MediaCodec` (`video/avc`) rendering
- * onto a `SurfaceView` overlay plus optional `MediaExtractor` + `AudioTrack` audio playback.
+ * Native Android `.pmf` / `.usm` cutscene player backed by hardware `MediaCodec` rendering onto
+ * a `SurfaceView` overlay plus synchronized `AudioTrack` audio playback (either staged PCM16
+ * `.wav` decoded from CRI ADX/HCA in Rust, or optional `MediaExtractor` + `MediaCodec` for Sony
+ * OpenMG `EA3` `.oma`).
  *
- * Consumes the pure-Rust demuxed `OGWV` framed Annex-B H.264 + microsecond PTS container written
- * by `ogw-android::movie::prepare_android_movie` (no `ffmpeg` binary required).
+ * Consumes the pure-Rust demuxed `OGWV` framed elementary stream + microsecond PTS container
+ * written by `ogw-android::movie` (no `ffmpeg` binary required). Header bytes `[22..24]` select
+ * the video codec (`0 = H.264`, `1 = MPEG-2`, `2 = MPEG-1`, `3 = VP9`).
  *
- * Invokes `onFinished(true)` when playback finishes naturally or the user taps to skip, or
+ * Invokes `onFinished(true)` when playback finishes naturally or the user skips, or
  * `onFinished(false)` if hardware decoding is unsupported/fails so Rust renders its clean
  * skippable fallback card.
  */
 class PmfMediaCodecPlayer(
     private val activity: Activity,
     private val videoPacketsPath: String,
-    private val audioOmaPath: String,
+    private val audioPath: String,
     private val videoWidth: Int,
     private val videoHeight: Int,
     private val volume: Float,
@@ -50,19 +57,102 @@ class PmfMediaCodecPlayer(
     companion object {
         private const val TAG = "OgwPmfPlayer"
         private const val OGWV_MAGIC = "OGWV"
+        private const val OGWV_CODEC_H264 = 0
+        private const val OGWV_CODEC_MPEG2 = 1
+        private const val OGWV_CODEC_MPEG1 = 2
+        private const val OGWV_CODEC_VP9 = 3
+        private const val MIME_VIDEO_MPEG = "video/mpeg"
+
+        private fun candidateMimeTypes(codecId: Int): List<String>? = when (codecId) {
+            OGWV_CODEC_H264 -> listOf(MediaFormat.MIMETYPE_VIDEO_AVC)
+            OGWV_CODEC_MPEG2 -> listOf(MediaFormat.MIMETYPE_VIDEO_MPEG2)
+            // Android's MPEG-2 MediaCodec typically handles MPEG-1 elementary streams too.
+            OGWV_CODEC_MPEG1 -> listOf(MediaFormat.MIMETYPE_VIDEO_MPEG2, MIME_VIDEO_MPEG)
+            OGWV_CODEC_VP9 -> listOf(MediaFormat.MIMETYPE_VIDEO_VP9)
+            else -> null
+        }
     }
 
     private val stopped = AtomicBoolean(false)
+    private val paused = AtomicBoolean(false)
     private val finishedNotified = AtomicBoolean(false)
+    private val pauseLock = Object()
+    private val totalPausedNs = AtomicLong(0L)
+
+    @Volatile
+    private var pauseStartedNs: Long = 0L
+
+    @Volatile
+    private var videoClockStarted: Boolean = false
+
+    @Volatile
+    private var activeAudioTrack: AudioTrack? = null
 
     @Volatile
     private var overlayContainer: FrameLayout? = null
+
+    @Volatile
+    private var pauseButton: TextView? = null
 
     @Volatile
     private var videoThread: Thread? = null
 
     @Volatile
     private var audioThread: Thread? = null
+
+    fun isPaused(): Boolean = paused.get()
+
+    fun pause() {
+        if (stopped.get() || !paused.compareAndSet(false, true)) {
+            return
+        }
+        pauseStartedNs = System.nanoTime()
+        activeAudioTrack?.let { track ->
+            try {
+                if (track.state == AudioTrack.STATE_INITIALIZED) {
+                    track.pause()
+                }
+            } catch (_: IllegalStateException) {
+            }
+        }
+        activity.runOnUiThread {
+            pauseButton?.text = activity.getString(R.string.movie_resume)
+        }
+    }
+
+    fun resume() {
+        if (stopped.get() || !paused.compareAndSet(true, false)) {
+            return
+        }
+        val started = pauseStartedNs
+        if (started > 0L) {
+            val delta = (System.nanoTime() - started).coerceAtLeast(0L)
+            totalPausedNs.addAndGet(delta)
+            pauseStartedNs = 0L
+        }
+        activeAudioTrack?.let { track ->
+            try {
+                if (!stopped.get() && track.state == AudioTrack.STATE_INITIALIZED) {
+                    track.play()
+                }
+            } catch (_: IllegalStateException) {
+            }
+        }
+        synchronized(pauseLock) {
+            pauseLock.notifyAll()
+        }
+        activity.runOnUiThread {
+            pauseButton?.text = activity.getString(R.string.movie_pause)
+        }
+    }
+
+    fun togglePause() {
+        if (paused.get()) {
+            resume()
+        } else {
+            pause()
+        }
+    }
 
     fun start() {
         activity.runOnUiThread {
@@ -76,37 +166,70 @@ class PmfMediaCodecPlayer(
                 return@runOnUiThread
             }
 
+            val doubleTapDetector = GestureDetector(
+                activity,
+                object : GestureDetector.SimpleOnGestureListener() {
+                    override fun onDoubleTap(e: MotionEvent): Boolean {
+                        stop(completed = true)
+                        return true
+                    }
+                },
+            )
+
             val container = FrameLayout(activity).apply {
                 setBackgroundColor(Color.BLACK)
                 isClickable = true
                 isFocusable = true
-                setOnClickListener {
-                    stop(completed = true)
+                setOnTouchListener { _, event ->
+                    doubleTapDetector.onTouchEvent(event)
+                    true
                 }
             }
 
             val surfaceView = SurfaceView(activity).apply {
-                // Render above GameActivity's Vulkan/GLES SurfaceView cleanly
+                // Render above GameActivity's Vulkan/GLES SurfaceView cleanly.
                 setZOrderMediaOverlay(true)
             }
 
             val fitLp = computeAspectFitParams(root.width, root.height, videoWidth, videoHeight)
             container.addView(surfaceView, fitLp)
 
-            val skipPill = TextView(activity).apply {
-                text = activity.getString(R.string.movie_tap_to_skip)
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                val padH = dpToPx(14)
-                val padV = dpToPx(7)
-                setPadding(padH, padV, padH, padV)
-                background = GradientDrawable().apply {
-                    setColor(Color.argb(170, 20, 24, 34))
-                    cornerRadius = dpToPx(16).toFloat()
-                    setStroke(dpToPx(1), Color.argb(130, 140, 185, 255))
+            val controlsBar = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+
+            val pausePill = createControlPill(activity.getString(R.string.movie_pause)).apply {
+                setOnClickListener {
+                    togglePause()
                 }
             }
-            val pillLp = FrameLayout.LayoutParams(
+            pauseButton = pausePill
+
+            val skipPill = createControlPill(activity.getString(R.string.movie_skip)).apply {
+                setOnClickListener {
+                    stop(completed = true)
+                }
+            }
+
+            controlsBar.addView(
+                pausePill,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    marginEnd = dpToPx(8)
+                },
+            )
+            controlsBar.addView(
+                skipPill,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+
+            val barLp = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.END,
@@ -114,7 +237,7 @@ class PmfMediaCodecPlayer(
                 topMargin = dpToPx(16)
                 marginEnd = dpToPx(20)
             }
-            container.addView(skipPill, pillLp)
+            container.addView(controlsBar, barLp)
 
             surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
                 override fun surfaceCreated(holder: SurfaceHolder) {
@@ -159,14 +282,46 @@ class PmfMediaCodecPlayer(
         if (!stopped.compareAndSet(false, true)) {
             return
         }
+        paused.set(false)
+        synchronized(pauseLock) {
+            pauseLock.notifyAll()
+        }
         videoThread?.interrupt()
         audioThread?.interrupt()
         removeOverlayAndFinish(completed)
     }
 
+    private fun createControlPill(label: String): TextView {
+        return TextView(activity).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            val padH = dpToPx(14)
+            val padV = dpToPx(7)
+            setPadding(padH, padV, padH, padV)
+            background = GradientDrawable().apply {
+                setColor(Color.argb(170, 20, 24, 34))
+                cornerRadius = dpToPx(16).toFloat()
+                setStroke(dpToPx(1), Color.argb(130, 140, 185, 255))
+            }
+            isClickable = true
+            isFocusable = true
+        }
+    }
+
     private fun launchPlaybackThreads(surface: Surface) {
-        if (audioOmaPath.isNotEmpty() && File(audioOmaPath).isFile) {
-            audioThread = Thread({ runAudioPlayback(audioOmaPath, volume) }, "ogw-pmf-audio").apply {
+        if (audioPath.isNotEmpty() && File(audioPath).isFile) {
+            val isWav = audioPath.endsWith(".wav", ignoreCase = true)
+            audioThread = Thread(
+                {
+                    if (isWav) {
+                        runWavAudioPlayback(audioPath, volume)
+                    } else {
+                        runOmaAudioPlayback(audioPath, volume)
+                    }
+                },
+                "ogw-pmf-audio",
+            ).apply {
                 isDaemon = true
                 start()
             }
@@ -175,12 +330,47 @@ class PmfMediaCodecPlayer(
         videoThread = Thread({
             val ok = runVideoPlayback(videoPacketsPath, surface)
             stopped.set(true)
+            paused.set(false)
+            synchronized(pauseLock) {
+                pauseLock.notifyAll()
+            }
             audioThread?.interrupt()
             removeOverlayAndFinish(ok)
         }, "ogw-pmf-video").apply {
             isDaemon = true
             start()
         }
+    }
+
+    private fun createConfiguredDecoder(
+        codecId: Int,
+        width: Int,
+        height: Int,
+        surface: Surface,
+    ): MediaCodec? {
+        val mimes = candidateMimeTypes(codecId)
+        if (mimes.isNullOrEmpty()) {
+            Log.w(TAG, "Unsupported OGWV codec_id: $codecId")
+            return null
+        }
+        for (mime in mimes) {
+            var candidate: MediaCodec? = null
+            try {
+                val format = MediaFormat.createVideoFormat(mime, width, height)
+                candidate = MediaCodec.createDecoderByType(mime).apply {
+                    configure(format, surface, null, 0)
+                    start()
+                }
+                return candidate
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to initialize MediaCodec for $mime: ${t.message}")
+                try {
+                    candidate?.release()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return null
     }
 
     private fun runVideoPlayback(path: String, surface: Surface): Boolean {
@@ -204,13 +394,12 @@ class PmfMediaCodecPlayer(
                 hdrBuf.position(4)
                 val width = (hdrBuf.short.toInt() and 0xFFFF).coerceAtLeast(16)
                 val height = (hdrBuf.short.toInt() and 0xFFFF).coerceAtLeast(16)
+                hdrBuf.position(22)
+                val codecId = hdrBuf.short.toInt() and 0xFFFF
 
-                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
-                codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
-                    configure(format, surface, null, 0)
-                    start()
-                }
-                val decoder = codec!!
+                codec = createConfiguredDecoder(codecId, width, height, surface)
+                val decoder = codec ?: return false
+
                 val bufferInfo = MediaCodec.BufferInfo()
                 val pktHdr = ByteArray(12)
                 var inputDone = false
@@ -219,6 +408,9 @@ class PmfMediaCodecPlayer(
                 var playbackStartNs = 0L
 
                 while (!stopped.get() && !outputDone) {
+                    awaitIfPaused()
+                    if (stopped.get()) break
+
                     if (!inputDone) {
                         val pkt = readNextOgwvPacket(input, pktHdr)
                         if (pkt == null) {
@@ -231,8 +423,11 @@ class PmfMediaCodecPlayer(
                         }
                     }
 
-                    // Drain any decoded frames ready for rendering onto the SurfaceView
+                    // Drain any decoded frames ready for rendering onto the SurfaceView.
                     while (!stopped.get()) {
+                        awaitIfPaused()
+                        if (stopped.get()) break
+
                         val outIdx = decoder.dequeueOutputBuffer(bufferInfo, if (inputDone) 10_000L else 0L)
                         when {
                             outIdx >= 0 -> {
@@ -242,12 +437,16 @@ class PmfMediaCodecPlayer(
                                     if (firstPtsUs < 0L) {
                                         firstPtsUs = bufferInfo.presentationTimeUs
                                         playbackStartNs = System.nanoTime()
+                                        videoClockStarted = true
+                                        synchronized(pauseLock) {
+                                            pauseLock.notifyAll()
+                                        }
                                     } else {
                                         val targetUs = (bufferInfo.presentationTimeUs - firstPtsUs).coerceAtLeast(0L)
                                         paceUntil(playbackStartNs, targetUs)
                                     }
                                 }
-                                decoder.releaseOutputBuffer(outIdx, render)
+                                decoder.releaseOutputBuffer(outIdx, render && !stopped.get())
                                 if (isEos) {
                                     outputDone = true
                                     break
@@ -268,6 +467,10 @@ class PmfMediaCodecPlayer(
             }
             return true
         } finally {
+            videoClockStarted = true
+            synchronized(pauseLock) {
+                pauseLock.notifyAll()
+            }
             try {
                 codec?.stop()
             } catch (_: Throwable) {
@@ -299,6 +502,8 @@ class PmfMediaCodecPlayer(
     private fun feedPacketToDecoder(decoder: MediaCodec, ptsUs: Long, payload: ByteArray): Boolean {
         var offset = 0
         while (offset < payload.size && !stopped.get()) {
+            awaitIfPaused()
+            if (stopped.get()) return false
             val inIdx = decoder.dequeueInputBuffer(10_000L)
             if (inIdx < 0) continue
             val inBuf = decoder.getInputBuffer(inIdx) ?: continue
@@ -321,15 +526,199 @@ class PmfMediaCodecPlayer(
         }
     }
 
+    private fun awaitIfPaused() {
+        if (!paused.get()) return
+        synchronized(pauseLock) {
+            while (paused.get() && !stopped.get()) {
+                try {
+                    pauseLock.wait(50L)
+                } catch (_: InterruptedException) {
+                    return
+                }
+            }
+        }
+    }
+
     private fun paceUntil(startNs: Long, targetElapsedUs: Long) {
         while (!stopped.get()) {
-            val elapsedUs = (System.nanoTime() - startNs) / 1_000L
+            awaitIfPaused()
+            if (stopped.get()) return
+            val elapsedUs = (System.nanoTime() - startNs - totalPausedNs.get()) / 1_000L
             val remainingMs = (targetElapsedUs - elapsedUs) / 1_000L
             if (remainingMs <= 2L) return
+            synchronized(pauseLock) {
+                if (paused.get() || stopped.get()) return@synchronized
+                try {
+                    pauseLock.wait(minOf(remainingMs, 15L))
+                } catch (_: InterruptedException) {
+                    return
+                }
+            }
+        }
+    }
+
+    /**
+     * Streams a staged RIFF `WAVE` PCM16 file (decoded in pure Rust from CRI ADX/HCA) directly
+     * into Android's `AudioTrack`, synchronized with the video clock and pause/resume controls.
+     */
+    private fun runWavAudioPlayback(wavPath: String, gain: Float) {
+        var audioTrack: AudioTrack? = null
+        try {
+            BufferedInputStream(FileInputStream(wavPath), 64 * 1024).use { raw ->
+                val input = DataInputStream(raw)
+                val riffHdr = ByteArray(12)
+                input.readFully(riffHdr)
+                val riffMagic = String(riffHdr, 0, 4, Charsets.US_ASCII)
+                val waveMagic = String(riffHdr, 8, 4, Charsets.US_ASCII)
+                if (riffMagic != "RIFF" || waveMagic != "WAVE") {
+                    Log.w(TAG, "Invalid WAV header in $wavPath")
+                    return
+                }
+
+                var foundFmt = false
+                var audioFormat = 0
+                var channels = 0
+                var sampleRate = 0
+                var bitsPerSample = 0
+                var dataRemaining = -1L
+                val chunkHdr = ByteArray(8)
+
+                while (true) {
+                    val read = try {
+                        input.readFully(chunkHdr)
+                        true
+                    } catch (_: EOFException) {
+                        false
+                    }
+                    if (!read) break
+
+                    val chunkId = String(chunkHdr, 0, 4, Charsets.US_ASCII)
+                    val chunkSize = ByteBuffer.wrap(chunkHdr, 4, 4)
+                        .order(ByteOrder.LITTLE_ENDIAN)
+                        .int
+                        .toLong() and 0xFFFF_FFFFL
+
+                    if (chunkId == "fmt " && chunkSize >= 16L) {
+                        val fmtBuf = ByteArray(16)
+                        input.readFully(fmtBuf)
+                        val bb = ByteBuffer.wrap(fmtBuf).order(ByteOrder.LITTLE_ENDIAN)
+                        audioFormat = bb.short.toInt() and 0xFFFF
+                        channels = bb.short.toInt() and 0xFFFF
+                        sampleRate = bb.int
+                        bb.position(14)
+                        bitsPerSample = bb.short.toInt() and 0xFFFF
+                        val extra = chunkSize - 16L + (chunkSize and 1L)
+                        if (extra > 0L) skipFully(input, extra)
+                        foundFmt = true
+                    } else if (chunkId == "data") {
+                        dataRemaining = chunkSize
+                        break
+                    } else {
+                        skipFully(input, chunkSize + (chunkSize and 1L))
+                    }
+                }
+
+                if (!foundFmt || audioFormat != 1 || bitsPerSample != 16 || channels !in 1..2 || sampleRate <= 0 || dataRemaining <= 0L) {
+                    Log.w(TAG, "Unsupported WAV PCM16 format in $wavPath")
+                    return
+                }
+
+                // Wait briefly for the first video frame so A/V start in lockstep.
+                val waitDeadlineNs = System.nanoTime() + 1_000_000_000L
+                synchronized(pauseLock) {
+                    while (!videoClockStarted && !stopped.get() && System.nanoTime() < waitDeadlineNs) {
+                        try {
+                            pauseLock.wait(20L)
+                        } catch (_: InterruptedException) {
+                            return
+                        }
+                    }
+                }
+                awaitIfPaused()
+                if (stopped.get()) return
+
+                val channelMask = if (channels <= 1) {
+                    AudioFormat.CHANNEL_OUT_MONO
+                } else {
+                    AudioFormat.CHANNEL_OUT_STEREO
+                }
+                val minBuf = AudioTrack.getMinBufferSize(
+                    sampleRate,
+                    channelMask,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                ).coerceAtLeast(8192)
+
+                audioTrack = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_GAME)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                            .build(),
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setSampleRate(sampleRate)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(channelMask)
+                            .build(),
+                    )
+                    .setBufferSizeInBytes(minBuf * 2)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+                    .apply {
+                        setVolume(gain.coerceIn(0f, 1f))
+                        if (!paused.get()) {
+                            play()
+                        }
+                    }
+                activeAudioTrack = audioTrack
+
+                val frameBytes = channels * 2
+                val pcmBuf = ByteArray((8192 / frameBytes) * frameBytes)
+                var remaining = dataRemaining
+                while (remaining > 0L && !stopped.get()) {
+                    awaitIfPaused()
+                    if (stopped.get()) break
+                    val toRead = minOf(pcmBuf.size.toLong(), remaining).toInt()
+                    val n = input.read(pcmBuf, 0, toRead)
+                    if (n <= 0) break
+                    var offset = 0
+                    while (offset < n && !stopped.get()) {
+                        awaitIfPaused()
+                        if (stopped.get()) break
+                        val written = audioTrack.write(pcmBuf, offset, n - offset, AudioTrack.WRITE_BLOCKING)
+                        if (written <= 0) break
+                        offset += written
+                    }
+                    remaining -= n.toLong()
+                }
+            }
+        } catch (t: Throwable) {
+            if (!stopped.get()) {
+                Log.w(TAG, "WAV audio playback failed cleanly: ${t.message}")
+            }
+        } finally {
+            activeAudioTrack = null
             try {
-                Thread.sleep(minOf(remainingMs, 15L))
-            } catch (_: InterruptedException) {
-                return
+                audioTrack?.stop()
+            } catch (_: Throwable) {
+            }
+            try {
+                audioTrack?.release()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun skipFully(input: DataInputStream, bytes: Long) {
+        var left = bytes
+        while (left > 0L) {
+            val skipped = input.skip(left)
+            if (skipped > 0L) {
+                left -= skipped
+            } else {
+                if (input.read() < 0) return
+                left -= 1L
             }
         }
     }
@@ -339,7 +728,7 @@ class PmfMediaCodecPlayer(
      * `MediaExtractor` + `MediaCodec` -> `AudioTrack`. If the device lacks an ATRAC3plus decoder,
      * this exits silently while video playback continues smoothly.
      */
-    private fun runAudioPlayback(omaPath: String, gain: Float) {
+    private fun runOmaAudioPlayback(omaPath: String, gain: Float) {
         var extractor: MediaExtractor? = null
         var decoder: MediaCodec? = null
         var audioTrack: AudioTrack? = null
@@ -400,8 +789,11 @@ class PmfMediaCodecPlayer(
                 .build()
                 .apply {
                     setVolume(gain.coerceIn(0f, 1f))
-                    play()
+                    if (!paused.get()) {
+                        play()
+                    }
                 }
+            activeAudioTrack = audioTrack
 
             decoder = MediaCodec.createDecoderByType(mime).apply {
                 configure(trackFormat, null, null, 0)
@@ -411,6 +803,9 @@ class PmfMediaCodecPlayer(
             val info = MediaCodec.BufferInfo()
             var eos = false
             while (!stopped.get()) {
+                awaitIfPaused()
+                if (stopped.get()) break
+
                 if (!eos) {
                     val inIdx = decoder.dequeueInputBuffer(5_000L)
                     if (inIdx >= 0) {
@@ -451,6 +846,7 @@ class PmfMediaCodecPlayer(
         } catch (_: Throwable) {
             // Optional audio track unavailable on this Android build; video continues cleanly.
         } finally {
+            activeAudioTrack = null
             try {
                 audioTrack?.stop()
             } catch (_: Throwable) {
@@ -480,6 +876,7 @@ class PmfMediaCodecPlayer(
                 (container.parent as? ViewGroup)?.removeView(container)
             }
             overlayContainer = null
+            pauseButton = null
             notifyFinished(completed)
         }
     }
