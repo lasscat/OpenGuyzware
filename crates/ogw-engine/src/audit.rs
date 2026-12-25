@@ -1363,8 +1363,10 @@ fn clear_resolved_offscreen_sprites(
 /// intentionally cycle back to the menu header instead of exiting gameplay.
 pub fn is_debug_menu_script(stem: &str) -> bool {
     let upper = stem.to_ascii_uppercase();
-    matches!(upper.as_str(), "AASTARTPOINT" | "STARTPOINT" | "A00_00AA0")
-        || upper.starts_with("ZZ_")
+    matches!(
+        upper.as_str(),
+        "AASTARTPOINT" | "STARTPOINT" | "A00_00AA0" | "KINSTALL1" | "KINSTALL2" | "KINSTALL3"
+    ) || upper.starts_with("ZZ_")
 }
 
 /// Returns `true` for developer test scripts that intentionally loop forever

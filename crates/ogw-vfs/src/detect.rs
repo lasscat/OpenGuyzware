@@ -25,6 +25,8 @@ pub enum EngineGeneration {
     Gen2_1,
     /// Oct 2013: `INSDIR/RES.DAT` + `first.dat` + `USRDIR/Font.gf` + `AFS2` HCA `0x0200` + Live2D + 22-slot sprites (e.g., *Henneko*)
     Gen2_2,
+    /// 2013+ PS3: PhyreEngine + `GPDA64BY` + `.phyre` + `ENV/` + `.USM` (e.g., *Oreimo Happy End*)
+    Gen3_0,
     /// Aug 2012: Non-GPDA 5pb. `SCRIPT.cpk` + `GRAPH.CPK` + `SE.CPK` + `BGM/VOICE.AWB` + `.PSP`/`.GMO` (e.g., *Anohana*)
     CpkAno,
     /// Feb 2013: Non-GPDA `DATA.cpk` + `STRM.cpk` + `.ssb` stack VM + `.lbd` + `.sup` (e.g., *Toaru Ensemble*)
@@ -60,6 +62,8 @@ pub enum PortraitBackend {
     Sprite2dAndGmo3d,
     /// Live2D `.lbd` bundles + `.sup` TLV stand-up sprites (*Toaru Ensemble*).
     Live2dAndSup2d,
+    /// PS3 PhyreEngine 3D `.dae.phyre` + 2D sprites (*Oreimo Happy End*).
+    Phyre3dAndSprite2d,
     Live2dV1,
     Unknown,
 }
@@ -123,6 +127,18 @@ pub struct DiscFeatures {
     /// Sony `FONT00.PGF` font present under `PSP_GAME/USRDIR/`.
     #[serde(default)]
     pub has_pgf_font: bool,
+    /// PS3 disc layout detected (`PS3_GAME/` or `PS3_DISC.SFB`).
+    #[serde(default)]
+    pub is_ps3: bool,
+    /// 64-bit `GPDA64BY` container format detected in `first.dat`.
+    #[serde(default)]
+    pub has_gpda64: bool,
+    /// PhyreEngine `.phyre` assets present in the seekmap.
+    #[serde(default)]
+    pub has_phyre_assets: bool,
+    /// Count of CRI `.usm` video files on disc.
+    #[serde(default)]
+    pub usm_count: usize,
     pub pmf_count: usize,
     pub eboot_module_name: Option<String>,
 }
@@ -145,39 +161,75 @@ pub fn load_seekmap_from_first_dat(first_dat: &GpdaArchive<'_>) -> Result<(Seekm
     }
 }
 
-/// Inspects a mounted UMD to detect its Guyzware engine generation and feature flags.
+/// Inspects a mounted PSP UMD or PS3 disc to detect its Guyzware engine generation and feature flags.
 pub fn detect_disc_features(umd: &mut UmdSource) -> Result<DiscFeatures> {
     let files = umd.list_files();
-    let has_resource_dat = umd.exists("PSP_GAME/USRDIR/resource.dat");
-    let has_insdir_res = umd.exists("PSP_GAME/INSDIR/RES.DAT");
+    let is_ps3 = umd.exists("PS3_GAME/PARAM.SFO")
+        || umd.exists("PS3_DISC.SFB")
+        || umd.exists("PS3_GAME/USRDIR/FIRST.DAT");
+    let game_root = if is_ps3 { "PS3_GAME" } else { "PSP_GAME" };
+    let usrdir_prefix = if is_ps3 {
+        "ps3_game/usrdir/"
+    } else {
+        "psp_game/usrdir/"
+    };
+
+    let resource_dat_path = format!("{game_root}/USRDIR/resource.dat");
+    let insdir_res_path = format!("{game_root}/INSDIR/RES.DAT");
+    let first_dat_path = format!("{game_root}/USRDIR/first.dat");
+    let envpsp_dat_path = format!("{game_root}/USRDIR/envpsp.dat");
+    let flist_dir_path = format!("{game_root}/USRDIR/1flist.dir");
+    let font_dat_path = format!("{game_root}/USRDIR/font.dat");
+    let font_gf_path = format!("{game_root}/USRDIR/Font.gf");
+    let pgf_font_path = format!("{game_root}/USRDIR/FONT00.PGF");
+
+    let has_resource_dat = umd.exists(&resource_dat_path);
+    let has_insdir_res = umd.exists(&insdir_res_path);
     let resource_archive_path = if has_insdir_res {
-        Some("PSP_GAME/INSDIR/RES.DAT".to_string())
+        Some(if is_ps3 {
+            umd.find(&insdir_res_path)
+                .map(|e| e.path.clone())
+                .unwrap_or(insdir_res_path)
+        } else {
+            insdir_res_path
+        })
     } else if has_resource_dat {
-        Some("PSP_GAME/USRDIR/resource.dat".to_string())
+        Some(if is_ps3 {
+            umd.find(&resource_dat_path)
+                .map(|e| e.path.clone())
+                .unwrap_or(resource_dat_path)
+        } else {
+            resource_dat_path
+        })
     } else {
         None
     };
 
-    let has_first_dat = umd.exists("PSP_GAME/USRDIR/first.dat");
-    let has_envpsp_dat = umd.exists("PSP_GAME/USRDIR/envpsp.dat");
-    let has_flist_dir = umd.exists("PSP_GAME/USRDIR/1flist.dir");
-    let mut has_font_dat = umd.exists("PSP_GAME/USRDIR/font.dat");
+    let has_first_dat = umd.exists(&first_dat_path);
+    let has_envpsp_dat = umd.exists(&envpsp_dat_path);
+    let has_flist_dir = umd.exists(&flist_dir_path);
+    let mut has_font_dat = umd.exists(&font_dat_path);
     let mut has_vl_flg = false;
 
     let has_font_gf = umd
-        .read_range("PSP_GAME/USRDIR/Font.gf", 0, 4)
+        .read_range(&font_gf_path, 0, 4)
         .map(|m| m.as_slice() == b"FONT")
         .unwrap_or(false);
-    let has_pgf_font = umd.exists("PSP_GAME/USRDIR/FONT00.PGF");
+    let has_pgf_font = umd.exists(&pgf_font_path);
 
-    let has_script_cpk = umd.exists("PSP_GAME/USRDIR/SCRIPT.cpk");
-    let has_graph_cpk = umd.exists("PSP_GAME/USRDIR/GRAPH.CPK");
-    let has_se_cpk = umd.exists("PSP_GAME/USRDIR/SE.CPK");
-    let has_data_cpk = umd.exists("PSP_GAME/USRDIR/DATA.cpk");
-    let has_strm_cpk = umd.exists("PSP_GAME/USRDIR/STRM.cpk");
+    let has_script_cpk = umd.exists(&format!("{game_root}/USRDIR/SCRIPT.cpk"));
+    let has_graph_cpk = umd.exists(&format!("{game_root}/USRDIR/GRAPH.CPK"));
+    let has_se_cpk = umd.exists(&format!("{game_root}/USRDIR/SE.CPK"));
+    let has_data_cpk = umd.exists(&format!("{game_root}/USRDIR/DATA.cpk"));
+    let has_strm_cpk = umd.exists(&format!("{game_root}/USRDIR/STRM.cpk"));
     let has_cpk_archives = files.iter().any(|f| {
         let p = f.path.to_ascii_lowercase();
-        p.starts_with("psp_game/usrdir/") && p.ends_with(".cpk")
+        p.starts_with(usrdir_prefix) && p.ends_with(".cpk")
+    });
+
+    let has_env_dir = files.iter().any(|f| {
+        let p = f.path.to_ascii_lowercase();
+        p.starts_with(&format!("{usrdir_prefix}env/"))
     });
 
     let has_afs = files
@@ -191,7 +243,7 @@ pub fn detect_disc_features(umd: &mut UmdSource) -> Result<DiscFeatures> {
     if has_awb {
         for f in &files {
             let p = f.path.to_ascii_lowercase();
-            if p.starts_with("psp_game/usrdir/") && p.ends_with(".awb") {
+            if p.starts_with(usrdir_prefix) && p.ends_with(".awb") {
                 if let Ok(magic) = umd.read_range(&f.path, 0, 4) {
                     if magic.as_slice() == b"CPK " {
                         has_cpk_awb = true;
@@ -210,15 +262,16 @@ pub fn detect_disc_features(umd: &mut UmdSource) -> Result<DiscFeatures> {
         && !has_awb
         && files.iter().any(|f| {
             let p = f.path.to_ascii_lowercase();
-            p.starts_with("psp_game/usrdir/sound/") && (p.ends_with(".adx") || p.ends_with(".ahx"))
+            p.starts_with(&format!("{usrdir_prefix}sound/"))
+                && (p.ends_with(".adx") || p.ends_with(".ahx"))
         });
     let has_loose_scripts = files.iter().any(|f| {
         let p = f.path.to_ascii_lowercase();
-        p.starts_with("psp_game/usrdir/data/script/") && p.ends_with(".dat")
+        p.starts_with(&format!("{usrdir_prefix}data/script/")) && p.ends_with(".dat")
     });
     let has_mpb_v1 = files.iter().any(|f| {
         let p = f.path.to_ascii_lowercase();
-        p.starts_with("psp_game/usrdir/data/mp_") && p.ends_with(".mpb")
+        p.starts_with(&format!("{usrdir_prefix}data/mp_")) && p.ends_with(".mpb")
     });
     let is_loose_filesystem =
         !has_first_dat && resource_archive_path.is_none() && !has_cpk_archives && has_loose_scripts;
@@ -226,6 +279,10 @@ pub fn detect_disc_features(umd: &mut UmdSource) -> Result<DiscFeatures> {
     let pmf_count = files
         .iter()
         .filter(|f| f.path.to_ascii_lowercase().ends_with(".pmf"))
+        .count();
+    let usm_count = files
+        .iter()
+        .filter(|f| f.path.to_ascii_lowercase().ends_with(".usm"))
         .count();
 
     let is_cpk_ano = !has_first_dat
@@ -276,6 +333,8 @@ pub fn detect_disc_features(umd: &mut UmdSource) -> Result<DiscFeatures> {
     let mut has_layered_sprite_gpda = false;
     let mut has_actpedia = false;
     let mut has_script_charactor = false;
+    let mut has_gpda64 = false;
+    let mut has_phyre_assets = false;
     let mut portrait_backend = if is_cpk_ano {
         PortraitBackend::Sprite2dAndGmo3d
     } else if is_cpk_ssb {
@@ -287,8 +346,9 @@ pub fn detect_disc_features(umd: &mut UmdSource) -> Result<DiscFeatures> {
     };
 
     if has_first_dat {
-        let first_bytes = umd.read_file("PSP_GAME/USRDIR/first.dat")?;
+        let first_bytes = umd.read_file(&first_dat_path)?;
         if let Ok(first_gpda) = GpdaArchive::parse(&first_bytes) {
+            has_gpda64 = first_gpda.is_64bit;
             gpda_trailing_spaces = first_gpda.has_trailing_spaces();
             gpda_extensionless_containers = first_gpda.has_extensionless_entries();
             has_saveicon_dat = first_gpda.find("saveicon").is_some();
@@ -328,6 +388,11 @@ pub fn detect_disc_features(umd: &mut UmdSource) -> Result<DiscFeatures> {
                 let has_moc_or_mtn = hist.contains_key("moc") || hist.contains_key("mtn");
                 let has_fmdl_or_fgeo2 = hist.contains_key("fmdl") || hist.contains_key("fgeo2");
                 let has_funi = hist.contains_key("funi");
+                has_phyre_assets = hist.contains_key("phyre")
+                    || seekmap
+                        .entries
+                        .iter()
+                        .any(|e| e.name.to_ascii_lowercase().ends_with(".phyre"));
 
                 has_actpedia = seekmap.entries.iter().any(|e| {
                     let p = e.name.to_ascii_lowercase();
@@ -397,8 +462,12 @@ pub fn detect_disc_features(umd: &mut UmdSource) -> Result<DiscFeatures> {
         }
     }
 
-    let is_gen2_2 = has_insdir_res && has_first_dat && has_envpsp_dat && has_font_gf;
-    if is_cpk_ano {
+    let is_gen3_0 = is_ps3 && (has_gpda64 || has_phyre_assets || has_env_dir || usm_count > 0);
+    let is_gen2_2 = !is_ps3 && has_insdir_res && has_first_dat && has_envpsp_dat && has_font_gf;
+    if is_gen3_0 {
+        audio_middleware = AudioMiddleware::CriAwbHca;
+        portrait_backend = PortraitBackend::Phyre3dAndSprite2d;
+    } else if is_cpk_ano {
         audio_middleware = AudioMiddleware::CriAwbHca;
         portrait_backend = PortraitBackend::Sprite2dAndGmo3d;
     } else if is_cpk_ssb {
@@ -413,7 +482,9 @@ pub fn detect_disc_features(umd: &mut UmdSource) -> Result<DiscFeatures> {
         };
     }
 
-    let generation = if is_cpk_ano {
+    let generation = if is_gen3_0 {
+        EngineGeneration::Gen3_0
+    } else if is_cpk_ano {
         EngineGeneration::CpkAno
     } else if is_cpk_ssb {
         EngineGeneration::CpkSsb
@@ -481,6 +552,10 @@ pub fn detect_disc_features(umd: &mut UmdSource) -> Result<DiscFeatures> {
         has_layered_sprite_gpda,
         has_actpedia,
         has_pgf_font,
+        is_ps3,
+        has_gpda64,
+        has_phyre_assets,
+        usm_count,
         pmf_count,
         eboot_module_name,
     })
@@ -747,5 +822,45 @@ mod tests {
         assert!(fs.has_cpk_archives);
         assert!(!fs.has_pgf_font);
         let _ = std::fs::remove_dir_all(&dir_ssb);
+    }
+
+    #[test]
+    fn detects_gen30_ps3_gpda64_phyre_env_and_usm() {
+        use crate::gpda::build_synthetic_gpda64;
+
+        let dir = make_temp_dir("gen30_ps3");
+        let usrdir = dir.join("PS3_GAME/USRDIR");
+        std::fs::create_dir_all(usrdir.join("MOVIE")).unwrap();
+        std::fs::create_dir_all(usrdir.join("ENV")).unwrap();
+        std::fs::write(dir.join("PS3_DISC.SFB"), b".SFB").unwrap();
+        std::fs::write(usrdir.join("FONT.GF"), b"FONT\x00\x00\x00\x00").unwrap();
+        std::fs::write(usrdir.join("VOICE.AWB"), b"AFS2\x00\x00\x00\x00").unwrap();
+        std::fs::write(usrdir.join("MOVIE/OP.USM"), b"CRID").unwrap();
+        std::fs::write(usrdir.join("ENV/STAGE.ENV"), b"ENV").unwrap();
+        std::fs::write(usrdir.join("RESOURCE.DAT"), vec![0u8; 4096]).unwrap();
+
+        let sm_text = "\
+resource.dat 0 4096 0 0 1 \r\n\
+\tmodel.dat 2048 2048 0 0 1 \r\n\
+\t\tCHARA01.dae.phyre 2048 16 0 \r\n";
+        let first = build_synthetic_gpda64(&[("seekmap.dat", &gz(sm_text.as_bytes()), 0)]);
+        std::fs::write(usrdir.join("FIRST.DAT"), &first).unwrap();
+
+        let mut umd = UmdSource::open(&dir).unwrap();
+        let f = detect_disc_features(&mut umd).unwrap();
+        assert_eq!(f.generation, EngineGeneration::Gen3_0);
+        assert_eq!(f.audio_middleware, AudioMiddleware::CriAwbHca);
+        assert_eq!(f.portrait_backend, PortraitBackend::Phyre3dAndSprite2d);
+        assert!(f.is_ps3);
+        assert!(f.has_gpda64);
+        assert!(f.has_phyre_assets);
+        assert!(f.has_font_gf);
+        assert_eq!(f.usm_count, 1);
+        assert_eq!(
+            f.resource_archive_path.as_deref(),
+            Some("PS3_GAME/USRDIR/RESOURCE.DAT")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -467,6 +467,7 @@ impl SsbScript {
                         op: IrOp::ShowDialogue {
                             voice_id: -1,
                             speaker_id: current_speaker,
+                            speaker_expr: None,
                             line: DialogueLine::parse(stripped),
                             auto_wait_ms: None,
                             is_notice: false,

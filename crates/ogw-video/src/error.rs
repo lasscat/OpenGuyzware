@@ -10,6 +10,9 @@ pub enum VideoError {
 
     #[error("corrupt MPEG-PS stream: {0}")]
     InvalidMpegPs(String),
+
+    #[error("invalid USM container: {0}")]
+    InvalidUsm(String),
 }
 
 pub type Result<T> = std::result::Result<T, VideoError>;

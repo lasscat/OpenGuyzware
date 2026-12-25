@@ -200,12 +200,25 @@ pub struct FontGfAtlasSet {
 }
 
 impl FontGfAtlasSet {
-    /// Decodes every `MIG.00.1PSP` atlas page in `archive` and retains its glyph table.
+    /// Decodes every `MIG.00.1PSP` or Sony PhyreEngine `PHYR` atlas page in `archive`
+    /// and retains its glyph table.
     pub fn from_archive(archive: &FontGfArchive<'_>) -> Result<Self> {
         let mut atlases = Vec::with_capacity(archive.atlas_count());
         for page in 0..archive.atlas_count() {
             let bytes = archive.atlas_bytes(page)?;
-            atlases.push(decode_gim(bytes)?);
+            let decoded = if crate::phyre_tex::is_phyre(bytes) {
+                crate::phyre_tex::decode_phyre_texture_as_gim(bytes)?
+            } else if ogw_vfs::is_gzip(bytes) {
+                let dec = ogw_vfs::maybe_gunzip(bytes)?;
+                if crate::phyre_tex::is_phyre(&dec) {
+                    crate::phyre_tex::decode_phyre_texture_as_gim(&dec)?
+                } else {
+                    decode_gim(&dec)?
+                }
+            } else {
+                decode_gim(bytes)?
+            };
+            atlases.push(decoded);
         }
         Ok(Self {
             atlases,
@@ -371,5 +384,41 @@ mod tests {
         assert_eq!((page, x, y, w, h), (0, 1, 0, 20, 20));
         assert_eq!(atlas.width, 2);
         assert_eq!(atlas.height, 2);
+    }
+
+    #[test]
+    fn bridges_font_gf_archive_with_phyre_dxt5_page() {
+        // 4x4 DXT5 block: solid opaque red (a0=255, a1=255, all idx 0; c0=0xF800, c1=0xF800)
+        let mut dxt5 = [0u8; 16];
+        dxt5[0] = 255;
+        dxt5[1] = 255;
+        dxt5[8..10].copy_from_slice(&0xF800u16.to_le_bytes());
+        dxt5[10..12].copy_from_slice(&0xF800u16.to_le_bytes());
+        let atlas0 = crate::phyre_tex::build_synthetic_phyre_texture(
+            4,
+            4,
+            crate::phyre_tex::CELL_GCM_TEXTURE_COMPRESSED_DXT45,
+            0,
+            0,
+            "DXT5",
+            &dxt5,
+        );
+        let glyphs = [FontGfGlyph {
+            utf16_code: '犬' as u16,
+            page: 0,
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        }];
+        let raw = build_synthetic_font_gf(&[&atlas0], &glyphs);
+        let archive = FontGfArchive::parse(&raw).unwrap();
+        let set = FontGfAtlasSet::from_archive(&archive).unwrap();
+        let (page, x, y, w, h, atlas) = set.lookup('犬').unwrap();
+        assert_eq!((page, x, y, w, h), (0, 0, 0, 4, 4));
+        assert_eq!(atlas.width, 4);
+        assert_eq!(atlas.height, 4);
+        assert_eq!(atlas.pixel_format, crate::gim::GimPixelFormat::Dxt5);
+        assert_eq!(&atlas.rgba[0..4], &[255, 0, 0, 255]);
     }
 }

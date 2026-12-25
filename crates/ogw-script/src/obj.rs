@@ -50,6 +50,8 @@ pub enum AssignOp {
     Add,
     /// `2`: `-=`
     Sub,
+    /// `3`: `|=` (Gen 3.0 PS3)
+    BitOr,
     /// Unknown operator code preserved for diagnostics.
     Unknown(u32),
 }
@@ -60,6 +62,7 @@ impl AssignOp {
             0 => Self::Set,
             1 => Self::Add,
             2 => Self::Sub,
+            3 => Self::BitOr,
             other => Self::Unknown(other),
         }
     }
@@ -129,15 +132,26 @@ pub struct CondClause {
     pub rhs_value: i32,
 }
 
-/// Single choice branch inside `OP 103` (`CHOICE`) or `OP 105` (`JUMP_MENU`).
+/// Single choice branch inside `OP 103` (`CHOICE`), `OP 101` (`CHOICE_101`), or `OP 105` (`JUMP_MENU`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChoiceOption {
     /// Target instruction index inside the current script.
     pub target_insn: u32,
     /// UTF-8 decoded choice label.
     pub text: String,
-    /// Optional visibility condition expression (e.g. `"?L1"` in Toradora).
+    /// Optional visibility condition expression (e.g. `"?L1"` in Toradora, or newline-joined
+    /// `[tag, expr]` strings in Gen 3.0 PS3 `OP 101`).
     pub condition: Option<String>,
+}
+
+impl ChoiceOption {
+    /// Returns all raw condition strings (Gen 3.0 stores multiple entries newline-separated).
+    pub fn conditions(&self) -> Vec<&str> {
+        match &self.condition {
+            Some(c) if !c.is_empty() => c.split('\n').collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// Single icon choice inside `OP 1301` (`OIS_CHOICE`).
@@ -196,6 +210,9 @@ pub enum ObjOperands {
         voice_id: i16,
         /// Speaker character/portrait slot ID (`-1` = narration).
         speaker_id: i16,
+        /// Optional raw speaker expression in Gen 3.0 PS3 (`"-1"`, `"0".."108"`, or `"?L182"`).
+        #[serde(default)]
+        speaker_expr: Option<String>,
         /// Raw decoded UTF-8 dialogue text.
         text: String,
         /// Parsed speaker prefix + inline control segments.
@@ -414,16 +431,91 @@ pub enum ObjOperands {
         oy: i32,
         flag: i32,
     },
+    /// Gen 3.0 `OP 203`: PS3 BG/image layer show/clear.
+    Gen3BgImage {
+        mode: i32,
+        expr_id: String,
+        param_a: i32,
+        alpha_from: i32,
+        alpha_to: i32,
+        duration_ms: i32,
+        scale_pct: i32,
+        extra: Vec<i32>,
+    },
+    /// Gen 3.0 `OP 206`: PS3 BG/camera plane 3D offset.
+    Gen3BgOffset {
+        expr_id: String,
+        mode: i32,
+        x: f32,
+        y: f32,
+        z: f32,
+    },
+    /// Gen 3.0 `OP 208`: PS3 Event CG / Sky overlay.
+    Gen3EventCg {
+        mode: i32,
+        expr_id: String,
+        param_a: i32,
+        cg_id: i32,
+        param_b: i32,
+        duration_ms: i32,
+    },
+    /// Gen 3.0 `OP 500, 502, 503, 506, 507, 508, 509, 510, 511`: PS3 2D portrait/sprite op.
+    Gen3Portrait {
+        opcode: u16,
+        slot_expr: String,
+        img_expr: Option<String>,
+        var_expr: Option<String>,
+        params: Vec<i32>,
+    },
+    /// Gen 3.0 `OP 600`: PS3 BGM play (`track_expr` + unaligned `volume_pct`).
+    Gen3BgmPlay {
+        track_expr: String,
+        volume_pct: i32,
+    },
+    /// Gen 3.0 `OP 718`: PS3 12-entry season×time selector.
+    Gen3TableSelect {
+        out_var: String,
+        idx_var: String,
+        table: Vec<i32>,
+    },
+    /// Gen 3.0 `OP 721`: PS3 route summary / confirm UI.
+    Gen3RouteUi {
+        text_a: String,
+        text_b: String,
+        var_expr: String,
+        extra_i32: Vec<i32>,
+    },
+    /// Gen 3.0 `OP 1003..=1007, 1009, 1011, 1012, 1022, 1023, 1025, 1027, 1028`.
+    Gen3ActorCmd {
+        opcode: u16,
+        actor: String,
+        secondary: Option<String>,
+        mode: Option<i32>,
+        floats: Vec<f32>,
+        ints: Vec<i32>,
+        labels: Vec<String>,
+    },
+    /// Gen 3.0 `OP 2201, 2202`: PS3 install-screen UI command.
+    Gen3InstallUi {
+        opcode: u16,
+        strings: Vec<String>,
+        ints: Vec<i32>,
+    },
     MixedWords {
         words: Vec<u32>,
     },
 }
 
-/// Evaluates a Gen 2.2 (*Henneko*) UTF-16LE `OP 1` boolean expression against `VmState`.
+/// Evaluates a Gen 2.2 (*Henneko*) / Gen 3.0 UTF-16LE `OP 1` boolean expression against `VmState`.
 ///
 /// Supports `?L<n>`, `?G<n>`, signed integer literals, `==`, `!=`, `>=`, `<=`, `>`, `<`,
 /// `&&`, `||`, unary `!`, and parentheses. Returns `false` for malformed expressions.
 pub fn eval_gen22_expr(expr: &str, state: &crate::vm::VmState) -> bool {
+    try_eval_gen22_expr(expr, state).unwrap_or(false)
+}
+
+/// Strict variant of [`eval_gen22_expr`] returning `None` for unparseable/symbolic expressions.
+pub fn try_eval_gen22_expr(expr: &str, state: &crate::vm::VmState) -> Option<bool> {
     struct Parser<'a> {
         bytes: &'a [u8],
         pos: usize,
@@ -540,7 +632,7 @@ pub fn eval_gen22_expr(expr: &str, state: &crate::vm::VmState) -> bool {
     }
     let trimmed = expr.trim();
     if trimmed.is_empty() {
-        return true;
+        return Some(true);
     }
     let mut p = Parser {
         bytes: trimmed.as_bytes(),
@@ -550,9 +642,9 @@ pub fn eval_gen22_expr(expr: &str, state: &crate::vm::VmState) -> bool {
     let result = p.parse_or();
     p.skip_ws();
     if p.pos == p.bytes.len() {
-        result.unwrap_or(false)
+        result
     } else {
-        false
+        None
     }
 }
 
@@ -653,7 +745,7 @@ impl ObjScript {
         let mut source_lines = Vec::new();
         let mut source_filename = None;
         if pos != raw.len() {
-            if table.is_gen22() {
+            if table.is_gen22() || table.is_gen30() {
                 let count = instruction_count as usize;
                 let lines_bytes = count.checked_mul(4).ok_or_else(|| {
                     ScriptError::InvalidObj("Gen 2.2 footer line table overflow".into())
@@ -815,6 +907,25 @@ fn decode_operands(
             1080 => OperandFormat::Live2dCommand,
             _ => fmt,
         }
+    } else if table.is_gen30() {
+        match opcode {
+            1 => OperandFormat::Gen22IfGuard,
+            203 => OperandFormat::Gen3BgImage,
+            206 => OperandFormat::Gen3BgOffset,
+            207 => OperandFormat::FixedI32,
+            208 => OperandFormat::Gen3EventCg,
+            303 => OperandFormat::FixedI32,
+            500 | 502 | 503 | 506 | 507 | 508 | 509 | 510 | 511 => OperandFormat::Gen3Portrait,
+            600 => OperandFormat::Gen3BgmPlay,
+            718 => OperandFormat::Gen3TableSelect,
+            721 => OperandFormat::Gen3RouteUi,
+            1003..=1007 | 1009 | 1011 | 1012 | 1022 | 1023 | 1025 | 1027 | 1028 => {
+                OperandFormat::Gen3ActorCmd
+            }
+            1008 | 1010 | 1014..=1021 | 1024 | 1026 | 1031..=1033 | 1600 => OperandFormat::FixedI32,
+            2201 | 2202 => OperandFormat::Gen3InstallUi,
+            _ => fmt,
+        }
     } else {
         fmt
     };
@@ -834,8 +945,8 @@ fn decode_operands(
                 } else {
                     (Some(VarScope::from_raw(raw_rhs_scope as u32)), rhs_val)
                 }
-            } else if table.is_gen22() && pay.len() >= 20 {
-                // Empirically verified across all 322 Henneko scripts:
+            } else if (table.is_gen22() || table.is_gen30()) && pay.len() >= 20 {
+                // Empirically verified across all 322 Henneko and 605 Gen 3.0 scripts:
                 // 6-word (scope, var_id, op, rhs_type=2, rhs_value, 0).
                 let rhs_type = read_u32(pay, 12)?;
                 let rhs_val = read_i32(pay, 16)?;
@@ -872,6 +983,35 @@ fn decode_operands(
             Ok(ObjOperands::CondGuard { clauses })
         }
         OperandFormat::DialogueText => {
+            if table.is_gen30() {
+                // Gen 3.0 PS3 layout: (mode:i32, voice_id:i32, utf16 speaker_expr, utf16 text, [optional u32 flag])
+                let mode = read_i32(pay, 0)? as u8;
+                let voice_id = read_i32(pay, 4)? as i16;
+                let mut pos = 8usize;
+                let spk_expr = read_utf16_prefixed(pay, &mut pos)?;
+                let speaker_id = spk_expr.trim().parse::<i16>().unwrap_or(-1);
+                let text = read_utf16_prefixed(pay, &mut pos)?;
+                let auto_wait_ms = if pos + 4 <= pay.len() {
+                    let flag = read_u32(pay, pos)?;
+                    if flag != 0 {
+                        Some(flag)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let parsed = DialogueLine::parse(&text);
+                return Ok(ObjOperands::Dialogue {
+                    mode,
+                    voice_id,
+                    speaker_id,
+                    speaker_expr: Some(spk_expr),
+                    text,
+                    parsed,
+                    auto_wait_ms,
+                });
+            }
             let (mode, voice_id, speaker_id, mut pos) = if table.is_gen22() {
                 if pay.len() < 16 {
                     return Err(ScriptError::InvalidObj(format!(
@@ -916,6 +1056,7 @@ fn decode_operands(
                 mode,
                 voice_id,
                 speaker_id,
+                speaker_expr: None,
                 text,
                 parsed,
                 auto_wait_ms,
@@ -943,7 +1084,8 @@ fn decode_operands(
                     for _ in 0..cond_count {
                         parts.push(read_utf16_prefixed(pay, &mut pos)?);
                     }
-                    Some(parts.join(" "))
+                    let sep = if table.is_gen30() { "\n" } else { " " };
+                    Some(parts.join(sep))
                 } else {
                     None
                 };
@@ -1565,6 +1707,303 @@ fn decode_operands(
                 0
             },
         }),
+        OperandFormat::Gen3BgImage => {
+            let mode = read_i32(pay, 0)?;
+            let mut pos = 4usize;
+            let expr_id = read_utf16_prefixed(pay, &mut pos)?;
+            let mut words = Vec::new();
+            while pos + 4 <= pay.len() {
+                words.push(read_i32(pay, pos)?);
+                pos += 4;
+            }
+            let param_a = words.first().copied().unwrap_or(0);
+            let alpha_from = words.get(1).copied().unwrap_or(0);
+            let alpha_to = words.get(2).copied().unwrap_or(0);
+            let duration_ms = words.get(3).copied().unwrap_or(0);
+            let scale_pct = words.get(4).copied().unwrap_or(100);
+            let extra = if words.len() > 5 {
+                words[5..].to_vec()
+            } else {
+                Vec::new()
+            };
+            Ok(ObjOperands::Gen3BgImage {
+                mode,
+                expr_id,
+                param_a,
+                alpha_from,
+                alpha_to,
+                duration_ms,
+                scale_pct,
+                extra,
+            })
+        }
+        OperandFormat::Gen3BgOffset => {
+            let mut pos = 0usize;
+            let expr_id = read_utf16_prefixed(pay, &mut pos)?;
+            let mode = if pos + 4 <= pay.len() {
+                let v = read_i32(pay, pos)?;
+                pos += 4;
+                v
+            } else {
+                0
+            };
+            let read_opt_f32 = |buf: &[u8], off: &mut usize| -> Result<f32> {
+                if *off + 4 <= buf.len() {
+                    let v = f32::from_bits(read_u32(buf, *off)?);
+                    *off += 4;
+                    Ok(v)
+                } else {
+                    Ok(0.0)
+                }
+            };
+            let x = read_opt_f32(pay, &mut pos)?;
+            let y = read_opt_f32(pay, &mut pos)?;
+            let z = read_opt_f32(pay, &mut pos)?;
+            Ok(ObjOperands::Gen3BgOffset {
+                expr_id,
+                mode,
+                x,
+                y,
+                z,
+            })
+        }
+        OperandFormat::Gen3EventCg => {
+            let mode = read_i32(pay, 0)?;
+            let mut pos = 4usize;
+            let expr_id = read_utf16_prefixed(pay, &mut pos)?;
+            let read_opt_i32 = |buf: &[u8], off: &mut usize| -> Result<i32> {
+                if *off + 4 <= buf.len() {
+                    let v = read_i32(buf, *off)?;
+                    *off += 4;
+                    Ok(v)
+                } else {
+                    Ok(0)
+                }
+            };
+            let param_a = read_opt_i32(pay, &mut pos)?;
+            let cg_id = read_opt_i32(pay, &mut pos)?;
+            let param_b = read_opt_i32(pay, &mut pos)?;
+            let duration_ms = read_opt_i32(pay, &mut pos)?;
+            Ok(ObjOperands::Gen3EventCg {
+                mode,
+                expr_id,
+                param_a,
+                cg_id,
+                param_b,
+                duration_ms,
+            })
+        }
+        OperandFormat::Gen3Portrait => {
+            let mut pos = 0usize;
+            let mut img_expr = None;
+            let mut var_expr = None;
+            let mut params = Vec::new();
+            let slot_expr = match opcode {
+                502 => {
+                    let a = read_i32(pay, 0)?;
+                    pos = 4;
+                    let expr = read_utf16_prefixed(pay, &mut pos)?;
+                    params.push(a);
+                    expr
+                }
+                507 | 511 => {
+                    let s = read_utf16_prefixed(pay, &mut pos)?;
+                    img_expr = Some(read_utf16_prefixed(pay, &mut pos)?);
+                    s
+                }
+                508 => {
+                    let v = read_utf16_prefixed(pay, &mut pos)?;
+                    let s = read_utf16_prefixed(pay, &mut pos)?;
+                    var_expr = Some(v);
+                    s
+                }
+                _ => read_utf16_prefixed(pay, &mut pos)?,
+            };
+            while pos + 4 <= pay.len() {
+                params.push(read_i32(pay, pos)?);
+                pos += 4;
+            }
+            Ok(ObjOperands::Gen3Portrait {
+                opcode,
+                slot_expr,
+                img_expr,
+                var_expr,
+                params,
+            })
+        }
+        OperandFormat::Gen3BgmPlay => {
+            let mut pos = 0usize;
+            let track_expr = read_utf16_prefixed(pay, &mut pos)?;
+            let volume_pct = if pos + 4 <= pay.len() {
+                read_i32(pay, pos)?
+            } else {
+                100
+            };
+            Ok(ObjOperands::Gen3BgmPlay {
+                track_expr,
+                volume_pct,
+            })
+        }
+        OperandFormat::Gen3TableSelect => {
+            let mut pos = 0usize;
+            let out_var = read_utf16_prefixed(pay, &mut pos)?;
+            let idx_var = read_utf16_prefixed(pay, &mut pos)?;
+            let count = read_u32(pay, pos)? as usize;
+            pos += 4;
+            let mut table = Vec::with_capacity(count);
+            for _ in 0..count {
+                if pos + 4 > pay.len() {
+                    break;
+                }
+                table.push(read_i32(pay, pos)?);
+                pos += 4;
+            }
+            Ok(ObjOperands::Gen3TableSelect {
+                out_var,
+                idx_var,
+                table,
+            })
+        }
+        OperandFormat::Gen3RouteUi => {
+            let mut pos = 0usize;
+            let text_a = read_utf16_prefixed(pay, &mut pos)?;
+            let text_b = if pos + 4 <= pay.len() {
+                read_utf16_prefixed(pay, &mut pos)?
+            } else {
+                String::new()
+            };
+            let var_expr = if pos + 4 <= pay.len() {
+                let saved = pos;
+                read_utf16_prefixed(pay, &mut pos).unwrap_or_else(|_| {
+                    pos = saved;
+                    String::new()
+                })
+            } else {
+                String::new()
+            };
+            let mut extra_i32 = Vec::new();
+            while pos + 4 <= pay.len() {
+                extra_i32.push(read_i32(pay, pos)?);
+                pos += 4;
+            }
+            Ok(ObjOperands::Gen3RouteUi {
+                text_a,
+                text_b,
+                var_expr,
+                extra_i32,
+            })
+        }
+        OperandFormat::Gen3ActorCmd => {
+            let mut pos = 0usize;
+            let mut mode = None;
+            let mut secondary = None;
+            let mut floats = Vec::new();
+            let mut ints = Vec::new();
+            let mut labels = Vec::new();
+            let actor = match opcode {
+                1003 => {
+                    let a = read_utf16_prefixed(pay, &mut pos)?;
+                    if pos + 4 <= pay.len() {
+                        floats.push(f32::from_bits(read_u32(pay, pos)?));
+                        pos += 4;
+                    }
+                    a
+                }
+                1005 => {
+                    mode = Some(read_i32(pay, 0)?);
+                    pos = 4;
+                    let a = read_utf16_prefixed(pay, &mut pos)?;
+                    for _ in 0..2 {
+                        if pos + 4 <= pay.len() {
+                            floats.push(f32::from_bits(read_u32(pay, pos)?));
+                            pos += 4;
+                        }
+                    }
+                    a
+                }
+                1006 => {
+                    mode = Some(read_i32(pay, 0)?);
+                    pos = 4;
+                    read_utf16_prefixed(pay, &mut pos)?
+                }
+                1007 | 1023 => {
+                    let a = read_utf16_prefixed(pay, &mut pos)?;
+                    if pos + 4 <= pay.len() {
+                        secondary = Some(read_utf16_prefixed(pay, &mut pos)?);
+                    }
+                    a
+                }
+                1022 => {
+                    let a = read_utf16_prefixed(pay, &mut pos)?;
+                    let var_expr = read_utf16_prefixed(pay, &mut pos)?;
+                    secondary = Some(var_expr);
+                    if pos + 4 <= pay.len() {
+                        let count = read_u32(pay, pos)? as usize;
+                        pos += 4;
+                        labels.reserve(count);
+                        for _ in 0..count {
+                            if pos + 4 > pay.len() {
+                                break;
+                            }
+                            labels.push(read_utf16_prefixed(pay, &mut pos)?);
+                        }
+                    }
+                    a
+                }
+                1012 | 1028 => {
+                    let a = read_utf16_prefixed(pay, &mut pos)?;
+                    while pos + 4 <= pay.len() {
+                        ints.push(read_i32(pay, pos)?);
+                        pos += 4;
+                    }
+                    a
+                }
+                _ => read_utf16_prefixed(pay, &mut pos)?,
+            };
+            while pos + 4 <= pay.len() {
+                ints.push(read_i32(pay, pos)?);
+                pos += 4;
+            }
+            Ok(ObjOperands::Gen3ActorCmd {
+                opcode,
+                actor,
+                secondary,
+                mode,
+                floats,
+                ints,
+                labels,
+            })
+        }
+        OperandFormat::Gen3InstallUi => {
+            let mut pos = 0usize;
+            let mut strings = Vec::new();
+            let mut ints = Vec::new();
+            while pos + 4 <= pay.len() {
+                let len = read_u32(pay, pos)? as usize;
+                let byte_len = len.saturating_mul(2);
+                if (1..=512).contains(&len) && pos + 4 + byte_len <= pay.len() {
+                    let slice = &pay[pos + 4..pos + 4 + byte_len];
+                    let looks_text = slice.as_chunks::<2>().0.iter().all(|&c| {
+                        let u = u16::from_le_bytes(c);
+                        u != 0 && u < 0xFFFD
+                    });
+                    if looks_text {
+                        if let Ok(s) = decode_utf16le(slice) {
+                            strings.push(s);
+                            pos += 4 + byte_len;
+                            continue;
+                        }
+                    }
+                }
+                ints.push(read_i32(pay, pos)?);
+                pos += 4;
+            }
+            Ok(ObjOperands::Gen3InstallUi {
+                opcode,
+                strings,
+                ints,
+            })
+        }
         OperandFormat::MixedWords => {
             let words: Vec<u32> = pay
                 .as_chunks::<4>()
@@ -1628,6 +2067,7 @@ fn format_operands(ops: &ObjOperands) -> String {
                 AssignOp::Set => "=",
                 AssignOp::Add => "+=",
                 AssignOp::Sub => "-=",
+                AssignOp::BitOr => "|=",
                 AssignOp::Unknown(_) => "?=",
             };
             match rhs_scope {
@@ -1644,6 +2084,7 @@ fn format_operands(ops: &ObjOperands) -> String {
             mode,
             voice_id,
             speaker_id,
+            speaker_expr,
             text,
             auto_wait_ms,
             ..
@@ -1651,7 +2092,11 @@ fn format_operands(ops: &ObjOperands) -> String {
             let wait_s = auto_wait_ms
                 .map(|ms| format!(" auto_wait={ms}ms"))
                 .unwrap_or_default();
-            format!("voice={voice_id} spk={speaker_id} mode={mode}{wait_s} {text:?}")
+            let spk = speaker_expr
+                .as_deref()
+                .map(|e| format!("{speaker_id}({e})"))
+                .unwrap_or_else(|| speaker_id.to_string());
+            format!("voice={voice_id} spk={spk} mode={mode}{wait_s} {text:?}")
         }
         ObjOperands::ChoiceMenu {
             options,
@@ -1883,6 +2328,72 @@ fn format_operands(ops: &ObjOperands) -> String {
             oy,
             flag,
         } => format!("manpu={manpu_id} slot={slot} off=({ox},{oy}) flag={flag}"),
+        ObjOperands::Gen3BgImage {
+            mode,
+            expr_id,
+            alpha_from,
+            alpha_to,
+            duration_ms,
+            scale_pct,
+            ..
+        } => format!(
+            "mode={mode} id={expr_id:?} alpha={alpha_from}->{alpha_to} dur={duration_ms}ms scale={scale_pct}%"
+        ),
+        ObjOperands::Gen3BgOffset {
+            expr_id,
+            mode,
+            x,
+            y,
+            z,
+        } => format!("id={expr_id:?} mode={mode} offset=({x:.2},{y:.2},{z:.2})"),
+        ObjOperands::Gen3EventCg {
+            mode,
+            expr_id,
+            cg_id,
+            duration_ms,
+            ..
+        } => format!("mode={mode} id={expr_id:?} cg={cg_id} dur={duration_ms}ms"),
+        ObjOperands::Gen3Portrait {
+            opcode,
+            slot_expr,
+            img_expr,
+            var_expr,
+            params,
+        } => format!(
+            "op={opcode} slot={slot_expr:?} img={img_expr:?} var={var_expr:?} params={params:?}"
+        ),
+        ObjOperands::Gen3BgmPlay {
+            track_expr,
+            volume_pct,
+        } => format!("track={track_expr:?} vol={volume_pct}"),
+        ObjOperands::Gen3TableSelect {
+            out_var,
+            idx_var,
+            table,
+        } => format!("{out_var} = table[{idx_var}] ({} entries)", table.len()),
+        ObjOperands::Gen3RouteUi {
+            text_a,
+            text_b,
+            var_expr,
+            ..
+        } => format!("a={text_a:?} b={text_b:?} var={var_expr:?}"),
+        ObjOperands::Gen3ActorCmd {
+            opcode,
+            actor,
+            secondary,
+            mode,
+            floats,
+            ints,
+            labels,
+        } => format!(
+            "op={opcode} actor={actor:?} sec={secondary:?} mode={mode:?} f={floats:?} i={ints:?} labels={}",
+            labels.len()
+        ),
+        ObjOperands::Gen3InstallUi {
+            opcode,
+            strings,
+            ints,
+        } => format!("op={opcode} strings={strings:?} ints={ints:?}"),
         ObjOperands::MixedWords { words } => {
             let trim_end = words
                 .iter()
@@ -2394,5 +2905,235 @@ mod tests {
         assert!(eval_gen22_expr("(?L310==1&&?G9==0)||?L1>=10", &state));
         assert!(eval_gen22_expr("?L1!=5 && !(?G9==0)", &state));
         assert!(!eval_gen22_expr("?L1<<bad", &state));
+    }
+
+    #[test]
+    fn parses_gen30_ps3_opcodes_footer_and_unaligned_fields() {
+        let build_exact = |timestamp: &str, records: &[(u16, &[u8])], stem: &str| {
+            let mut out = Vec::new();
+            out.extend_from_slice(&(records.len() as u32).to_le_bytes());
+            out.extend_from_slice(&48u32.to_le_bytes());
+            for u in timestamp.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out.resize(48, 0);
+            for &(op, payload) in records {
+                let rec_len = 6 + payload.len();
+                out.extend_from_slice(&(rec_len as u32).to_le_bytes());
+                out.extend_from_slice(&op.to_le_bytes());
+                out.extend_from_slice(payload);
+            }
+            for line in 1u32..=(records.len() as u32) {
+                out.extend_from_slice(&line.to_le_bytes());
+            }
+            out.extend_from_slice(&encode_utf16_str(stem));
+            out
+        };
+
+        // OP 0 BitOr: L[10] |= 0x04
+        let op0_bitor: Vec<u8> = [0i32, 10, 3, 2, 4, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        // OP 1 Gen22IfGuard
+        let mut op1 = encode_utf16_str("?L10==4");
+        op1.extend_from_slice(&2u32.to_le_bytes());
+        op1.extend_from_slice(&(-1i32).to_le_bytes());
+        op1.extend_from_slice(&3u32.to_le_bytes());
+        // OP 100 dynamic speaker_expr
+        let mut op100 = Vec::new();
+        op100.extend_from_slice(&0i32.to_le_bytes());
+        op100.extend_from_slice(&123i32.to_le_bytes());
+        op100.extend_from_slice(&encode_utf16_str("?L182"));
+        op100.extend_from_slice(&encode_utf16_str("《RUBY》兄《RT》あに《/RUBY》"));
+        op100.extend_from_slice(&1u32.to_le_bytes());
+        // OP 101 choice with 2 cond strings
+        let mut op101 = Vec::new();
+        op101.extend_from_slice(&1u32.to_le_bytes());
+        op101.extend_from_slice(&10u32.to_le_bytes());
+        op101.extend_from_slice(&encode_utf16_str("選ぶ"));
+        op101.extend_from_slice(&2u32.to_le_bytes());
+        op101.extend_from_slice(&encode_utf16_str("264)"));
+        op101.extend_from_slice(&encode_utf16_str("?L10 >= 4"));
+        // OP 203 BG image
+        let mut op203 = 1i32.to_le_bytes().to_vec();
+        op203.extend_from_slice(&encode_utf16_str("BG001"));
+        for w in [0i32, 0, 255, 500, 100, 0] {
+            op203.extend_from_slice(&w.to_le_bytes());
+        }
+        // OP 206 BG 3D offset
+        let mut op206 = encode_utf16_str("BG001");
+        op206.extend_from_slice(&2i32.to_le_bytes());
+        for f in [1.0f32, -2.5, 3.0] {
+            op206.extend_from_slice(&f.to_bits().to_le_bytes());
+        }
+        // OP 207 Fade rule
+        let op207: Vec<u8> = [1i32, 12, 400, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        // OP 208 Event CG
+        let mut op208 = 1i32.to_le_bytes().to_vec();
+        op208.extend_from_slice(&encode_utf16_str("EV"));
+        for w in [0i32, 55, 0, 300] {
+            op208.extend_from_slice(&w.to_le_bytes());
+        }
+        // OP 508 unaligned i32 right after second utf16 (len 3 chars = 6 bytes => offset 4+6=10)
+        let mut op508 = encode_utf16_str("?L1");
+        op508.extend_from_slice(&encode_utf16_str("A"));
+        op508.extend_from_slice(&77i32.to_le_bytes());
+        // OP 600 unaligned i32 right after utf16 ("1" => 4 + 2 = 6 bytes)
+        let mut op600 = encode_utf16_str("5");
+        op600.extend_from_slice(&80i32.to_le_bytes());
+        // OP 604 SE play
+        let op604: Vec<u8> = [12i32, 2, 90, 1]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        // OP 706 movie .usm
+        let mut op706 = encode_utf16_str("op.usm");
+        op706.extend_from_slice(&1u32.to_le_bytes());
+        // OP 718 table select
+        let mut op718 = encode_utf16_str("?L20");
+        op718.extend_from_slice(&encode_utf16_str("?L21"));
+        op718.extend_from_slice(&3u32.to_le_bytes());
+        for v in [10i32, 20, 30] {
+            op718.extend_from_slice(&v.to_le_bytes());
+        }
+        // OP 1003 actor offset
+        let mut op1003 = encode_utf16_str("kirino");
+        op1003.extend_from_slice(&0.5f32.to_bits().to_le_bytes());
+        // OP 1007 actor motion
+        let mut op1007 = encode_utf16_str("kirino");
+        op1007.extend_from_slice(&encode_utf16_str("m_idle"));
+        // OP 1011 scene unlock
+        let op1011 = encode_utf16_str("SC_001");
+        // OP 1016 route select
+        let op1016: Vec<u8> = [2i32, 0].into_iter().flat_map(i32::to_le_bytes).collect();
+        // OP 1022 costume table
+        let mut op1022 = encode_utf16_str("kirino");
+        op1022.extend_from_slice(&encode_utf16_str("?L5"));
+        op1022.extend_from_slice(&2u32.to_le_bytes());
+        op1022.extend_from_slice(&encode_utf16_str("uniform"));
+        op1022.extend_from_slice(&encode_utf16_str("casual"));
+        // OP 1023 face expr
+        let mut op1023 = encode_utf16_str("kirino");
+        op1023.extend_from_slice(&encode_utf16_str("smile"));
+        // OP 1705 camera
+        let mut op1705 = 0i32.to_le_bytes().to_vec();
+        for f in [1.0f32, 2.0, 3.0, 4.0, 5.0] {
+            op1705.extend_from_slice(&f.to_bits().to_le_bytes());
+        }
+        // OP 2201 install UI
+        let mut op2201 = encode_utf16_str("KINSTALL1");
+        op2201.extend_from_slice(&1i32.to_le_bytes());
+        let zero2 = [0u8; 8];
+
+        let records: &[(u16, &[u8])] = &[
+            (0, &op0_bitor),
+            (1, &op1),
+            (100, &op100),
+            (101, &op101),
+            (203, &op203),
+            (206, &op206),
+            (207, &op207),
+            (208, &op208),
+            (303, &zero2),
+            (508, &op508),
+            (600, &op600),
+            (604, &op604),
+            (706, &op706),
+            (718, &op718),
+            (1003, &op1003),
+            (1007, &op1007),
+            (1010, &zero2),
+            (1011, &op1011),
+            (1014, &zero2),
+            (1016, &op1016),
+            (1017, &zero2),
+            (1022, &op1022),
+            (1023, &op1023),
+            (1031, &zero2),
+            (1705, &op1705),
+            (2201, &op2201),
+        ];
+
+        let blob = build_exact("2013/09/26 12:00:00", records, "PROLOGUE.txt");
+        let script = ObjScript::parse(&blob, EngineGeneration::Gen3_0).unwrap();
+        assert_eq!(script.instructions.len(), records.len());
+        assert_eq!(script.source_lines.len(), records.len());
+        assert_eq!(script.source_filename.as_deref(), Some("PROLOGUE.txt"));
+
+        assert!(matches!(
+            script.instructions[0].operands,
+            ObjOperands::VarAssign {
+                op: AssignOp::BitOr,
+                value: 4,
+                ..
+            }
+        ));
+        assert!(matches!(
+            script.instructions[2].operands,
+            ObjOperands::Dialogue {
+                voice_id: 123,
+                speaker_id: -1,
+                speaker_expr: Some(ref e),
+                ref parsed,
+                ..
+            } if e == "?L182" && parsed.has_ruby()
+        ));
+        assert!(matches!(
+            script.instructions[3].operands,
+            ObjOperands::ChoiceMenu { ref options, .. }
+                if options[0].conditions() == vec!["264)", "?L10 >= 4"]
+        ));
+        assert!(matches!(
+            script.instructions[9].operands,
+            ObjOperands::Gen3Portrait {
+                opcode: 508,
+                ref slot_expr,
+                var_expr: Some(ref v),
+                ref params,
+                ..
+            } if slot_expr == "A" && v == "?L1" && params == &[77]
+        ));
+        assert!(matches!(
+            script.instructions[10].operands,
+            ObjOperands::Gen3BgmPlay {
+                ref track_expr,
+                volume_pct: 80
+            } if track_expr == "5"
+        ));
+        assert!(matches!(
+            script.instructions[12].operands,
+            ObjOperands::MovieCall {
+                ref filename,
+                skippable: true
+            } if filename == "op.usm"
+        ));
+        assert!(matches!(
+            script.instructions[13].operands,
+            ObjOperands::Gen3TableSelect {
+                ref out_var,
+                ref idx_var,
+                ref table
+            } if out_var == "?L20" && idx_var == "?L21" && table == &[10, 20, 30]
+        ));
+        assert!(matches!(
+            script.instructions[21].operands,
+            ObjOperands::Gen3ActorCmd {
+                opcode: 1022,
+                ref labels,
+                ..
+            } if labels == &["uniform", "casual"]
+        ));
+        assert!(matches!(
+            script.instructions[25].operands,
+            ObjOperands::Gen3InstallUi {
+                opcode: 2201,
+                ref strings,
+                ref ints
+            } if strings == &["KINSTALL1"] && ints == &[1]
+        ));
     }
 }

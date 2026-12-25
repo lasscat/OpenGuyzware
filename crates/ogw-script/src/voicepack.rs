@@ -3,6 +3,27 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ScriptError};
 
+/// Standalone `.vol` lip-sync envelope (`<duration_ms>,<0/1 steps>`), used both inside
+/// companion voicepacks and as standalone `.vol` files in PS3 `speak.dat`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VoiceEnvelope {
+    pub duration_ms: u32,
+    pub steps: Vec<u8>,
+}
+
+impl VoiceEnvelope {
+    /// Parses an ASCII `<duration_ms>,<0/1 steps>` `.vol` payload.
+    pub fn parse_vol(text: &str) -> Result<Self> {
+        let (duration_ms, steps) = parse_vol_str(text, 0, "<standalone>")?;
+        Ok(Self { duration_ms, steps })
+    }
+
+    /// Samples normalized mouth openness (`0.0`..=`1.0`) at `elapsed_ms`.
+    pub fn sample_mouth_open(&self, elapsed_ms: u32) -> f32 {
+        sample_envelope(self.duration_ms, &self.steps, elapsed_ms)
+    }
+}
+
 /// Single lip-sync envelope entry inside a companion voicepack (`<script>.dat.gz` / `001voicepack.gz`).
 ///
 /// Empirically verified across all 1,232 scripts (67,130 total entries) in Gen 1.1 / 2.0 / 2.1:
@@ -24,17 +45,20 @@ pub struct VoicePackEntry {
 impl VoicePackEntry {
     /// Samples normalized mouth openness (`0.0`..=`1.0`) at `elapsed_ms`.
     pub fn sample_mouth_open(&self, elapsed_ms: u32) -> f32 {
-        if self.steps.is_empty() || self.duration_ms == 0 || elapsed_ms >= self.duration_ms {
-            return 0.0;
-        }
-        let idx =
-            ((elapsed_ms as u64 * self.steps.len() as u64) / self.duration_ms as u64) as usize;
-        let clamped = idx.min(self.steps.len() - 1);
-        if self.steps[clamped] != 0 {
-            1.0
-        } else {
-            0.0
-        }
+        sample_envelope(self.duration_ms, &self.steps, elapsed_ms)
+    }
+}
+
+fn sample_envelope(duration_ms: u32, steps: &[u8], elapsed_ms: u32) -> f32 {
+    if steps.is_empty() || duration_ms == 0 || elapsed_ms >= duration_ms {
+        return 0.0;
+    }
+    let idx = ((elapsed_ms as u64 * steps.len() as u64) / duration_ms as u64) as usize;
+    let clamped = idx.min(steps.len() - 1);
+    if steps[clamped] != 0 {
+        1.0
+    } else {
+        0.0
     }
 }
 
@@ -94,13 +118,14 @@ impl VoicePack {
 }
 
 fn parse_vol_payload(payload: &[u8], index: usize, name: &str) -> Result<(u32, Vec<u8>)> {
-    let text = std::str::from_utf8(payload)
-        .map_err(|_| {
-            ScriptError::InvalidVoicepack(format!(
-                "entry {index} ({name}) is not valid ASCII/UTF-8"
-            ))
-        })?
-        .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    let text = std::str::from_utf8(payload).map_err(|_| {
+        ScriptError::InvalidVoicepack(format!("entry {index} ({name}) is not valid ASCII/UTF-8"))
+    })?;
+    parse_vol_str(text, index, name)
+}
+
+fn parse_vol_str(text: &str, index: usize, name: &str) -> Result<(u32, Vec<u8>)> {
+    let text = text.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
 
     let (dur_str, steps_str) = text.split_once(',').ok_or_else(|| {
         ScriptError::InvalidVoicepack(format!(
@@ -154,5 +179,23 @@ mod tests {
         let raw = build_synthetic_gpda(&[]);
         let vp = VoicePack::parse(&raw).unwrap();
         assert!(vp.is_empty());
+    }
+
+    #[test]
+    fn parses_gpda64_voicepack_and_standalone_vol() {
+        let raw = ogw_vfs::build_synthetic_gpda64(&[
+            ("00001.vol", b"800,0110", 0),
+            ("00002.vol", b"400,10\r\n", 1),
+        ]);
+        let vp = VoicePack::parse(&raw).unwrap();
+        assert_eq!(vp.len(), 2);
+        assert_eq!(vp.entries[0].duration_ms, 800);
+        assert_eq!(vp.entries[0].sample_mouth_open(300), 1.0);
+        assert_eq!(vp.entries[1].steps, vec![1, 0]);
+
+        let env = VoiceEnvelope::parse_vol("600,001\0").unwrap();
+        assert_eq!(env.duration_ms, 600);
+        assert_eq!(env.steps, vec![0, 0, 1]);
+        assert_eq!(env.sample_mouth_open(500), 1.0);
     }
 }

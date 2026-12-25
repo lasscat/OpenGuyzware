@@ -101,25 +101,34 @@ Guyzware (ガイズウェア, 2006–2019; later merged into Colorful Inc.) iter
   - Scripts: 220 **`.ssb` 32-bit stack-VM** scripts (1,707,709 words, 7,369 dialogue lines via `SYS 63`, 127 `SYSCALL` IDs, 3 `SYSFUNC` IDs, `¶base《reading》` ruby, `▼`/`◆` waits).
 
 ### Gen 3.0 — Post-PSP Era (PS3 / PS Vita / PS4 / Switch, 2013–2017)
-- **Representative Titles**: *Oreimo Happy End* (PS3, 2013), *Oregairu* (Vita, 2013), *Saekano: Blessing Flowers* (Vita, 2015), *Oregairu Zoku* (Vita, 2016).
-- **Known Changes**: 64-bit `GPDA64BY` containers on PS3, Sony Vita `GXT` textures instead of PSP `GIM`, higher native resolutions (544p / 720p / 1080p), newer `.moc` revisions. Out of scope until PSP milestones are complete.
+- **Verified Title**: *Ore no Imouto ga Konnani Kawaii Wake ga Nai. Happy End* (`BLJS-10238` disc / `NPJB-00412` PSN, PS3, Sep 2013, Bandai Namco / Guyzware) — see [docs/games/oreimo-happy-end.md](games/oreimo-happy-end.md)
+- **Verified Structure (PS3 — *Oreimo Happy End*)**:
+  - **Disc & Archive Layout**: ISO9660 Level 3 multi-extent `PS3_GAME/USRDIR/RESOURCE.DAT` (3 extents, 2.2 GB), Joliet SVD (`free_photo_none_image_thumbnail.dat`), `FIRST.DAT` (8.79 MB), `INIT.DAT` (148 KB Phyre shaders), 44 binary `ENV/ENV_*.DAT` files (incl. `ENV_EXTRA_*` gallery tables), and a 9,102-line seekmap (CRC-32/MPEG-2 verified across extent boundaries).
+  - **64-bit `GPDA64BY`**: Little-endian 24-byte header + 32-byte entries, `flags = 1` un-suffixed gzip payloads, and trailing ASCII spaces on container names.
+  - **Graphics, Font & 3D (PhyreEngine)**: Native `1280×720`; `PHYR` `GCM\0` (`PTexture2D`, 2,984 textures across linear BGRA8 `0xa5`, Morton-swizzled `0x85`, BC1/DXT1 `0x86`, BC3/DXT5 `0x88`); `FONT.GF` (13 × `512×512` `PHYR` DXT5 pages + 3,770 glyphs); `.dae.phyre` 3D heroine models & stages + `.ags.phyre` animations; 2D `script_character.dat` (280 sprites) & `script_window_face.dat` (264 face icons). No Live2D or MotionPortrait.
+  - **Scripts & VM**: 605 nested `GPDA64BY` script bundles (910,100 insns, 67 unique opcodes, LE `.obj` with Gen 2.2-style source-line/filename footer, `AssignOp::BitOr`, `《RUBY》...《RT》...《/RUBY》`, entry `APR_NONE0000`, `zz1..3.tmp` exact matches, `GPDA64BY` voicepacks + per-script SE `.dat` banks, `scene_list.csv` 192 scenes + `EventList_01..05.csv`).
+  - **Audio & Video**: Unencrypted `AFS2` v1 + unencrypted `HCA\0` (`0x0200` + 27 `0x0103` stubs) across `BGM.AWB` (30), `COMMENT.AWB` (31), `MUSIC.AWB` (31), `SE.AWB` (201), `VOICE.AWB` (14,994) + `systemse.dat` (69) + `system_voices.dat` (205); 6 unencrypted CRI Sofdec2 `.USM` (`CRID`, `1280×720` MPEG-1 `@SFV`, optional `@ALP` alpha mask on endings, CRI ADX v4 `@SFA`).
+- **Other Representative Titles (Pending)**: *Oregairu* (Vita, 2013), *Saekano: Blessing Flowers* (Vita, 2015), *Oregairu Zoku* (Vita, 2016) — Sony Vita `GXT` textures, higher native resolutions (544p / 720p / 1080p), and newer `.moc` revisions remain planned.
 
 ---
 
 ## Feature Flag Matrix
 
-OpenGuyzware detects an engine profile from UMD layout and file headers rather than hardcoding game titles everywhere:
+OpenGuyzware detects an engine profile from disc layout and file headers rather than hardcoding game titles everywhere:
 
-| Capability Flag | Gen 1.0 (Yakusoku) | Gen 1.1 (Toradora) | Gen 1.1b (Ookami) | Gen 2.0 (Oreimo 1) | Gen 2.0b (Tsuisou) | Gen 2.0c (Haganai) | Gen 2.1 (Oreimo 2) | Gen 2.2 (Henneko) | CpkAno (Anohana) | CpkSsb (Toaru) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `is_loose_filesystem` | **yes** | no | no | no | no | no | no | no | no | no |
-| `resource_path` | *(loose)* | `resource.dat` | `resource.dat` | `RES.DAT` | `RES.DAT` | `RES.DAT` | `RES.DAT` | `RES.DAT` | `*.CPK` (3) | `DATA/STRM.cpk` |
-| `gpda_trim_trailing_spaces` | n/a | no | **inner `text.dat`** | **yes** | **yes** | **yes** | no | **yes** | n/a | n/a |
-| `gpda_extensionless_dirs` | n/a | no | no | no | no | no | **yes** | no | n/a | n/a |
-| `seekmap_nested_in_gpda` | n/a | no | no | no | no | no | **yes** | no | n/a | n/a |
-| `unsuffixed_gzip_members` | no | partial | **yes** (2,470 `.gim`) | partial | partial | **yes** (1,900 `.gim`) | **yes** | **yes** (5,180 `.gim`) | no (`CRILAYLA`) | no |
-| `script_format` | `OBJ\0` | `.obj` v1 | `.obj` v1b | `.obj` v2 | `.obj` v1+2.0b | `.obj` v2+2.0c | `.obj` v2.1 | `.obj` v2.2 | `ANO_CMD/MES` | `.ssb` stack VM |
-| `audio_backend` | `CriLoose` | `CriAfs` | `CriAfs (44k AHX)` | `CriAwb/CPK` | `CriAwb/CPK` | `CPK+AFS2` | `AFS2` | `AFS2 (HCA 2.0)` | `AFS2+CPK (HCA)` | `CPK+AFS2 (HCA 2.0/ADX)` |
-| `portrait_backend` | `MP v1` | `MP v2 + FMDL` | `2D GPDA (13-slot)` | `Live2D v1` | `Union .funi` | `Live2D v1` | `Live2D v1` | `Live2D + 2D (22-slot)` | `2D .PSP + .GMO 3D` | `Live2D (.lbd) + .sup` |
-| `config_file` | *(none)* | `1flist/utf*` | `1flist/utf*` | `envpsp.dat` | `envpsp.dat` | `envpsp.dat` | `envpsp.dat` | `envpsp.dat` + `Font.gf` | `FONT00.PGF` | `.tar` + `TMK`/`TKM` |
-| `multi_disc` | no | no | no | no | no | no | **yes (2 discs)** | no | no | no |
+| Capability Flag | Gen 1.0 (Yakusoku) | Gen 1.1 (Toradora) | Gen 1.1b (Ookami) | Gen 2.0 (Oreimo 1) | Gen 2.0b (Tsuisou) | Gen 2.0c (Haganai) | Gen 2.1 (Oreimo 2) | Gen 2.2 (Henneko) | CpkAno (Anohana) | CpkSsb (Toaru) | Gen 3.0 (Happy End) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `is_loose_filesystem` | **yes** | no | no | no | no | no | no | no | no | no | no |
+| `resource_path` | *(loose)* | `resource.dat` | `resource.dat` | `RES.DAT` | `RES.DAT` | `RES.DAT` | `RES.DAT` | `RES.DAT` | `*.CPK` (3) | `DATA/STRM.cpk` | `RESOURCE.DAT` (3 ext.) |
+| `archive_format` | *(loose)* | `GPDA` (32-bit) | `GPDA` (32-bit) | `GPDA` (32-bit) | `GPDA` (32-bit) | `GPDA` (32-bit) | `GPDA` (32-bit) | `GPDA` (32-bit) | `CPK ` v7.1 | `CPK ` v7.1 | **`GPDA64BY` (64-bit)** |
+| `gpda_trim_trailing_spaces` | n/a | no | **inner `text.dat`** | **yes** | **yes** | **yes** | no | **yes** | n/a | n/a | **yes** |
+| `gpda_extensionless_dirs` | n/a | no | no | no | no | no | **yes** | no | n/a | n/a | no |
+| `seekmap_nested_in_gpda` | n/a | no | no | no | no | no | **yes** | no | n/a | n/a | no |
+| `unsuffixed_gzip_members` | no | partial | **yes** (2,470 `.gim`) | partial | partial | **yes** (1,900 `.gim`) | **yes** | **yes** (5,180 `.gim`) | no (`CRILAYLA`) | no | **yes** (`flags=1`) |
+| `script_format` | `OBJ\0` | `.obj` v1 | `.obj` v1b | `.obj` v2 | `.obj` v1+2.0b | `.obj` v2+2.0c | `.obj` v2.1 | `.obj` v2.2 | `ANO_CMD/MES` | `.ssb` stack VM | `.obj` v3 (Gen 2.2 footer + `BitOr`) |
+| `audio_backend` | `CriLoose` | `CriAfs` | `CriAfs (44k AHX)` | `CriAwb/CPK` | `CriAwb/CPK` | `CPK+AFS2` | `AFS2` | `AFS2 (HCA 2.0)` | `AFS2+CPK (HCA)` | `CPK+AFS2 (HCA 2.0/ADX)` | `AFS2` (`HCA\0` 2.0/1.3) |
+| `video_format` | `PSMF0014` | `PSMF` | `PSMF0015` | `PSMF` | `PSMF` | `PSMF` | `PSMF` | `PSMF0015` | `PSMF0015` | `PSMF0015` | **`USM` (`CRID` MPEG-1+`@ALP`+ADX)** |
+| `portrait_backend` | `MP v1` | `MP v2 + FMDL` | `2D GPDA (13-slot)` | `Live2D v1` | `Union .funi` | `Live2D v1` | `Live2D v1` | `Live2D + 2D (22-slot)` | `2D .PSP + .GMO 3D` | `Live2D (.lbd) + .sup` | **Phyre `.dae.phyre` 3D + 2D sprites** |
+| `texture_format` | `GIM` | `GIM` | `GIM` | `GIM` | `GIM` | `GIM` | `GIM` | `GIM` | `.PSP` + `GIM` | `GIM` | **`PHYR` `GCM\0` (`PTexture2D`)** |
+| `config_file` | *(none)* | `1flist/utf*` | `1flist/utf*` | `envpsp.dat` | `envpsp.dat` | `envpsp.dat` | `envpsp.dat` | `envpsp.dat` + `Font.gf` | `FONT00.PGF` | `.tar` + `TMK`/`TKM` | `ENV/ENV_*.DAT` + `FONT.GF` |
+| `multi_disc` | no | no | no | no | no | no | **yes (2 discs)** | no | no | no | no |

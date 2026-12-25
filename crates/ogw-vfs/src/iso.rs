@@ -9,18 +9,33 @@ use crate::error::{Result, VfsError};
 
 const SECTOR_SIZE: u64 = 2048;
 
+/// A contiguous byte extent inside an ISO9660 image (supports Level 3 multi-extent files).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IsoExtent {
+    /// Starting Logical Block Address of this extent.
+    pub lba: u32,
+    /// Size of this extent in bytes.
+    pub size: u64,
+}
+
 /// Metadata for a single file inside an ISO9660 disc image or extracted UMD directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UmdFileEntry {
-    /// Forward-slash path relative to UMD root (e.g. `PSP_GAME/USRDIR/first.dat`).
+    /// Forward-slash path relative to UMD/disc root (e.g. `PSP_GAME/USRDIR/first.dat`).
     pub path: String,
-    /// Size in bytes.
+    /// Total size in bytes (accumulated across all extents for multi-extent ISO9660 files).
     pub size: u64,
-    /// Logical Block Address (only present for ISO9660 images).
+    /// First Logical Block Address (only present for ISO9660 images; kept for compatibility).
     pub lba: Option<u32>,
+    /// Ordered ISO9660 extents composing this file (empty for host directory entries).
+    #[serde(default)]
+    pub extents: Vec<IsoExtent>,
 }
 
-/// Pure-Rust streaming ISO9660 reader tailored for Sony PSP UMD `.iso` images.
+const MAX_VOLUME_DESCRIPTORS: u64 = 64;
+
+/// Pure-Rust streaming ISO9660 reader supporting PSP UMD and PS3 Blu-ray `.iso` images
+/// (including Joliet SVD UTF-16BE names and ISO9660 Level 3 multi-extent files).
 pub struct IsoReader<R: Read + Seek> {
     reader: R,
     volume_id: String,
@@ -31,21 +46,64 @@ pub struct IsoReader<R: Read + Seek> {
 
 impl<R: Read + Seek> IsoReader<R> {
     pub fn open(mut reader: R) -> Result<Self> {
-        reader.seek(SeekFrom::Start(16 * SECTOR_SIZE))?;
-        let mut pvd = [0u8; 2048];
-        reader.read_exact(&mut pvd)?;
+        let mut pvd_info: Option<(String, u32, u32)> = None;
+        let mut joliet_root: Option<(u32, u32)> = None;
 
-        if pvd[0] != 1 || &pvd[1..6] != b"CD001" {
-            return Err(VfsError::InvalidIso(
-                "missing ISO9660 Primary Volume Descriptor (CD001) at sector 16".into(),
-            ));
+        let mut sector = 16u64;
+        while sector < 16 + MAX_VOLUME_DESCRIPTORS {
+            reader.seek(SeekFrom::Start(sector * SECTOR_SIZE))?;
+            let mut vd = [0u8; 2048];
+            match reader.read_exact(&mut vd) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && pvd_info.is_some() => {
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            }
+
+            if &vd[1..6] != b"CD001" {
+                if pvd_info.is_some() {
+                    // Minimal synthetic images may place the root directory directly at sector 17
+                    // without a trailing Volume Descriptor Set Terminator.
+                    break;
+                }
+                return Err(VfsError::InvalidIso(
+                    "missing ISO9660 Primary Volume Descriptor (CD001) at sector 16".into(),
+                ));
+            }
+
+            match vd[0] {
+                1 if pvd_info.is_none() => {
+                    let volume_id = String::from_utf8_lossy(&vd[40..72])
+                        .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace())
+                        .to_string();
+                    let root_lba = u32::from_le_bytes(vd[158..162].try_into().unwrap());
+                    let root_size = u32::from_le_bytes(vd[166..170].try_into().unwrap());
+                    pvd_info = Some((volume_id, root_lba, root_size));
+                }
+                2 if joliet_root.is_none() && is_joliet_escape(&vd[88..91]) => {
+                    let root_lba = u32::from_le_bytes(vd[158..162].try_into().unwrap());
+                    let root_size = u32::from_le_bytes(vd[166..170].try_into().unwrap());
+                    if root_size > 0 {
+                        joliet_root = Some((root_lba, root_size));
+                    }
+                }
+                255 => break,
+                _ => {}
+            }
+            sector += 1;
         }
 
-        let volume_id = String::from_utf8_lossy(&pvd[40..72])
-            .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace())
-            .to_string();
-        let root_lba = u32::from_le_bytes(pvd[158..162].try_into().unwrap());
-        let root_size = u32::from_le_bytes(pvd[166..170].try_into().unwrap());
+        let (volume_id, pvd_root_lba, pvd_root_size) = pvd_info.ok_or_else(|| {
+            VfsError::InvalidIso(
+                "missing ISO9660 Primary Volume Descriptor (CD001) at sector 16".into(),
+            )
+        })?;
+
+        let (root_lba, root_size, is_joliet) = match joliet_root {
+            Some((lba, size)) => (lba, size, true),
+            None => (pvd_root_lba, pvd_root_size, false),
+        };
 
         let mut files = BTreeMap::new();
         let mut index_ci = BTreeMap::new();
@@ -54,6 +112,7 @@ impl<R: Read + Seek> IsoReader<R> {
             root_lba,
             root_size,
             "",
+            is_joliet,
             &mut files,
             &mut index_ci,
         )?;
@@ -71,6 +130,7 @@ impl<R: Read + Seek> IsoReader<R> {
         lba: u32,
         length: u32,
         prefix: &str,
+        is_joliet: bool,
         files: &mut BTreeMap<String, UmdFileEntry>,
         index_ci: &mut BTreeMap<String, String>,
     ) -> Result<()> {
@@ -102,8 +162,19 @@ impl<R: Read + Seek> IsoReader<R> {
                 ));
             }
             let name_bytes = &dir_buf[pos + 33..pos + 33 + name_len];
-            if name_bytes != [0x00] && name_bytes != [0x01] {
-                let raw_name = String::from_utf8_lossy(name_bytes);
+            let is_special = name_bytes == [0x00]
+                || name_bytes == [0x01]
+                || (is_joliet && (name_bytes == [0x00, 0x00] || name_bytes == [0x00, 0x01]));
+            if !is_special {
+                let raw_name = if is_joliet {
+                    let units: Vec<u16> = name_bytes
+                        .chunks_exact(2)
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .collect();
+                    String::from_utf16_lossy(&units)
+                } else {
+                    String::from_utf8_lossy(name_bytes).into_owned()
+                };
                 let clean_name = raw_name.split(';').next().unwrap_or(&raw_name);
                 let path = if prefix.is_empty() {
                     clean_name.to_string()
@@ -113,18 +184,42 @@ impl<R: Read + Seek> IsoReader<R> {
 
                 let is_dir = (flags & 0x02) != 0;
                 if is_dir {
-                    Self::walk_dir(reader, ext_lba, ext_len, &path, files, index_ci)?;
+                    Self::walk_dir(reader, ext_lba, ext_len, &path, is_joliet, files, index_ci)?;
                 } else {
+                    let extent = IsoExtent {
+                        lba: ext_lba,
+                        size: u64::from(ext_len),
+                    };
                     let key_ci = path.to_ascii_lowercase();
-                    index_ci.insert(key_ci, path.clone());
-                    files.insert(
-                        path.clone(),
-                        UmdFileEntry {
-                            path,
-                            size: u64::from(ext_len),
-                            lba: Some(ext_lba),
-                        },
-                    );
+                    // ISO9660 Level 3 multi-extent: records with `flags & 0x80` are followed by
+                    // subsequent directory records sharing the same path. Append and accumulate size.
+                    let existing_key = index_ci.get(&key_ci).cloned();
+                    if let Some(existing_key) = existing_key {
+                        if let Some(entry) = files.get_mut(&existing_key) {
+                            if entry.extents.is_empty() {
+                                if let Some(first_lba) = entry.lba {
+                                    entry.extents.push(IsoExtent {
+                                        lba: first_lba,
+                                        size: entry.size,
+                                    });
+                                }
+                            }
+                            entry.extents.push(extent);
+                            entry.size = entry.size.saturating_add(extent.size);
+                        }
+                    } else {
+                        let _is_multi_extent = (flags & 0x80) != 0;
+                        index_ci.insert(key_ci, path.clone());
+                        files.insert(
+                            path.clone(),
+                            UmdFileEntry {
+                                path,
+                                size: extent.size,
+                                lba: Some(extent.lba),
+                                extents: vec![extent],
+                            },
+                        );
+                    }
                 }
             }
             pos += rec_len;
@@ -160,9 +255,6 @@ impl<R: Read + Seek> IsoReader<R> {
             .find(path)
             .ok_or_else(|| VfsError::NotFound(path.to_string()))?
             .clone();
-        let lba = entry
-            .lba
-            .ok_or_else(|| VfsError::InvalidIso("entry missing LBA".into()))?;
         let end = offset
             .checked_add(len as u64)
             .ok_or_else(|| VfsError::OutOfBounds("range overflow".into()))?;
@@ -173,21 +265,119 @@ impl<R: Read + Seek> IsoReader<R> {
             )));
         }
 
-        let abs = u64::from(lba) * SECTOR_SIZE + offset;
-        self.reader.seek(SeekFrom::Start(abs))?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+
+        if entry.extents.len() <= 1 {
+            let lba = entry
+                .extents
+                .first()
+                .map(|e| e.lba)
+                .or(entry.lba)
+                .ok_or_else(|| VfsError::InvalidIso("entry missing LBA".into()))?;
+            let abs = u64::from(lba) * SECTOR_SIZE + offset;
+            self.reader.seek(SeekFrom::Start(abs))?;
+            let mut buf = vec![0u8; len];
+            self.reader.read_exact(&mut buf)?;
+            return Ok(buf);
+        }
+
+        let segments = slice_iso_extents(&entry, offset, len as u64)?;
         let mut buf = vec![0u8; len];
-        self.reader.read_exact(&mut buf)?;
+        let mut written = 0usize;
+        for (abs, seg_len) in segments {
+            let seg_len_usize = seg_len as usize;
+            self.reader.seek(SeekFrom::Start(abs))?;
+            self.reader
+                .read_exact(&mut buf[written..written + seg_len_usize])?;
+            written += seg_len_usize;
+        }
         Ok(buf)
     }
 }
 
-/// Bounded `Read + Seek` view over a byte range inside an ISO9660 file or extracted host file.
+fn is_joliet_escape(esc: &[u8]) -> bool {
+    matches!(esc, b"%/@" | b"%/C" | b"%/E")
+}
+
+/// Maps logical byte range `[offset..offset+len)` of an ISO entry into `(abs_iso_offset, seg_len)`
+/// segments spanning one or more `IsoExtent`s.
+fn slice_iso_extents(entry: &UmdFileEntry, offset: u64, len: u64) -> Result<Vec<(u64, u64)>> {
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| VfsError::OutOfBounds("range overflow".into()))?;
+    if end > entry.size {
+        return Err(VfsError::OutOfBounds(format!(
+            "{}: requested [{}..{}] exceeds file size {}",
+            entry.path, offset, end, entry.size
+        )));
+    }
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+
+    let fallback;
+    let extents: &[IsoExtent] = if !entry.extents.is_empty() {
+        &entry.extents
+    } else {
+        let lba = entry
+            .lba
+            .ok_or_else(|| VfsError::InvalidIso("entry missing LBA".into()))?;
+        fallback = [IsoExtent {
+            lba,
+            size: entry.size,
+        }];
+        &fallback
+    };
+
+    let mut segments = Vec::new();
+    let mut ext_start = 0u64;
+    let mut covered = 0u64;
+    for ext in extents {
+        let ext_end = ext_start.saturating_add(ext.size);
+        if ext_end > offset && ext_start < end {
+            let ov_start = offset.max(ext_start);
+            let ov_end = end.min(ext_end);
+            let seg_len = ov_end - ov_start;
+            let abs = u64::from(ext.lba) * SECTOR_SIZE + (ov_start - ext_start);
+            segments.push((abs, seg_len));
+            covered += seg_len;
+        }
+        ext_start = ext_end;
+        if ext_start >= end {
+            break;
+        }
+    }
+
+    if covered != len {
+        return Err(VfsError::InvalidIso(format!(
+            "{}: extents cover {covered} of {len} requested bytes",
+            entry.path
+        )));
+    }
+    Ok(segments)
+}
+
+enum RangeLayout {
+    Single {
+        base: u64,
+    },
+    Multi {
+        /// Ordered `(abs_file_offset, seg_len)` slices covering `[0..len)`.
+        segments: Vec<(u64, u64)>,
+        needs_seek: bool,
+    },
+}
+
+/// Bounded `Read + Seek` view over a byte range inside an ISO9660 file (including multi-extent
+/// Level 3 files) or extracted host file.
 ///
 /// Allows streaming large archives (`resource.dat`, `INSDIR/RES.DAT`, `.afs`, `.awb`, `.pmf`)
 /// directly from disc without loading the whole file into RAM.
 pub struct UmdRangeReader {
     file: File,
-    base: u64,
+    layout: RangeLayout,
     len: u64,
     pos: u64,
 }
@@ -197,7 +387,27 @@ impl UmdRangeReader {
         file.seek(SeekFrom::Start(base))?;
         Ok(Self {
             file,
-            base,
+            layout: RangeLayout::Single { base },
+            len,
+            pos: 0,
+        })
+    }
+
+    pub fn new_multi(mut file: File, segments: Vec<(u64, u64)>) -> Result<Self> {
+        if segments.len() == 1 {
+            let (base, len) = segments[0];
+            return Self::new(file, base, len);
+        }
+        let len: u64 = segments.iter().map(|&(_, s)| s).sum();
+        if let Some(&(first_abs, _)) = segments.first() {
+            file.seek(SeekFrom::Start(first_abs))?;
+        }
+        Ok(Self {
+            file,
+            layout: RangeLayout::Multi {
+                segments,
+                needs_seek: false,
+            },
             len,
             pos: 0,
         })
@@ -215,13 +425,56 @@ impl UmdRangeReader {
 impl Read for UmdRangeReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let remaining = self.len.saturating_sub(self.pos);
-        if remaining == 0 {
+        if remaining == 0 || buf.is_empty() {
             return Ok(0);
         }
-        let to_read = (buf.len() as u64).min(remaining) as usize;
-        let n = self.file.read(&mut buf[..to_read])?;
-        self.pos += n as u64;
-        Ok(n)
+
+        match &mut self.layout {
+            RangeLayout::Single { .. } => {
+                let to_read = (buf.len() as u64).min(remaining) as usize;
+                let n = self.file.read(&mut buf[..to_read])?;
+                self.pos += n as u64;
+                Ok(n)
+            }
+            RangeLayout::Multi {
+                segments,
+                needs_seek,
+            } => {
+                let mut total = 0usize;
+                while total < buf.len() && self.pos < self.len {
+                    let mut seg_start = 0u64;
+                    let mut found = None;
+                    for &(abs, seg_len) in segments.iter() {
+                        let seg_end = seg_start + seg_len;
+                        if self.pos < seg_end {
+                            found = Some((abs, seg_start, seg_end));
+                            break;
+                        }
+                        seg_start = seg_end;
+                    }
+                    let Some((abs, seg_start, seg_end)) = found else {
+                        break;
+                    };
+                    let off_in_seg = self.pos - seg_start;
+                    if *needs_seek || (off_in_seg == 0 && total > 0) {
+                        self.file.seek(SeekFrom::Start(abs + off_in_seg))?;
+                        *needs_seek = false;
+                    }
+                    let seg_rem = seg_end - self.pos;
+                    let want = ((buf.len() - total) as u64).min(seg_rem) as usize;
+                    let n = self.file.read(&mut buf[total..total + want])?;
+                    if n == 0 {
+                        break;
+                    }
+                    self.pos += n as u64;
+                    total += n;
+                    if self.pos == seg_end && self.pos < self.len {
+                        *needs_seek = true;
+                    }
+                }
+                Ok(total)
+            }
+        }
     }
 }
 
@@ -241,10 +494,20 @@ impl Seek for UmdRangeReader {
         let new_pos = u64::try_from(target).map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek offset overflow")
         })?;
-        let abs = self.base.checked_add(new_pos).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "absolute offset overflow")
-        })?;
-        self.file.seek(SeekFrom::Start(abs))?;
+        match &mut self.layout {
+            RangeLayout::Single { base } => {
+                let abs = base.checked_add(new_pos).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "absolute offset overflow",
+                    )
+                })?;
+                self.file.seek(SeekFrom::Start(abs))?;
+            }
+            RangeLayout::Multi { needs_seek, .. } => {
+                *needs_seek = true;
+            }
+        }
         self.pos = new_pos;
         Ok(new_pos)
     }
@@ -333,21 +596,14 @@ impl UmdSource {
                 let entry = reader
                     .find(path)
                     .ok_or_else(|| VfsError::NotFound(path.to_string()))?;
-                let lba = entry
-                    .lba
-                    .ok_or_else(|| VfsError::InvalidIso("entry missing LBA".into()))?;
-                let end = offset
-                    .checked_add(len)
-                    .ok_or_else(|| VfsError::OutOfBounds("range overflow".into()))?;
-                if end > entry.size {
-                    return Err(VfsError::OutOfBounds(format!(
-                        "{}: requested [{}..{}] exceeds file size {}",
-                        entry.path, offset, end, entry.size
-                    )));
-                }
-                let abs = u64::from(lba) * SECTOR_SIZE + offset;
+                let segments = slice_iso_extents(entry, offset, len)?;
                 let file = File::open(iso_path)?;
-                UmdRangeReader::new(file, abs, len)
+                if segments.len() == 1 {
+                    let (abs, seg_len) = segments[0];
+                    UmdRangeReader::new(file, abs, seg_len)
+                } else {
+                    UmdRangeReader::new_multi(file, segments)
+                }
             }
             Self::Directory {
                 root,
@@ -457,6 +713,7 @@ fn walk_host_dir(
                     path: rel,
                     size: meta.len(),
                     lba: None,
+                    extents: Vec::new(),
                 },
             );
         }
@@ -525,5 +782,132 @@ mod tests {
             reader.read_range("/UMD_DATA.BIN", 0, 10).unwrap(),
             b"ULJS-00358"
         );
+    }
+
+    fn encode_utf16be(s: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(s.len() * 2);
+        for u in s.encode_utf16() {
+            out.extend_from_slice(&u.to_be_bytes());
+        }
+        out
+    }
+
+    fn build_iso_dir_record_with_flags(lba: u32, size: u32, flags: u8, name: &[u8]) -> Vec<u8> {
+        let mut rec_len = 33 + name.len();
+        if rec_len % 2 == 1 {
+            rec_len += 1;
+        }
+        let mut rec = vec![0u8; rec_len];
+        rec[0] = rec_len as u8;
+        rec[2..6].copy_from_slice(&lba.to_le_bytes());
+        rec[6..10].copy_from_slice(&lba.to_be_bytes());
+        rec[10..14].copy_from_slice(&size.to_le_bytes());
+        rec[14..18].copy_from_slice(&size.to_be_bytes());
+        rec[25] = flags;
+        rec[32] = name.len() as u8;
+        rec[33..33 + name.len()].copy_from_slice(name);
+        rec
+    }
+
+    #[test]
+    fn reads_joliet_svd_and_multi_extent_file_across_range_reader() {
+        // Sectors: 0..16 zero, 16 PVD, 17 Joliet SVD, 18 terminator,
+        // 19 PVD root, 20 Joliet root, 21..22 extent 1 (3000 bytes), 23..24 extent 2 (2500 bytes)
+        let mut iso = vec![0u8; 25 * 2048];
+
+        // PVD at sector 16
+        let pvd = &mut iso[16 * 2048..17 * 2048];
+        pvd[0] = 1;
+        pvd[1..6].copy_from_slice(b"CD001");
+        pvd[40..47].copy_from_slice(b"PS3TEST");
+        let pvd_root = build_iso_dir_record_with_flags(19, 2048, 0x02, &[0x00]);
+        pvd[156..156 + pvd_root.len()].copy_from_slice(&pvd_root);
+
+        // Joliet SVD (UCS-2 Level 3: %/E) at sector 17
+        let svd = &mut iso[17 * 2048..18 * 2048];
+        svd[0] = 2;
+        svd[1..6].copy_from_slice(b"CD001");
+        svd[88..91].copy_from_slice(b"%/E");
+        let joliet_root = build_iso_dir_record_with_flags(20, 2048, 0x02, &[0x00]);
+        svd[156..156 + joliet_root.len()].copy_from_slice(&joliet_root);
+
+        // Terminator at sector 18
+        let term = &mut iso[18 * 2048..19 * 2048];
+        term[0] = 255;
+        term[1..6].copy_from_slice(b"CD001");
+
+        // Joliet root dir at sector 20 with a 2-extent file named "RESOURCE.DAT;1"
+        let jname = encode_utf16be("RESOURCE.DAT;1");
+        let mut dir = Vec::new();
+        dir.extend_from_slice(&build_iso_dir_record_with_flags(20, 2048, 0x02, &[0x00]));
+        dir.extend_from_slice(&build_iso_dir_record_with_flags(20, 2048, 0x02, &[0x01]));
+        dir.extend_from_slice(&build_iso_dir_record_with_flags(21, 3000, 0x80, &jname));
+        dir.extend_from_slice(&build_iso_dir_record_with_flags(23, 2500, 0x00, &jname));
+        iso[20 * 2048..20 * 2048 + dir.len()].copy_from_slice(&dir);
+
+        // Fill deterministic payload across non-contiguous extents
+        let mut expected = vec![0u8; 5500];
+        for (i, b) in expected.iter_mut().enumerate() {
+            *b = ((i * 37 + 13) & 0xFF) as u8;
+        }
+        iso[21 * 2048..21 * 2048 + 3000].copy_from_slice(&expected[..3000]);
+        iso[23 * 2048..23 * 2048 + 2500].copy_from_slice(&expected[3000..]);
+
+        // Test IsoReader in-memory
+        let mut reader = IsoReader::open(Cursor::new(&iso)).unwrap();
+        assert_eq!(reader.volume_id(), "PS3TEST");
+        let entry = reader.find("resource.dat").unwrap();
+        assert_eq!(entry.size, 5500);
+        assert_eq!(entry.lba, Some(21));
+        assert_eq!(
+            entry.extents,
+            vec![
+                IsoExtent {
+                    lba: 21,
+                    size: 3000
+                },
+                IsoExtent {
+                    lba: 23,
+                    size: 2500
+                },
+            ]
+        );
+        assert_eq!(reader.read_file("RESOURCE.DAT").unwrap(), expected);
+        // Range strictly crossing the extent boundary [2900..3200)
+        assert_eq!(
+            reader.read_range("RESOURCE.DAT", 2900, 300).unwrap(),
+            &expected[2900..3200]
+        );
+
+        // Test UmdSource::open_range_reader + Seek across multi-extent boundary on disk
+        let tmp = std::env::temp_dir().join(format!(
+            "ogw_multi_extent_test_{}_{}.iso",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&tmp, &iso).unwrap();
+        let src = UmdSource::open(&tmp).unwrap();
+        let mut rr = src.open_range_reader("RESOURCE.DAT", 2800, 600).unwrap();
+        assert_eq!(rr.len(), 600);
+        let mut whole = Vec::new();
+        rr.read_to_end(&mut whole).unwrap();
+        assert_eq!(whole, &expected[2800..3400]);
+
+        // Seek backwards across boundary and read again
+        rr.seek(SeekFrom::Start(150)).unwrap();
+        let mut slice = [0u8; 150];
+        rr.read_exact(&mut slice).unwrap();
+        assert_eq!(&slice, &expected[2950..3100]);
+
+        // Seek from end
+        rr.seek(SeekFrom::End(-100)).unwrap();
+        let mut tail = [0u8; 100];
+        rr.read_exact(&mut tail).unwrap();
+        assert_eq!(&tail, &expected[3300..3400]);
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

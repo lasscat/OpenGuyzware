@@ -2,17 +2,17 @@ use std::collections::{BTreeMap, HashMap};
 
 use ogw_script::{
     decode_shift_jis, yakusoku_speaker_name, AnoKeyTable, AnoMapTable, AnoMesTable, AnoScript,
-    AnoUvTable, CharaNameEntry, CharaNameTable, DialogueLine, EnvPspConfig, FlistDir,
+    AnoUvTable, CharaNameEntry, CharaNameTable, DialogueLine, EnvPspConfig, EventListCsv, FlistDir,
     HaganaiMapCsv, HaganaiMapSettings, HennekoAlbumList, HennekoCharaFaceTable, HennekoCharaLinq,
     HennekoFlowchartCsv, HennekoManpuMap, HennekoMapSelectCsv, HennekoNameTable,
     HennekoNekogamiCsv, IrScript, ItemListEntry, ItemListTable, LayerImageCmd,
-    LoadScriptImageTable, ObjScript, ObjV1Script, OokamiActpedia, OokamiActpediaLayout,
+    LoadScriptImageTable, ModelCsv, ObjScript, ObjV1Script, OokamiActpedia, OokamiActpediaLayout,
     OokamiActpediaLinks, OokamiActpediaMap, OokamiAlbumList, PlaceNameTable, PortraitOp,
-    ScriptError, ScriptList, ScriptListEntry, ScriptVm, SeList, SsbScript, TmkMapData,
-    ToaruAlbumTable, Utf16Table, Utf8Table, VlFlagTable, VmHost, VmYield, VoicePack, Zz1Table,
-    Zz2Table, Zz3Table,
+    SceneListCsv, ScriptError, ScriptList, ScriptListEntry, ScriptVm, SeList, SsbScript,
+    TmkMapData, ToaruAlbumTable, Utf16Table, Utf8Table, VlFlagTable, VmHost, VmYield, VoicePack,
+    Zz1Table, Zz2Table, Zz3Table,
 };
-use ogw_vfs::{maybe_gunzip, CpkArchive, EngineGeneration, MountedVfs, SeekmapEntry};
+use ogw_vfs::{maybe_gunzip, CpkArchive, EngineGeneration, GpdaArchive, MountedVfs, SeekmapEntry};
 
 use crate::fingerprint::{EngineError, Result};
 
@@ -74,6 +74,51 @@ pub fn ookami_speaker_name(speaker_id: i16) -> Option<&'static str> {
         61..=65 => Some("俊一郎"),
         66 => Some("つぐみ"),
         67..=68 => Some("臓"),
+        _ => None,
+    }
+}
+
+/// Maps Gen 3.0 (*Oreimo Happy End*, `BLJS-10238` / `NPJB-00412`) `OP 100::speaker_id`
+/// main character IDs to their display names (with `OP 1008` `CH_<PREFIX>` fallback in `SceneHost`).
+pub fn gen3_speaker_name(speaker_id: i16) -> Option<&'static str> {
+    match speaker_id {
+        0 => Some("京介"),
+        1 => Some("桐乃"),
+        2 => Some("黒猫"),
+        3 => Some("あやせ"),
+        4 => Some("加奈子"),
+        5 => Some("麻奈実"),
+        6 => Some("沙織"),
+        7 => Some("赤城"),
+        8 => Some("瀬菜"),
+        9 => Some("珠希"),
+        10 => Some("日向"),
+        _ => None,
+    }
+}
+
+/// Derives a clean Japanese speaker name from a Gen 3.0 `script_character.dat` entry name
+/// (e.g. `"CH_KIR_..."` -> `"桐乃"`, `"CH_KUR_..."` -> `"黒猫"`).
+pub fn gen3_speaker_name_from_asset(asset_name: &str) -> Option<&'static str> {
+    let up = asset_name.to_ascii_uppercase();
+    let stem = up.strip_prefix("CH_").unwrap_or(&up);
+    let prefix = stem.split(['_', '.']).next().unwrap_or(stem);
+    match prefix {
+        "KYO" | "KYOUSUKE" => Some("京介"),
+        "KIR" | "KIRINO" => Some("桐乃"),
+        "KUR" | "KURONEKO" => Some("黒猫"),
+        "AYA" | "AYASE" => Some("あやせ"),
+        "KAN" | "KANAKO" => Some("加奈子"),
+        "MAN" | "MANAMI" => Some("麻奈実"),
+        "SAO" | "SAORI" => Some("沙織"),
+        "AKA" | "AKAGI" => Some("赤城"),
+        "SEN" | "SENA" => Some("瀬菜"),
+        "TAM" | "TAMAKI" => Some("珠希"),
+        "HIN" | "HINATA" => Some("日向"),
+        "MER" | "MERURU" => Some("メルル"),
+        "KOU" | "KOUHEI" => Some("コウヘイ"),
+        "GEN" => Some("父"),
+        "MOT" | "YOS" => Some("母"),
         _ => None,
     }
 }
@@ -140,6 +185,16 @@ pub struct DiscTextTables {
     pub toaru_map_data: Option<TmkMapData>,
     /// `CpkSsb` (*Toaru Ensemble*) `albumData.bin` (99 gallery entries).
     pub toaru_album_table: Option<ToaruAlbumTable>,
+    /// Gen 3.0 (*Oreimo Happy End*) `bgm.txt` track labels indexed by `OP 600` track ID.
+    pub gen3_bgm_list: Vec<String>,
+    /// Gen 3.0 `voice.txt` voice clip labels indexed by voice ID.
+    pub gen3_voice_list: Vec<String>,
+    /// Gen 3.0 `scene_list.csv` (192 route/scene flowchart entries).
+    pub gen3_scene_list: Option<SceneListCsv>,
+    /// Gen 3.0 `model.csv` (costume -> 3D `.phyre` bundle mappings).
+    pub gen3_model_csv: Option<ModelCsv>,
+    /// Gen 3.0 `EventList_01..05.csv` calendar event tables.
+    pub gen3_event_lists: Vec<EventListCsv>,
 }
 
 /// Resolved script location (seekmap entry or Gen 1.0 loose UMD path) and optional voicepack.
@@ -221,9 +276,9 @@ impl<'a> VfsScriptHost<'a> {
         } else {
             let first = vfs.first_dat()?;
             let script_gpda = first.open_nested("script")?;
-            let z1 = Zz1Table::parse(script_gpda.read_raw("zz1.tmp")?)?;
-            let z2 = Zz2Table::parse(script_gpda.read_raw("zz2.tmp")?)?;
-            let z3 = Zz3Table::parse(script_gpda.read_raw("zz3.tmp")?)?;
+            let z1 = Zz1Table::parse(&script_gpda.read_decompressed("zz1.tmp")?)?;
+            let z2 = Zz2Table::parse(&script_gpda.read_decompressed("zz2.tmp")?)?;
+            let z3 = Zz3Table::parse(&script_gpda.read_decompressed("zz3.tmp")?)?;
             (z1, z2, z3)
         };
 
@@ -287,21 +342,42 @@ impl<'a> VfsScriptHost<'a> {
         self.resolved_scripts.get(entry.script_id)
     }
 
-    /// Reads and parses the Gen 1.1–2.1 `.obj` bytecode for `script_id`.
+    /// Reads and parses the Gen 1.1–3.0 `.obj` bytecode for `script_id`.
     pub fn parse_obj(&mut self, script_id: usize) -> Result<ObjScript> {
-        let entry = self
-            .resolved_scripts
-            .get(script_id)
-            .ok_or_else(|| {
+        let (entry, stem) = {
+            let r = self.resolved_scripts.get(script_id).ok_or_else(|| {
                 EngineError::Script(ScriptError::VmError(format!(
                     "script_id {script_id} out of bounds (count={})",
                     self.resolved_scripts.len()
                 )))
-            })?
-            .obj_entry
-            .clone();
+            })?;
+            (r.obj_entry.clone(), r.stem.clone())
+        };
         let raw = self.vfs.read_seekmap_entry(&entry)?;
-        Ok(ObjScript::parse(&raw, self.generation)?)
+        let dec = maybe_gunzip(&raw)?;
+        if GpdaArchive::is_gpda(&dec) {
+            let gpda = GpdaArchive::parse(&dec)?;
+            let want_gz = format!("{stem}.obj.gz");
+            let want_obj = format!("{stem}.obj");
+            let obj_idx = gpda
+                .entries()
+                .iter()
+                .position(|e| {
+                    e.name.eq_ignore_ascii_case(&want_gz)
+                        || e.name.eq_ignore_ascii_case(&want_obj)
+                        || e.name.to_ascii_lowercase().ends_with(".obj.gz")
+                        || e.name.to_ascii_lowercase().ends_with(".obj")
+                })
+                .ok_or_else(|| {
+                    EngineError::Vfs(ogw_vfs::VfsError::NotFound(format!(
+                        "nested .obj inside {}",
+                        entry.path
+                    )))
+                })?;
+            let obj_bytes = maybe_gunzip(gpda.entry_bytes(obj_idx)?)?;
+            return Ok(ObjScript::parse(&obj_bytes, self.generation)?);
+        }
+        Ok(ObjScript::parse(&dec, self.generation)?)
     }
 
     /// Reads and parses a Gen 1.0 `OBJ\0` loose script (`data/script/s_*.dat`) for `script_id`.
@@ -378,13 +454,32 @@ impl<'a> VfsScriptHost<'a> {
 
     /// Reads and parses the companion voicepack (`<script>.dat.gz` or `001voicepack.gz`) for `script_id`.
     pub fn parse_voicepack(&mut self, script_id: usize) -> Result<Option<VoicePack>> {
-        let vp_entry = self
-            .resolved_scripts
-            .get(script_id)
-            .and_then(|r| r.voicepack_entry.clone());
+        let (vp_entry, stem) = match self.resolved_scripts.get(script_id) {
+            Some(r) => (r.voicepack_entry.clone(), r.stem.clone()),
+            None => return Ok(None),
+        };
         match vp_entry {
             Some(entry) => {
                 let raw = self.vfs.read_seekmap_entry(&entry)?;
+                if self.generation == EngineGeneration::Gen3_0 && GpdaArchive::is_gpda(&raw) {
+                    if let Ok(gpda) = GpdaArchive::parse(&raw) {
+                        let want_gz = format!("{stem}.dat.gz");
+                        if let Some((idx, _)) =
+                            gpda.entries()
+                                .iter()
+                                .enumerate()
+                                .find(|(_, e)| e.name.eq_ignore_ascii_case(&want_gz))
+                                .or_else(|| {
+                                    gpda.entries().iter().enumerate().find(|(_, e)| {
+                                        e.name.to_ascii_lowercase().ends_with(".dat.gz")
+                                    })
+                                })
+                        {
+                            let inner = gpda.entry_bytes(idx)?;
+                            return Ok(Some(VoicePack::parse(inner)?));
+                        }
+                    }
+                }
                 Ok(Some(VoicePack::parse(&raw)?))
             }
             None => Ok(None),
@@ -428,6 +523,14 @@ impl<'a> VfsScriptHost<'a> {
         if self.generation == EngineGeneration::Gen2_2 {
             if let Some(found) = self.tables.script_list.find("A_K00_prologue") {
                 return found.script_id;
+            }
+            return 0;
+        }
+        if self.generation == EngineGeneration::Gen3_0 {
+            for cand in ["APR_NONE0000", "BST_KIRI0000"] {
+                if let Some(found) = self.tables.script_list.find(cand) {
+                    return found.script_id;
+                }
             }
             return 0;
         }
@@ -838,6 +941,11 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
             ano_uv_table: None,
             toaru_map_data: None,
             toaru_album_table: None,
+            gen3_bgm_list: Vec::new(),
+            gen3_voice_list: Vec::new(),
+            gen3_scene_list: None,
+            gen3_model_csv: None,
+            gen3_event_lists: Vec::new(),
         });
     }
 
@@ -934,6 +1042,11 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
             ano_uv_table,
             toaru_map_data: None,
             toaru_album_table: None,
+            gen3_bgm_list: Vec::new(),
+            gen3_voice_list: Vec::new(),
+            gen3_scene_list: None,
+            gen3_model_csv: None,
+            gen3_event_lists: Vec::new(),
         });
     }
 
@@ -1061,6 +1174,11 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
             ano_uv_table: None,
             toaru_map_data,
             toaru_album_table,
+            gen3_bgm_list: Vec::new(),
+            gen3_voice_list: Vec::new(),
+            gen3_scene_list: None,
+            gen3_model_csv: None,
+            gen3_event_lists: Vec::new(),
         });
     }
 
@@ -1107,24 +1225,29 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
         henneko_manpu_map,
         henneko_flowcharts,
         mut henneko_album_list,
+        gen3_bgm_list,
+        gen3_voice_list,
+        gen3_scene_list,
+        gen3_model_csv,
+        gen3_event_lists,
     ) = {
         let first = vfs.first_dat()?;
         let text_gpda = first.open_nested("text")?;
 
-        let read_opt = |names: &[&str]| -> Option<&[u8]> {
+        let read_opt = |names: &[&str]| -> Option<Vec<u8>> {
             for name in names {
-                if let Ok(raw) = text_gpda.read_raw(name) {
-                    return Some(raw);
+                if let Ok(dec) = text_gpda.read_decompressed(name) {
+                    return Some(dec);
                 }
             }
             None
         };
 
         let utf8_table = read_opt(&["utf8.txt.gz", "utf8.txt"])
-            .map(Utf8Table::parse)
+            .map(|b| Utf8Table::parse(&b))
             .transpose()?;
         let utf16_table = read_opt(&["utf16.txt.gz", "utf16.txt"])
-            .map(Utf16Table::parse)
+            .map(|b| Utf16Table::parse(&b))
             .transpose()?;
 
         let script_list_raw = read_opt(&[
@@ -1139,16 +1262,16 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
                 reason: "neither scriptname.txt nor scriptlist.txt found in first.dat/text".into(),
             })
         })?;
-        let script_list = ScriptList::parse(script_list_raw)?;
+        let script_list = ScriptList::parse(&script_list_raw)?;
 
         let chara_names = read_opt(&["charaname.txt.gz", "charaname.txt"])
-            .map(CharaNameTable::parse)
+            .map(|b| CharaNameTable::parse(&b))
             .transpose()?;
         let place_names = read_opt(&["placename.txt.gz", "placename.txt"])
-            .map(PlaceNameTable::parse)
+            .map(|b| PlaceNameTable::parse(&b))
             .transpose()?;
         let se_list = read_opt(&["selist.txt.gz", "selist.txt"])
-            .map(SeList::parse)
+            .map(|b| SeList::parse(&b))
             .transpose()?;
         // On Gen 2.0c (*Haganai Portable*), `first.dat/text.dat/loadscriptimage.csv.gz` is an
         // uncleaned Oreimo 1 leftover (300 lines vs 674 Haganai scripts) — ignore it.
@@ -1156,44 +1279,44 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
             None
         } else {
             read_opt(&["loadscriptimage.csv.gz", "loadscriptimage.csv"])
-                .map(LoadScriptImageTable::parse)
+                .map(|b| LoadScriptImageTable::parse(&b))
                 .transpose()?
         };
         let item_list = read_opt(&["ItemList.csv.gz", "ItemList.csv"])
-            .map(ItemListTable::parse)
+            .map(|b| ItemListTable::parse(&b))
             .transpose()?;
-        let vl_flags = read_opt(&["vl_flg.txt.gz", "vl_flg.txt"])
-            .map(VlFlagTable::parse)
+        let vl_flags = read_opt(&["vl_flg.txt.gz", "vl_flg.txt", "vl_flg.h"])
+            .map(|b| VlFlagTable::parse(&b))
             .transpose()?;
         // Gen 1.1b (*Ookami Kakushi*) Actpedia & album tables
         let ookami_actpedia =
-            read_opt(&["ap.dat.gz", "ap.dat"]).and_then(|b| OokamiActpedia::parse(b).ok());
+            read_opt(&["ap.dat.gz", "ap.dat"]).and_then(|b| OokamiActpedia::parse(&b).ok());
         let ookami_actpedia_layout = read_opt(&["actpedia.txt.gz", "actpedia.txt"])
-            .and_then(|b| OokamiActpediaLayout::parse(b).ok());
+            .and_then(|b| OokamiActpediaLayout::parse(&b).ok());
         let ookami_actpedia_links = read_opt(&["actpedialinklist.txt.gz", "actpedialinklist.txt"])
-            .and_then(|b| OokamiActpediaLinks::parse(b).ok());
-        let ookami_actpedia_map =
-            read_opt(&["apmap.dat.gz", "apmap.dat"]).and_then(|b| OokamiActpediaMap::parse(b).ok());
+            .and_then(|b| OokamiActpediaLinks::parse(&b).ok());
+        let ookami_actpedia_map = read_opt(&["apmap.dat.gz", "apmap.dat"])
+            .and_then(|b| OokamiActpediaMap::parse(&b).ok());
         let ookami_album_list = if generation == EngineGeneration::Gen1_1b {
             read_opt(&["albumlist.txt.gz", "albumlist.txt"])
-                .and_then(|b| OokamiAlbumList::parse(b).ok())
+                .and_then(|b| OokamiAlbumList::parse(&b).ok())
         } else {
             None
         };
         // Gen 2.2 (*Henneko*) text/CSV tables (absent on earlier generations)
         let henneko_names =
-            read_opt(&["Name.csv", "name.csv"]).and_then(|b| HennekoNameTable::parse(b).ok());
+            read_opt(&["Name.csv", "name.csv"]).and_then(|b| HennekoNameTable::parse(&b).ok());
         let henneko_chara_faces =
-            read_opt(&["chara_face.txt"]).and_then(|b| HennekoCharaFaceTable::parse(b).ok());
+            read_opt(&["chara_face.txt"]).and_then(|b| HennekoCharaFaceTable::parse(&b).ok());
         let henneko_chara_linq = read_opt(&["CharaLinqData.txt", "charalinqdata.txt"])
-            .and_then(|b| HennekoCharaLinq::parse(b).ok());
+            .and_then(|b| HennekoCharaLinq::parse(&b).ok());
         let henneko_manpu_map =
-            read_opt(&["ManpMap.csv", "manpmap.csv"]).and_then(|b| HennekoManpuMap::parse(b).ok());
+            read_opt(&["ManpMap.csv", "manpmap.csv"]).and_then(|b| HennekoManpuMap::parse(&b).ok());
         let mut henneko_flowcharts = Vec::new();
         for i in 0..=6 {
             let name = format!("flowchart_data_c{i:02}.csv");
             if let Some(raw) = read_opt(&[&name]) {
-                if let Ok(parsed) = HennekoFlowchartCsv::parse(raw) {
+                if let Ok(parsed) = HennekoFlowchartCsv::parse(&raw) {
                     henneko_flowcharts.push(parsed);
                 }
             }
@@ -1211,6 +1334,37 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
         } else {
             None
         };
+        // Gen 3.0 (*Oreimo Happy End*) text/CSV metadata tables
+        let gen3_bgm_list = read_opt(&["bgm.txt"])
+            .map(|b| {
+                decode_shift_jis(&b)
+                    .lines()
+                    .map(|l| l.trim_end_matches('\r').trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let gen3_voice_list = read_opt(&["voice.txt"])
+            .map(|b| {
+                decode_shift_jis(&b)
+                    .lines()
+                    .map(|l| l.trim_end_matches('\r').trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let gen3_scene_list =
+            read_opt(&["scene_list.csv"]).and_then(|b| SceneListCsv::parse(&b).ok());
+        let gen3_model_csv = read_opt(&["model.csv"]).and_then(|b| ModelCsv::parse(&b).ok());
+        let mut gen3_event_lists = Vec::new();
+        for i in 1..=5 {
+            let name = format!("EventList_{i:02}.csv");
+            if let Some(raw) = read_opt(&[&name]) {
+                if let Ok(parsed) = EventListCsv::parse(&raw) {
+                    gen3_event_lists.push(parsed);
+                }
+            }
+        }
         (
             utf8_table,
             utf16_table,
@@ -1232,6 +1386,11 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
             henneko_manpu_map,
             henneko_flowcharts,
             henneko_album_list,
+            gen3_bgm_list,
+            gen3_voice_list,
+            gen3_scene_list,
+            gen3_model_csv,
+            gen3_event_lists,
         )
     };
 
@@ -1398,6 +1557,11 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
         ano_uv_table: None,
         toaru_map_data: None,
         toaru_album_table: None,
+        gen3_bgm_list,
+        gen3_voice_list,
+        gen3_scene_list,
+        gen3_model_csv,
+        gen3_event_lists,
     })
 }
 
@@ -1699,10 +1863,22 @@ pub fn resolve_disc_scripts(
         .ok_or_else(|| EngineError::Vfs(ogw_vfs::VfsError::NotFound("seekmap".into())))?;
 
     // Index all `.obj.gz` leaf entries by normalized stem and all sibling companion voicepacks by parent dir.
+    // On Gen 3.0 (`RESOURCE.DAT/script.dat/<STEM>.dat`), also index nested script GPDA containers.
     let mut obj_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
     let mut vp_by_parent: HashMap<String, SeekmapEntry> = HashMap::new();
+    let mut gen3_script_dat_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
 
-    for entry in map.leaf_entries() {
+    for entry in &map.entries {
+        if entry.child_count.is_some() {
+            let path_low = entry.path.to_ascii_lowercase();
+            let low = entry.name.to_ascii_lowercase();
+            if path_low.contains("script.dat/") && low.ends_with(".dat") && entry.depth == 2 {
+                if let Some(stem) = low.strip_suffix(".dat") {
+                    gen3_script_dat_by_stem.insert(stem.to_string(), entry.clone());
+                }
+            }
+            continue;
+        }
         let low = entry.name.to_ascii_lowercase();
         let parent = entry
             .path
@@ -1725,37 +1901,56 @@ pub fn resolve_disc_scripts(
             || (low.ends_with(".dat.gz") && parent.contains("script"))
         {
             vp_by_parent.insert(parent, entry.clone());
+        } else if vfs.features().generation == EngineGeneration::Gen3_0
+            && parent.ends_with("script.dat")
+            && low.ends_with(".dat")
+        {
+            if let Some(stem) = low.strip_suffix(".dat") {
+                gen3_script_dat_by_stem.insert(stem.to_string(), entry.clone());
+            }
         }
     }
 
     let mut resolved = Vec::with_capacity(script_list.entries.len());
     for s in &script_list.entries {
         let key = s.stem.to_ascii_lowercase();
-        let obj_entry = obj_by_stem
+        if let Some(obj_entry) = obj_by_stem
             .get(&key)
             .or_else(|| obj_by_stem.get(key.trim_start_matches('_')))
             .cloned()
-            .ok_or_else(|| {
-                EngineError::Vfs(ogw_vfs::VfsError::NotFound(format!(
-                    "script .obj.gz for {} (script_id={})",
-                    s.stem, s.script_id
-                )))
-            })?;
+        {
+            let parent = obj_entry
+                .path
+                .rsplit_once('/')
+                .map(|(p, _)| p.to_ascii_lowercase())
+                .unwrap_or_default();
+            let voicepack_entry = vp_by_parent.get(&parent).cloned();
 
-        let parent = obj_entry
-            .path
-            .rsplit_once('/')
-            .map(|(p, _)| p.to_ascii_lowercase())
-            .unwrap_or_default();
-        let voicepack_entry = vp_by_parent.get(&parent).cloned();
-
-        resolved.push(ResolvedScriptEntry {
-            script_id: s.script_id,
-            stem: s.stem.clone(),
-            obj_entry,
-            voicepack_entry,
-            loose_umd_path: None,
-        });
+            resolved.push(ResolvedScriptEntry {
+                script_id: s.script_id,
+                stem: s.stem.clone(),
+                obj_entry,
+                voicepack_entry,
+                loose_umd_path: None,
+            });
+        } else if let Some(bundle_entry) = gen3_script_dat_by_stem
+            .get(&key)
+            .or_else(|| gen3_script_dat_by_stem.get(key.trim_start_matches('_')))
+            .cloned()
+        {
+            resolved.push(ResolvedScriptEntry {
+                script_id: s.script_id,
+                stem: s.stem.clone(),
+                obj_entry: bundle_entry.clone(),
+                voicepack_entry: Some(bundle_entry),
+                loose_umd_path: None,
+            });
+        } else {
+            return Err(EngineError::Vfs(ogw_vfs::VfsError::NotFound(format!(
+                "script .obj.gz for {} (script_id={})",
+                s.stem, s.script_id
+            ))));
+        }
     }
 
     Ok(resolved)

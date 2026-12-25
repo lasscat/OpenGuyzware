@@ -1,9 +1,12 @@
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use ogw_vfs::MountedVfs;
-use ogw_video::{wrap_psp_atrac3plus_as_oma, PsmfDemuxer, StreamKind, PTS_CLOCK_HZ};
+use ogw_video::{
+    is_usm, wrap_psp_atrac3plus_as_oma, PsmfDemuxer, StreamKind, UsmDemuxer, UsmInfo, PTS_CLOCK_HZ,
+    USM_CHUNK_HEADER_SIZE,
+};
 
 /// Binary container magic written by [`prepare_android_movie`] and read by Kotlin `PmfMediaCodecPlayer`.
 pub const OGWV_MAGIC: &[u8; 4] = b"OGWV";
@@ -25,6 +28,75 @@ pub struct PreparedAndroidMovie {
     pub video_packet_count: u64,
 }
 
+/// Outcome returned by [`prepare_android_movie_outcome`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum AndroidMovieOutcome {
+    /// Demuxed PSP `.pmf` ready for hardware `MediaCodec` + `AudioTrack` playback.
+    Ready(PreparedAndroidMovie),
+    /// PS3 CRI Sofdec2 `.usm` container inspected cleanly; fall back to the skippable handoff card.
+    UsmFallback {
+        filename: String,
+        info: UsmInfo,
+        message: String,
+    },
+}
+
+/// Locates `movie_filename` inside `vfs` (checking PSP and PS3 `USRDIR` / `MOVIE` paths),
+/// returning either a staged `.pmf` ready for Android `MediaCodec` or a graceful `.usm` handoff
+/// card description with title/duration metadata.
+pub fn prepare_android_movie_outcome(
+    vfs: &MountedVfs,
+    movie_filename: &str,
+    cache_dir: &Path,
+) -> Result<AndroidMovieOutcome, String> {
+    let umd_path = locate_movie_on_umd(vfs, movie_filename)
+        .ok_or_else(|| format!("Movie file {movie_filename:?} not found on disc"))?;
+    let mut reader = vfs
+        .open_umd_reader(&umd_path)
+        .map_err(|e| format!("failed to open movie reader: {e}"))?;
+
+    let mut peek = [0u8; USM_CHUNK_HEADER_SIZE];
+    let peek_len = reader.read(&mut peek).unwrap_or(0);
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("failed to rewind movie reader: {e}"))?;
+
+    if umd_path.to_ascii_lowercase().ends_with(".usm") || is_usm(&peek[..peek_len]) {
+        let demuxer = UsmDemuxer::open(reader).map_err(|e| format!("USM header error: {e}"))?;
+        let info = demuxer.info().clone();
+        let message = format_usm_handoff_message(movie_filename, &info);
+        return Ok(AndroidMovieOutcome::UsmFallback {
+            filename: movie_filename.to_string(),
+            info,
+            message,
+        });
+    }
+
+    let demuxer = PsmfDemuxer::open(reader).map_err(|e| format!("PSMF header error: {e}"))?;
+    prepare_from_demuxer(demuxer, movie_filename, cache_dir).map(AndroidMovieOutcome::Ready)
+}
+
+/// Formats a concise skippable handoff message for a CRI Sofdec2 `.usm` cutscene.
+pub fn format_usm_handoff_message(movie_filename: &str, info: &UsmInfo) -> String {
+    let label = info
+        .filenames
+        .first()
+        .map(String::as_str)
+        .unwrap_or(movie_filename);
+    let mut parts = Vec::new();
+    if info.width > 0 && info.height > 0 {
+        parts.push(format!("{}x{}", info.width, info.height));
+    }
+    if info.duration_secs > 0.0 {
+        parts.push(format!("{:.1}s", info.duration_secs));
+    }
+    if parts.is_empty() {
+        format!("USM cutscene: {label} — tap to skip")
+    } else {
+        format!("USM cutscene: {label} ({}) — tap to skip", parts.join(", "))
+    }
+}
+
 /// Locates `movie_filename` inside `vfs`, demuxes its MPEG-2 PS streams via pure-Rust
 /// `ogw-video::PsmfDemuxer`, and writes:
 /// 1. `<cache_dir>/active_movie.ogwv`: framed Annex-B H.264 packets with microsecond PTS
@@ -36,13 +108,10 @@ pub fn prepare_android_movie(
     movie_filename: &str,
     cache_dir: &Path,
 ) -> Result<PreparedAndroidMovie, String> {
-    let umd_path = locate_pmf_on_umd(vfs, movie_filename)
-        .ok_or_else(|| format!("PMF file {movie_filename:?} not found on UMD"))?;
-    let reader = vfs
-        .open_umd_reader(&umd_path)
-        .map_err(|e| format!("failed to open PMF reader: {e}"))?;
-    let demuxer = PsmfDemuxer::open(reader).map_err(|e| format!("PSMF header error: {e}"))?;
-    prepare_from_demuxer(demuxer, movie_filename, cache_dir)
+    match prepare_android_movie_outcome(vfs, movie_filename, cache_dir)? {
+        AndroidMovieOutcome::Ready(prepared) => Ok(prepared),
+        AndroidMovieOutcome::UsmFallback { message, .. } => Err(message),
+    }
 }
 
 /// Demuxes any `PsmfDemuxer` into `<cache_dir>/active_movie.ogwv` (+ optional `.oma`).
@@ -161,7 +230,7 @@ pub fn prepare_from_demuxer<R: std::io::Read + std::io::Seek>(
     })
 }
 
-fn locate_pmf_on_umd(vfs: &MountedVfs, filename: &str) -> Option<String> {
+fn locate_movie_on_umd(vfs: &MountedVfs, filename: &str) -> Option<String> {
     let want = filename
         .trim()
         .replace('\\', "/")
@@ -169,9 +238,15 @@ fn locate_pmf_on_umd(vfs: &MountedVfs, filename: &str) -> Option<String> {
         .next()
         .unwrap_or(filename)
         .to_ascii_lowercase();
-    let direct = format!("PSP_GAME/USRDIR/{want}");
-    if let Some(found) = vfs.umd().find(&direct) {
-        return Some(found.path.clone());
+    let candidates = [
+        format!("PSP_GAME/USRDIR/{want}"),
+        format!("PS3_GAME/USRDIR/MOVIE/{want}"),
+        format!("PS3_GAME/USRDIR/{want}"),
+    ];
+    for direct in candidates {
+        if let Some(found) = vfs.umd().find(&direct) {
+            return Some(found.path.clone());
+        }
     }
     vfs.umd()
         .list_files()
@@ -236,5 +311,53 @@ mod tests {
         assert_eq!(&raw[36..36 + pkt_len], &h264);
 
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn locates_ps3_usm_and_falls_back_gracefully_with_metadata() {
+        let root = std::env::temp_dir().join(format!(
+            "ogw_android_usm_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let movie_dir = root.join("PS3_GAME/USRDIR/MOVIE");
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&movie_dir).unwrap();
+
+        let mut sfb = vec![0u8; 0x300];
+        sfb[0..4].copy_from_slice(b".SFB");
+        sfb[0x220..0x22A].copy_from_slice(b"BLJS-10238");
+        std::fs::write(root.join("PS3_DISC.SFB"), &sfb).unwrap();
+
+        // Minimal valid 32-byte CRID chunk header
+        let mut usm = vec![0u8; USM_CHUNK_HEADER_SIZE];
+        usm[0..4].copy_from_slice(b"CRID");
+        usm[4..8].copy_from_slice(&(24u32).to_be_bytes());
+        usm[0x09] = 24; // data_offset
+        usm[0x0F] = 0x01; // header chunk
+        std::fs::write(movie_dir.join("ending00.usm"), &usm).unwrap();
+
+        let vfs = MountedVfs::open(&root).unwrap();
+        assert_eq!(
+            locate_movie_on_umd(&vfs, "ending00.usm").as_deref(),
+            Some("PS3_GAME/USRDIR/MOVIE/ending00.usm")
+        );
+
+        let outcome = prepare_android_movie_outcome(&vfs, "ending00.usm", &cache).unwrap();
+        match outcome {
+            AndroidMovieOutcome::UsmFallback {
+                filename, message, ..
+            } => {
+                assert_eq!(filename, "ending00.usm");
+                assert!(message.contains("ending00.usm"));
+                assert!(message.contains("tap to skip"));
+            }
+            AndroidMovieOutcome::Ready(_) => panic!("expected USM fallback outcome"),
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

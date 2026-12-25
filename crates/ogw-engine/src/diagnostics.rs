@@ -795,6 +795,17 @@ impl SceneRuntime {
                 "kind": "motionportrait", "state": p.to_saved(), "motion": p.active_motion_name,
             }));
         }
+        for actor in s.gen3.actors.values() {
+            if actor.visible {
+                portraits.push(json!({
+                    "kind": "phyre3d",
+                    "name": actor.name,
+                    "bundle": actor.bundle_name,
+                    "x_offset": actor.x_offset,
+                    "mesh_count": actor.bundle.as_ref().map_or(0, |b| b.meshes.len()),
+                }));
+            }
+        }
         let layers = s
             .layers
             .values()

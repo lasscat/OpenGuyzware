@@ -1435,6 +1435,360 @@ impl HennekoNekogamiCsv {
     }
 }
 
+// --- Gen 3.0 (PS3 PhyreEngine) Metadata & Table Parsers ---
+
+/// Entry in Gen 3.0 `scene_list.csv`:
+/// `ON, index, chara_label, date_str, title, description, type_flag, script_filename, scene_id`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SceneListEntry {
+    pub index: u32,
+    pub chara_label: String,
+    pub date_str: String,
+    pub title: String,
+    pub description: String,
+    pub type_flag: i32,
+    pub script_filename: String,
+    pub scene_id: String,
+}
+
+/// Parsed Gen 3.0 `scene_list.csv`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SceneListCsv {
+    pub entries: Vec<SceneListEntry>,
+}
+
+impl SceneListCsv {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let raw = maybe_gunzip(data)?;
+        let text = decode_shift_jis(&raw);
+        let mut entries = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim_end_matches('\r').trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split(',').collect();
+            if cols.len() < 9 || cols[0].trim() != "ON" {
+                continue;
+            }
+            let index = cols[1].trim().parse::<u32>().unwrap_or(0);
+            let type_flag = cols[6].trim().parse::<i32>().unwrap_or(0);
+            entries.push(SceneListEntry {
+                index,
+                chara_label: cols[2].trim().trim_matches('"').to_string(),
+                date_str: cols[3].trim().trim_matches('"').to_string(),
+                title: cols[4].trim().trim_matches('"').to_string(),
+                description: cols[5].trim().trim_matches('"').to_string(),
+                type_flag,
+                script_filename: cols[7].trim().trim_matches('"').to_string(),
+                scene_id: cols[8].trim().trim_matches('"').to_string(),
+            });
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn find_by_scene_id(&self, scene_id: &str) -> Option<&SceneListEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.scene_id.eq_ignore_ascii_case(scene_id.trim()))
+    }
+}
+
+/// Entry in Gen 3.0 `EventList_01..05.csv`:
+/// `enabled, year, month, day, script_stem, tag`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EventListEntry {
+    pub enabled: bool,
+    pub year: u32,
+    pub month: u32,
+    pub day: u32,
+    pub script_stem: String,
+    pub tag: String,
+}
+
+/// Parsed Gen 3.0 `EventList_01..05.csv`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EventListCsv {
+    pub entries: Vec<EventListEntry>,
+}
+
+impl EventListCsv {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let raw = maybe_gunzip(data)?;
+        let text = decode_shift_jis(&raw);
+        let mut entries = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim_end_matches('\r').trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split(',').collect();
+            if cols.len() < 6 {
+                continue;
+            }
+            let enabled = match cols[0].trim().to_ascii_uppercase().as_str() {
+                "ON" | "1" | "TRUE" => true,
+                "OFF" | "0" | "FALSE" => false,
+                _ => continue,
+            };
+            let (Ok(year), Ok(month), Ok(day)) = (
+                cols[1].trim().parse::<u32>(),
+                cols[2].trim().parse::<u32>(),
+                cols[3].trim().parse::<u32>(),
+            ) else {
+                continue;
+            };
+            entries.push(EventListEntry {
+                enabled,
+                year,
+                month,
+                day,
+                script_stem: cols[4].trim().trim_matches('"').to_string(),
+                tag: cols[5].trim().trim_matches('"').to_string(),
+            });
+        }
+        Ok(Self { entries })
+    }
+}
+
+/// Entry in Gen 3.0 `model.csv`: `costume_name, model_bundle_stem`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelCsvEntry {
+    pub costume_name: String,
+    pub model_bundle_stem: String,
+}
+
+/// Parsed Gen 3.0 `model.csv` mapping costume names to 3D `.phyre` bundle stems.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelCsv {
+    pub entries: Vec<ModelCsvEntry>,
+}
+
+impl ModelCsv {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let raw = maybe_gunzip(data)?;
+        let text = decode_shift_jis(&raw);
+        let mut entries = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim_end_matches('\r').trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+                continue;
+            }
+            let Some((costume, bundle)) = trimmed.split_once(',') else {
+                continue;
+            };
+            let costume_name = costume.trim().trim_matches('"').to_string();
+            let model_bundle_stem = bundle
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"')
+                .to_string();
+            if costume_name.is_empty() || model_bundle_stem.is_empty() {
+                continue;
+            }
+            entries.push(ModelCsvEntry {
+                costume_name,
+                model_bundle_stem,
+            });
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn find_bundle(&self, costume_name: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|e| e.costume_name == costume_name)
+            .map(|e| e.model_bundle_stem.as_str())
+    }
+}
+
+/// Single CG group in Gen 3.0 binary `ENV_EXTRA_CGLIST.DAT`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EnvExtraCgGroup {
+    pub title: String,
+    pub cg_names: Vec<String>,
+}
+
+/// Parsed Gen 3.0 binary `ENV_EXTRA_CGLIST.DAT`:
+/// `[u32 count][utf16 title][utf16 cg_name × (count - 1)]` groups containing `.dds.phyre` entries.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EnvExtraCgList {
+    pub groups: Vec<EnvExtraCgGroup>,
+}
+
+impl EnvExtraCgList {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let mut groups = Vec::new();
+        let mut pos = 0usize;
+        while pos + 8 <= data.len() {
+            let count = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+            if (2..=128).contains(&count) {
+                let mut cursor = pos + 4;
+                let mut strings = Vec::with_capacity(count);
+                let mut ok = true;
+                for _ in 0..count {
+                    if !looks_like_len_prefixed_utf16(data, cursor) {
+                        ok = false;
+                        break;
+                    }
+                    let Ok(s) = read_len_prefixed_utf16(data, &mut cursor, "ENV_EXTRA_CGLIST")
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    strings.push(s);
+                }
+                if ok
+                    && strings.len() == count
+                    && strings[1..]
+                        .iter()
+                        .any(|s| s.to_ascii_lowercase().contains(".dds.phyre"))
+                {
+                    let title = strings.remove(0);
+                    groups.push(EnvExtraCgGroup {
+                        title,
+                        cg_names: strings,
+                    });
+                    pos = cursor;
+                    continue;
+                }
+            }
+            pos += 1;
+        }
+        Ok(Self { groups })
+    }
+}
+
+/// Entry in Gen 3.0 binary `ENV_EXTRA_MUSIC.DAT`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EnvExtraMusicEntry {
+    pub title: String,
+    pub duration: String,
+    pub track_id: i32,
+    pub unlock_flag: i32,
+    pub volume_scale: f32,
+}
+
+/// Parsed Gen 3.0 binary `ENV_EXTRA_MUSIC.DAT`:
+/// `u32 count` at offset `0x0039`, followed by `count` records
+/// `(utf16 title, utf16 duration, i32 track_id, i32 unlock_flag, f32 volume_scale)`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EnvExtraMusic {
+    pub entries: Vec<EnvExtraMusicEntry>,
+}
+
+impl EnvExtraMusic {
+    pub const COUNT_OFFSET: usize = 0x0039;
+
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        if data.len() < Self::COUNT_OFFSET + 4 {
+            return Err(ScriptError::InvalidConfig {
+                file: "ENV_EXTRA_MUSIC.DAT",
+                reason: "buffer shorter than 0x003d bytes".into(),
+            });
+        }
+        let mut pos = Self::COUNT_OFFSET;
+        let count = read_u32_le(data, &mut pos, "music count")? as usize;
+        if count > 10_000 {
+            return Err(ScriptError::InvalidConfig {
+                file: "ENV_EXTRA_MUSIC.DAT",
+                reason: format!("implausible track count {count}"),
+            });
+        }
+        let mut entries = Vec::with_capacity(count);
+        for idx in 0..count {
+            let title = read_len_prefixed_utf16(data, &mut pos, "music title")?;
+            let duration = read_len_prefixed_utf16(data, &mut pos, "music duration")?;
+            if pos + 12 > data.len() {
+                return Err(ScriptError::InvalidConfig {
+                    file: "ENV_EXTRA_MUSIC.DAT",
+                    reason: format!("EOF reading track #{idx} metadata at 0x{pos:x}"),
+                });
+            }
+            let track_id = read_u32_le(data, &mut pos, "track_id")? as i32;
+            let unlock_flag = read_u32_le(data, &mut pos, "unlock_flag")? as i32;
+            let volume_scale = f32::from_bits(read_u32_le(data, &mut pos, "volume_scale")?);
+            entries.push(EnvExtraMusicEntry {
+                title,
+                duration,
+                track_id,
+                unlock_flag,
+                volume_scale,
+            });
+        }
+        Ok(Self { entries })
+    }
+}
+
+/// Entry in Gen 3.0 binary `ENV_EXTRA_THEATER.DAT`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EnvExtraTheaterEntry {
+    pub filename: String,
+    pub title: String,
+    pub thumbnail: String,
+}
+
+/// Parsed Gen 3.0 binary `ENV_EXTRA_THEATER.DAT` movie gallery table.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EnvExtraTheater {
+    pub entries: Vec<EnvExtraTheaterEntry>,
+}
+
+impl EnvExtraTheater {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        // Byte-stepped scan handles unaligned UTF-16LE records cleanly.
+        let mut strings: Vec<String> = Vec::new();
+        let mut pos = 0usize;
+        while pos + 8 <= data.len() {
+            if looks_like_len_prefixed_utf16(data, pos) {
+                let mut cursor = pos;
+                if let Ok(s) = read_len_prefixed_utf16(data, &mut cursor, "ENV_EXTRA_THEATER") {
+                    strings.push(s);
+                    pos = cursor;
+                    continue;
+                }
+            }
+            pos += 1;
+        }
+
+        let mut entries = Vec::new();
+        let mut i = 0usize;
+        while i < strings.len() {
+            if strings[i].to_ascii_lowercase().ends_with(".usm") {
+                let filename = strings[i].clone();
+                let mut title = String::new();
+                let mut thumbnail = String::new();
+                let mut j = i + 1;
+                while j < strings.len() && j <= i + 4 {
+                    let s = &strings[j];
+                    let low = s.to_ascii_lowercase();
+                    if low.ends_with(".usm") {
+                        break;
+                    } else if low.ends_with(".dds.phyre") {
+                        if thumbnail.is_empty() {
+                            thumbnail = s.clone();
+                        }
+                    } else if title.is_empty() {
+                        title = s.clone();
+                    }
+                    j += 1;
+                }
+                entries.push(EnvExtraTheaterEntry {
+                    filename,
+                    title,
+                    thumbnail,
+                });
+                i = j;
+                continue;
+            }
+            i += 1;
+        }
+        Ok(Self { entries })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1646,5 +2000,77 @@ mod tests {
         let hnk = HennekoNekogamiCsv::parse(&nk_sjis).unwrap();
         assert_eq!(hnk.wishes[0].unlock_type, -1);
         assert_eq!(hnk.wishes[0].cost, 200);
+    }
+
+    #[test]
+    fn parses_gen30_csvs_and_env_extra_tables() {
+        let (scene_sjis, _, _) = SHIFT_JIS.encode(
+            "ON,0,桐乃,2013/01/01,オープニング,説明文,1,OP000.txt,SC_001\r\nOFF,1,x,y,z,w,0,a.txt,SC_002\r\n",
+        );
+        let scenes = SceneListCsv::parse(&scene_sjis).unwrap();
+        assert_eq!(scenes.entries.len(), 1);
+        assert_eq!(scenes.entries[0].chara_label, "桐乃");
+        assert_eq!(
+            scenes.find_by_scene_id("SC_001").unwrap().script_filename,
+            "OP000.txt"
+        );
+
+        let ev_csv =
+            EventListCsv::parse(b"ON,2013,4,10,EV_001,TAG_A\r\nOFF,2013,4,11,EV_002,TAG_B\r\n")
+                .unwrap();
+        assert_eq!(ev_csv.entries.len(), 2);
+        assert!(ev_csv.entries[0].enabled);
+        assert!(!ev_csv.entries[1].enabled);
+        assert_eq!(ev_csv.entries[0].script_stem, "EV_001");
+
+        let (model_sjis, _, _) = SHIFT_JIS.encode("制服,kirino_uniform\r\n私服,kirino_casual\r\n");
+        let models = ModelCsv::parse(&model_sjis).unwrap();
+        assert_eq!(models.find_bundle("私服"), Some("kirino_casual"));
+
+        let mut cg_bin = vec![0u8; 7]; // intentionally unaligned header padding
+        cg_bin.extend_from_slice(&3u32.to_le_bytes());
+        push_utf16_str(&mut cg_bin, "ＣＧタイトル");
+        push_utf16_str(&mut cg_bin, "ev001a.dds.phyre");
+        push_utf16_str(&mut cg_bin, "ev001b.dds.phyre");
+        let cg_list = EnvExtraCgList::parse(&cg_bin).unwrap();
+        assert_eq!(cg_list.groups.len(), 1);
+        assert_eq!(cg_list.groups[0].title, "ＣＧタイトル");
+        assert_eq!(
+            cg_list.groups[0].cg_names,
+            vec!["ev001a.dds.phyre", "ev001b.dds.phyre"]
+        );
+
+        let mut music_bin = vec![0u8; EnvExtraMusic::COUNT_OFFSET];
+        music_bin.extend_from_slice(&2u32.to_le_bytes());
+        push_utf16_str(&mut music_bin, "メインテーマ");
+        push_utf16_str(&mut music_bin, "02:30");
+        music_bin.extend_from_slice(&1i32.to_le_bytes());
+        music_bin.extend_from_slice(&1i32.to_le_bytes());
+        music_bin.extend_from_slice(&0.85f32.to_bits().to_le_bytes());
+        push_utf16_str(&mut music_bin, "日常");
+        push_utf16_str(&mut music_bin, "01:45");
+        music_bin.extend_from_slice(&2i32.to_le_bytes());
+        music_bin.extend_from_slice(&0i32.to_le_bytes());
+        music_bin.extend_from_slice(&1.0f32.to_bits().to_le_bytes());
+        let music = EnvExtraMusic::parse(&music_bin).unwrap();
+        assert_eq!(music.entries.len(), 2);
+        assert_eq!(music.entries[0].title, "メインテーマ");
+        assert_eq!(music.entries[0].track_id, 1);
+        assert!((music.entries[0].volume_scale - 0.85).abs() < 1e-5);
+        assert_eq!(music.entries[1].unlock_flag, 0);
+
+        let mut theater_bin = vec![0u8; 5]; // unaligned padding
+        push_utf16_str(&mut theater_bin, "op.usm");
+        push_utf16_str(&mut theater_bin, "オープニング");
+        push_utf16_str(&mut theater_bin, "th_op.dds.phyre");
+        push_utf16_str(&mut theater_bin, "ed.usm");
+        push_utf16_str(&mut theater_bin, "エンディング");
+        push_utf16_str(&mut theater_bin, "th_ed.dds.phyre");
+        let theater = EnvExtraTheater::parse(&theater_bin).unwrap();
+        assert_eq!(theater.entries.len(), 2);
+        assert_eq!(theater.entries[0].filename, "op.usm");
+        assert_eq!(theater.entries[0].title, "オープニング");
+        assert_eq!(theater.entries[0].thumbnail, "th_op.dds.phyre");
+        assert_eq!(theater.entries[1].filename, "ed.usm");
     }
 }

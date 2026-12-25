@@ -930,6 +930,7 @@ mod tests {
                 visible: true,
                 expression_id: 2,
                 pose_id: 0,
+                asset_path: None,
             }],
             live2d_portraits: Vec::new(),
             motion_portrait: None,

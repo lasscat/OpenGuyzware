@@ -4,6 +4,8 @@ pub mod compositor;
 pub mod gim;
 pub mod hub_ui;
 pub mod image_io;
+pub mod phyre_mesh;
+pub mod phyre_tex;
 pub mod pkg;
 pub mod psp_tex;
 pub mod sup;
@@ -32,7 +34,20 @@ pub use hub_ui::{
     TitleScreenView, ToradoraClockView, HIT_ACTION_A, HIT_ACTION_B, HIT_ACTION_C, HIT_ACTION_D,
     HIT_ACTION_E, HIT_ACTION_F, HIT_BACK, HIT_SUBTAB_BASE, HIT_TAB_BASE,
 };
-pub use image_io::{decode_png_rgba, downscale_rgba_bilinear, encode_png_rgba, DecodedRgbaImage};
+pub use image_io::{
+    decode_image_rgba, decode_png_rgba, downscale_rgba_bilinear, encode_png_rgba, DecodedRgbaImage,
+};
+pub use phyre_mesh::{
+    build_synthetic_phyre_mesh, decode_phyre_mesh, is_phyre_mesh, PhyreCameraParams, PhyreMesh,
+    PhyreProjectedVertex, PhyreSubmesh,
+};
+pub use phyre_tex::{
+    build_synthetic_phyre_texture, decode_phyre_texture, decode_phyre_texture_as_gim,
+    decode_phyre_texture_with_header, is_phyre, PhyreTextureHeader,
+    CELL_GCM_TEXTURE_A8R8G8B8_LINEAR, CELL_GCM_TEXTURE_A8R8G8B8_SWIZZLED,
+    CELL_GCM_TEXTURE_COMPRESSED_DXT1, CELL_GCM_TEXTURE_COMPRESSED_DXT45, PHYR_MAGIC,
+    PHYR_PLATFORM_GCM,
+};
 pub use pkg::{PkgAnimStep, PkgSpriteCell, PkgSpriteLayer, PkgSpriteSheet};
 pub use psp_tex::{
     build_synthetic_psp_tex, decode_psp_tex, DecodedPspTex, PspTexFormat, PSP_TEX_HEADER_SIZE,

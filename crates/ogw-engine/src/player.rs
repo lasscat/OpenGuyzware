@@ -4113,6 +4113,52 @@ impl VnPlayerCore {
                 }
             }
 
+            // 2b-gen3. PS3 PhyreEngine 3D actors (`OP 1003..1028`, `OP 1705` camera in Gen 3.0)
+            let gen3_cam = self.runtime.host().state.gen3.camera;
+            for actor in self.runtime.host().state.gen3.actors.values() {
+                if !actor.visible {
+                    continue;
+                }
+                let Some(ref bundle) = actor.bundle else {
+                    continue;
+                };
+                if bundle.meshes.is_empty() {
+                    continue;
+                }
+                for (key, img) in &bundle.textures {
+                    compositor.ensure_texture(device, queue, key, img.width, img.height, &img.rgba);
+                }
+                let mut total_cmds = 0usize;
+                for (_mesh_name, mesh, tex_key_opt) in &bundle.meshes {
+                    let Some(tex_key) = tex_key_opt else {
+                        continue;
+                    };
+                    for sub in &mesh.submeshes {
+                        let mcs = sub.project_to_mesh_commands(
+                            tex_key.clone(),
+                            &gen3_cam,
+                            [actor.x_offset, 0.0, 0.0],
+                            actor.yaw_rad,
+                            actor.scale,
+                            true,
+                        );
+                        total_cmds += mcs.len();
+                        for mc in mcs {
+                            commands.push(DrawCommand::Mesh(mc));
+                        }
+                    }
+                }
+                if self.debug_overlay_visible {
+                    actor_rows.push(format!(
+                        "Phyre3D {} ({:.2},0.0) {} mesh {} tex",
+                        actor.name,
+                        actor.x_offset,
+                        total_cmds,
+                        bundle.textures.len(),
+                    ));
+                }
+            }
+
             // 2c. Static 2D character portraits (`5xx` fallback sprite bundles)
             let tint = self.runtime.state().portrait_tint;
             let is_bustup_backend = matches!(

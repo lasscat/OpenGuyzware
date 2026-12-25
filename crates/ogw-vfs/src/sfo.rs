@@ -138,7 +138,11 @@ impl ParamSfo {
     }
 
     pub fn disc_id(&self) -> Option<&str> {
-        self.get_str("DISC_ID")
+        self.get_str("DISC_ID").or_else(|| self.get_str("TITLE_ID"))
+    }
+
+    pub fn title_id(&self) -> Option<&str> {
+        self.get_str("TITLE_ID")
     }
 
     pub fn title(&self) -> Option<&str> {
@@ -205,5 +209,32 @@ mod tests {
         let sfo = ParamSfo::parse(&buf).unwrap();
         assert_eq!(sfo.disc_id(), Some("ULJS00358"));
         assert_eq!(sfo.disc_number(), Some(1));
+    }
+
+    #[test]
+    fn parses_ps3_title_id_fallback() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"\x00PSF");
+        buf.extend_from_slice(&0x0000_0101u32.to_le_bytes());
+        let key_start = 20u32 + 16;
+        let keys = b"TITLE_ID\0\0\0\0";
+        let data_start = key_start + keys.len() as u32;
+        buf.extend_from_slice(&key_start.to_le_bytes());
+        buf.extend_from_slice(&data_start.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+
+        // Entry 0: TITLE_ID (string, 10 bytes)
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0x0204u16.to_le_bytes());
+        buf.extend_from_slice(&10u32.to_le_bytes());
+        buf.extend_from_slice(&12u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+
+        buf.extend_from_slice(keys);
+        buf.extend_from_slice(b"BLJS10238\0\0\0");
+
+        let sfo = ParamSfo::parse(&buf).unwrap();
+        assert_eq!(sfo.title_id(), Some("BLJS10238"));
+        assert_eq!(sfo.disc_id(), Some("BLJS10238"));
     }
 }

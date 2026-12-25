@@ -27,9 +27,9 @@ pub use disc_meta::{
 };
 pub use error::{Result, VfsError};
 pub use font_gf::{build_synthetic_font_gf, FontGfArchive, FontGfGlyph};
-pub use gpda::{build_synthetic_gpda, GpdaArchive, GpdaEntry};
+pub use gpda::{build_synthetic_gpda, build_synthetic_gpda64, GpdaArchive, GpdaEntry};
 pub use gzip::{is_gzip, maybe_gunzip};
-pub use iso::{IsoReader, UmdFileEntry, UmdRangeReader, UmdSource};
+pub use iso::{IsoExtent, IsoReader, UmdFileEntry, UmdRangeReader, UmdSource};
 pub use multidisc::{
     format_disc_id, normalize_disc_id, DiscSlot, EnvPspDiscHeader, MultiDiscMount,
 };

@@ -79,6 +79,9 @@ pub struct GameFingerprint {
     /// Number of `.cpk` archives under `PSP_GAME/USRDIR/` (used by `CpkAno` and `CpkSsb`).
     #[serde(default)]
     pub cpk_count: usize,
+    /// Number of `.usm` Sofdec2 movies under `PS3_GAME/USRDIR/` (used by Gen 3.0 PS3 titles).
+    #[serde(default)]
+    pub usm_count: usize,
     /// SHA-256 computed strictly over structural metadata (UMD file paths + byte sizes).
     pub structure_sha256: String,
 }
@@ -99,16 +102,33 @@ pub fn generate_fingerprint(umd: &mut UmdSource) -> Result<GameFingerprint> {
         .read_file("UMD_DATA.BIN")
         .ok()
         .and_then(|b| UmdData::parse(&b).ok());
-    let param_sfo = umd
-        .read_file("PSP_GAME/PARAM.SFO")
-        .ok()
+    let param_sfo = ["PSP_GAME/PARAM.SFO", "PS3_GAME/PARAM.SFO"]
+        .iter()
+        .find_map(|p| umd.read_file(p).ok())
         .and_then(|b| ParamSfo::parse(&b).ok());
 
-    let disc_id = umd_data.as_ref().map(|u| u.disc_id.clone()).or_else(|| {
-        param_sfo
-            .as_ref()
-            .and_then(|s| s.disc_id().map(str::to_string))
-    });
+    let disc_id = umd_data
+        .as_ref()
+        .map(|u| u.disc_id.clone())
+        .or_else(|| {
+            param_sfo
+                .as_ref()
+                .and_then(|s| s.disc_id().map(str::to_string))
+        })
+        .or_else(|| {
+            umd.read_file("PS3_DISC.SFB").ok().and_then(|b| {
+                let text = String::from_utf8_lossy(&b);
+                text.split('\0')
+                    .map(str::trim)
+                    .find(|s| {
+                        s.len() == 10
+                            && s.as_bytes()[4] == b'-'
+                            && s.as_bytes()[..4].iter().all(u8::is_ascii_uppercase)
+                            && s.as_bytes()[5..].iter().all(u8::is_ascii_digit)
+                    })
+                    .map(str::to_string)
+            })
+        });
     let disc_version = param_sfo
         .as_ref()
         .and_then(|s| s.disc_version().map(str::to_string))
@@ -127,8 +147,17 @@ pub fn generate_fingerprint(umd: &mut UmdSource) -> Result<GameFingerprint> {
     let mut seekmap_summary = None;
     let mut zz_tables = None;
 
-    if umd.exists("PSP_GAME/USRDIR/first.dat") {
-        let first_bytes = umd.read_file("PSP_GAME/USRDIR/first.dat")?;
+    let first_dat_path = [
+        "PSP_GAME/USRDIR/first.dat",
+        "PS3_GAME/USRDIR/FIRST.DAT",
+        "PS3_GAME/USRDIR/first.dat",
+    ]
+    .iter()
+    .copied()
+    .find(|p| umd.exists(p));
+
+    if let Some(fd_path) = first_dat_path {
+        let first_bytes = umd.read_file(fd_path)?;
         if let Ok(gpda) = GpdaArchive::parse(&first_bytes) {
             let mut entries = Vec::with_capacity(gpda.entries().len());
             for (idx, e) in gpda.entries().iter().enumerate() {
@@ -142,7 +171,7 @@ pub fn generate_fingerprint(umd: &mut UmdSource) -> Result<GameFingerprint> {
                 entries.push(FirstDatEntrySummary {
                     name: e.name.clone(),
                     had_trailing_space: e.raw_name.ends_with(' '),
-                    size: e.size,
+                    size: e.size as u32,
                     is_nested_gpda: is_nested,
                     nested_count,
                 });
@@ -166,17 +195,17 @@ pub fn generate_fingerprint(umd: &mut UmdSource) -> Result<GameFingerprint> {
             if let Ok(script_gpda) = gpda.open_nested("script") {
                 if let (Ok(z1), Ok(z2), Ok(z3)) = (
                     script_gpda
-                        .read_raw("zz1.tmp")
+                        .read_decompressed("zz1.tmp")
                         .map_err(EngineError::from)
-                        .and_then(|b| Ok(Zz1Table::parse(b)?)),
+                        .and_then(|b| Ok(Zz1Table::parse(&b)?)),
                     script_gpda
-                        .read_raw("zz2.tmp")
+                        .read_decompressed("zz2.tmp")
                         .map_err(EngineError::from)
-                        .and_then(|b| Ok(Zz2Table::parse(b)?)),
+                        .and_then(|b| Ok(Zz2Table::parse(&b)?)),
                     script_gpda
-                        .read_raw("zz3.tmp")
+                        .read_decompressed("zz3.tmp")
                         .map_err(EngineError::from)
-                        .and_then(|b| Ok(Zz3Table::parse(b)?)),
+                        .and_then(|b| Ok(Zz3Table::parse(&b)?)),
                 ) {
                     zz_tables = Some(ZzSummary {
                         zz1_script_count: z1.entries.len(),
@@ -196,6 +225,15 @@ pub fn generate_fingerprint(umd: &mut UmdSource) -> Result<GameFingerprint> {
         })
         .count();
 
+    let usm_count = files
+        .iter()
+        .filter(|f| {
+            let low = f.path.to_ascii_lowercase();
+            (low.starts_with("ps3_game/usrdir/") || low.starts_with("psp_game/usrdir/"))
+                && low.ends_with(".usm")
+        })
+        .count();
+
     Ok(GameFingerprint {
         schema_version: 1,
         disc_id,
@@ -209,6 +247,7 @@ pub fn generate_fingerprint(umd: &mut UmdSource) -> Result<GameFingerprint> {
         seekmap: seekmap_summary,
         zz_tables,
         cpk_count,
+        usm_count,
         structure_sha256,
     })
 }

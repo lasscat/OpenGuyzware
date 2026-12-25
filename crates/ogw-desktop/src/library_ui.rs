@@ -263,13 +263,14 @@ where
                                 ui.set_width(card_w - 16.0);
                                 ui.set_min_height(150.0);
 
-                                // ICON0.PNG cover art (`144×80` aspect)
+                                // ICON0.PNG cover art (natural aspect ratio for PSP 144×80 and PS3 320×176)
                                 let img_w = card_w - 16.0;
                                 let img_h = 92.0;
-                                if let Some((tex_id, _)) = icon_tex {
-                                    ui.add(
-                                        egui::Image::new((tex_id, Vec2::new(img_w, img_h)))
-                                            .corner_radius(4.0),
+                                if let Some((tex_id, dims)) = icon_tex {
+                                    let fit = fit_aspect_size(dims, img_w, img_h);
+                                    ui.add_sized(
+                                        Vec2::new(img_w, img_h),
+                                        egui::Image::new((tex_id, fit)).corner_radius(4.0),
                                     );
                                 } else {
                                     let (rect, _) = ui.allocate_exact_size(
@@ -358,16 +359,16 @@ fn render_selected_game_inspector<F>(
 {
     let sid = game.logical_series_id.clone();
 
-    // Hero PIC1.PNG backdrop (480×272 PSP wallpaper) or ICON0.PNG fallback
+    // Hero PIC1.PNG backdrop (PSP 480×272 or PS3 1920×1080) or ICON0.PNG fallback
     let hero_path = game
         .pic1_cache_path
         .as_ref()
         .or(game.icon0_cache_path.as_ref());
     if let Some(p) = hero_path {
-        if let Some((tex_id, _)) = covers.get_or_load(p, upload_rgba) {
-            let w = ui.available_width().max(240.0);
-            let h = w * (272.0 / 480.0);
-            ui.add(egui::Image::new((tex_id, Vec2::new(w, h))).corner_radius(5.0));
+        if let Some((tex_id, dims)) = covers.get_or_load(p, upload_rgba) {
+            let max_w = ui.available_width().max(240.0);
+            let fit = fit_aspect_size(dims, max_w, max_w * 0.75);
+            ui.add(egui::Image::new((tex_id, fit)).corner_radius(5.0));
             ui.add_space(6.0);
         }
     }
@@ -498,5 +499,37 @@ fn render_selected_game_inspector<F>(
         .clicked()
     {
         *action = Some(LibraryAction::RemoveGame(sid));
+    }
+}
+
+/// Computes a display size that fits `dims` within `max_w × max_h` without distorting aspect ratio
+/// (defaulting to 16:9 if dimensions are zero).
+fn fit_aspect_size(dims: [u32; 2], max_w: f32, max_h: f32) -> Vec2 {
+    let (nat_w, nat_h) = if dims[0] > 0 && dims[1] > 0 {
+        (dims[0] as f32, dims[1] as f32)
+    } else {
+        (16.0, 9.0)
+    };
+    let scale = (max_w / nat_w).min(max_h / nat_h).max(0.0);
+    Vec2::new(nat_w * scale, nat_h * scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fits_psp_and_ps3_cover_aspect_ratios_without_distortion() {
+        let ps3 = fit_aspect_size([1920, 1080], 320.0, 240.0);
+        assert!((ps3.x - 320.0).abs() < 1e-3);
+        assert!((ps3.y - 180.0).abs() < 1e-3);
+
+        let psp = fit_aspect_size([480, 272], 320.0, 240.0);
+        assert!((psp.x - 320.0).abs() < 1e-3);
+        assert!((psp.y - (320.0 * 272.0 / 480.0)).abs() < 1e-3);
+
+        let icon = fit_aspect_size([320, 176], 220.0, 92.0);
+        assert!((icon.y - 92.0).abs() < 1e-3);
+        assert!((icon.x / icon.y - 320.0 / 176.0).abs() < 1e-3);
     }
 }

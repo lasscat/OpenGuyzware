@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::{Read, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use ogw_vfs::MountedVfs;
-use ogw_video::{wrap_psp_atrac3plus_as_oma, PsmfDemuxer, StreamKind, PTS_CLOCK_HZ};
+use ogw_video::{
+    is_usm, wrap_psp_atrac3plus_as_oma, PsmfDemuxer, StreamKind, UsmAudioCodec, UsmDemuxer,
+    UsmVideoCodec, PTS_CLOCK_HZ, USM_CHUNK_HEADER_SIZE,
+};
 
 use crate::audio_player::AudioPlayer;
 
@@ -262,45 +265,95 @@ impl PmfVideoPlayer {
             return false;
         };
 
-        let Some(umd_path) = locate_pmf_on_umd(vfs, movie_filename) else {
+        let Some(umd_path) = locate_movie_on_umd(vfs, movie_filename) else {
             return false;
         };
-        let Ok(reader) = vfs.open_umd_reader(&umd_path) else {
-            return false;
-        };
-        let Ok(demuxer) = PsmfDemuxer::open(reader) else {
+        let Ok(mut reader) = vfs.open_umd_reader(&umd_path) else {
             return false;
         };
 
-        let hdr = demuxer.header().clone();
-        let width = u32::from(hdr.video_width.max(16));
-        let height = u32::from(hdr.video_height.max(16));
-        let audio_channels = u16::from(hdr.audio_channels.clamp(1, 2));
-        let audio_rate = if hdr.audio_sample_rate > 0 {
-            hdr.audio_sample_rate
-        } else {
-            44_100
-        };
-        let duration_secs = hdr.duration_seconds();
+        let mut peek = [0u8; USM_CHUNK_HEADER_SIZE];
+        let peek_len = reader.read(&mut peek).unwrap_or(0);
+        if std::io::Seek::seek(&mut reader, SeekFrom::Start(0)).is_err() {
+            return false;
+        }
+        let is_usm_stream =
+            umd_path.to_ascii_lowercase().ends_with(".usm") || is_usm(&peek[..peek_len]);
 
         let (frame_tx, frame_rx) = mpsc::sync_channel::<DecodedVideoFrame>(8);
         let (audio_tx, audio_rx) = mpsc::sync_channel::<DecodedMovieAudio>(1);
         let cancel = Arc::new(PmfCancelState::new());
         let cancel_worker = Arc::clone(&cancel);
 
-        let worker = thread::spawn(move || {
-            run_pmf_decode_pipeline(
-                ffmpeg_path,
-                demuxer,
-                width,
-                height,
-                audio_channels,
-                audio_rate,
-                frame_tx,
-                audio_tx,
-                cancel_worker,
-            );
-        });
+        let (frame_interval_secs, duration_secs, worker) = if is_usm_stream {
+            let Ok(demuxer) = UsmDemuxer::open(reader) else {
+                return false;
+            };
+            let info = demuxer.info().clone();
+            let Some(ffmpeg_input_fmt) = usm_video_ffmpeg_format(info.video_codec) else {
+                return false;
+            };
+            if info.width == 0 || info.height == 0 {
+                return false;
+            }
+            let (fps_num, fps_den) = if info.fps_num > 0 && info.fps_den > 0 {
+                (info.fps_num, info.fps_den)
+            } else {
+                (30_000, 1_001)
+            };
+            let frame_interval_secs = f64::from(fps_den) / f64::from(fps_num);
+            let width = info.width;
+            let height = info.height;
+            let fps_arg = format!("{fps_num}/{fps_den}");
+            let audio_codec = info.audio_codec;
+            let duration_secs = info.duration_secs;
+
+            let worker = thread::spawn(move || {
+                run_usm_decode_pipeline(
+                    ffmpeg_path,
+                    demuxer,
+                    ffmpeg_input_fmt,
+                    fps_arg,
+                    width,
+                    height,
+                    audio_codec,
+                    frame_tx,
+                    audio_tx,
+                    cancel_worker,
+                );
+            });
+            (frame_interval_secs, duration_secs, worker)
+        } else {
+            let Ok(demuxer) = PsmfDemuxer::open(reader) else {
+                return false;
+            };
+
+            let hdr = demuxer.header().clone();
+            let width = u32::from(hdr.video_width.max(16));
+            let height = u32::from(hdr.video_height.max(16));
+            let audio_channels = u16::from(hdr.audio_channels.clamp(1, 2));
+            let audio_rate = if hdr.audio_sample_rate > 0 {
+                hdr.audio_sample_rate
+            } else {
+                44_100
+            };
+            let duration_secs = hdr.duration_seconds();
+
+            let worker = thread::spawn(move || {
+                run_pmf_decode_pipeline(
+                    ffmpeg_path,
+                    demuxer,
+                    width,
+                    height,
+                    audio_channels,
+                    audio_rate,
+                    frame_tx,
+                    audio_tx,
+                    cancel_worker,
+                );
+            });
+            (PSP_FRAME_INTERVAL_SECS, duration_secs, worker)
+        };
 
         self.active = Some(ActivePmfStream {
             filename: movie_filename.to_string(),
@@ -310,7 +363,7 @@ impl PmfVideoPlayer {
             paused: false,
             cancel,
             worker: Some(worker),
-            frame_interval_secs: PSP_FRAME_INTERVAL_SECS,
+            frame_interval_secs,
             duration_secs,
             av_pts_offset_secs: 0.0,
             clock_secs: 0.0,
@@ -443,7 +496,34 @@ pub fn compute_target_video_frame(
     (video_time / frame_interval_secs.max(1e-4)).floor() as u64
 }
 
-fn locate_pmf_on_umd(vfs: &MountedVfs, filename: &str) -> Option<String> {
+fn usm_video_ffmpeg_format(codec: Option<UsmVideoCodec>) -> Option<&'static str> {
+    match codec {
+        Some(UsmVideoCodec::Mpeg1) => Some("mpegvideo"),
+        Some(UsmVideoCodec::H264) => Some("h264"),
+        _ => None,
+    }
+}
+
+fn decode_usm_audio(audio_es: &[u8], codec: Option<UsmAudioCodec>) -> Option<DecodedMovieAudio> {
+    if audio_es.is_empty() {
+        return None;
+    }
+    let decoded = match codec {
+        Some(UsmAudioCodec::Adx) => ogw_audio::decode_adx(audio_es).ok()?,
+        Some(UsmAudioCodec::Hca) => ogw_audio::decode_hca(audio_es).ok()?,
+        None if ogw_audio::is_adx(audio_es) => ogw_audio::decode_adx(audio_es).ok()?,
+        None if ogw_audio::is_hca(audio_es) => ogw_audio::decode_hca(audio_es).ok()?,
+        _ => return None,
+    };
+    Some(DecodedMovieAudio {
+        channels: decoded.info.channels.clamp(1, 2),
+        sample_rate: decoded.info.sample_rate.max(1),
+        samples: decoded.samples,
+        av_pts_offset_secs: 0.0,
+    })
+}
+
+fn locate_movie_on_umd(vfs: &MountedVfs, filename: &str) -> Option<String> {
     let want = filename
         .trim()
         .replace('\\', "/")
@@ -451,9 +531,15 @@ fn locate_pmf_on_umd(vfs: &MountedVfs, filename: &str) -> Option<String> {
         .next()
         .unwrap_or(filename)
         .to_ascii_lowercase();
-    let direct = format!("PSP_GAME/USRDIR/{want}");
-    if let Some(found) = vfs.umd().find(&direct) {
-        return Some(found.path.clone());
+    let candidates = [
+        format!("PSP_GAME/USRDIR/{want}"),
+        format!("PS3_GAME/USRDIR/MOVIE/{want}"),
+        format!("PS3_GAME/USRDIR/{want}"),
+    ];
+    for direct in candidates {
+        if let Some(found) = vfs.umd().find(&direct) {
+            return Some(found.path.clone());
+        }
     }
     vfs.umd()
         .list_files()
@@ -468,6 +554,62 @@ fn locate_pmf_on_umd(vfs: &MountedVfs, filename: &str) -> Option<String> {
             base == want
         })
         .map(|f| f.path)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_usm_decode_pipeline<R: Read + std::io::Seek + Send + 'static>(
+    ffmpeg: PathBuf,
+    mut demuxer: UsmDemuxer<R>,
+    ffmpeg_input_fmt: &'static str,
+    fps_arg: String,
+    width: u32,
+    height: u32,
+    audio_codec: Option<UsmAudioCodec>,
+    frame_tx: mpsc::SyncSender<DecodedVideoFrame>,
+    audio_tx: mpsc::SyncSender<DecodedMovieAudio>,
+    cancel: Arc<PmfCancelState>,
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
+
+    // Extract `@SFV` video and `@SFA` audio elementary streams in a single streaming pass.
+    let Ok((video_es, audio_es)) = demuxer.extract_elementary_streams() else {
+        return;
+    };
+    if cancel.is_cancelled() || video_es.is_empty() {
+        return;
+    }
+
+    // Decode CRI ADX / HCA audio directly in pure Rust via `ogw-audio`.
+    let audio_handle = if !audio_es.is_empty() {
+        let cancel_a = Arc::clone(&cancel);
+        Some(thread::spawn(move || {
+            if cancel_a.is_cancelled() {
+                return;
+            }
+            if let Some(decoded) = decode_usm_audio(&audio_es, audio_codec) {
+                let _ = audio_tx.send(decoded);
+            }
+        }))
+    } else {
+        None
+    };
+
+    pipe_video_es_to_ffmpeg(
+        &ffmpeg,
+        ffmpeg_input_fmt,
+        &fps_arg,
+        video_es,
+        width,
+        height,
+        frame_tx,
+        &cancel,
+    );
+
+    if let Some(h) = audio_handle {
+        let _ = h.join();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -545,15 +687,41 @@ fn run_pmf_decode_pipeline<R: Read + std::io::Seek + Send + 'static>(
     };
 
     // 3. Stream raw Annex-B H.264 video through FFmpeg pipe into RGBA8888 frames.
-    let mut child = match Command::new(&ffmpeg)
+    pipe_video_es_to_ffmpeg(
+        &ffmpeg,
+        "h264",
+        "30000/1001",
+        h264_es,
+        width,
+        height,
+        frame_tx,
+        &cancel,
+    );
+    if let Some(h) = audio_handle {
+        let _ = h.join();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pipe_video_es_to_ffmpeg(
+    ffmpeg: &Path,
+    input_fmt: &str,
+    fps_arg: &str,
+    video_es: Vec<u8>,
+    width: u32,
+    height: u32,
+    frame_tx: mpsc::SyncSender<DecodedVideoFrame>,
+    cancel: &Arc<PmfCancelState>,
+) {
+    let mut child = match Command::new(ffmpeg)
         .args([
             "-hide_banner",
             "-loglevel",
             "error",
             "-f",
-            "h264",
+            input_fmt,
             "-r",
-            "30000/1001",
+            fps_arg,
             "-i",
             "pipe:0",
             "-f",
@@ -570,12 +738,7 @@ fn run_pmf_decode_pipeline<R: Read + std::io::Seek + Send + 'static>(
         .spawn()
     {
         Ok(c) => c,
-        Err(_) => {
-            if let Some(h) = audio_handle {
-                let _ = h.join();
-            }
-            return;
-        }
+        Err(_) => return,
     };
 
     let mut stdin = child.stdin.take();
@@ -583,16 +746,13 @@ fn run_pmf_decode_pipeline<R: Read + std::io::Seek + Send + 'static>(
     let Some(child_slot) = cancel.register_child(child) else {
         drop(stdin);
         drop(stdout);
-        if let Some(h) = audio_handle {
-            let _ = h.join();
-        }
         return;
     };
-    let cancel_w = Arc::clone(&cancel);
+    let cancel_w = Arc::clone(cancel);
 
     let writer = thread::spawn(move || {
         if let Some(ref mut sin) = stdin {
-            for chunk in h264_es.chunks(64 * 1024) {
+            for chunk in video_es.chunks(64 * 1024) {
                 if cancel_w.is_cancelled() || sin.write_all(chunk).is_err() {
                     break;
                 }
@@ -605,7 +765,7 @@ fn run_pmf_decode_pipeline<R: Read + std::io::Seek + Send + 'static>(
     if let Some(ref mut sout) = stdout {
         while !cancel.is_cancelled() {
             let mut buf = vec![0u8; frame_bytes];
-            if read_exact_or_eof(sout, &mut buf, &cancel).unwrap_or(false) {
+            if read_exact_or_eof(sout, &mut buf, cancel).unwrap_or(false) {
                 if frame_tx
                     .send(DecodedVideoFrame {
                         width,
@@ -628,9 +788,6 @@ fn run_pmf_decode_pipeline<R: Read + std::io::Seek + Send + 'static>(
     }
     finish_child(&child_slot, true);
     let _ = writer.join();
-    if let Some(h) = audio_handle {
-        let _ = h.join();
-    }
 }
 
 fn decode_oma_audio_via_ffmpeg(
@@ -834,5 +991,54 @@ mod tests {
         let mut full = Cursor::new(vec![9u8; 8]);
         assert!(read_exact_or_eof(&mut full, &mut buf, &cancel).unwrap());
         assert_eq!(buf, vec![9u8; 8]);
+    }
+
+    #[test]
+    fn locates_ps3_movie_subdir_and_decodes_usm_audio_pure_rust() {
+        let root = std::env::temp_dir().join(format!(
+            "ogw_desktop_ps3_movie_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("PS3_GAME/USRDIR/MOVIE")).unwrap();
+        std::fs::write(root.join("PS3_GAME/USRDIR/MOVIE/op.usm"), b"CRID").unwrap();
+        let mut sfb = vec![0u8; 0x300];
+        sfb[0..4].copy_from_slice(b".SFB");
+        sfb[0x220..0x22A].copy_from_slice(b"BLJS-10238");
+        std::fs::write(root.join("PS3_DISC.SFB"), &sfb).unwrap();
+
+        let vfs = MountedVfs::open(&root).unwrap();
+        let found = locate_movie_on_umd(&vfs, "op.usm").expect("should locate PS3 MOVIE/op.usm");
+        assert_eq!(found, "PS3_GAME/USRDIR/MOVIE/op.usm");
+
+        // Pure-Rust ADX audio decode matches AudioPlayer handoff
+        let pcm = vec![0i16; 128 * 2];
+        let adx = ogw_audio::build_synthetic_adx(&pcm, 2, 48_000, None, 0);
+        let decoded_adx = decode_usm_audio(&adx, Some(UsmAudioCodec::Adx)).unwrap();
+        assert_eq!(decoded_adx.sample_rate, 48_000);
+        assert_eq!(decoded_adx.channels, 2);
+        assert!(!decoded_adx.samples.is_empty());
+
+        // Pure-Rust HCA audio decode matches AudioPlayer handoff
+        let hca = ogw_audio::build_synthetic_hca(2, 48_000, 2, 0, None);
+        let decoded_hca = decode_usm_audio(&hca, Some(UsmAudioCodec::Hca)).unwrap();
+        assert_eq!(decoded_hca.sample_rate, 48_000);
+        assert_eq!(decoded_hca.channels, 2);
+        assert!(!decoded_hca.samples.is_empty());
+
+        assert_eq!(
+            usm_video_ffmpeg_format(Some(UsmVideoCodec::Mpeg1)),
+            Some("mpegvideo")
+        );
+        assert_eq!(
+            usm_video_ffmpeg_format(Some(UsmVideoCodec::H264)),
+            Some("h264")
+        );
+        assert_eq!(usm_video_ffmpeg_format(Some(UsmVideoCodec::Vp9)), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

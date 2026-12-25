@@ -7,8 +7,9 @@ use ogw_audio::{
     VolEnvelope,
 };
 use ogw_gfx::{
-    decode_gim, decode_psp_tex, BustUpBundle, DecodedGim, DecodedPspTex, GimPixelFormat, SbdStrip,
-    SupSprite, GIM_MAGIC,
+    decode_gim, decode_phyre_mesh, decode_phyre_texture_as_gim, decode_psp_tex, is_phyre,
+    is_phyre_mesh, BustUpBundle, DecodedGim, DecodedPspTex, FontGfAtlasSet, GimPixelFormat,
+    PhyreMesh, SbdStrip, SupSprite, GIM_MAGIC,
 };
 use ogw_live2d::{HitMask, LbdBundle, MocModel, MotionClip};
 use ogw_motionportrait::{
@@ -18,7 +19,8 @@ use ogw_motionportrait::{
 };
 use ogw_script::{AnoUvEntry, AnoUvTable, BtdTopicTable, LayerSlot, SeList, YakusokuMapTable};
 use ogw_vfs::{
-    maybe_gunzip, CpkArchive, EngineGeneration, GpdaArchive, MountedVfs, SeekmapEntry, TarArchive,
+    maybe_gunzip, CpkArchive, EngineGeneration, FontGfArchive, GpdaArchive, MountedVfs,
+    SeekmapEntry, TarArchive,
 };
 
 use crate::fingerprint::{EngineError, Result};
@@ -90,6 +92,16 @@ pub enum UiSfxKind {
     Cursor,
     Confirm,
     Cancel,
+}
+
+/// Decoded Gen 3.0 PS3 PhyreEngine 3D character bundle (`RESOURCE.DAT/model.dat/<bundle>.dat`).
+#[derive(Debug, Clone)]
+pub struct Gen3PhyreModelBundle {
+    pub bundle_name: String,
+    /// Decoded `(mesh_entry_name, PhyreMesh, matched_texture_key)` triples in draw order.
+    pub meshes: Vec<(String, Arc<PhyreMesh>, Option<String>)>,
+    /// All decoded `.dds.phyre` textures from the bundle keyed by unique GPU texture ID.
+    pub textures: HashMap<String, Arc<DecodedGim>>,
 }
 
 /// Decoded visual asset resolved from the seekmap or resident `first.dat` archive.
@@ -174,8 +186,14 @@ pub struct SceneAssetResolver {
     first_dat_systemse_names: Vec<String>,
     bgm_bank_primary: Option<AudioBankRef>,
     bgm_bank_secondary: Option<AudioBankRef>,
+    gen3_comment_bank: Option<AudioBankRef>,
     se_bank: Option<AudioBankRef>,
     voice_bank: Option<AudioBankRef>,
+    gen3_model_bundles: HashMap<String, SeekmapEntry>,
+    gen3_script_dat_by_stem: HashMap<String, SeekmapEntry>,
+    gen3_model_cache: HashMap<String, Arc<Gen3PhyreModelBundle>>,
+    gen3_se_bank_cache: HashMap<String, Vec<(String, Vec<u8>)>>,
+    gen3_font_gf: Option<Arc<FontGfAtlasSet>>,
     gim_cache: HashMap<AssetCacheKey, ResolvedGimAsset>,
     portrait_bundle_cache: HashMap<usize, ResolvedPortraitAsset>,
     loose_gim_cache: HashMap<String, ResolvedGimAsset>,
@@ -206,6 +224,8 @@ impl SceneAssetResolver {
         let mut funi_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
         let mut union_csv_entries: Vec<SeekmapEntry> = Vec::new();
         let mut seekmap_gim_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
+        let mut gen3_model_bundles: HashMap<String, SeekmapEntry> = HashMap::new();
+        let mut gen3_script_dat_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
         let mut fskl_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
         let mut fmdl_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
         let mut fgeo2_by_stem: HashMap<String, SeekmapEntry> = HashMap::new();
@@ -229,6 +249,11 @@ impl SceneAssetResolver {
                     if entry.child_count.is_some() {
                         let norm = entry.name.trim_end_matches(' ').to_ascii_lowercase();
                         let stripped = norm.strip_suffix(".dat").unwrap_or(&norm).to_string();
+                        if current_top.as_deref() == Some("model") {
+                            gen3_model_bundles.insert(stripped.clone(), entry.clone());
+                        } else if current_top.as_deref() == Some("script") {
+                            gen3_script_dat_by_stem.insert(stripped.clone(), entry.clone());
+                        }
                         current_sub = Some(stripped);
                     } else {
                         current_sub = None;
@@ -237,6 +262,15 @@ impl SceneAssetResolver {
                                 .entry(top.clone())
                                 .or_default()
                                 .push(entry.clone());
+                            let norm = entry.name.trim_end_matches(' ').to_ascii_lowercase();
+                            if let Some(stripped) = norm.strip_suffix(".dat") {
+                                if top == "model" {
+                                    gen3_model_bundles.insert(stripped.to_string(), entry.clone());
+                                } else if top == "script" {
+                                    gen3_script_dat_by_stem
+                                        .insert(stripped.to_string(), entry.clone());
+                                }
+                            }
                         }
                     }
                 } else if entry.depth == 3
@@ -548,6 +582,7 @@ impl SceneAssetResolver {
 
         let mut bgm_bank_primary = None;
         let mut bgm_bank_secondary = None;
+        let mut gen3_comment_bank = None;
         let mut se_bank = None;
         let mut voice_bank = None;
 
@@ -580,6 +615,12 @@ impl SceneAssetResolver {
                             is_afs: false,
                         });
                     }
+                }
+                "comment.awb" => {
+                    gen3_comment_bank = Some(AudioBankRef {
+                        umd_path: f.path.clone(),
+                        is_afs: false,
+                    });
                 }
                 "se.afs" => {
                     se_bank = Some(AudioBankRef {
@@ -645,8 +686,14 @@ impl SceneAssetResolver {
             first_dat_systemse_names,
             bgm_bank_primary,
             bgm_bank_secondary,
+            gen3_comment_bank,
             se_bank,
             voice_bank,
+            gen3_model_bundles,
+            gen3_script_dat_by_stem,
+            gen3_model_cache: HashMap::new(),
+            gen3_se_bank_cache: HashMap::new(),
+            gen3_font_gf: None,
             gim_cache: HashMap::new(),
             portrait_bundle_cache: HashMap::new(),
             loose_gim_cache: HashMap::new(),
@@ -2037,6 +2084,18 @@ impl SceneAssetResolver {
                 LayerSlot::EffectOverlay => &["main_image", "system_image", "script_free"],
                 LayerSlot::Auxiliary(_) => &["main_image", "script_free", "script_bg"],
             }
+        } else if self.generation == EngineGeneration::Gen3_0 {
+            // Gen 3.0 PS3 (*Oreimo Happy End*): exact 0-based GPDA/seekmap entry order.
+            match layer {
+                LayerSlot::Background | LayerSlot::BackgroundOverlay | LayerSlot::BackgroundSub => {
+                    &["script_bg", "script_chat_bg"]
+                }
+                LayerSlot::EventCg => &["script_event", "old_image_event"],
+                LayerSlot::EventCgDiff => &["old_image_event", "script_event"],
+                LayerSlot::CutIn | LayerSlot::CutInAlt => &["script_event", "extra"],
+                LayerSlot::EffectOverlay => &["script_fade", "logo", "extra"],
+                LayerSlot::Auxiliary(_) => &["script_window_face", "script_chat_bg", "title"],
+            }
         } else if self.generation == EngineGeneration::Gen2_1 {
             // Verified empirically on NPJH-50568/50569 (*Oreimo Tsuzuku*, all 569 scripts):
             // OP 204/205/206/208/209 (`BG_SET`/`BG_OVERLAY_SET`/`BG_SUB_SET`/`EVENT_CG_SET`/
@@ -2122,8 +2181,8 @@ impl SceneAssetResolver {
         Ok(asset)
     }
 
-    /// Resolves a full-screen event CG from `image_event` by 0-based index, independent of
-    /// generation-specific gameplay layer remapping (used by CG gallery full-screen viewer).
+    /// Resolves a full-screen event CG from `image_event` (or Gen 3.0 `script_event`) by 0-based index,
+    /// independent of generation-specific gameplay layer remapping (used by CG gallery full-screen viewer).
     pub fn resolve_image_event_gim(
         &mut self,
         vfs: &mut MountedVfs,
@@ -2133,16 +2192,434 @@ impl SceneAssetResolver {
             return Ok(None);
         }
         let idx = image_id as usize;
+        let container_candidates: &[&str] = if self.generation == EngineGeneration::Gen3_0 {
+            &["script_event", "image_event", "old_image_event"]
+        } else {
+            &["image_event", "script_event"]
+        };
+        for &container in container_candidates {
+            if let Some(entry) = self
+                .containers
+                .get(container)
+                .and_then(|c| c.get(idx))
+                .cloned()
+            {
+                return self.load_indexed_gim(vfs, container, idx, &entry).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves a Gen 3.0 image entry by exact 0-based GPDA/seekmap index inside one of
+    /// `script_bg`, `script_event`, `old_image_event`, `script_character`, `script_window_face`,
+    /// `script_fade`, `script_chat_bg`, `title`, `logo`, or `extra`.
+    pub fn resolve_gen3_container_image(
+        &mut self,
+        vfs: &mut MountedVfs,
+        container: &str,
+        index: usize,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        let key = container
+            .trim()
+            .trim_end_matches(".dat")
+            .to_ascii_lowercase();
         let Some(entry) = self
             .containers
-            .get("image_event")
-            .and_then(|c| c.get(idx))
+            .get(&key)
+            .and_then(|c| c.get(index))
             .cloned()
         else {
             return Ok(None);
         };
-        self.load_indexed_gim(vfs, "image_event", idx, &entry)
-            .map(Some)
+        self.load_indexed_gim(vfs, &key, index, &entry).map(Some)
+    }
+
+    /// Returns the seekmap entry name for a Gen 3.0 container index without decoding the texture.
+    pub fn gen3_container_entry_name(&self, container: &str, index: usize) -> Option<&str> {
+        let key = container
+            .trim()
+            .trim_end_matches(".dat")
+            .to_ascii_lowercase();
+        self.containers
+            .get(&key)
+            .and_then(|c| c.get(index))
+            .map(|e| e.name.as_str())
+    }
+
+    /// Finds the 0-based index of a Gen 3.0 container entry matching a saved seekmap path
+    /// or filename (case-insensitive).
+    pub fn gen3_container_entry_index_by_path(
+        &self,
+        container: &str,
+        path_or_name: &str,
+    ) -> Option<usize> {
+        let key = container
+            .trim()
+            .trim_end_matches(".dat")
+            .to_ascii_lowercase();
+        let needle = path_or_name.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        let needle_file = needle.rsplit('/').next().unwrap_or(needle);
+        let entries = self.containers.get(&key)?;
+        entries
+            .iter()
+            .position(|e| e.path.eq_ignore_ascii_case(needle))
+            .or_else(|| {
+                entries
+                    .iter()
+                    .position(|e| e.name.eq_ignore_ascii_case(needle_file))
+            })
+    }
+
+    /// Loads (and caches) `PS3_GAME/USRDIR/FONT.GF` (or `PSP_GAME/USRDIR/Font.gf`) into a [`FontGfAtlasSet`].
+    pub fn load_gen3_font_gf(
+        &mut self,
+        vfs: &mut MountedVfs,
+    ) -> Result<Option<Arc<FontGfAtlasSet>>> {
+        if let Some(ref cached) = self.gen3_font_gf {
+            return Ok(Some(Arc::clone(cached)));
+        }
+        let paths = [
+            "PS3_GAME/USRDIR/FONT.GF",
+            "PS3_GAME/USRDIR/font.gf",
+            "PSP_GAME/USRDIR/Font.gf",
+        ];
+        for path in paths {
+            if vfs.umd().exists(path) {
+                let raw = vfs.umd_mut().read_file(path)?;
+                let archive = FontGfArchive::parse(&raw)?;
+                let set = Arc::new(FontGfAtlasSet::from_archive(&archive)?);
+                self.gen3_font_gf = Some(Arc::clone(&set));
+                return Ok(Some(set));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Lists available Gen 3.0 3D model bundle stems indexed from `RESOURCE.DAT/model.dat`.
+    pub fn gen3_model_bundle_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.gen3_model_bundles.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Loads and caches a Gen 3.0 3D PhyreEngine character bundle from `RESOURCE.DAT/model.dat/<bundle>.dat`.
+    ///
+    /// Handles duplicate `.dds.phyre` filenames inside one bundle (such as multiple
+    /// `kirino_base_face.dds.phyre` entries) by matching each mesh's `texture_refs` against
+    /// the embedded subpath inside each decompressed `PHYR` header before falling back to filename.
+    pub fn resolve_gen3_phyre_bundle(
+        &mut self,
+        vfs: &mut MountedVfs,
+        bundle_name: &str,
+    ) -> Result<Option<Arc<Gen3PhyreModelBundle>>> {
+        let norm = bundle_name
+            .trim()
+            .trim_end_matches(".dat")
+            .to_ascii_lowercase();
+        if norm.is_empty() {
+            return Ok(None);
+        }
+        if let Some(cached) = self.gen3_model_cache.get(&norm) {
+            return Ok(Some(Arc::clone(cached)));
+        }
+        let entry = self
+            .gen3_model_bundles
+            .get(&norm)
+            .or_else(|| {
+                // Fuzzy prefix fallback (e.g. "kirino_uni" -> "kirino_uni_a")
+                self.gen3_model_bundles
+                    .iter()
+                    .find(|(k, _)| k.starts_with(&norm))
+                    .map(|(_, v)| v)
+            })
+            .cloned();
+        let Some(bundle_entry) = entry else {
+            return Ok(None);
+        };
+        let raw_bundle = vfs.read_seekmap_entry(&bundle_entry)?;
+        let dec_bundle = maybe_gunzip(&raw_bundle)?;
+        if !GpdaArchive::is_gpda(&dec_bundle) {
+            return Ok(None);
+        }
+        let gpda = GpdaArchive::parse(&dec_bundle)?;
+
+        struct DecodedBundleTex {
+            key: String,
+            name_low: String,
+            header_low: String,
+            img: Arc<DecodedGim>,
+        }
+        let mut tex_entries: Vec<DecodedBundleTex> = Vec::new();
+        let mut raw_meshes: Vec<(String, Arc<PhyreMesh>)> = Vec::new();
+
+        for (idx, e) in gpda.entries().iter().enumerate() {
+            let payload = gpda.entry_bytes(idx)?;
+            if payload.is_empty() {
+                continue;
+            }
+            let dec = maybe_gunzip(payload)?;
+            let name_low = e.name.to_ascii_lowercase();
+            if name_low.ends_with(".dds.phyre") || name_low.ends_with(".tga.phyre") {
+                if let Ok(gim) = decode_phyre_texture_as_gim(&dec) {
+                    let meta_len = dec.len().min(4096);
+                    let header_low = String::from_utf8_lossy(&dec[..meta_len])
+                        .replace('\\', "/")
+                        .to_ascii_lowercase();
+                    let key = format!("phyre:{norm}:{idx}:{}", e.name);
+                    tex_entries.push(DecodedBundleTex {
+                        key,
+                        name_low,
+                        header_low,
+                        img: Arc::new(gim),
+                    });
+                }
+            } else if name_low.ends_with(".dae.phyre") || is_phyre_mesh(&dec) {
+                if let Ok(mesh) = decode_phyre_mesh(&dec) {
+                    if !mesh.submeshes.is_empty() {
+                        raw_meshes.push((e.name.clone(), Arc::new(mesh)));
+                    }
+                }
+            } else if is_phyre(&dec) {
+                if let Ok(gim) = decode_phyre_texture_as_gim(&dec) {
+                    let meta_len = dec.len().min(4096);
+                    let header_low = String::from_utf8_lossy(&dec[..meta_len])
+                        .replace('\\', "/")
+                        .to_ascii_lowercase();
+                    let key = format!("phyre:{norm}:{idx}:{}", e.name);
+                    tex_entries.push(DecodedBundleTex {
+                        key,
+                        name_low,
+                        header_low,
+                        img: Arc::new(gim),
+                    });
+                } else if let Ok(mesh) = decode_phyre_mesh(&dec) {
+                    if !mesh.submeshes.is_empty() {
+                        raw_meshes.push((e.name.clone(), Arc::new(mesh)));
+                    }
+                }
+            }
+        }
+
+        // Match each decoded PhyreMesh to the best `.dds.phyre` texture inside this bundle.
+        let mut meshes = Vec::with_capacity(raw_meshes.len());
+        for (mesh_name, mesh) in raw_meshes {
+            let mesh_low = mesh_name.to_ascii_lowercase();
+            let mut matched_key: Option<String> = None;
+
+            // 1. Subpath match inside decompressed PHYR header for each referenced texture string.
+            for tex_ref in &mesh.texture_refs {
+                let ref_norm = tex_ref.replace('\\', "/").to_ascii_lowercase();
+                let ref_stem = ref_norm
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&ref_norm)
+                    .trim_end_matches(".dds")
+                    .trim_end_matches(".tga")
+                    .trim_end_matches(".png");
+                if let Some(found) = tex_entries
+                    .iter()
+                    .find(|t| t.header_low.contains(&ref_norm))
+                {
+                    matched_key = Some(found.key.clone());
+                    break;
+                }
+                if let Some(found) = tex_entries.iter().find(|t| {
+                    let t_stem = t
+                        .name_low
+                        .trim_end_matches(".phyre")
+                        .trim_end_matches(".dds")
+                        .trim_end_matches(".tga");
+                    t_stem == ref_stem || t.header_low.contains(ref_stem)
+                }) {
+                    matched_key = Some(found.key.clone());
+                    break;
+                }
+            }
+
+            // 2. Fallback: match by mesh part keyword (`face`, `hair`, `body`, `eye`).
+            if matched_key.is_none() {
+                for kw in ["hair", "face", "eye", "body", "cloth", "uni", "clo"] {
+                    if mesh_low.contains(kw) {
+                        if let Some(found) = tex_entries.iter().find(|t| t.name_low.contains(kw)) {
+                            matched_key = Some(found.key.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 3. Final fallback: first decoded texture in the bundle.
+            if matched_key.is_none() {
+                matched_key = tex_entries.first().map(|t| t.key.clone());
+            }
+
+            meshes.push((mesh_name, mesh, matched_key));
+        }
+
+        let textures: HashMap<String, Arc<DecodedGim>> =
+            tex_entries.into_iter().map(|t| (t.key, t.img)).collect();
+
+        let bundle = Arc::new(Gen3PhyreModelBundle {
+            bundle_name: norm.clone(),
+            meshes,
+            textures,
+        });
+        self.gen3_model_cache.insert(norm, Arc::clone(&bundle));
+        Ok(Some(bundle))
+    }
+
+    /// Reads and caches the per-script SE bank (`RESOURCE.DAT/script.dat/<STEM>.dat/<STEM>.dat`)
+    /// containing `.hca` entries for Gen 3.0 `OP 604`.
+    fn read_gen3_script_se(
+        &mut self,
+        vfs: &mut MountedVfs,
+        script_stem: &str,
+        se_id: u32,
+        selist_name: Option<&str>,
+    ) -> Result<Option<(String, Vec<u8>)>> {
+        let stem_low = script_stem.trim().to_ascii_lowercase();
+        if stem_low.is_empty() {
+            return Ok(None);
+        }
+        if !self.gen3_se_bank_cache.contains_key(&stem_low) {
+            let mut extracted: Vec<(String, Vec<u8>)> = Vec::new();
+            if let Some(bundle_entry) = self.gen3_script_dat_by_stem.get(&stem_low).cloned() {
+                if let Ok(raw) = vfs.read_seekmap_entry(&bundle_entry) {
+                    if let Ok(outer) = GpdaArchive::parse(&raw) {
+                        let inner_se_name = format!("{stem_low}.dat");
+                        if let Some((idx, _)) = outer.entries().iter().enumerate().find(|(_, e)| {
+                            let low = e.name.to_ascii_lowercase();
+                            low == inner_se_name || (low.ends_with(".dat") && !low.ends_with(".gz"))
+                        }) {
+                            if let Ok(inner_bytes) = outer.entry_bytes(idx) {
+                                if let Ok(se_gpda) = GpdaArchive::parse(inner_bytes) {
+                                    for (sidx, se) in se_gpda.entries().iter().enumerate() {
+                                        if let Ok(sb) = se_gpda.entry_bytes(sidx) {
+                                            if !sb.is_empty() {
+                                                extracted.push((se.name.clone(), sb.to_vec()));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.gen3_se_bank_cache.insert(stem_low.clone(), extracted);
+        }
+        let Some(entries) = self.gen3_se_bank_cache.get(&stem_low) else {
+            return Ok(None);
+        };
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let target_low = selist_name.map(|s| s.trim().to_ascii_lowercase());
+        let fallback_stem = format!("se{se_id:03}");
+        let found = entries.iter().find(|(name, _)| {
+            let low = name.to_ascii_lowercase();
+            if let Some(ref t) = target_low {
+                let t_stem = t.split('.').next().unwrap_or(t);
+                let l_stem = low.split('.').next().unwrap_or(&low);
+                if low == *t || l_stem == t_stem {
+                    return true;
+                }
+            }
+            let stem = low.split('.').next().unwrap_or(&low);
+            stem == fallback_stem
+        });
+        Ok(found.cloned())
+    }
+
+    /// Inspects a Gen 3.0 sound effect following exact resolution order:
+    /// per-script `<STEM>.dat` -> `FIRST.DAT/systemse.dat` -> `SE.AWB`.
+    pub fn inspect_gen3_se_header(
+        &mut self,
+        vfs: &mut MountedVfs,
+        script_stem: Option<&str>,
+        se_id: u32,
+        se_list: Option<&SeList>,
+    ) -> Result<Option<ResolvedAudioHeader>> {
+        let label = se_list
+            .and_then(|list| list.entries.get(se_id as usize))
+            .cloned();
+        if let Some(stem) = script_stem {
+            if let Some((name, bytes)) =
+                self.read_gen3_script_se(vfs, stem, se_id, label.as_deref())?
+            {
+                let info = inspect_audio(&bytes)?;
+                return Ok(Some(ResolvedAudioHeader {
+                    bank_path: format!("RESOURCE.DAT/script.dat/{stem}.dat"),
+                    track_label: name,
+                    info,
+                }));
+            }
+        }
+        if let Some((name, bytes)) = self.read_system_se(vfs, se_id, label.as_deref())? {
+            let info = inspect_audio(&bytes)?;
+            return Ok(Some(ResolvedAudioHeader {
+                bank_path: "FIRST.DAT/systemse.dat".to_string(),
+                track_label: name,
+                info,
+            }));
+        }
+        if let Some(ref bank) = self.se_bank {
+            return inspect_bank_entry(vfs, bank, se_id as usize, label.as_deref());
+        }
+        Ok(None)
+    }
+
+    /// Decodes a Gen 3.0 sound effect following exact resolution order:
+    /// per-script `<STEM>.dat` -> `FIRST.DAT/systemse.dat` -> `SE.AWB`.
+    pub fn decode_gen3_se(
+        &mut self,
+        vfs: &mut MountedVfs,
+        script_stem: Option<&str>,
+        se_id: u32,
+        se_list: Option<&SeList>,
+    ) -> Result<Option<ResolvedAudioTrack>> {
+        let label = se_list
+            .and_then(|list| list.entries.get(se_id as usize))
+            .cloned();
+        if let Some(stem) = script_stem {
+            if let Some((name, bytes)) =
+                self.read_gen3_script_se(vfs, stem, se_id, label.as_deref())?
+            {
+                let decoded = decode_audio(&bytes)?;
+                return Ok(Some(ResolvedAudioTrack {
+                    bank_path: format!("RESOURCE.DAT/script.dat/{stem}.dat"),
+                    track_label: name,
+                    decoded,
+                }));
+            }
+        }
+        if let Some((name, bytes)) = self.read_system_se(vfs, se_id, label.as_deref())? {
+            let decoded = decode_audio(&bytes)?;
+            return Ok(Some(ResolvedAudioTrack {
+                bank_path: "FIRST.DAT/systemse.dat".to_string(),
+                track_label: name,
+                decoded,
+            }));
+        }
+        if let Some(ref bank) = self.se_bank {
+            return decode_bank_entry(vfs, bank, se_id as usize, label.as_deref());
+        }
+        Ok(None)
+    }
+
+    /// Decodes a Gen 3.0 cast commentary track from `PS3_GAME/USRDIR/COMMENT.AWB`.
+    pub fn decode_gen3_comment_track(
+        &self,
+        vfs: &MountedVfs,
+        track_id: u32,
+    ) -> Result<Option<ResolvedAudioTrack>> {
+        let Some(ref bank) = self.gen3_comment_bank else {
+            return Ok(None);
+        };
+        decode_bank_entry(vfs, bank, track_id as usize, None)
     }
 
     /// Decodes (and caches) the GIM texture(s) for a visual layer command (`OP 204..220`).
@@ -2552,28 +3029,29 @@ impl SceneAssetResolver {
         Ok(Some(asset))
     }
 
-    /// Loads (and caches) a resident UI atlas GIM from `first.dat/image_sharing` (e.g. `sg_megwin.gim`).
+    /// Loads (and caches) a resident UI atlas GIM or Phyre texture from `first.dat/image_sharing`
+    /// (e.g. `sg_megwin.gim`, `*.dds.phyre`, `*.tga.phyre`).
     pub fn load_ui_atlas(
         &mut self,
         vfs: &mut MountedVfs,
         name: &str,
     ) -> Result<Option<Arc<DecodedGim>>> {
+        fn strip_tex_ext(s: &str) -> &str {
+            s.strip_suffix(".gim.gz")
+                .or_else(|| s.strip_suffix(".gim"))
+                .or_else(|| s.strip_suffix(".dds.phyre"))
+                .or_else(|| s.strip_suffix(".tga.phyre"))
+                .unwrap_or(s)
+        }
         let low = name.to_ascii_lowercase();
-        let stem = low
-            .strip_suffix(".gim.gz")
-            .or_else(|| low.strip_suffix(".gim"))
-            .unwrap_or(&low)
-            .to_string();
+        let stem = strip_tex_ext(&low).to_string();
         if let Some(cached) = self.ui_cache.get(&stem) {
             return Ok(Some(Arc::clone(cached)));
         }
 
         let matched = self.first_dat_sharing_names.iter().find(|n| {
             let nl = n.to_ascii_lowercase();
-            let ns = nl
-                .strip_suffix(".gim.gz")
-                .or_else(|| nl.strip_suffix(".gim"))
-                .unwrap_or(&nl);
+            let ns = strip_tex_ext(&nl);
             nl == low || ns == stem
         });
         let Some(actual_name) = matched.cloned() else {
@@ -2581,7 +3059,11 @@ impl SceneAssetResolver {
         };
         let vpath = format!("first.dat/image_sharing/{actual_name}");
         let raw = vfs.read_virtual(&vpath)?;
-        let img = Arc::new(decode_gim(&raw)?);
+        let layers = decode_gim_or_bundle(&actual_name, &raw)?;
+        let Some(first_layer) = layers.into_iter().next() else {
+            return Ok(None);
+        };
+        let img = Arc::new(first_layer);
         self.ui_cache.insert(stem, Arc::clone(&img));
         Ok(Some(img))
     }
@@ -2657,6 +3139,44 @@ impl SceneAssetResolver {
             return Ok(None);
         }
 
+        // `Gen3_0` (*Oreimo Happy End*): check `title.dat` container or `PS3_GAME/PIC1.PNG`.
+        if self.generation == EngineGeneration::Gen3_0 {
+            if let Some(entries) = self.containers.get("title").cloned() {
+                if let Some((idx, entry)) = entries.iter().enumerate().find(|(_, e)| {
+                    let low = e.name.to_ascii_lowercase();
+                    low.contains("bg")
+                        && (low.ends_with(".phyre")
+                            || low.ends_with(".dds")
+                            || low.ends_with(".gim"))
+                }) {
+                    if let Ok(asset) = self.load_indexed_gim(vfs, "title", idx, entry) {
+                        return Ok(Some(asset));
+                    }
+                }
+                if let Some(entry) = entries.first() {
+                    if let Ok(asset) = self.load_indexed_gim(vfs, "title", 0, entry) {
+                        return Ok(Some(asset));
+                    }
+                }
+            }
+            if let Some(png_bytes) = vfs.read_pic1_png() {
+                if let Ok(img) = ogw_gfx::decode_png_rgba(&png_bytes) {
+                    return Ok(Some(ResolvedGimAsset {
+                        path: "PS3_GAME/PIC1.PNG".to_string(),
+                        layers: Arc::new(vec![DecodedGim {
+                            width: img.width,
+                            height: img.height,
+                            rgba: img.rgba,
+                            pixel_format: GimPixelFormat::Rgba8888,
+                            swizzled: false,
+                            file_info: Some("PS3_GAME/PIC1.PNG".to_string()),
+                        }]),
+                    }));
+                }
+            }
+            return Ok(None);
+        }
+
         let preferred_names = [
             "tt_bgak.gim.gz",
             "tt_bgka.gim.gz",
@@ -2715,8 +3235,42 @@ impl SceneAssetResolver {
     }
 
     /// Resolves the real Title Screen logo GIM (`sg_title_logo.gim.gz`, `image_block_title.dat/logo.gim.gz`,
-    /// `first.dat/image_sharing/sg_logo.gim.gz`, or `first.dat/logo/tt_guyzware.gim`).
+    /// `first.dat/image_sharing/sg_logo.gim.gz`, `first.dat/logo/tt_guyzware.gim`, or Gen 3.0 `logo.dat`).
     pub fn resolve_title_logo(&mut self, vfs: &mut MountedVfs) -> Result<Option<ResolvedGimAsset>> {
+        if self.generation == EngineGeneration::Gen3_0 {
+            if let Some(entries) = self.containers.get("logo").cloned() {
+                if let Some((idx, entry)) = entries.iter().enumerate().find(|(_, e)| {
+                    let low = e.name.to_ascii_lowercase();
+                    low.contains("logo") || low.contains("title")
+                }) {
+                    if let Ok(asset) = self.load_indexed_gim(vfs, "logo", idx, entry) {
+                        return Ok(Some(asset));
+                    }
+                }
+            }
+            if let Ok(first) = vfs.first_dat() {
+                if let Ok(logo) = first.open_nested("logo") {
+                    for (i, e) in logo.entries().iter().enumerate() {
+                        let low = e.name.to_ascii_lowercase();
+                        if low.ends_with(".dds.phyre")
+                            || low.ends_with(".tga.phyre")
+                            || low.ends_with(".gim")
+                            || low.ends_with(".gim.gz")
+                        {
+                            let raw = logo.entry_bytes(i)?.to_vec();
+                            if let Ok(layers) = decode_gim_or_bundle(&e.name, &raw) {
+                                if !layers.is_empty() {
+                                    return Ok(Some(ResolvedGimAsset {
+                                        path: format!("first.dat/logo/{}", e.name),
+                                        layers: Arc::new(layers),
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let preferred_seekmap = ["sg_title_logo.gim.gz", "logo.gim.gz"];
         let found_entry: Option<SeekmapEntry> = vfs.seekmap().and_then(|map| {
             preferred_seekmap.iter().find_map(|want| {
@@ -3504,6 +4058,9 @@ pub fn decode_gim_bundle_with_layout(
             return Ok((layers, Some(Arc::new(layout))));
         }
     }
+    if is_phyre(&dec) {
+        return Ok((vec![decode_phyre_texture_as_gim(&dec)?], None));
+    }
     if BustUpBundle::is_bustup_bundle(&dec) {
         let bundle = BustUpBundle::parse(&dec)?;
         let mut layers = vec![bundle.decode_base()?];
@@ -3525,6 +4082,8 @@ pub fn decode_gim_bundle_with_layout(
             let sub_dec = maybe_gunzip(sub_raw)?;
             if sub_dec.len() >= GIM_MAGIC.len() && &sub_dec[0..GIM_MAGIC.len()] == GIM_MAGIC {
                 layers.push(decode_gim(&sub_dec)?);
+            } else if is_phyre(&sub_dec) {
+                layers.push(decode_phyre_texture_as_gim(&sub_dec)?);
             }
         }
         if layers.is_empty() {
@@ -3533,6 +4092,8 @@ pub fn decode_gim_bundle_with_layout(
             )));
         }
         Ok((layers, None))
+    } else if is_phyre(&dec) {
+        Ok((vec![decode_phyre_texture_as_gim(&dec)?], None))
     } else {
         Ok((vec![decode_gim(&dec)?], None))
     }

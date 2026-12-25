@@ -33,18 +33,22 @@ pub use ssb_vm::{
     ToaruAlbumTable,
 };
 pub use text::{
-    decode_shift_jis, decode_utf16le, decode_utf8, CharaNameEntry, CharaNameTable, EnvPspConfig,
-    FlistDir, HaganaiAlbumEntry, HaganaiAlbumList, HaganaiMapCsv, HaganaiMapDef, HaganaiMapPlace,
-    HaganaiMapSettings, HennekoAlbumEntry, HennekoAlbumList, HennekoCharaFaceEntry,
-    HennekoCharaFaceTable, HennekoCharaLinq, HennekoFlowchartCsv, HennekoManpuMap, HennekoManpuRow,
-    HennekoMapPlace, HennekoMapSelectCsv, HennekoNameEntry, HennekoNameTable, HennekoNekogamiCsv,
-    HennekoNekogamiWish, ItemListEntry, ItemListTable, LoadScriptImageEntry, LoadScriptImageTable,
+    decode_shift_jis, decode_utf16le, decode_utf8, CharaNameEntry, CharaNameTable, EnvExtraCgGroup,
+    EnvExtraCgList, EnvExtraMusic, EnvExtraMusicEntry, EnvExtraTheater, EnvExtraTheaterEntry,
+    EnvPspConfig, EventListCsv, EventListEntry, FlistDir, HaganaiAlbumEntry, HaganaiAlbumList,
+    HaganaiMapCsv, HaganaiMapDef, HaganaiMapPlace, HaganaiMapSettings, HennekoAlbumEntry,
+    HennekoAlbumList, HennekoCharaFaceEntry, HennekoCharaFaceTable, HennekoCharaLinq,
+    HennekoFlowchartCsv, HennekoManpuMap, HennekoManpuRow, HennekoMapPlace, HennekoMapSelectCsv,
+    HennekoNameEntry, HennekoNameTable, HennekoNekogamiCsv, HennekoNekogamiWish, ItemListEntry,
+    ItemListTable, LoadScriptImageEntry, LoadScriptImageTable, ModelCsv, ModelCsvEntry,
     MultiDiscSaveMetadata, OokamiActpedia, OokamiActpediaLayout, OokamiActpediaLinks,
-    OokamiActpediaMap, OokamiAlbumList, PlaceNameEntry, PlaceNameTable, SaveMetadata, ScriptList,
-    ScriptListEntry, SeList, Utf16Table, Utf8Table, VlFlagEntry, VlFlagTable,
+    OokamiActpediaMap, OokamiAlbumList, PlaceNameEntry, PlaceNameTable, SaveMetadata, SceneListCsv,
+    SceneListEntry, ScriptList, ScriptListEntry, SeList, Utf16Table, Utf8Table, VlFlagEntry,
+    VlFlagTable,
 };
 pub use vm::{
-    AaaChoiceEntry, CallFrame, LayerImageCmd, PendingBranch, ScriptVm, VmHost, VmState, VmYield,
+    AaaChoiceEntry, CallFrame, Gen3Event, LayerImageCmd, PendingBranch, ScriptVm, VmHost, VmState,
+    VmYield,
 };
-pub use voicepack::{VoicePack, VoicePackEntry};
+pub use voicepack::{VoiceEnvelope, VoicePack, VoicePackEntry};
 pub use zz::{Zz1Table, Zz2Table, Zz3Table, ZzSummary};

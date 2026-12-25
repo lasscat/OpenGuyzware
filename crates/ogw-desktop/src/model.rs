@@ -8,19 +8,20 @@ use ogw_engine::{
     SceneAssetResolver,
 };
 use ogw_gfx::{
-    decode_gim, decode_png_rgba, decode_psp_tex, BustUpBundle, DecodedGim, GimPixelFormat,
-    SbdStrip, SupSprite, GIM_MAGIC,
+    decode_gim, decode_phyre_texture, decode_png_rgba, decode_psp_tex, BustUpBundle, DecodedGim,
+    GimPixelFormat, SbdStrip, SupSprite, GIM_MAGIC,
 };
 use ogw_live2d::{LbdBundle, MocModel, MotionClip};
 use ogw_motionportrait::{
     AimScene, Fgeo2Geometry, FmotClip, GmoFile, MotionPortraitInstance, MpBundleAssets,
     RigManifest, RigPart,
 };
+use ogw_vfs::disc_meta::{parse_ps3_disc_sfb_title_id, PS3_DISC_SFB_PATH};
 use ogw_vfs::{
-    maybe_gunzip, AssetLocation, CpkArchive, EngineGeneration, GpdaArchive, MountedVfs, ParamSfo,
+    maybe_gunzip, AssetLocation, CpkArchive, EngineGeneration, GpdaArchive, MountedVfs,
     SeekmapEntry, UmdData,
 };
-use ogw_video::{PsmfDemuxer, PsmfHeader};
+use ogw_video::{PsmfDemuxer, PsmfHeader, UsmDemuxer, UsmInfo};
 
 /// A decoded GIM image layer (standalone GIM or one sub-layer inside a GPDA sprite bundle).
 #[derive(Debug, Clone)]
@@ -54,18 +55,19 @@ pub struct AudioBankInfo {
 pub struct ResidentAsset {
     pub container: String,
     pub name: String,
-    pub size: u32,
+    pub size: u64,
     pub is_gim: bool,
     pub is_audio: bool,
 }
 
-/// Summary of a `.pmf` cutscene on the disc.
+/// Summary of a `.pmf` or `.usm` cutscene on the disc.
 #[derive(Debug, Clone)]
 pub struct PmfEntryInfo {
     pub umd_path: String,
     pub display_name: String,
     pub size: u64,
     pub header: Option<PsmfHeader>,
+    pub usm_info: Option<UsmInfo>,
 }
 
 /// Decoded Live2D `.moc` rig plus its inferred `.gim` texture atlas layers.
@@ -123,11 +125,12 @@ impl AssetCatalog {
             .read_file("UMD_DATA.BIN")
             .ok()
             .and_then(|b| UmdData::parse(&b).ok());
-        let param_sfo = vfs
+        let param_sfo = vfs.read_param_sfo();
+        let ps3_sfb_id = vfs
             .umd_mut()
-            .read_file("PSP_GAME/PARAM.SFO")
+            .read_file(PS3_DISC_SFB_PATH)
             .ok()
-            .and_then(|b| ParamSfo::parse(&b).ok());
+            .and_then(|b| parse_ps3_disc_sfb_title_id(&b));
 
         let disc_id = umd_data
             .as_ref()
@@ -137,6 +140,7 @@ impl AssetCatalog {
                     .as_ref()
                     .and_then(|s| s.disc_id().map(str::to_string))
             })
+            .or(ps3_sfb_id)
             .unwrap_or_else(|| "UNKNOWN".to_string());
 
         let disc_title = lookup_known_game(&disc_id)
@@ -237,9 +241,13 @@ impl AssetCatalog {
                 }
             }
         } else if vfs.features().is_loose_filesystem {
-            // Expose Gen 1.0 loose USRDIR files grouped by folder in the Asset Explorer
+            // Expose Gen 1.0 / PS3 loose USRDIR files grouped by folder in the Asset Explorer
             for f in vfs.umd().list_files() {
-                if let Some(rel) = f.path.strip_prefix("PSP_GAME/USRDIR/") {
+                if let Some(rel) = f
+                    .path
+                    .strip_prefix("PSP_GAME/USRDIR/")
+                    .or_else(|| f.path.strip_prefix("PS3_GAME/USRDIR/"))
+                {
                     let mut parts = rel.split('/');
                     let top = match (parts.next(), parts.next()) {
                         (Some(a), Some(b)) if rel.matches('/').count() >= 2 => format!("{a}/{b}"),
@@ -411,6 +419,20 @@ impl AssetCatalog {
                     display_name,
                     size: f.size,
                     header,
+                    usm_info: None,
+                });
+            } else if low.ends_with(".usm") {
+                let usm_info = vfs
+                    .open_umd_reader(&f.path)
+                    .ok()
+                    .and_then(|r| UsmDemuxer::open(r).ok())
+                    .map(|d| d.info().clone());
+                pmf_entries.push(PmfEntryInfo {
+                    umd_path: f.path.clone(),
+                    display_name,
+                    size: f.size,
+                    header: None,
+                    usm_info,
                 });
             }
         }
@@ -914,6 +936,8 @@ pub fn is_previewable_asset_name(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     low.ends_with(".gim")
         || low.ends_with(".gim.gz")
+        || low.ends_with(".dds.phyre")
+        || low.ends_with(".tga.phyre")
         || low.ends_with(".psp")
         || low.ends_with(".sup")
         || low.ends_with(".sbd")
@@ -923,9 +947,24 @@ pub fn is_previewable_asset_name(name: &str) -> bool {
 }
 
 /// Decodes any previewable image/sprite/bundle/model-texture asset (`.gim`, bust-up bundles,
-/// GPDA sprite bundles, `.PSP`, `.sup`, `.sbd`, `.PNG`, `.lbd` atlases, `.gmo` embedded GIMs).
+/// GPDA sprite bundles, `.dds.phyre`, `.tga.phyre`, `.PSP`, `.sup`, `.sbd`, `.PNG`, `.lbd` atlases,
+/// `.gmo` embedded GIMs).
 pub fn decode_preview_asset(label: &str, raw: &[u8]) -> Result<Vec<DecodedLayer>, String> {
     let low = label.to_ascii_lowercase();
+    if low.ends_with(".dds.phyre") || low.ends_with(".tga.phyre") {
+        let tex = decode_phyre_texture(raw).map_err(|e| e.to_string())?;
+        return Ok(vec![DecodedLayer {
+            label: format!("{label} (.phyre)"),
+            image: DecodedGim {
+                width: tex.width,
+                height: tex.height,
+                rgba: tex.rgba,
+                pixel_format: GimPixelFormat::Rgba8888,
+                swizzled: false,
+                file_info: Some(label.to_string()),
+            },
+        }]);
+    }
     if low.ends_with(".psp") {
         let tex = decode_psp_tex(raw).map_err(|e| e.to_string())?;
         return Ok(vec![DecodedLayer {
@@ -1134,5 +1173,23 @@ mod tests {
         assert_eq!(layers.len(), 1);
         assert_eq!(layers[0].image.width, 16);
         assert_eq!(layers[0].image.height, 8);
+
+        // PS3 PhyreEngine `.dds.phyre` / `.tga.phyre` textures preview via `decode_phyre_texture`
+        assert!(is_previewable_asset_name("bg_01.dds.phyre"));
+        assert!(is_previewable_asset_name("ui_logo.tga.phyre"));
+        let phyre_rgba: Vec<u8> = [0xAA, 0xBB, 0xCC, 0xFF].repeat(4 * 4);
+        let raw_phyre = ogw_gfx::build_synthetic_phyre_texture(
+            4,
+            4,
+            ogw_gfx::CELL_GCM_TEXTURE_A8R8G8B8_LINEAR,
+            0x0000_aa93,
+            16,
+            "ARGB8",
+            &phyre_rgba,
+        );
+        let phyre_layers = decode_preview_asset("bg_01.dds.phyre", &raw_phyre).unwrap();
+        assert_eq!(phyre_layers.len(), 1);
+        assert_eq!(phyre_layers[0].image.width, 4);
+        assert_eq!(phyre_layers[0].image.height, 4);
     }
 }

@@ -15,6 +15,27 @@ pub const UMD_PARAM_SFO_PATH: &str = "PSP_GAME/PARAM.SFO";
 pub const UMD_DATA_BIN_PATH: &str = "UMD_DATA.BIN";
 pub const UMD_ENVPSP_PATH: &str = "PSP_GAME/USRDIR/envpsp.dat";
 
+/// Standard PS3 disc metadata and cover art paths.
+pub const PS3_ICON0_PATH: &str = "PS3_GAME/ICON0.PNG";
+pub const PS3_PIC1_PATH: &str = "PS3_GAME/PIC1.PNG";
+pub const PS3_PARAM_SFO_PATH: &str = "PS3_GAME/PARAM.SFO";
+pub const PS3_DISC_SFB_PATH: &str = "PS3_DISC.SFB";
+
+/// Parses the title ID stored at offset `0x220..0x230` in a PS3 `PS3_DISC.SFB` file.
+pub fn parse_ps3_disc_sfb_title_id(data: &[u8]) -> Option<String> {
+    if data.len() < 0x230 {
+        return None;
+    }
+    let slice = &data[0x220..0x230];
+    let text = String::from_utf8_lossy(slice)
+        .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace())
+        .to_string();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_graphic() || b == b'-') {
+        return None;
+    }
+    Some(text)
+}
+
 /// Raw PNG cover art bytes extracted directly from a PSP UMD disc (`ICON0.PNG` and `PIC1.PNG`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiscCoverArt {
@@ -48,14 +69,16 @@ pub struct DiscMetadata {
     pub cover_art: DiscCoverArt,
 }
 
-/// Reads `PSP_GAME/ICON0.PNG` and `PSP_GAME/PIC1.PNG` directly from an open [`UmdSource`].
+/// Reads `ICON0.PNG` and `PIC1.PNG` directly from an open [`UmdSource`] (PSP or PS3 layout).
 pub fn extract_umd_cover_art(umd: &mut UmdSource) -> DiscCoverArt {
     let icon0_png = umd
         .read_file(UMD_ICON0_PATH)
+        .or_else(|_| umd.read_file(PS3_ICON0_PATH))
         .ok()
         .filter(|b| is_png_signature(b));
     let pic1_png = umd
         .read_file(UMD_PIC1_PATH)
+        .or_else(|_| umd.read_file(PS3_PIC1_PATH))
         .ok()
         .filter(|b| is_png_signature(b));
     DiscCoverArt {
@@ -64,8 +87,8 @@ pub fn extract_umd_cover_art(umd: &mut UmdSource) -> DiscCoverArt {
     }
 }
 
-/// Inspects a PSP `.iso` image or extracted UMD directory for its `PARAM.SFO` title,
-/// disc ID, multi-disc pairing metadata (`envpsp.dat` / `DISC_NUMBER`), engine generation,
+/// Inspects a PSP `.iso` image, PS3 `.iso` image, or extracted disc directory for its `PARAM.SFO`
+/// title, disc ID, multi-disc pairing metadata (`envpsp.dat` / `DISC_NUMBER`), engine generation,
 /// and optionally extracts raw `ICON0.PNG` and `PIC1.PNG` cover art.
 pub fn inspect_disc_metadata(path: impl AsRef<Path>, read_cover_art: bool) -> Result<DiscMetadata> {
     let mut umd = UmdSource::open(path)?;
@@ -77,8 +100,13 @@ pub fn inspect_disc_metadata(path: impl AsRef<Path>, read_cover_art: bool) -> Re
         .and_then(|b| UmdData::parse(&b).ok());
     let sfo = umd
         .read_file(UMD_PARAM_SFO_PATH)
+        .or_else(|_| umd.read_file(PS3_PARAM_SFO_PATH))
         .ok()
         .and_then(|b| ParamSfo::parse(&b).ok());
+    let ps3_sfb_id = umd
+        .read_file(PS3_DISC_SFB_PATH)
+        .ok()
+        .and_then(|b| parse_ps3_disc_sfb_title_id(&b));
     let envpsp = umd
         .read_file(UMD_ENVPSP_PATH)
         .ok()
@@ -88,6 +116,7 @@ pub fn inspect_disc_metadata(path: impl AsRef<Path>, read_cover_art: bool) -> Re
         .as_ref()
         .map(|u| format_disc_id(&u.disc_id))
         .or_else(|| sfo.as_ref().and_then(|s| s.disc_id()).map(format_disc_id))
+        .or_else(|| ps3_sfb_id.as_deref().map(format_disc_id))
         .or_else(|| {
             envpsp
                 .as_ref()
@@ -150,8 +179,8 @@ pub fn inspect_disc_metadata(path: impl AsRef<Path>, read_cover_art: bool) -> Re
         .cloned()
         .unwrap_or_else(|| disc_id.clone());
 
-    let has_icon0 = umd.exists(UMD_ICON0_PATH);
-    let has_pic1 = umd.exists(UMD_PIC1_PATH);
+    let has_icon0 = umd.exists(UMD_ICON0_PATH) || umd.exists(PS3_ICON0_PATH);
+    let has_pic1 = umd.exists(UMD_PIC1_PATH) || umd.exists(PS3_PIC1_PATH);
     let cover_art = if read_cover_art {
         extract_umd_cover_art(&mut umd)
     } else {
@@ -174,7 +203,7 @@ pub fn inspect_disc_metadata(path: impl AsRef<Path>, read_cover_art: bool) -> Re
     })
 }
 
-/// Checks whether a directory looks like an extracted PSP UMD root (`UMD_DATA.BIN` or `PSP_GAME/PARAM.SFO`).
+/// Checks whether a directory looks like an extracted PSP UMD or PS3 disc root.
 pub fn is_extracted_umd_dir(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
@@ -182,6 +211,9 @@ pub fn is_extracted_umd_dir(dir: &Path) -> bool {
     dir.join("UMD_DATA.BIN").is_file()
         || dir.join("PSP_GAME/PARAM.SFO").is_file()
         || dir.join("PSP_GAME/USRDIR/first.dat").is_file()
+        || dir.join("PS3_GAME/PARAM.SFO").is_file()
+        || dir.join("PS3_DISC.SFB").is_file()
+        || dir.join("PS3_GAME/USRDIR/FIRST.DAT").is_file()
 }
 
 fn is_png_signature(data: &[u8]) -> bool {
@@ -311,6 +343,42 @@ mod tests {
         assert_eq!(meta.title.as_deref(), Some("Toradora! Portable!"));
         assert_eq!(meta.disc_number, 1);
         assert_eq!(meta.disc_total, 1);
+        assert!(meta.has_icon0);
+        assert!(meta.has_pic1);
+        assert_eq!(
+            meta.cover_art.icon0_png.as_deref(),
+            Some(&fake_png_icon[..])
+        );
+        assert_eq!(meta.cover_art.pic1_png.as_deref(), Some(&fake_png_pic1[..]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspects_ps3_disc_metadata_and_sfb_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "ogw_ps3_meta_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("PS3_GAME/USRDIR")).unwrap();
+
+        let mut sfb = vec![0u8; 0x300];
+        sfb[0..4].copy_from_slice(b".SFB");
+        sfb[0x220..0x22A].copy_from_slice(b"BLJS-10238");
+        std::fs::write(dir.join("PS3_DISC.SFB"), &sfb).unwrap();
+
+        let fake_png_icon = b"\x89PNG\r\n\x1a\nPS3_ICON0";
+        let fake_png_pic1 = b"\x89PNG\r\n\x1a\nPS3_PIC1";
+        std::fs::write(dir.join("PS3_GAME/ICON0.PNG"), fake_png_icon).unwrap();
+        std::fs::write(dir.join("PS3_GAME/PIC1.PNG"), fake_png_pic1).unwrap();
+
+        assert!(is_extracted_umd_dir(&dir));
+        let meta = inspect_disc_metadata(&dir, true).unwrap();
+        assert_eq!(meta.disc_id, "BLJS-10238");
         assert!(meta.has_icon0);
         assert!(meta.has_pic1);
         assert_eq!(

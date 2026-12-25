@@ -2,19 +2,23 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ogw_gfx::{ColorFilterKind, DecodedGim, PostEffectState, TransitionKind};
+use ogw_gfx::{ColorFilterKind, DecodedGim, PhyreCameraParams, PostEffectState, TransitionKind};
 use ogw_motionportrait::MpEmotionLevel;
 use ogw_script::{
-    AaaChoiceEntry, AnoMesTable, AnoScript, ChoiceOption, DialogueLine, IrOp, IrScript,
-    LayerImageCmd, LayerSlot, ObjOperands, ObjScript, ObjV1Script, OisChoiceOption, PortraitOp,
-    ScriptError, ScriptVm, Sos2TopicGroup, SsbScript, TextSegment, TopicMenuOption, VmHost,
-    VmYield, VoicePack, VoicePackEntry, Zz1Table, Zz2Table, Zz3Table,
+    AaaChoiceEntry, AnoMesTable, AnoScript, ChoiceOption, DialogueLine, Gen3Event, IrOp, IrScript,
+    LayerImageCmd, LayerSlot, ModelCsv, ObjOperands, ObjScript, ObjV1Script, OisChoiceOption,
+    PortraitOp, ScriptError, ScriptVm, Sos2TopicGroup, SsbScript, TextSegment, TopicMenuOption,
+    VmHost, VmYield, VoicePack, VoicePackEntry, Zz1Table, Zz2Table, Zz3Table,
 };
-use ogw_vfs::{format_disc_id, CpkArchive, DiscSlot, EngineGeneration, MountedVfs, MultiDiscMount};
+use ogw_vfs::{
+    format_disc_id, maybe_gunzip, CpkArchive, DiscSlot, EngineGeneration, GpdaArchive, MountedVfs,
+    MultiDiscMount,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::assets::{
-    ResolvedAudioHeader, ResolvedAudioTrack, ResolvedGimAsset, SceneAssetResolver,
+    Gen3PhyreModelBundle, ResolvedAudioHeader, ResolvedAudioTrack, ResolvedGimAsset,
+    SceneAssetResolver,
 };
 use crate::diagnostics::{
     DiagnosticCategory as Category, DiagnosticConfig, DiagnosticSeverity as Severity,
@@ -36,8 +40,8 @@ use crate::save::{
     SAVE_THUMB_WIDTH,
 };
 use crate::script_host::{
-    load_disc_text_tables, ookami_speaker_name, resolve_disc_scripts, DiscTextTables,
-    ResolvedScriptEntry,
+    gen3_speaker_name, gen3_speaker_name_from_asset, load_disc_text_tables, ookami_speaker_name,
+    resolve_disc_scripts, DiscTextTables, ResolvedScriptEntry,
 };
 use crate::settings::UserSettings;
 use crate::translation::{
@@ -1005,6 +1009,56 @@ pub struct AssetResolutionStats {
     pub resolution_errors: Vec<String>,
 }
 
+/// Single active Gen 3.0 PS3 PhyreEngine 3D actor tracked via `OP 1003..1028`.
+#[derive(Debug, Clone)]
+pub struct Gen3ActorState {
+    pub name: String,
+    pub visible: bool,
+    pub x_offset: f32,
+    pub yaw_rad: f32,
+    pub scale: f32,
+    pub motion_id: Option<i32>,
+    pub expression: Option<String>,
+    pub costume_var: Option<String>,
+    pub costume_labels: Vec<String>,
+    pub bundle_name: Option<String>,
+    pub bundle: Option<Arc<Gen3PhyreModelBundle>>,
+    pub fallback_sprite_slot: Option<u16>,
+}
+
+/// Complete Gen 3.0 PS3 (*Oreimo Happy End*) scene subsystem state.
+#[derive(Debug, Clone)]
+pub struct Gen3SubsystemState {
+    pub actors: BTreeMap<String, Gen3ActorState>,
+    pub slot_sprites: BTreeMap<u16, usize>,
+    pub slot_speaker_names: BTreeMap<u16, String>,
+    pub camera: PhyreCameraParams,
+    pub unlocked_scenes: BTreeSet<String>,
+    pub active_route_id: Option<i32>,
+    pub last_fade_rule: Option<(i32, i32, u32, i32)>,
+    pub bg_offset: [f32; 3],
+}
+
+impl Default for Gen3SubsystemState {
+    fn default() -> Self {
+        Self {
+            actors: BTreeMap::new(),
+            slot_sprites: BTreeMap::new(),
+            slot_speaker_names: BTreeMap::new(),
+            camera: PhyreCameraParams {
+                eye: [0.0, 1.32, 2.2],
+                target: [0.0, 1.22, 0.0],
+                fov_y_deg: 40.0,
+                aspect: PSP_VIRTUAL_WIDTH as f32 / PSP_VIRTUAL_HEIGHT as f32,
+            },
+            unlocked_scenes: BTreeSet::new(),
+            active_route_id: None,
+            last_fade_rule: None,
+            bg_offset: [0.0; 3],
+        }
+    }
+}
+
 /// Complete live visual & presentation state owned by `SceneHost`.
 pub struct SceneState {
     pub layers: BTreeMap<LayerSlot, VisualLayerState>,
@@ -1040,6 +1094,8 @@ pub struct SceneState {
     pub anohana: AnohanaSubsystemState,
     /// `CpkSsb` (*Toaru Ensemble*) Day/Hour/Route tag, scenario IDs, actors, and route flags.
     pub toaru: ToaruSubsystemState,
+    /// Gen 3.0 PS3 (*Oreimo Happy End*) 3D PhyreEngine actors, camera, and 2D slot tables.
+    pub gen3: Gen3SubsystemState,
     /// Active Gen 2.0c `OP 1005` interactive destination map overlay.
     pub map_select: Option<MapSelectPresentation>,
     /// Active Gen 2.0c `OP 1010` Neighbor's Club `AAA` timed choice overlay.
@@ -1112,6 +1168,7 @@ impl Default for SceneState {
             henneko: HennekoSubsystemState::default(),
             anohana: AnohanaSubsystemState::default(),
             toaru: ToaruSubsystemState::default(),
+            gen3: Gen3SubsystemState::default(),
             map_select: None,
             aaa_choice: None,
             keyword_toast: None,
@@ -1280,9 +1337,9 @@ impl SceneHost {
         } else {
             let first = vfs.first_dat()?;
             let script_gpda = first.open_nested("script")?;
-            let z1 = Zz1Table::parse(script_gpda.read_raw("zz1.tmp")?)?;
-            let z2 = Zz2Table::parse(script_gpda.read_raw("zz2.tmp")?)?;
-            let z3 = Zz3Table::parse(script_gpda.read_raw("zz3.tmp")?)?;
+            let z1 = Zz1Table::parse(&script_gpda.read_decompressed("zz1.tmp")?)?;
+            let z2 = Zz2Table::parse(&script_gpda.read_decompressed("zz2.tmp")?)?;
+            let z3 = Zz3Table::parse(&script_gpda.read_decompressed("zz3.tmp")?)?;
             (z1, z2, z3)
         };
 
@@ -1429,6 +1486,14 @@ impl SceneHost {
         if self.generation == EngineGeneration::Gen2_2 {
             if let Some(found) = self.tables.script_list.find("A_K00_prologue") {
                 return found.script_id;
+            }
+            return 0;
+        }
+        if self.generation == EngineGeneration::Gen3_0 {
+            for cand in ["APR_NONE0000", "BST_KIRI0000"] {
+                if let Some(found) = self.tables.script_list.find(cand) {
+                    return found.script_id;
+                }
             }
             return 0;
         }
@@ -1694,6 +1759,14 @@ impl SceneHost {
             }
             if self.generation == EngineGeneration::CpkSsb {
                 if let Some(name) = toaru_speaker_name(speaker_id) {
+                    return Some(name.to_string());
+                }
+            }
+            if self.generation == EngineGeneration::Gen3_0 {
+                if let Some(name) = self.state.gen3.slot_speaker_names.get(&(speaker_id as u16)) {
+                    return Some(name.clone());
+                }
+                if let Some(name) = gen3_speaker_name(speaker_id) {
                     return Some(name.to_string());
                 }
             }
@@ -1980,6 +2053,12 @@ impl SceneHost {
 
     pub fn decode_se(&mut self, se_id: u32) -> Result<Option<ResolvedAudioTrack>> {
         let se_list = self.tables.se_list.as_ref();
+        if self.generation == EngineGeneration::Gen3_0 {
+            let stem = self.current_script_stem.as_deref();
+            return self
+                .assets
+                .decode_gen3_se(&mut self.vfs, stem, se_id, se_list);
+        }
         self.assets.decode_se(&mut self.vfs, se_id, se_list)
     }
 
@@ -1997,6 +2076,12 @@ impl SceneHost {
 
     pub fn inspect_se_header(&mut self, se_id: u32) -> Result<Option<ResolvedAudioHeader>> {
         let se_list = self.tables.se_list.as_ref();
+        if self.generation == EngineGeneration::Gen3_0 {
+            let stem = self.current_script_stem.as_deref();
+            return self
+                .assets
+                .inspect_gen3_se_header(&mut self.vfs, stem, se_id, se_list);
+        }
         self.assets.inspect_se_header(&mut self.vfs, se_id, se_list)
     }
 
@@ -3028,19 +3113,40 @@ impl SceneHost {
     }
 
     fn parse_obj(&mut self, script_id: usize) -> Result<ObjScript> {
-        let entry = self
-            .resolved_scripts
-            .get(script_id)
-            .ok_or_else(|| {
+        let (entry, stem) = {
+            let r = self.resolved_scripts.get(script_id).ok_or_else(|| {
                 EngineError::Script(ScriptError::VmError(format!(
                     "script_id {script_id} out of bounds (count={})",
                     self.resolved_scripts.len()
                 )))
-            })?
-            .obj_entry
-            .clone();
+            })?;
+            (r.obj_entry.clone(), r.stem.clone())
+        };
         let raw = self.vfs.read_seekmap_entry(&entry)?;
-        Ok(ObjScript::parse(&raw, self.generation)?)
+        let dec = maybe_gunzip(&raw)?;
+        if GpdaArchive::is_gpda(&dec) {
+            let gpda = GpdaArchive::parse(&dec)?;
+            let want_gz = format!("{stem}.obj.gz");
+            let want_obj = format!("{stem}.obj");
+            let obj_idx = gpda
+                .entries()
+                .iter()
+                .position(|e| {
+                    e.name.eq_ignore_ascii_case(&want_gz)
+                        || e.name.eq_ignore_ascii_case(&want_obj)
+                        || e.name.to_ascii_lowercase().ends_with(".obj.gz")
+                        || e.name.to_ascii_lowercase().ends_with(".obj")
+                })
+                .ok_or_else(|| {
+                    EngineError::Vfs(ogw_vfs::VfsError::NotFound(format!(
+                        "nested .obj inside {}",
+                        entry.path
+                    )))
+                })?;
+            let obj_bytes = maybe_gunzip(gpda.entry_bytes(obj_idx)?)?;
+            return Ok(ObjScript::parse(&obj_bytes, self.generation)?);
+        }
+        Ok(ObjScript::parse(&dec, self.generation)?)
     }
 
     fn parse_obj_v1(&mut self, script_id: usize) -> Result<ObjV1Script> {
@@ -3058,13 +3164,32 @@ impl SceneHost {
     }
 
     fn parse_voicepack(&mut self, script_id: usize) -> Result<Option<VoicePack>> {
-        let vp_entry = self
-            .resolved_scripts
-            .get(script_id)
-            .and_then(|r| r.voicepack_entry.clone());
+        let (vp_entry, stem) = match self.resolved_scripts.get(script_id) {
+            Some(r) => (r.voicepack_entry.clone(), r.stem.clone()),
+            None => return Ok(None),
+        };
         match vp_entry {
             Some(entry) => {
                 let raw = self.vfs.read_seekmap_entry(&entry)?;
+                if self.generation == EngineGeneration::Gen3_0 && GpdaArchive::is_gpda(&raw) {
+                    if let Ok(gpda) = GpdaArchive::parse(&raw) {
+                        let want_gz = format!("{stem}.dat.gz");
+                        if let Some((idx, _)) =
+                            gpda.entries()
+                                .iter()
+                                .enumerate()
+                                .find(|(_, e)| e.name.eq_ignore_ascii_case(&want_gz))
+                                .or_else(|| {
+                                    gpda.entries().iter().enumerate().find(|(_, e)| {
+                                        e.name.to_ascii_lowercase().ends_with(".dat.gz")
+                                    })
+                                })
+                        {
+                            let inner = gpda.entry_bytes(idx)?;
+                            return Ok(Some(VoicePack::parse(inner)?));
+                        }
+                    }
+                }
                 Ok(Some(VoicePack::parse(&raw)?))
             }
             None => Ok(None),
@@ -3629,7 +3754,14 @@ impl VmHost for SceneHost {
         let volume = (volume_pct as f32 / 100.0).clamp(0.0, 1.5);
         if self.verify_audio_headers {
             let se_list = self.tables.se_list.as_ref();
-            match self.assets.inspect_se_header(&mut self.vfs, se_id, se_list) {
+            let result = if self.generation == EngineGeneration::Gen3_0 {
+                let stem = self.current_script_stem.as_deref();
+                self.assets
+                    .inspect_gen3_se_header(&mut self.vfs, stem, se_id, se_list)
+            } else {
+                self.assets.inspect_se_header(&mut self.vfs, se_id, se_list)
+            };
+            match result {
                 Ok(Some(hdr)) => {
                     self.state.stats.se_headers_ok += 1;
                     self.state.last_se_label = Some(hdr.track_label);
@@ -4241,6 +4373,10 @@ impl VmHost for SceneHost {
         }
     }
 
+    fn on_gen3_event(&mut self, event: &Gen3Event) {
+        self.handle_gen3_event(event);
+    }
+
     fn on_game_command(&mut self, opcode: u16, mnemonic: &str, operands: &ObjOperands) {
         self.dispatch_game_command(opcode, mnemonic, operands);
     }
@@ -4577,6 +4713,724 @@ impl VmHost for SceneHost {
 }
 
 impl SceneHost {
+    fn gen3_parse_i32_expr(expr: &str) -> Option<i32> {
+        let t = expr.trim().trim_end_matches(')').trim();
+        if t.is_empty() {
+            return None;
+        }
+        t.parse::<i32>().ok()
+    }
+
+    fn lookup_gen3_model_csv<'a>(csv: &'a ModelCsv, query: &str) -> Option<&'a str> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        if let Some(bundle) = csv.find_bundle(q) {
+            return Some(bundle);
+        }
+        let q_norm = q.replace('＿', "_");
+        csv.entries
+            .iter()
+            .find(|e| e.costume_name.trim().replace('＿', "_") == q_norm)
+            .map(|e| e.model_bundle_stem.as_str())
+    }
+
+    fn gen3_default_bundle_for_actor(
+        &self,
+        actor: &str,
+        costume_labels: &[String],
+        costume_idx: Option<usize>,
+    ) -> Option<String> {
+        let raw_actor = actor.trim();
+        let low = raw_actor.to_ascii_lowercase();
+        // Kyosuke has no 3D Phyre bundle in `model.dat` (only the 5 heroines do).
+        if low == "kyoname"
+            || low == "kyo"
+            || low == "kyousuke"
+            || low == "kyosuke"
+            || raw_actor == "京介"
+        {
+            return None;
+        }
+        let model_csv: Option<&ModelCsv> = self.tables.gen3_model_csv.as_ref();
+        if let Some(csv) = model_csv {
+            if let Some(idx) = costume_idx {
+                if let Some(label) = costume_labels.get(idx) {
+                    if let Some(bundle) = Self::lookup_gen3_model_csv(csv, label) {
+                        return Some(bundle.to_string());
+                    }
+                }
+            }
+            for label in costume_labels {
+                if let Some(bundle) = Self::lookup_gen3_model_csv(csv, label) {
+                    return Some(bundle.to_string());
+                }
+            }
+            if let Some(bundle) = Self::lookup_gen3_model_csv(csv, raw_actor) {
+                return Some(bundle.to_string());
+            }
+        }
+        let indexed = self.assets.gen3_model_bundle_names();
+        if indexed.iter().any(|n| n == &low) {
+            return Some(low);
+        }
+        let prefix = if raw_actor.contains("桐乃")
+            || low.contains("kirino")
+            || low == "kir"
+            || low.starts_with("kir_")
+        {
+            "kirino"
+        } else if raw_actor.contains("黒猫")
+            || raw_actor.contains("瑠璃")
+            || low.contains("kuroneko")
+            || low.contains("ruri")
+            || low == "kur"
+            || low.starts_with("kur_")
+        {
+            "kuroneko"
+        } else if raw_actor.contains("あやせ")
+            || low.contains("ayase")
+            || low == "aya"
+            || low.starts_with("aya_")
+        {
+            "ayase"
+        } else if raw_actor.contains("加奈子")
+            || low.contains("kanako")
+            || low == "kan"
+            || low.starts_with("kan_")
+        {
+            "kanako"
+        } else if raw_actor.contains("麻奈実")
+            || low.contains("manami")
+            || low == "man"
+            || low.starts_with("man_")
+        {
+            "manami"
+        } else if raw_actor.contains("沙織")
+            || low.contains("saori")
+            || low == "sao"
+            || low.starts_with("sao_")
+        {
+            "saori"
+        } else if raw_actor.contains("瀬菜")
+            || low.contains("sena")
+            || low == "sen"
+            || low.starts_with("sen_")
+        {
+            "sena"
+        } else if raw_actor.contains("赤城")
+            || low.contains("akagi")
+            || low == "aka"
+            || low.starts_with("aka_")
+        {
+            "akagi"
+        } else {
+            return indexed
+                .into_iter()
+                .find(|n| !low.is_empty() && n.starts_with(&low));
+        };
+        let preferred_uni = format!("{prefix}_uni_a");
+        let preferred_clo = format!("{prefix}_clo_a");
+        if indexed.iter().any(|n| n == &preferred_uni) {
+            Some(preferred_uni)
+        } else if indexed.iter().any(|n| n == &preferred_clo) {
+            Some(preferred_clo)
+        } else {
+            indexed
+                .into_iter()
+                .find(|n| n.starts_with(prefix))
+                .or(Some(preferred_uni))
+        }
+    }
+
+    fn apply_gen3_bg_image(&mut self, mut cmd: LayerImageCmd) {
+        if cmd.image_id < 0 {
+            self.state.layers.remove(&cmd.layer);
+            return;
+        }
+        let idx = cmd.image_id as usize;
+        // Skip placeholder ERROR.dds.phyre (index 194 on BLJS-10238).
+        if let Some(name) = self.assets.gen3_container_entry_name("script_bg", idx) {
+            if name.to_ascii_lowercase().contains("error") {
+                return;
+            }
+        }
+        let asset = match self
+            .assets
+            .resolve_gen3_container_image(&mut self.vfs, "script_bg", idx)
+        {
+            Ok(a) => a,
+            Err(err) => {
+                self.resolution_error(Category::Asset, format!("Gen3 BG script_bg[{idx}]: {err}"));
+                None
+            }
+        };
+        if asset.is_some() {
+            self.state.stats.bg_resolved += 1;
+        }
+        let (eff_from, eff_to) = if cmd.alpha_from == 0 && cmd.alpha_to == 0 {
+            (255, 255)
+        } else if cmd.alpha_from == 0 && cmd.alpha_to > 0 {
+            // Ensure Gen 3.0 BG swaps bracketed by `OP 208` transitions are immediately visible
+            // on headless yield frames instead of sitting at `alpha=0.0` before `update(dt)`.
+            (cmd.alpha_to, cmd.alpha_to)
+        } else {
+            (cmd.alpha_from, cmd.alpha_to)
+        };
+        cmd.alpha_from = eff_from;
+        cmd.alpha_to = eff_to;
+        if cmd.scale_pct <= 0 {
+            cmd.scale_pct = 100;
+        }
+        self.state
+            .layers
+            .insert(cmd.layer, VisualLayerState::from_cmd(&cmd, asset));
+    }
+
+    fn apply_gen3_portrait_sprite(&mut self, slot: u16, sprite_idx: usize) {
+        self.state.gen3.slot_sprites.insert(slot, sprite_idx);
+        if let Some(name) = self
+            .assets
+            .gen3_container_entry_name("script_character", sprite_idx)
+        {
+            if let Some(speaker) = gen3_speaker_name_from_asset(name) {
+                self.state
+                    .gen3
+                    .slot_speaker_names
+                    .insert(slot, speaker.to_string());
+            }
+        }
+        let asset = self
+            .assets
+            .resolve_gen3_container_image(&mut self.vfs, "script_character", sprite_idx)
+            .ok()
+            .flatten();
+        if let Some(asset) = asset {
+            let entry = self
+                .state
+                .portraits
+                .entry(slot)
+                .or_insert_with(|| StaticSpritePortrait::new(slot));
+            entry.set_asset(asset.path, asset.layers);
+            self.state.stats.portrait_resolved += 1;
+        }
+    }
+
+    fn handle_gen3_event(&mut self, event: &Gen3Event) {
+        match event {
+            Gen3Event::BgImage {
+                expr_id,
+                alpha_from,
+                alpha_to,
+                duration_ms,
+                scale_pct,
+                mode,
+                ..
+            } => {
+                let Some(idx_i32) = Self::gen3_parse_i32_expr(expr_id) else {
+                    return;
+                };
+                // `OP 203` (`?L203`) drives the foreground full-screen overlay/CG plane above
+                // `OP 206` (`?L202`, `LayerSlot::Background`), so clearing `OP 203` with `"-1"`
+                // reveals the active `OP 206` background instead of wiping it out.
+                self.apply_gen3_bg_image(LayerImageCmd {
+                    layer: LayerSlot::BackgroundOverlay,
+                    image_id: idx_i32,
+                    alpha_from: *alpha_from,
+                    alpha_to: *alpha_to,
+                    duration_ms: *duration_ms,
+                    mode: *mode,
+                    scale_pct: *scale_pct,
+                });
+            }
+            Gen3Event::BgOffset {
+                expr_id, x, y, z, ..
+            } => {
+                self.state.gen3.bg_offset = [*x, *y, *z];
+                if let Some(idx_i32) = Self::gen3_parse_i32_expr(expr_id) {
+                    if idx_i32 >= 0 {
+                        let idx = idx_i32 as usize;
+                        let already_loaded = self
+                            .state
+                            .layers
+                            .get(&LayerSlot::Background)
+                            .is_some_and(|l| l.image_id == idx_i32 && l.textures.is_some());
+                        if !already_loaded {
+                            if let Some(name) =
+                                self.assets.gen3_container_entry_name("script_bg", idx)
+                            {
+                                if name.to_ascii_lowercase().contains("error") {
+                                    return;
+                                }
+                            }
+                            if let Ok(Some(asset)) = self.assets.resolve_gen3_container_image(
+                                &mut self.vfs,
+                                "script_bg",
+                                idx,
+                            ) {
+                                self.state.stats.bg_resolved += 1;
+                                let cmd = LayerImageCmd {
+                                    layer: LayerSlot::Background,
+                                    image_id: idx_i32,
+                                    alpha_from: 255,
+                                    alpha_to: 255,
+                                    duration_ms: 0,
+                                    mode: 0,
+                                    scale_pct: 100,
+                                };
+                                self.state.layers.insert(
+                                    LayerSlot::Background,
+                                    VisualLayerState::from_cmd(&cmd, Some(asset)),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Gen3Event::EventCg {
+                mode,
+                cg_id,
+                duration_ms,
+                ..
+            } => {
+                // In real Gen 3.0 scripts (`APR_NONE0000#116..118`), `OP 208` brackets `OP 203`
+                // with a `script_fade` rule index in `cg_id`, rather than setting an Event CG.
+                if *mode == 1 && *cg_id >= 0 {
+                    let kind = TransitionKind::from_script_mode(*cg_id);
+                    self.state
+                        .scene_transition
+                        .start(kind, *duration_ms, false, [0.0, 0.0, 0.0]);
+                }
+            }
+            Gen3Event::FadeRule {
+                flag,
+                rule_id,
+                duration_ms,
+                color_or_mode,
+            } => {
+                self.state.gen3.last_fade_rule =
+                    Some((*flag, *rule_id, *duration_ms, *color_or_mode));
+                match *flag {
+                    // Fade in / reveal — leave overlay transparent (`alpha = 0`) at completion.
+                    0 => {
+                        self.state.screen_overlay.apply(
+                            *color_or_mode,
+                            255,
+                            0,
+                            *duration_ms,
+                            0,
+                            false,
+                        );
+                    }
+                    // Fade out to black/white per `color_or_mode`.
+                    1 => {
+                        self.state.screen_overlay.apply(
+                            *color_or_mode,
+                            0,
+                            255,
+                            *duration_ms,
+                            0,
+                            false,
+                        );
+                    }
+                    // Hold current overlay.
+                    2 => {}
+                    // Crossfade rule without leaving screen stuck black.
+                    3 => {
+                        self.state
+                            .screen_overlay
+                            .apply(*color_or_mode, 0, 0, 0, 0, false);
+                        if *duration_ms > 0 {
+                            let kind = TransitionKind::from_script_mode(*rule_id);
+                            self.state.scene_transition.start(
+                                kind,
+                                *duration_ms,
+                                false,
+                                decode_fade_rgb(*color_or_mode),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Gen3Event::Portrait {
+                opcode,
+                slot_expr,
+                img_expr,
+                params,
+                ..
+            } => {
+                let slot = Self::gen3_parse_i32_expr(slot_expr)
+                    .unwrap_or(0)
+                    .clamp(0, 63) as u16;
+                match *opcode {
+                    500 => {
+                        let resolved_img = params
+                            .first()
+                            .copied()
+                            .or_else(|| img_expr.as_deref().and_then(Self::gen3_parse_i32_expr))
+                            .or_else(|| self.state.gen3.slot_sprites.get(&slot).map(|&i| i as i32));
+                        match resolved_img {
+                            Some(id) if id >= 0 => {
+                                self.apply_gen3_portrait_sprite(slot, id as usize);
+                                let portrait = self
+                                    .state
+                                    .portraits
+                                    .entry(slot)
+                                    .or_insert_with(|| StaticSpritePortrait::new(slot));
+                                // Scale PS3 1280x720 portrait coordinates into 480x272 virtual space.
+                                let (vx, vy) = match (params.get(1), params.get(2)) {
+                                    (Some(&px), Some(&py)) => (
+                                        (px as f32 * PSP_VIRTUAL_WIDTH as f32 / 1280.0)
+                                            .clamp(24.0, PSP_VIRTUAL_WIDTH as f32 - 24.0),
+                                        (py as f32 * PSP_VIRTUAL_HEIGHT as f32 / 720.0)
+                                            .clamp(-20.0, PSP_VIRTUAL_HEIGHT as f32 - 40.0),
+                                    ),
+                                    _ => (PSP_VIRTUAL_WIDTH as f32 * 0.5, 16.0),
+                                };
+                                portrait.set_position(vx, vy);
+                                portrait.scale = 480.0 / 1280.0;
+                                portrait.show(255, 255, 0);
+                            }
+                            _ => {
+                                if let Some(p) = self.state.portraits.get_mut(&slot) {
+                                    p.show(0, 0, 0);
+                                }
+                            }
+                        }
+                    }
+                    503 => {
+                        let portrait = self
+                            .state
+                            .portraits
+                            .entry(slot)
+                            .or_insert_with(|| StaticSpritePortrait::new(slot));
+                        if let Some(&pct) = params.first() {
+                            if pct > 0 {
+                                portrait.scale = (pct as f32 / 100.0) * (480.0 / 1280.0);
+                            }
+                        }
+                    }
+                    506 | 508 => {
+                        let resolved_img = params
+                            .first()
+                            .copied()
+                            .or_else(|| img_expr.as_deref().and_then(Self::gen3_parse_i32_expr));
+                        if let Some(id) = resolved_img {
+                            if id >= 0 {
+                                self.apply_gen3_portrait_sprite(slot, id as usize);
+                                let portrait = self
+                                    .state
+                                    .portraits
+                                    .entry(slot)
+                                    .or_insert_with(|| StaticSpritePortrait::new(slot));
+                                if !portrait.visible {
+                                    portrait.set_position(PSP_VIRTUAL_WIDTH as f32 * 0.5, 16.0);
+                                    portrait.scale = 480.0 / 1280.0;
+                                    portrait.show(255, 255, 0);
+                                }
+                            } else if let Some(p) = self.state.portraits.get_mut(&slot) {
+                                p.show(0, 0, 0);
+                            }
+                        }
+                    }
+                    507 => {
+                        let raw_slot = Self::gen3_parse_i32_expr(slot_expr);
+                        if let Some(img_idx) =
+                            img_expr.as_deref().and_then(Self::gen3_parse_i32_expr)
+                        {
+                            if img_idx < 0 {
+                                if let Some(p) = self.state.portraits.get_mut(&slot) {
+                                    p.show(0, 0, 0);
+                                }
+                            } else if raw_slot == Some(99)
+                                && self.state.layers.contains_key(&LayerSlot::Background)
+                            {
+                                // Ignore sentinel slot 99 background reset when a real BG is loaded.
+                            } else {
+                                self.apply_gen3_bg_image(LayerImageCmd {
+                                    layer: LayerSlot::Background,
+                                    image_id: img_idx,
+                                    alpha_from: 255,
+                                    alpha_to: 255,
+                                    duration_ms: 0,
+                                    mode: 0,
+                                    scale_pct: 100,
+                                });
+                            }
+                        }
+                    }
+                    510 => {
+                        if let Some(p) = self.state.portraits.get_mut(&slot) {
+                            if let Some(&alpha) = params.first() {
+                                let a = alpha.clamp(0, 255) as u32;
+                                p.show(a, a, 0);
+                            }
+                        }
+                    }
+                    511 => {
+                        if let Some(img_idx) = img_expr
+                            .as_deref()
+                            .and_then(Self::gen3_parse_i32_expr)
+                            .filter(|&id| id >= 0)
+                        {
+                            self.apply_gen3_bg_image(LayerImageCmd {
+                                layer: LayerSlot::Background,
+                                image_id: img_idx,
+                                alpha_from: 255,
+                                alpha_to: 255,
+                                duration_ms: 0,
+                                mode: 0,
+                                scale_pct: 100,
+                            });
+                        } else if let Some(p) = self.state.portraits.get_mut(&slot) {
+                            p.scale = 480.0 / 1280.0;
+                            p.show(0, 0, 0);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Gen3Event::ActorCmd {
+                opcode,
+                actor,
+                secondary,
+                mode,
+                floats,
+                ints,
+                labels,
+            } => {
+                let key = actor.trim().to_ascii_lowercase();
+                if *opcode == 1012 {
+                    let slot = Self::gen3_parse_i32_expr(actor)
+                        .or_else(|| ints.first().copied())
+                        .unwrap_or(0)
+                        .clamp(0, 63) as u16;
+                    let enabled = mode.or_else(|| ints.get(1).copied()).unwrap_or(1);
+                    if enabled == 0 {
+                        if let Some(p) = self.state.portraits.get_mut(&slot) {
+                            p.show(0, 0, 0);
+                        }
+                    }
+                    return;
+                }
+                if key.is_empty() {
+                    return;
+                }
+                let (
+                    existing_labels,
+                    existing_costume_var,
+                    prev_bundle_name,
+                    prev_visible,
+                    has_bundle,
+                ) = self
+                    .state
+                    .gen3
+                    .actors
+                    .get(&key)
+                    .map(|a| {
+                        (
+                            a.costume_labels.clone(),
+                            a.costume_var.clone(),
+                            a.bundle_name.clone(),
+                            a.visible,
+                            a.bundle.is_some(),
+                        )
+                    })
+                    .unwrap_or_default();
+                let mut resolve_bundle_name: Option<String> = None;
+                let mut actor_visible = prev_visible;
+
+                {
+                    let st = self
+                        .state
+                        .gen3
+                        .actors
+                        .entry(key.clone())
+                        .or_insert_with(|| Gen3ActorState {
+                            name: actor.clone(),
+                            visible: false,
+                            x_offset: 0.0,
+                            yaw_rad: 0.0,
+                            scale: 1.0,
+                            motion_id: None,
+                            expression: None,
+                            costume_var: None,
+                            costume_labels: Vec::new(),
+                            bundle_name: None,
+                            bundle: None,
+                            fallback_sprite_slot: None,
+                        });
+                    match *opcode {
+                        1022 => {
+                            let new_costume_idx = secondary
+                                .as_deref()
+                                .and_then(Self::gen3_parse_i32_expr)
+                                .filter(|&i| i >= 0);
+                            if let Some(ref var) = secondary {
+                                st.costume_var = Some(var.clone());
+                            }
+                            if !labels.is_empty() {
+                                st.costume_labels = labels.clone();
+                            }
+                            // Re-resolve when `secondary` supplies a numeric costume index.
+                            if new_costume_idx.is_none() {
+                                resolve_bundle_name = st.bundle_name.clone();
+                            }
+                        }
+                        1004 | 1025 => {
+                            st.visible = true;
+                            actor_visible = true;
+                            if let Some(&fx) = floats.first() {
+                                st.x_offset = fx;
+                            }
+                            resolve_bundle_name = st.bundle_name.clone();
+                        }
+                        1027 => {
+                            st.visible = false;
+                            actor_visible = false;
+                        }
+                        1003 => {
+                            if let Some(&fx) = floats.first() {
+                                st.x_offset = fx;
+                            } else if let Some(&ix) = ints.first() {
+                                st.x_offset = ix as f32 * 0.01;
+                            }
+                        }
+                        1007 => {
+                            st.motion_id = ints.first().copied().or(*mode);
+                        }
+                        1023 => {
+                            st.expression = labels.first().cloned().or_else(|| secondary.clone());
+                        }
+                        _ => {}
+                    }
+                }
+
+                if matches!(*opcode, 1004 | 1022 | 1025) {
+                    let labels_for_lookup = if !labels.is_empty() {
+                        labels.as_slice()
+                    } else {
+                        existing_labels.as_slice()
+                    };
+                    let costume_idx = secondary
+                        .as_deref()
+                        .or(existing_costume_var.as_deref())
+                        .and_then(Self::gen3_parse_i32_expr)
+                        .and_then(|i| usize::try_from(i).ok());
+                    let bname = resolve_bundle_name.or_else(|| {
+                        self.gen3_default_bundle_for_actor(actor, labels_for_lookup, costume_idx)
+                    });
+                    let bundle_changed = bname != prev_bundle_name;
+                    if let Some(st) = self.state.gen3.actors.get_mut(&key) {
+                        st.bundle_name = bname.clone();
+                        if bundle_changed {
+                            st.bundle = None;
+                        }
+                    }
+                    // Avoid eager 3D Phyre bundle decoding on `OP 1022` costume registration
+                    // when the actor is not yet visible; decode lazily on `OP 1004`/`OP 1025`
+                    // (or on `OP 1022` if the actor is already visible and changed costume).
+                    if actor_visible && (bundle_changed || !has_bundle) {
+                        if let Some(ref bn) = bname {
+                            let loaded = self
+                                .assets
+                                .resolve_gen3_phyre_bundle(&mut self.vfs, bn)
+                                .ok()
+                                .flatten();
+                            if let Some(st) = self.state.gen3.actors.get_mut(&key) {
+                                if let Some(b) = loaded {
+                                    if !b.meshes.is_empty() {
+                                        st.bundle = Some(b);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Gen3Event::Camera { subcmd, params } => {
+                let cam = &mut self.state.gen3.camera;
+                match *subcmd {
+                    0 => {
+                        cam.eye = [params[0], params[1], params[2]];
+                        if params[3].abs() > 0.001 || params[4].abs() > 0.001 {
+                            cam.target = [params[3], params[4], 0.0];
+                        }
+                    }
+                    1 => {
+                        *cam = Gen3SubsystemState::default().camera;
+                    }
+                    2 => {
+                        if params[0] > 1.0 {
+                            cam.fov_y_deg = params[0].clamp(15.0, 90.0);
+                        }
+                    }
+                    8 => {
+                        let dist = params[0];
+                        if dist.abs() > 0.01 {
+                            cam.eye[2] = (cam.target[2] + dist).clamp(0.4, 20.0);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Gen3Event::SePlay {
+                se_id, volume_pct, ..
+            } => {
+                self.on_play_se(*se_id, *volume_pct);
+            }
+            Gen3Event::SeStop { fade_ms, .. } => {
+                self.on_stop_se(*fade_ms);
+            }
+            Gen3Event::SceneUnlock { scene_id } => {
+                self.state.gen3.unlocked_scenes.insert(scene_id.clone());
+            }
+            Gen3Event::RouteSelect { route_id } => {
+                self.state.gen3.active_route_id = Some(*route_id);
+            }
+            Gen3Event::StateOp {
+                opcode,
+                ints,
+                strings,
+                ..
+            } => match *opcode {
+                1008 => {
+                    if let (Some(&slot_i32), Some(&sprite_i32)) = (ints.first(), ints.get(1)) {
+                        if slot_i32 >= 0 && sprite_i32 >= 0 {
+                            let slot = slot_i32 as u16;
+                            let sprite_idx = sprite_i32 as usize;
+                            self.state.gen3.slot_sprites.insert(slot, sprite_idx);
+                            if let Some(name) = self
+                                .assets
+                                .gen3_container_entry_name("script_character", sprite_idx)
+                            {
+                                if let Some(speaker) = gen3_speaker_name_from_asset(name) {
+                                    self.state
+                                        .gen3
+                                        .slot_speaker_names
+                                        .insert(slot, speaker.to_string());
+                                }
+                            }
+                        }
+                    } else if let Some(s) = strings.first() {
+                        if let Some(speaker) = gen3_speaker_name_from_asset(s) {
+                            let slot = ints.first().copied().unwrap_or(0).max(0) as u16;
+                            self.state
+                                .gen3
+                                .slot_speaker_names
+                                .insert(slot, speaker.to_string());
+                        }
+                    }
+                }
+                1010 | 1014 | 1015 | 1017 | 1018..=1021 | 1026 | 1031..=1033 | 1600 => {}
+                _ => {}
+            },
+            Gen3Event::RouteUi { .. } => {}
+        }
+    }
+
     fn handle_gen10_game_command(&mut self, opcode: u16, operands: &ObjOperands) -> bool {
         match (opcode, operands) {
             // 0x36 BG_SHOW: load loose `data/bg/<name>.gim`
@@ -7373,6 +8227,37 @@ impl SceneRuntime {
                             ) {
                                 p.set_asset(asset.path, asset.layers);
                             }
+                        }
+                    }
+                    self.host.state.portraits.insert(saved_p.slot, p);
+                }
+            }
+            EngineGeneration::Gen3_0 => {
+                for saved_p in &snap.portraits {
+                    let mut p = StaticSpritePortrait::from_saved(saved_p);
+                    let sprite_idx = saved_p
+                        .asset_path
+                        .as_deref()
+                        .and_then(|path| {
+                            self.host
+                                .assets
+                                .gen3_container_entry_index_by_path("script_character", path)
+                        })
+                        .or_else(|| {
+                            self.host
+                                .state
+                                .gen3
+                                .slot_sprites
+                                .get(&saved_p.slot)
+                                .copied()
+                        });
+                    if let Some(idx) = sprite_idx {
+                        if let Ok(Some(asset)) = self.host.assets.resolve_gen3_container_image(
+                            &mut self.host.vfs,
+                            "script_character",
+                            idx,
+                        ) {
+                            p.set_asset(asset.path, asset.layers);
                         }
                     }
                     self.host.state.portraits.insert(saved_p.slot, p);
@@ -10786,5 +11671,439 @@ mod tests {
         )));
         assert!(!is_silence_only_dialogue(&DialogueLine::parse("Hello...")));
         assert!(!is_silence_only_dialogue(&DialogueLine::parse("   ")));
+    }
+
+    #[test]
+    fn gen3_ps3_integrates_events_phyre_assets_and_flowchart() {
+        use ogw_gfx::build_synthetic_phyre_texture;
+        use ogw_script::{build_synthetic_obj, EventListCsv, SceneListCsv};
+        use ogw_vfs::build_synthetic_gpda64;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ogw_gen3_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let usrdir = dir.join("PS3_GAME/USRDIR");
+        std::fs::create_dir_all(&usrdir).unwrap();
+        std::fs::write(dir.join("PS3_DISC.SFB"), b"BLJS-10238\0").unwrap();
+        std::fs::create_dir_all(usrdir.join("ENV")).unwrap();
+        std::fs::create_dir_all(usrdir.join("MOVIE")).unwrap();
+
+        let bg_tex = build_synthetic_phyre_texture(
+            4,
+            4,
+            ogw_gfx::CELL_GCM_TEXTURE_A8R8G8B8_LINEAR,
+            0x0000_aa93,
+            16,
+            "ARGB8",
+            &[0x20, 0x40, 0x80, 0xff].repeat(16),
+        );
+        let ev_tex = build_synthetic_phyre_texture(
+            4,
+            4,
+            ogw_gfx::CELL_GCM_TEXTURE_A8R8G8B8_LINEAR,
+            0x0000_aa93,
+            16,
+            "ARGB8",
+            &[0xaa, 0x30, 0x60, 0xff].repeat(16),
+        );
+        let ch_tex = build_synthetic_phyre_texture(
+            4,
+            4,
+            ogw_gfx::CELL_GCM_TEXTURE_A8R8G8B8_LINEAR,
+            0x0000_aa93,
+            16,
+            "ARGB8",
+            &[0xff, 0xcc, 0x99, 0xff].repeat(16),
+        );
+        let bg_err = build_synthetic_phyre_texture(
+            4,
+            4,
+            ogw_gfx::CELL_GCM_TEXTURE_A8R8G8B8_LINEAR,
+            0x0000_aa93,
+            16,
+            "ARGB8",
+            &[0xff, 0x00, 0x00, 0xff].repeat(16),
+        );
+
+        let script_bg = build_synthetic_gpda64(&[
+            ("BG_000.dds.phyre", &bg_tex, 0),
+            ("ERROR.dds.phyre", &bg_err, 0),
+        ]);
+        let script_event = build_synthetic_gpda64(&[("EV_000.dds.phyre", &ev_tex, 0)]);
+        let script_char = build_synthetic_gpda64(&[("CH_KIR_000.dds.phyre", &ch_tex, 0)]);
+
+        let dummy_obj = build_synthetic_obj("2013/08/01 00:00:00", &[]);
+        let dummy_vp = ogw_vfs::build_synthetic_gpda(&[]);
+        let apr_bundle = build_synthetic_gpda64(&[
+            ("APR_NONE0000.obj.gz", &dummy_obj, 0),
+            ("APR_NONE0000.dat.gz", &dummy_vp, 0),
+            ("APR_NONE0000.dat", &dummy_vp, 0),
+        ]);
+        let script_dat = build_synthetic_gpda64(&[("APR_NONE0000.dat", &apr_bundle, 0)]);
+        let resource_dat = build_synthetic_gpda64(&[
+            ("script_bg.dat", &script_bg, 0),
+            ("script_event.dat", &script_event, 0),
+            ("script_character.dat", &script_char, 0),
+            ("script.dat", &script_dat, 0),
+        ]);
+        let res_path = usrdir.join("RESOURCE.DAT");
+        std::fs::write(&res_path, &resource_dat).unwrap();
+
+        // Build real offsets via parsed GPDA archive (leaf entries have 4 fields: name offset size crc32).
+        let res_gpda = GpdaArchive::parse(&resource_dat).unwrap();
+        let mut sm_lines = vec![format!("RESOURCE.DAT 0 {} 0 0 4", resource_dat.len())];
+        for (i, e) in res_gpda.entries().iter().enumerate() {
+            let child_bytes = res_gpda.entry_bytes(i).unwrap();
+            let child_gpda = GpdaArchive::parse(child_bytes).unwrap();
+            sm_lines.push(format!(
+                "\t{} {} {} 0 0 {}",
+                e.name,
+                e.offset,
+                e.size,
+                child_gpda.entries().len()
+            ));
+            for ce in child_gpda.entries() {
+                sm_lines.push(format!(
+                    "\t\t{} {} {} 0",
+                    ce.name,
+                    e.offset + ce.offset,
+                    ce.size
+                ));
+            }
+        }
+        let sm_str = sm_lines.join("\r\n") + "\r\n";
+
+        let zz1 = vec![0u8; 4];
+        let zz2 = vec![0u8; 4];
+        let zz3 = vec![0u8; 4];
+        let first_script = build_synthetic_gpda64(&[
+            ("zz1.tmp", &zz1, 0),
+            ("zz2.tmp", &zz2, 0),
+            ("zz3.tmp", &zz3, 0),
+        ]);
+        let scene_csv = b"ON,0,KIR,08/01,Prologue,Desc,0,APR_NONE0000.obj,SC000\r\n";
+        let model_csv = b"uniform,kirino_uni_a\r\n";
+        let first_text = build_synthetic_gpda64(&[
+            ("scriptname.txt", b"APR_NONE0000\r\n", 0),
+            ("bgm.txt", b"BGM_00\r\n", 0),
+            ("selist.txt", b"se000.hca\r\n", 0),
+            ("voice.txt", b"V_000\r\n", 0),
+            ("scene_list.csv", scene_csv, 0),
+            ("model.csv", model_csv, 0),
+        ]);
+        let seekmap_gpda = build_synthetic_gpda64(&[("res.map", sm_str.as_bytes(), 0)]);
+        let first_dat = build_synthetic_gpda64(&[
+            ("seekmap", &seekmap_gpda, 0),
+            ("script.dat", &first_script, 0),
+            ("text.dat", &first_text, 0),
+        ]);
+        std::fs::write(usrdir.join("FIRST.DAT"), &first_dat).unwrap();
+
+        let vfs = MountedVfs::open(&dir).unwrap();
+        assert_eq!(vfs.features().generation, EngineGeneration::Gen3_0);
+        let mut host = SceneHost::open(vfs).unwrap();
+        assert_eq!(host.entry_script_id(), 0);
+        assert_eq!(gen3_speaker_name(1), Some("桐乃"));
+        assert_eq!(
+            gen3_speaker_name_from_asset("CH_KIR_000.dds.phyre"),
+            Some("桐乃")
+        );
+
+        // Drive key Gen3Event variants through VmHost::on_gen3_event
+        // OP 206 (`?L202`) sets `LayerSlot::Background`; OP 203 (`?L203`) sets `BackgroundOverlay`.
+        host.on_gen3_event(&Gen3Event::BgOffset {
+            expr_id: "0".into(),
+            mode: 0,
+            x: 1.22,
+            y: -3.0,
+            z: 1.7,
+        });
+        assert!(host.state.layers.contains_key(&LayerSlot::Background));
+        assert_eq!(host.state.stats.bg_resolved, 1);
+
+        host.on_gen3_event(&Gen3Event::BgImage {
+            mode: 0,
+            expr_id: "0".into(),
+            param_a: 0,
+            alpha_from: 255,
+            alpha_to: 255,
+            duration_ms: 0,
+            scale_pct: 100,
+            extra: vec![],
+        });
+        assert!(host
+            .state
+            .layers
+            .contains_key(&LayerSlot::BackgroundOverlay));
+        assert_eq!(host.state.stats.bg_resolved, 2);
+
+        // Index 1 is ERROR.dds.phyre — should be skipped cleanly without replacing overlay
+        host.on_gen3_event(&Gen3Event::BgImage {
+            mode: 0,
+            expr_id: "1".into(),
+            param_a: 0,
+            alpha_from: 255,
+            alpha_to: 255,
+            duration_ms: 0,
+            scale_pct: 100,
+            extra: vec![],
+        });
+        assert_eq!(host.state.stats.bg_resolved, 2);
+
+        // Clearing OP 203 with "-1" removes only BackgroundOverlay and preserves OP 206 Background
+        host.on_gen3_event(&Gen3Event::BgImage {
+            mode: 1,
+            expr_id: "-1".into(),
+            param_a: 0,
+            alpha_from: 0,
+            alpha_to: 0,
+            duration_ms: 0,
+            scale_pct: 0,
+            extra: vec![],
+        });
+        assert!(!host
+            .state
+            .layers
+            .contains_key(&LayerSlot::BackgroundOverlay));
+        assert!(host.state.layers.contains_key(&LayerSlot::Background));
+
+        // `OP 208` brackets `OP 203` as a transition rule rather than loading `LayerSlot::EventCg`.
+        host.on_gen3_event(&Gen3Event::EventCg {
+            mode: 1,
+            expr_id: String::new(),
+            param_a: 0,
+            cg_id: 31,
+            param_b: 0,
+            duration_ms: 250,
+        });
+        assert!(!host.state.layers.contains_key(&LayerSlot::EventCg));
+        assert!(host.state.scene_transition.is_active());
+        host.on_gen3_event(&Gen3Event::EventCg {
+            mode: 0,
+            expr_id: String::new(),
+            param_a: 0,
+            cg_id: 31,
+            param_b: 0,
+            duration_ms: 0,
+        });
+        assert!(host.state.scene_transition.is_active());
+
+        // Fade in leaves overlay transparent
+        host.on_gen3_event(&Gen3Event::FadeRule {
+            flag: 0,
+            rule_id: 0,
+            duration_ms: 0,
+            color_or_mode: 0,
+        });
+        assert!(host.state.screen_overlay.alpha <= 0.001);
+
+        // `gen3_parse_i32_expr` trims trailing ')' (e.g. "193)" -> 193)
+        assert_eq!(SceneHost::gen3_parse_i32_expr("193)"), Some(193));
+
+        // OP 203 with alpha_from=0, alpha_to=255 stays visible immediately for transition swaps
+        host.on_gen3_event(&Gen3Event::BgImage {
+            mode: 1,
+            expr_id: "0".into(),
+            param_a: 0,
+            alpha_from: 0,
+            alpha_to: 255,
+            duration_ms: 255,
+            scale_pct: 0,
+            extra: vec![],
+        });
+        assert!(
+            host.state
+                .layers
+                .get(&LayerSlot::BackgroundOverlay)
+                .unwrap()
+                .alpha
+                > 0.99
+        );
+
+        // OP 1008 + OP 500 uses params[0]=sprite_id, params[1]=x, params[2]=y
+        host.on_gen3_event(&Gen3Event::StateOp {
+            opcode: 1008,
+            mnemonic: "SET_CHARA".into(),
+            ints: vec![0, 0],
+            strings: vec![],
+        });
+        host.on_gen3_event(&Gen3Event::Portrait {
+            opcode: 500,
+            slot_expr: "0".into(),
+            img_expr: None,
+            var_expr: None,
+            params: vec![0, 640, 360],
+        });
+        let p0 = host.state.portraits.get(&0).unwrap();
+        assert!(p0.visible);
+        assert!((p0.x - 240.0).abs() < 0.5);
+        assert!((p0.y - 136.0).abs() < 0.5);
+        assert_eq!(
+            host.state
+                .gen3
+                .slot_speaker_names
+                .get(&0)
+                .map(String::as_str),
+            Some("桐乃")
+        );
+
+        // OP 506 reads sprite_id from params[0]
+        host.on_gen3_event(&Gen3Event::Portrait {
+            opcode: 506,
+            slot_expr: "3".into(),
+            img_expr: None,
+            var_expr: None,
+            params: vec![0, 0, 0],
+        });
+        assert!(host.state.portraits.get(&3).unwrap().visible);
+
+        // OP 507 loads script_bg into Background (and ignores slot 99 when BG is already loaded)
+        host.state.layers.remove(&LayerSlot::Background);
+        host.on_gen3_event(&Gen3Event::Portrait {
+            opcode: 507,
+            slot_expr: "0".into(),
+            img_expr: Some("0)".into()),
+            var_expr: None,
+            params: vec![],
+        });
+        assert_eq!(
+            host.state
+                .layers
+                .get(&LayerSlot::Background)
+                .unwrap()
+                .image_id,
+            0
+        );
+        host.on_gen3_event(&Gen3Event::Portrait {
+            opcode: 507,
+            slot_expr: "99".into(),
+            img_expr: Some("193)".into()),
+            var_expr: None,
+            params: vec![],
+        });
+        assert_eq!(
+            host.state
+                .layers
+                .get(&LayerSlot::Background)
+                .unwrap()
+                .image_id,
+            0
+        );
+
+        // 3D actor + camera + scene unlock + route select
+        host.on_gen3_event(&Gen3Event::ActorCmd {
+            opcode: 1022,
+            actor: "kirino".into(),
+            secondary: Some("?L255".into()),
+            mode: None,
+            floats: vec![],
+            ints: vec![],
+            labels: vec!["uniform".into()],
+        });
+        host.on_gen3_event(&Gen3Event::ActorCmd {
+            opcode: 1004,
+            actor: "kirino".into(),
+            secondary: None,
+            mode: Some(1),
+            floats: vec![0.25],
+            ints: vec![],
+            labels: vec![],
+        });
+        // Japanese actor name with no prior OP 1004 still resolves + marks visible on OP 1025
+        host.on_gen3_event(&Gen3Event::ActorCmd {
+            opcode: 1025,
+            actor: "あやせ".into(),
+            secondary: None,
+            mode: None,
+            floats: vec![],
+            ints: vec![],
+            labels: vec![],
+        });
+        assert!(host.state.gen3.actors.get("あやせ").unwrap().visible);
+        assert_eq!(
+            host.state
+                .gen3
+                .actors
+                .get("あやせ")
+                .unwrap()
+                .bundle_name
+                .as_deref(),
+            Some("ayase_uni_a")
+        );
+        // Kyosuke has no 3D model bundle — should skip gracefully
+        host.on_gen3_event(&Gen3Event::ActorCmd {
+            opcode: 1025,
+            actor: "KYOname".into(),
+            secondary: None,
+            mode: None,
+            floats: vec![],
+            ints: vec![],
+            labels: vec![],
+        });
+        assert!(host
+            .state
+            .gen3
+            .actors
+            .get("kyoname")
+            .unwrap()
+            .bundle_name
+            .is_none());
+        host.on_gen3_event(&Gen3Event::Camera {
+            subcmd: 2,
+            params: [45.0, 0.0, 0.0, 0.0, 0.0],
+        });
+        host.on_gen3_event(&Gen3Event::SceneUnlock {
+            scene_id: "SC000".into(),
+        });
+        host.on_gen3_event(&Gen3Event::RouteSelect { route_id: 2 });
+        let actor = host.state.gen3.actors.get("kirino").unwrap();
+        assert!(actor.visible);
+        assert_eq!(actor.bundle_name.as_deref(), Some("kirino_uni_a"));
+        assert!((actor.x_offset - 0.25).abs() < 0.001);
+        assert!((host.state.gen3.camera.fov_y_deg - 45.0).abs() < 0.001);
+        assert!(host.state.gen3.unlocked_scenes.contains("SC000"));
+        assert_eq!(host.state.gen3.active_route_id, Some(2));
+
+        // Flowchart extraction from scene_list.csv + EventList
+        let parsed_scene = SceneListCsv::parse(scene_csv).unwrap();
+        let parsed_ev = EventListCsv::parse(b"ON,2013,8,2,APR_NONE0000,EV\r\n").unwrap();
+        let graph = crate::flowchart::FlowchartGraph::extract_from_gen3_tables(
+            "BLJS-10238",
+            Some(&parsed_scene),
+            &[parsed_ev],
+            &[(0, "APR_NONE0000".into())],
+        );
+        assert_eq!(graph.generation, EngineGeneration::Gen3_0);
+        assert_eq!(graph.nodes.len(), 1);
+        assert_eq!(graph.nodes[0].id, "G3_SC000");
+
+        // Snapshot restore for Gen 3.0 portraits resolves `script_character` by saved
+        // `asset_path` / `slot_sprites` with zero `missing_asset` warnings.
+        let mut rt = SceneRuntime::open(MountedVfs::open(&dir).unwrap(), None).unwrap();
+        rt.host_mut().on_gen3_event(&Gen3Event::Portrait {
+            opcode: 500,
+            slot_expr: "3".into(),
+            img_expr: None,
+            var_expr: None,
+            params: vec![0, 640, 360],
+        });
+        let snap = rt.save_snapshot();
+        assert_eq!(snap.portraits.len(), 1);
+        assert!(snap.portraits[0].asset_path.is_some());
+        rt.host_mut().state.portraits.clear();
+        rt.host_mut().state.gen3.slot_sprites.clear();
+        rt.host_mut().diagnostics = RuntimeDiagnostics::default();
+        rt.restore_snapshot(snap).unwrap();
+        let restored_p3 = rt.state().portraits.get(&3).unwrap();
+        assert!(restored_p3.visible);
+        assert!(restored_p3.layers.is_some());
+        assert!(rt.diagnostics().warnings_and_errors().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

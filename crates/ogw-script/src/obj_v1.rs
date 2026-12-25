@@ -847,6 +847,7 @@ impl ObjV1Script {
                         IrOp::ShowDialogue {
                             voice_id: -1,
                             speaker_id: last_speaker_id,
+                            speaker_expr: None,
                             line,
                             auto_wait_ms: None,
                             is_notice: false,

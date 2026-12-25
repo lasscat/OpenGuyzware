@@ -166,7 +166,21 @@ fn parse_segments(input: &str) -> Vec<TextSegment> {
             }
         }
 
-        // 4. Ruby / furigana: `《base：reading》` or `《base:reading》`
+        // 4. PS3 Gen 3.0 inline ruby markup: `《RUBY》base《RT》reading《/RUBY》`
+        // (U+300A / U+300B; also tolerates optional attributes like `《RT COLOR=#FFFFFF》`).
+        if ch == '《' {
+            if let Some((base, reading, consumed_bytes)) = parse_ps3_ruby(&input[byte_idx..]) {
+                flush_buf(&mut buf, &mut segments);
+                segments.push(TextSegment::Ruby { base, reading });
+                let after_close = byte_idx + consumed_bytes;
+                while i < chars.len() && chars[i].0 < after_close {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+
+        // 5. Ruby / furigana: `《base：reading》` or `《base:reading》`
         if ch == '《' {
             if let Some(close_rel) = input[byte_idx + ch.len_utf8()..].find('》') {
                 let inner_start = byte_idx + ch.len_utf8();
@@ -286,6 +300,28 @@ pub fn strip_toaru_wait_markers(raw: &str) -> (&str, Option<char>) {
     } else {
         (raw, None)
     }
+}
+
+fn parse_ps3_ruby(s: &str) -> Option<(String, String, usize)> {
+    const OPEN: &str = "《RUBY》";
+    const CLOSE: &str = "《/RUBY》";
+    if !s.starts_with(OPEN) {
+        return None;
+    }
+    let after_open = &s[OPEN.len()..];
+    let close_rel = after_open.find(CLOSE)?;
+    let inner = &after_open[..close_rel];
+    let rt_start = inner.find("《RT")?;
+    let rt_tail = &inner[rt_start..];
+    let rt_end_rel = rt_tail.find('》')?;
+    let rt_header = &rt_tail["《RT".len()..rt_end_rel];
+    if !rt_header.is_empty() && !rt_header.starts_with(' ') && !rt_header.starts_with('\t') {
+        return None;
+    }
+    let base = &inner[..rt_start];
+    let reading = &rt_tail[rt_end_rel + '》'.len_utf8()..];
+    let consumed = OPEN.len() + close_rel + CLOSE.len();
+    Some((base.to_string(), reading.to_string(), consumed))
 }
 
 fn parse_haganai_ruby(s: &str) -> Option<(String, String, usize)> {
@@ -442,5 +478,34 @@ mod tests {
         );
         assert_eq!(strip_toaru_wait_markers("次へ◆"), ("次へ", Some('◆')));
         assert_eq!(strip_toaru_wait_markers("通常"), ("通常", None));
+    }
+
+    #[test]
+    fn parses_ps3_double_angle_ruby_markup() {
+        let line = DialogueLine::parse(
+            "桐乃「《RUBY》妹《RT》いもうと《/RUBY》と《RUBY》人生相談《RT》じんせいそうだん《/RUBY》よ！」",
+        );
+        assert_eq!(line.speaker_name.as_deref(), Some("桐乃"));
+        assert!(line.has_ruby());
+        assert_eq!(
+            line.segments,
+            vec![
+                TextSegment::Text("「".into()),
+                TextSegment::Ruby {
+                    base: "妹".into(),
+                    reading: "いもうと".into(),
+                },
+                TextSegment::Text("と".into()),
+                TextSegment::Ruby {
+                    base: "人生相談".into(),
+                    reading: "じんせいそうだん".into(),
+                },
+                TextSegment::Text("よ！」".into()),
+            ]
+        );
+        assert_eq!(
+            line.plain_text(),
+            "桐乃「妹(いもうと)と人生相談(じんせいそうだん)よ！」"
+        );
     }
 }

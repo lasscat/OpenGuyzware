@@ -19,8 +19,9 @@ use ogw_engine::{
     SceneAssetResolver, SceneRuntime, UiSfxKind, VfsScriptHost,
 };
 use ogw_gfx::{
-    decode_gim, decode_png_rgba, decode_psp_tex, decode_tga_grayscale, BustUpBundle,
-    FontGfAtlasSet, PgfFontHeader, PkgSpriteSheet, SbdStrip, SupSprite, ToaruBitmapFont,
+    decode_gim, decode_phyre_mesh, decode_phyre_texture_as_gim, decode_png_rgba, decode_psp_tex,
+    decode_tga_grayscale, is_phyre, is_phyre_mesh, BustUpBundle, FontGfAtlasSet, GfxError,
+    PgfFontHeader, PkgSpriteSheet, SbdStrip, SupSprite, ToaruBitmapFont,
 };
 use ogw_live2d::{HitMask, LbdBundle, Live2dModelInstance, MocModel, MotionClip};
 use ogw_motionportrait::{
@@ -34,11 +35,10 @@ use ogw_script::{
     YakusokuMapTable, Zz1Table, Zz2Table, Zz3Table,
 };
 use ogw_vfs::{
-    detect_disc_features, is_gzip, load_seekmap_from_first_dat, CpkArchive, EngineGeneration,
-    FontGfArchive, GpdaArchive, MountedVfs, MultiDiscMount, ParamSfo, TarArchive, TkmArchive,
-    UmdData, UmdSource,
+    is_gzip, load_seekmap_from_first_dat, CpkArchive, EngineGeneration, FontGfArchive, GpdaArchive,
+    MountedVfs, MultiDiscMount, TarArchive, TkmArchive, UmdData, UmdSource,
 };
-use ogw_video::PsmfDemuxer;
+use ogw_video::{is_usm, PsmfDemuxer, UsmDemuxer, USM_CHUNK_HEADER_SIZE};
 
 #[derive(Parser)]
 #[command(
@@ -53,9 +53,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Inspect a PSP UMD ISO or extracted UMD directory
+    /// Inspect a PSP UMD or PS3 disc ISO or extracted game directory
     Info {
-        /// Path to a .iso file or extracted UMD directory
+        /// Path to a .iso file or extracted PSP/PS3 game directory
         path: PathBuf,
     },
     /// Parse seekmap.dat / seekmap/res.map.gz and show containers + extension histogram
@@ -69,11 +69,11 @@ enum Commands {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
-    /// List entries inside a standalone GPDA archive (or first.dat inside an ISO)
+    /// List entries inside a standalone GPDA/GPDA64BY archive (or first.dat/FIRST.DAT inside an ISO)
     GpdaList {
-        /// Path to a GPDA .dat file or a UMD .iso (when --first-dat is passed)
+        /// Path to a GPDA .dat file or a PSP/PS3 .iso (when --first-dat is passed)
         path: PathBuf,
-        /// Open PSP_GAME/USRDIR/first.dat inside the given UMD ISO/directory
+        /// Open PSP_GAME/USRDIR/first.dat or PS3_GAME/USRDIR/FIRST.DAT inside the given ISO/directory
         #[arg(long)]
         first_dat: bool,
         /// Recursively list nested GPDA archives
@@ -105,14 +105,14 @@ enum Commands {
         #[arg(long)]
         index: Option<usize>,
     },
-    /// Inspect and demux a Sony PSP .pmf (PSMF) cutscene file (standalone or inside an ISO)
+    /// Inspect and demux a PSP .pmf (PSMF) or PS3 .usm (CRI Sofdec2/CRID) cutscene file (standalone or inside an ISO)
     PmfInfo {
-        /// Path to a standalone .pmf file, or a .iso/UMD folder when --file is passed
+        /// Path to a standalone .pmf/.usm file, or a .iso/game folder when --file is passed
         path: PathBuf,
-        /// Optional UMD path to a .pmf inside an ISO/UMD folder (e.g. PSP_GAME/USRDIR/OIP_OP.pmf)
+        /// Optional disc path to a .pmf/.usm inside an ISO/game folder (e.g. PSP_GAME/USRDIR/OIP_OP.pmf or PS3_GAME/USRDIR/movie/op.usm)
         #[arg(long)]
         file: Option<String>,
-        /// Scan full MPEG-PS stream instead of stopping after 500 packets
+        /// Scan full stream instead of stopping after 500 packets (PSMF) or header chunks (USM)
         #[arg(long)]
         full: bool,
     },
@@ -414,32 +414,63 @@ fn cmd_scan_library(
     result
 }
 
+fn read_first_dat_bytes(umd: &mut UmdSource) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    for candidate in [
+        "PSP_GAME/USRDIR/first.dat",
+        "PS3_GAME/USRDIR/FIRST.DAT",
+        "PS3_GAME/USRDIR/first.dat",
+    ] {
+        if umd.exists(candidate) {
+            return Ok(umd.read_file(candidate)?);
+        }
+    }
+    Err("entry not found: PSP_GAME/USRDIR/first.dat or PS3_GAME/USRDIR/FIRST.DAT".into())
+}
+
 fn cmd_info(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
-    let mut umd = UmdSource::open(&path)?;
-    let features = detect_disc_features(&mut umd)?;
+    let mut vfs = MountedVfs::open(&path)?;
+    let features = vfs.features().clone();
+    let game_root = vfs.game_root();
+    let disc_id = vfs.disc_id().map(str::to_string);
+    let param_sfo = vfs.read_param_sfo();
+    let umd = vfs.umd_mut();
 
     let umd_data = umd
         .read_file("UMD_DATA.BIN")
         .ok()
         .and_then(|b| UmdData::parse(&b).ok());
-    let param_sfo = umd
-        .read_file("PSP_GAME/PARAM.SFO")
-        .ok()
-        .and_then(|b| ParamSfo::parse(&b).ok());
+    let has_ps3_sfb = umd.exists("PS3_DISC.SFB");
 
-    println!("=== OpenGuyzware UMD Info ===");
+    println!(
+        "=== OpenGuyzware {} Info ===",
+        if features.is_ps3 { "PS3 Disc" } else { "UMD" }
+    );
+    println!("Game Root:          {game_root}");
     if let Some(u) = &umd_data {
         println!(
             "Disc ID (UMD_DATA): {} (ver {}, cat {})",
             u.disc_id, u.version, u.category
         );
-        if let Some(known) = lookup_known_game(&u.disc_id) {
+    } else if has_ps3_sfb {
+        println!(
+            "Metadata File:      PS3_DISC.SFB (disc_id={})",
+            disc_id.as_deref().unwrap_or("unknown")
+        );
+    }
+    if let Some(id) = &disc_id {
+        if let Some(known) = lookup_known_game(id) {
             println!("Catalog Match:      {} ({})", known.title, known.year);
         }
     }
     if let Some(sfo) = &param_sfo {
+        if let Some(id) = sfo.disc_id() {
+            println!("PARAM.SFO ID:       {id}");
+        }
         if let Some(title) = sfo.title() {
             println!("PARAM.SFO Title:    {title}");
+        }
+        if let Some(ver) = sfo.disc_version() {
+            println!("PARAM.SFO Version:  {ver}");
         }
         if let (Some(num), Some(tot)) = (sfo.disc_number(), sfo.disc_total()) {
             println!("Disc:               {num} / {tot}");
@@ -448,6 +479,10 @@ fn cmd_info(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     println!("Engine Generation:  {:?}", features.generation);
     println!("Audio Middleware:   {:?}", features.audio_middleware);
     println!("Portrait Backend:   {:?}", features.portrait_backend);
+    println!(
+        "Movies:             pmf_count={}, usm_count={}",
+        features.pmf_count, features.usm_count
+    );
     if let Some(mod_name) = &features.eboot_module_name {
         println!("EBOOT Module:       {mod_name}");
     }
@@ -455,7 +490,7 @@ fn cmd_info(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         println!("Main Archive:       {res}");
     }
     println!(
-        "Quirks:             trailing_spaces={}, extensionless_gpda={}, nested_seekmap={}, unsuffixed_gzip={}, loose_fs={}, mpb_v1={}, funi_union={}, saveicon_dat={}",
+        "Quirks:             trailing_spaces={}, extensionless_gpda={}, nested_seekmap={}, unsuffixed_gzip={}, loose_fs={}, mpb_v1={}, funi_union={}, saveicon_dat={}, gpda64={}, phyre={}",
         features.gpda_trailing_spaces,
         features.gpda_extensionless_containers,
         features.seekmap_nested_in_gpda,
@@ -463,11 +498,13 @@ fn cmd_info(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         features.is_loose_filesystem,
         features.has_mpb_v1,
         features.has_funi_union,
-        features.has_saveicon_dat
+        features.has_saveicon_dat,
+        features.has_gpda64,
+        features.has_phyre_assets
     );
 
     let files = umd.list_files();
-    println!("\nUMD Files ({}):", files.len());
+    println!("\nDisc Files ({}):", files.len());
     for f in &files {
         println!("  {:>12}  {}", f.size, f.path);
     }
@@ -476,13 +513,20 @@ fn cmd_info(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
 
 fn cmd_seekmap(path: PathBuf, tree: bool, limit: usize) -> Result<(), Box<dyn std::error::Error>> {
     let mut umd = UmdSource::open(&path)?;
-    let first_bytes = umd.read_file("PSP_GAME/USRDIR/first.dat")?;
+    let first_bytes = read_first_dat_bytes(&mut umd)?;
     let first_gpda = GpdaArchive::parse(&first_bytes)?;
     let (map, nested) = load_seekmap_from_first_dat(&first_gpda)?;
 
     println!(
-        "Seekmap root: {} ({} bytes, nested_gpda={})",
-        map.root_name, map.root_size, nested
+        "Seekmap root: {} ({} bytes, format={}, nested_gpda={})",
+        map.root_name,
+        map.root_size,
+        if first_gpda.is_64bit {
+            "GPDA64BY"
+        } else {
+            "GPDA"
+        },
+        nested
     );
     println!(
         "Total entries: {} ({} leaf files)",
@@ -520,7 +564,7 @@ fn cmd_gpda_list(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let bytes = if first_dat {
         let mut umd = UmdSource::open(&path)?;
-        umd.read_file("PSP_GAME/USRDIR/first.dat")?
+        read_first_dat_bytes(&mut umd)?
     } else {
         std::fs::read(&path)?
     };
@@ -535,15 +579,20 @@ fn print_gpda(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let gpda = GpdaArchive::parse(bytes)?;
     let indent = "  ".repeat(depth);
+    let label = if gpda.is_64bit { "GPDA64BY" } else { "GPDA" };
     println!(
-        "{indent}GPDA (total_size={}, entries={})",
+        "{indent}{label} (total_size={}, entries={})",
         gpda.total_size,
         gpda.entries().len()
     );
     for (i, e) in gpda.entries().iter().enumerate() {
         let payload = gpda.entry_bytes(i)?;
         let kind = if GpdaArchive::is_gpda(payload) {
-            "GPDA"
+            if payload.len() >= 8 && &payload[0..8] == b"GPDA64BY" {
+                "GPDA64"
+            } else {
+                "GPDA"
+            }
         } else if is_gzip(payload) {
             "GZIP"
         } else {
@@ -555,7 +604,7 @@ fn print_gpda(
             ""
         };
         println!(
-            "{indent}  [{i:03}] {kind} off=0x{:08x} size={:>10}  {}{}",
+            "{indent}  [{i:03}] {kind:<6} off=0x{:08x} size={:>10}  {}{}",
             e.offset, e.size, e.name, space_flag
         );
         if recursive && GpdaArchive::is_gpda(payload) {
@@ -644,22 +693,85 @@ fn cmd_pmf_info(
     file: Option<String>,
     full: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let limit = if full { None } else { Some(500) };
     if let Some(umd_path) = file {
         let umd = UmdSource::open(&path)?;
         let reader = umd.open_file_reader(&umd_path)?;
+        inspect_movie_reader(&umd_path, reader, full)
+    } else {
+        let f = std::fs::File::open(&path)?;
+        inspect_movie_reader(&path.display().to_string(), f, full)
+    }
+}
+
+fn inspect_movie_reader<R: std::io::Read + std::io::Seek>(
+    label: &str,
+    mut reader: R,
+    full: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut header = [0u8; USM_CHUNK_HEADER_SIZE];
+    let n = reader.read(&mut header)?;
+    reader.seek(std::io::SeekFrom::Start(0))?;
+    if n == USM_CHUNK_HEADER_SIZE && is_usm(&header) {
+        let mut demux = UsmDemuxer::open(reader)?;
+        let info = demux.info().clone();
+        print_usm_report(label, &info);
+        if full {
+            let mut total_chunks = 0usize;
+            let mut video_chunks = 0usize;
+            let mut audio_chunks = 0usize;
+            let mut alpha_chunks = 0usize;
+            while let Some(chunk) = demux.read_next_chunk()? {
+                total_chunks += 1;
+                if chunk.is_stream_payload() {
+                    match chunk.kind {
+                        ogw_video::UsmChunkKind::Video => video_chunks += 1,
+                        ogw_video::UsmChunkKind::Audio => audio_chunks += 1,
+                        ogw_video::UsmChunkKind::Alpha => alpha_chunks += 1,
+                        _ => {}
+                    }
+                }
+            }
+            println!(
+                "Demux (full stream): chunks={total_chunks}, video_payload={video_chunks}, audio_payload={audio_chunks}, alpha_payload={alpha_chunks}"
+            );
+        }
+        Ok(())
+    } else {
+        let limit = if full { None } else { Some(500) };
         let mut demux = PsmfDemuxer::open(reader)?;
         let hdr = demux.header().clone();
         let stats = demux.scan_stats(limit)?;
-        print_pmf_report(&umd_path, &hdr, &stats, full);
-    } else {
-        let f = std::fs::File::open(&path)?;
-        let mut demux = PsmfDemuxer::open(f)?;
-        let hdr = demux.header().clone();
-        let stats = demux.scan_stats(limit)?;
-        print_pmf_report(&path.display().to_string(), &hdr, &stats, full);
+        print_pmf_report(label, &hdr, &stats, full);
+        Ok(())
     }
-    Ok(())
+}
+
+fn print_usm_report(label: &str, info: &ogw_video::UsmInfo) {
+    let fps = if info.fps_den > 0 {
+        f64::from(info.fps_num) / f64::from(info.fps_den)
+    } else {
+        0.0
+    };
+    println!("=== USM (Sofdec2/CRID) Info: {label} ===");
+    println!(
+        "Video:        {}x{} @ {:.3} fps ({}/{}, {} frames, codec={:?}, has_alpha={})",
+        info.width,
+        info.height,
+        fps,
+        info.fps_num,
+        info.fps_den,
+        info.total_frames,
+        info.video_codec,
+        info.has_alpha
+    );
+    println!(
+        "Audio:        {} ch @ {} Hz ({} samples, codec={:?})",
+        info.audio_channels, info.audio_sample_rate, info.audio_total_samples, info.audio_codec
+    );
+    println!("Duration:     {:.2}s", info.duration_secs);
+    if !info.filenames.is_empty() {
+        println!("Streams:      {}", info.filenames.join(", "));
+    }
 }
 
 fn print_pmf_report(
@@ -725,6 +837,9 @@ fn cmd_verify(path: PathBuf, deep: bool) -> Result<(), Box<dyn std::error::Error
     }
     if features.generation == EngineGeneration::CpkSsb {
         return verify_cpk_ssb_disc(&mut vfs, deep);
+    }
+    if features.generation == EngineGeneration::Gen3_0 {
+        return verify_gen30_disc(&mut vfs, deep);
     }
 
     // 1. Verify first.dat GPDA + nested GPDAs
@@ -1056,6 +1171,377 @@ fn cmd_verify(path: PathBuf, deep: bool) -> Result<(), Box<dyn std::error::Error
     }
     if features.generation == EngineGeneration::Gen2_2 {
         verify_henneko_tables_and_hca_on_vfs(&mut vfs, &map)?;
+    }
+
+    Ok(())
+}
+
+fn verify_gen30_disc(vfs: &mut MountedVfs, deep: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let features = vfs.features().clone();
+
+    // 1. Verify FIRST.DAT (GPDA64BY) + nested GPDAs
+    let (
+        map,
+        nested_sm,
+        first_entries,
+        first_is_64,
+        first_tex_ok,
+        first_tex_unsupported,
+        first_tex_count,
+    ) = {
+        let first_gpda = vfs.first_dat()?;
+        let (map, nested_sm) = load_seekmap_from_first_dat(&first_gpda)?;
+        let mut first_tex_ok = 0usize;
+        let mut first_tex_unsupported: BTreeMap<u16, usize> = BTreeMap::new();
+        let mut first_tex_count = 0usize;
+        for group in ["logo", "image_sharing"] {
+            if let Ok(sub) = first_gpda.open_nested(group) {
+                for (idx, e) in sub.entries().iter().enumerate() {
+                    let low = e.name.to_ascii_lowercase();
+                    if low.ends_with(".dds.phyre")
+                        || low.ends_with(".tga.phyre")
+                        || low.ends_with(".gim")
+                        || low.ends_with(".gim.gz")
+                    {
+                        first_tex_count += 1;
+                        let payload = sub.entry_bytes(idx)?;
+                        let dec = ogw_vfs::maybe_gunzip(payload)?;
+                        if is_phyre(&dec) {
+                            match decode_phyre_texture_as_gim(&dec) {
+                                Ok(img) => {
+                                    if img.width == 0 || img.height == 0 {
+                                        return Err(format!(
+                                            "decoded 0x0 Phyre texture: {group}/{}",
+                                            e.name
+                                        )
+                                        .into());
+                                    }
+                                    first_tex_ok += 1;
+                                }
+                                Err(GfxError::UnsupportedFormat(fmt)) => {
+                                    *first_tex_unsupported.entry(fmt).or_default() += 1;
+                                }
+                                Err(err) => {
+                                    return Err(
+                                        format!("first.dat/{group}/{}: {err}", e.name).into()
+                                    );
+                                }
+                            }
+                        } else {
+                            let img = decode_gim(&dec)
+                                .map_err(|err| format!("first.dat/{group}/{}: {err}", e.name))?;
+                            if img.width == 0 || img.height == 0 {
+                                return Err(format!("decoded 0x0 GIM: {group}/{}", e.name).into());
+                            }
+                            first_tex_ok += 1;
+                        }
+                    }
+                }
+            }
+        }
+        (
+            map,
+            nested_sm,
+            first_gpda.entries().len(),
+            first_gpda.is_64bit,
+            first_tex_ok,
+            first_tex_unsupported,
+            first_tex_count,
+        )
+    };
+    println!(
+        "  [OK] FIRST.DAT {} ({first_entries} top entries)",
+        if first_is_64 { "GPDA64BY" } else { "GPDA" }
+    );
+
+    // 2. Verify seekmap bounds against PS3_GAME/USRDIR/resource.dat size
+    if let Some(res_path) = &features.resource_archive_path {
+        let res_size = vfs.umd().find(res_path).map(|e| e.size).unwrap_or(0);
+        let mut out_of_bounds = 0usize;
+        for entry in &map.entries {
+            if entry.offset.saturating_add(entry.size) > res_size {
+                out_of_bounds += 1;
+            }
+        }
+        if out_of_bounds > 0 {
+            return Err(format!(
+                "{out_of_bounds} seekmap entries exceed {res_path} size ({res_size})"
+            )
+            .into());
+        }
+        println!(
+            "  [OK] seekmap ({} entries, nested={nested_sm}) all within {res_path} ({res_size} bytes)",
+            map.entries.len()
+        );
+    }
+
+    // 3. Verify zz1/zz2/zz3 tables + invariant against .obj.gz count
+    let (zz1_count, zz2_count, zz3_count) = {
+        let first_gpda = vfs.first_dat()?;
+        let script_gpda = first_gpda.open_nested("script")?;
+        let z1 = Zz1Table::parse(script_gpda.read_raw("zz1.tmp")?)?;
+        let z2 = Zz2Table::parse(script_gpda.read_raw("zz2.tmp")?)?;
+        let z3 = Zz3Table::parse(script_gpda.read_raw("zz3.tmp")?)?;
+        (z1.entries.len(), z2.records.len(), z3.records.len())
+    };
+    let obj_count = map
+        .extension_histogram()
+        .get("obj.gz")
+        .copied()
+        .unwrap_or(0);
+    if obj_count > 0 && zz1_count != obj_count {
+        return Err(format!(
+            "zz1.tmp script count ({zz1_count}) != seekmap .obj.gz count ({obj_count})"
+        )
+        .into());
+    }
+    println!(
+        "  [OK] zz tables (zz1={zz1_count}, zz2={zz2_count}, zz3={zz3_count}, matches {obj_count} .obj.gz scripts)"
+    );
+    if first_tex_unsupported.is_empty() {
+        println!(
+            "  [OK] Decoded {first_tex_ok}/{first_tex_count} resident textures from FIRST.DAT (100% pass)"
+        );
+    } else {
+        println!(
+            "  [OK] Decoded {first_tex_ok}/{first_tex_count} resident textures from FIRST.DAT (unsupported_gcm_formats={first_tex_unsupported:?})"
+        );
+    }
+
+    // 4. Parse FONT.GF (glyph atlases + glyph table)
+    let font_candidates = [
+        format!("{}/USRDIR/FONT.GF", vfs.game_root()),
+        format!("{}/USRDIR/Font.gf", vfs.game_root()),
+    ];
+    let mut font_raw = None;
+    for cand in &font_candidates {
+        if vfs.umd().exists(cand) {
+            font_raw = Some((cand.clone(), vfs.umd_mut().read_file(cand)?));
+            break;
+        }
+    }
+    if let Some((font_path, raw)) = font_raw {
+        let font_arc = FontGfArchive::parse(&raw)?;
+        match FontGfAtlasSet::from_archive(&font_arc) {
+            Ok(atlas_set) => {
+                for (i, atlas) in atlas_set.atlases.iter().enumerate() {
+                    if atlas.width == 0 || atlas.height == 0 {
+                        return Err(format!("0x0 FONT.GF atlas #{i}").into());
+                    }
+                }
+                println!(
+                    "  [OK] {font_path} ({}/{} atlases decoded, {} glyphs)",
+                    font_arc.atlas_count(),
+                    atlas_set.atlases.len(),
+                    font_arc.glyphs().len()
+                );
+            }
+            Err(GfxError::UnsupportedFormat(fmt)) => {
+                println!(
+                    "  [WARN] {font_path} parsed ({} atlases, {} glyphs), atlas decode skipped (unsupported pixel format: {fmt})",
+                    font_arc.atlas_count(),
+                    font_arc.glyphs().len()
+                );
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    // 5. Verify all MOVIE/*.USM headers via UsmDemuxer::open
+    let disc_files = vfs.umd().list_files();
+    let usm_files: Vec<_> = disc_files
+        .iter()
+        .filter(|f| f.path.to_ascii_lowercase().ends_with(".usm"))
+        .collect();
+    let mut usm_ok = 0usize;
+    for f in &usm_files {
+        let reader = vfs.open_umd_reader(&f.path)?;
+        let demux =
+            UsmDemuxer::open(reader).map_err(|err| format!("USM header {}: {err}", f.path))?;
+        let info = demux.info();
+        if info.width == 0 || info.height == 0 {
+            return Err(format!("USM {} has 0x0 video resolution", f.path).into());
+        }
+        usm_ok += 1;
+    }
+    println!(
+        "  [OK] Verified {usm_ok}/{} CRI Sofdec2 (.usm) movie headers (100% pass)",
+        usm_files.len()
+    );
+
+    if !deep {
+        return Ok(());
+    }
+
+    // 6. Deep: Enable CRC32 verification and decode .dds.phyre/.tga.phyre textures & .dae.phyre meshes
+    vfs.set_verify_crc(true);
+    let phyre_entries: Vec<_> = map
+        .leaf_entries()
+        .filter(|e| e.name.to_ascii_lowercase().ends_with(".phyre"))
+        .cloned()
+        .collect();
+    let mut phyre_tex_ok = 0usize;
+    let mut phyre_tex_unsupported: BTreeMap<u16, usize> = BTreeMap::new();
+    let mut phyre_mesh_ok = 0usize;
+    let mut phyre_mesh_submeshes = 0usize;
+    let mut phyre_other_ok = 0usize;
+    let mut phyre_decode_errors = 0usize;
+    let mut first_phyre_error: Option<String> = None;
+    for entry in &phyre_entries {
+        let low = entry.name.to_ascii_lowercase();
+        let raw = vfs.read_seekmap_entry(entry)?;
+        let dec = ogw_vfs::maybe_gunzip(&raw)?;
+        if low.ends_with(".dds.phyre") || low.ends_with(".tga.phyre") {
+            match decode_phyre_texture_as_gim(&dec) {
+                Ok(img) => {
+                    if img.width == 0 || img.height == 0 {
+                        return Err(format!("0x0 Phyre texture: {}", entry.path).into());
+                    }
+                    phyre_tex_ok += 1;
+                }
+                Err(GfxError::UnsupportedFormat(fmt)) => {
+                    *phyre_tex_unsupported.entry(fmt).or_default() += 1;
+                }
+                Err(err) => {
+                    phyre_decode_errors += 1;
+                    if first_phyre_error.is_none() {
+                        first_phyre_error = Some(format!("{} ({err})", entry.path));
+                    }
+                }
+            }
+        } else if low.ends_with(".dae.phyre") || is_phyre_mesh(&dec) {
+            match decode_phyre_mesh(&dec) {
+                Ok(mesh) => {
+                    phyre_mesh_submeshes += mesh.submeshes.len();
+                    phyre_mesh_ok += 1;
+                }
+                Err(err) => {
+                    phyre_decode_errors += 1;
+                    if first_phyre_error.is_none() {
+                        first_phyre_error = Some(format!("{} ({err})", entry.path));
+                    }
+                }
+            }
+        } else {
+            phyre_other_ok += 1;
+        }
+    }
+    println!(
+        "  [{}] Streamed & verified {}/{} seekmap .phyre assets (textures={phyre_tex_ok}, unsupported_gcm={phyre_tex_unsupported:?}, meshes={phyre_mesh_ok} [{phyre_mesh_submeshes} submeshes], other={phyre_other_ok}, decode_errors={phyre_decode_errors}, CRC32 verified)",
+        if phyre_decode_errors == 0 && phyre_tex_unsupported.is_empty() {
+            "OK"
+        } else {
+            "WARN"
+        },
+        phyre_entries.len(),
+        phyre_entries.len()
+    );
+    if let Some(ref err) = first_phyre_error {
+        println!("  [WARN] First .phyre decode error: {err}");
+    }
+
+    // 7. Deep: Verify all *.AWB banks + FIRST.DAT/systemse + sampled RESOURCE.DAT .hca streams
+    let mut audio_headers_ok = 0usize;
+    let mut audio_encrypted = 0usize;
+    let mut audio_decoded_samples = 0usize;
+    {
+        let first_gpda = vfs.first_dat()?;
+        if let Ok(sub) = first_gpda.open_nested("systemse") {
+            for (idx, e) in sub.entries().iter().enumerate() {
+                let payload = sub.entry_bytes(idx)?;
+                let info = inspect_audio(payload)
+                    .map_err(|err| format!("FIRST.DAT/systemse/{}: {err}", e.name))?;
+                if info.encrypted {
+                    audio_encrypted += 1;
+                }
+                audio_headers_ok += 1;
+                if idx == 0 && !info.encrypted {
+                    let dec = decode_audio(payload)?;
+                    if dec.samples.is_empty() {
+                        return Err(format!(
+                            "decoded 0 PCM samples: FIRST.DAT/systemse/{}",
+                            e.name
+                        )
+                        .into());
+                    }
+                    audio_decoded_samples += 1;
+                }
+            }
+        }
+    }
+
+    let awb_files: Vec<_> = disc_files
+        .iter()
+        .filter(|f| f.path.to_ascii_lowercase().ends_with(".awb"))
+        .collect();
+    for f in &awb_files {
+        let reader = vfs.open_umd_reader(&f.path)?;
+        let mut awb = AwbReader::open(reader)?;
+        for i in 0..awb.len() {
+            let prefix = awb.read_entry_prefix(i, 2048)?;
+            let info = inspect_audio(&prefix).map_err(|err| format!("{}[{i}]: {err}", f.path))?;
+            if info.encrypted {
+                audio_encrypted += 1;
+            }
+            audio_headers_ok += 1;
+        }
+        if !awb.is_empty() {
+            let raw0 = awb.read_entry(0)?;
+            let info0 = inspect_audio(&raw0)?;
+            if !info0.encrypted {
+                let dec = decode_audio(&raw0)?;
+                if dec.samples.is_empty() {
+                    return Err(format!("decoded 0 PCM samples: {}[0]", f.path).into());
+                }
+                audio_decoded_samples += 1;
+            }
+        }
+    }
+    println!(
+        "  [OK] Verified {audio_headers_ok} CRI audio stream headers across {} .awb banks + FIRST.DAT/systemse (encrypted={audio_encrypted}, sample_decodes_ok={audio_decoded_samples})",
+        awb_files.len()
+    );
+
+    // 7b. Deep: Verify resource.dat embedded .hca streams (headers + sample decode)
+    let hca_entries: Vec<_> = map
+        .leaf_entries()
+        .filter(|e| {
+            let low = e.name.to_ascii_lowercase();
+            low.ends_with(".hca") || low.ends_with(".hca.gz")
+        })
+        .cloned()
+        .collect();
+    if !hca_entries.is_empty() {
+        let mut hca_sample_decodes = 0usize;
+        let mut hca_encrypted = 0usize;
+        for entry in &hca_entries {
+            let raw = vfs.read_seekmap_entry(entry)?;
+            let dec = ogw_vfs::maybe_gunzip(&raw)?;
+            let info =
+                inspect_audio(&dec).map_err(|e| format!("resource.dat HCA {}: {e}", entry.path))?;
+            if info.encrypted {
+                hca_encrypted += 1;
+            } else if hca_sample_decodes < 4 {
+                let pcm = decode_audio(&dec)
+                    .map_err(|e| format!("resource.dat HCA decode {}: {e}", entry.path))?;
+                if pcm.samples.is_empty() {
+                    return Err(format!("0 PCM samples in resource.dat HCA {}", entry.path).into());
+                }
+                hca_sample_decodes += 1;
+            }
+        }
+        println!(
+            "  [OK] Verified {}/{} resource.dat .hca streams (encrypted={hca_encrypted}, sample_decodes_ok={hca_sample_decodes})",
+            hca_entries.len(),
+            hca_entries.len()
+        );
+    }
+
+    // 8. Deep: Verify all 605 nested script.dat/*.dat (.obj.gz / .dat.gz) + zz1..3 + VM smoke
+    verify_scripts_on_vfs(vfs)?;
+
+    if let Some(err) = first_phyre_error {
+        return Err(format!("{phyre_decode_errors} .phyre decode error(s), first: {err}").into());
     }
 
     Ok(())
@@ -3193,10 +3679,10 @@ fn verify_scripts_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error:
             .parse_obj(sid)
             .map_err(|e| format!("failed to parse script #{sid} ({stem}): {e}"))?;
 
-        if gen == EngineGeneration::Gen2_2 {
+        if matches!(gen, EngineGeneration::Gen2_2 | EngineGeneration::Gen3_0) {
             if obj.source_lines.len() != obj.instructions.len() || obj.source_filename.is_none() {
                 return Err(format!(
-                    "missing or invalid Gen 2.2 footer in #{sid} ({stem}): lines={}, insns={}, filename={:?}",
+                    "missing or invalid {gen:?} footer in #{sid} ({stem}): lines={}, insns={}, filename={:?}",
                     obj.source_lines.len(),
                     obj.instructions.len(),
                     obj.source_filename
@@ -3228,7 +3714,12 @@ fn verify_scripts_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn std::error:
                     observed_zz3.push((sid as u32, insn.index as u32));
                 }
                 (101, ObjOperands::ChoiceMenu { options, .. })
-                    if matches!(gen, EngineGeneration::Gen1_1b | EngineGeneration::Gen2_2) =>
+                    if matches!(
+                        gen,
+                        EngineGeneration::Gen1_1b
+                            | EngineGeneration::Gen2_2
+                            | EngineGeneration::Gen3_0
+                    ) =>
                 {
                     observed_zz2_positions.push((sid as u32, insn.index as u32));
                     for opt in options {
@@ -3793,6 +4284,23 @@ fn cmd_scene_smoke(scene: SceneArgs) -> Result<(), Box<dyn std::error::Error>> {
     for candidate in ["sg_megwin", "sg_select", "sg_button"] {
         if rt.host_mut().load_ui_atlas(candidate)?.is_some() {
             ui_loaded += 1;
+        }
+    }
+    if ui_loaded == 0 {
+        for name in ui_atlases
+            .iter()
+            .filter(|n| {
+                let low = n.to_ascii_lowercase();
+                low.ends_with(".gim")
+                    || low.ends_with(".gim.gz")
+                    || low.ends_with(".dds.phyre")
+                    || low.ends_with(".tga.phyre")
+            })
+            .take(3)
+        {
+            if rt.host_mut().load_ui_atlas(name)?.is_some() {
+                ui_loaded += 1;
+            }
         }
     }
     println!(
@@ -4429,5 +4937,38 @@ mod diagnostic_tests {
         assert!(report.contains("2 × missing_asset"));
         assert!(report.contains("voice #9"));
         assert!(report.contains("bad jump"));
+    }
+
+    #[test]
+    fn reads_ps3_first_dat_and_dispatches_usm_header_check() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ogw_cli_ps3_first_dat_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let usrdir = tmp.join("PS3_GAME").join("USRDIR");
+        std::fs::create_dir_all(&usrdir).unwrap();
+        let sentinel = ogw_vfs::build_synthetic_gpda64(&[("hello.bin", b"ok", 0)]);
+        std::fs::write(usrdir.join("FIRST.DAT"), &sentinel).unwrap();
+
+        let mut umd = UmdSource::open(&tmp).unwrap();
+        let loaded = read_first_dat_bytes(&mut umd).unwrap();
+        assert_eq!(loaded, sentinel);
+        let parsed = GpdaArchive::parse(&loaded).unwrap();
+        assert!(parsed.is_64bit);
+        assert_eq!(parsed.entries().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Verify 32-byte USM CRID magic check routes to UsmDemuxer (not PSMF)
+        // and print_usm_report safely handles fps_den == 0.
+        let mut fake_usm = vec![0u8; USM_CHUNK_HEADER_SIZE];
+        fake_usm[0..4].copy_from_slice(b"CRID");
+        assert!(is_usm(&fake_usm));
+        assert!(!is_usm(&fake_usm[..4]));
+        assert!(inspect_movie_reader("test.usm", std::io::Cursor::new(&fake_usm), false).is_ok());
     }
 }

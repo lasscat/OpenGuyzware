@@ -2183,6 +2183,23 @@ impl DesktopApp {
                                                 h.audio_sample_rate,
                                                 h.duration_seconds()
                                             ));
+                                        } else if let Some(ref u) = pmf.usm_info {
+                                            let fps = if u.fps_den > 0 {
+                                                f64::from(u.fps_num) / f64::from(u.fps_den)
+                                            } else {
+                                                0.0
+                                            };
+                                            ui.label(format!(
+                                                "USM | {}x{} @ {:.2} fps | {:?} / {:?} | {}ch {} Hz | {:.1}s",
+                                                u.width,
+                                                u.height,
+                                                fps,
+                                                u.video_codec,
+                                                u.audio_codec,
+                                                u.audio_channels,
+                                                u.audio_sample_rate,
+                                                u.duration_secs
+                                            ));
                                         }
                                         ui.label(
                                             RichText::new(format!(

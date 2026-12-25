@@ -5,10 +5,15 @@ use crate::cpk::{CpkArchive, CpkEntry};
 use crate::detect::{
     detect_disc_features, load_seekmap_from_first_dat, DiscFeatures, EngineGeneration,
 };
+use crate::disc_meta::{
+    parse_ps3_disc_sfb_title_id, PS3_DISC_SFB_PATH, PS3_ICON0_PATH, PS3_PARAM_SFO_PATH,
+    PS3_PIC1_PATH, UMD_ICON0_PATH, UMD_PARAM_SFO_PATH, UMD_PIC1_PATH,
+};
 use crate::error::{Result, VfsError};
 use crate::gpda::GpdaArchive;
 use crate::gzip::maybe_gunzip;
 use crate::iso::{UmdRangeReader, UmdSource};
+use crate::multidisc::format_disc_id;
 use crate::seekmap::{Seekmap, SeekmapEntry};
 use crate::sfo::{ParamSfo, UmdData};
 
@@ -56,7 +61,7 @@ pub enum AssetLocation {
         size: u64,
         crc32: u32,
     },
-    /// Resolved from a nested container inside `PSP_GAME/USRDIR/first.dat`.
+    /// Resolved from a nested container inside `PSP_GAME/USRDIR/first.dat` or `PS3_GAME/USRDIR/FIRST.DAT`.
     FirstDat { container: String, entry: String },
     /// Resolved directly from the UMD ISO9660 / extracted directory tree.
     UmdRoot { path: String },
@@ -79,25 +84,46 @@ pub struct MountedVfs {
 }
 
 impl MountedVfs {
-    /// Mounts a `.iso` disc image or extracted UMD directory.
+    /// Mounts a `.iso` disc image or extracted UMD/PS3 directory.
     pub fn open(umd_path: impl AsRef<Path>) -> Result<Self> {
         let mut umd = UmdSource::open(umd_path)?;
         let features = detect_disc_features(&mut umd)?;
+        let game_root = if features.is_ps3 {
+            "PS3_GAME"
+        } else {
+            "PSP_GAME"
+        };
+        let alt_root = if features.is_ps3 {
+            "PSP_GAME"
+        } else {
+            "PS3_GAME"
+        };
 
         let disc_id = umd
             .read_file("UMD_DATA.BIN")
             .ok()
             .and_then(|b| UmdData::parse(&b).ok())
-            .map(|u| u.disc_id)
+            .map(|u| format_disc_id(&u.disc_id))
             .or_else(|| {
-                umd.read_file("PSP_GAME/PARAM.SFO")
+                umd.read_file(UMD_PARAM_SFO_PATH)
+                    .or_else(|_| umd.read_file(PS3_PARAM_SFO_PATH))
                     .ok()
                     .and_then(|b| ParamSfo::parse(&b).ok())
-                    .and_then(|s| s.disc_id().map(str::to_string))
+                    .and_then(|s| s.disc_id().map(format_disc_id))
+            })
+            .or_else(|| {
+                umd.read_file(PS3_DISC_SFB_PATH)
+                    .ok()
+                    .and_then(|b| parse_ps3_disc_sfb_title_id(&b))
+                    .map(|id| format_disc_id(&id))
             });
 
-        let first_dat_bytes = if umd.exists("PSP_GAME/USRDIR/first.dat") {
-            Some(umd.read_file("PSP_GAME/USRDIR/first.dat")?)
+        let primary_first = format!("{game_root}/USRDIR/first.dat");
+        let fallback_first = format!("{alt_root}/USRDIR/first.dat");
+        let first_dat_bytes = if umd.exists(&primary_first) {
+            Some(umd.read_file(&primary_first)?)
+        } else if umd.exists(&fallback_first) {
+            Some(umd.read_file(&fallback_first)?)
         } else {
             None
         };
@@ -116,12 +142,13 @@ impl MountedVfs {
             EngineGeneration::CpkAno | EngineGeneration::CpkSsb
         ) || (features.has_cpk_archives && !features.has_first_dat)
         {
+            let usrdir_prefix = format!("{}/usrdir/", game_root.to_ascii_lowercase());
             let cpk_files: Vec<_> = umd
                 .list_files()
                 .into_iter()
                 .filter(|f| {
                     let p = f.path.to_ascii_lowercase();
-                    p.starts_with("psp_game/usrdir/") && p.ends_with(".cpk")
+                    p.starts_with(&usrdir_prefix) && p.ends_with(".cpk")
                 })
                 .collect();
             for f in cpk_files {
@@ -270,12 +297,21 @@ impl MountedVfs {
         self.features.resource_archive_path.as_deref()
     }
 
-    /// Returns a parsed view of `PSP_GAME/USRDIR/first.dat` if present on the disc.
+    /// Returns the platform game root directory (`"PS3_GAME"` for PS3 discs, `"PSP_GAME"` for PSP).
+    pub fn game_root(&self) -> &'static str {
+        if self.features.is_ps3 {
+            "PS3_GAME"
+        } else {
+            "PSP_GAME"
+        }
+    }
+
+    /// Returns a parsed view of `{game_root}/USRDIR/first.dat` if present on the disc.
     pub fn first_dat(&self) -> Result<GpdaArchive<'_>> {
         let bytes = self
             .first_dat_bytes
             .as_deref()
-            .ok_or_else(|| VfsError::NotFound("PSP_GAME/USRDIR/first.dat".into()))?;
+            .ok_or_else(|| VfsError::NotFound(format!("{}/USRDIR/first.dat", self.game_root())))?;
         GpdaArchive::parse(bytes)
     }
 
@@ -418,8 +454,12 @@ impl MountedVfs {
             });
         }
 
-        // Gen 1.0 loose-file UMDs place `data/...`, `sound/...`, `save/...` under `PSP_GAME/USRDIR/`.
-        let usrdir_candidate = format!("PSP_GAME/USRDIR/{}", virtual_path.trim_start_matches('/'));
+        // Gen 1.0 loose-file UMDs and PS3 titles place `data/...`, `sound/...`, `ENV/...` under `{game_root}/USRDIR/`.
+        let usrdir_candidate = format!(
+            "{}/USRDIR/{}",
+            self.game_root(),
+            virtual_path.trim_start_matches('/')
+        );
         if let Some(umd_entry) = self.umd.find(&usrdir_candidate) {
             return Some(AssetLocation::UmdRoot {
                 path: umd_entry.path.clone(),
@@ -430,7 +470,7 @@ impl MountedVfs {
     }
 
     /// Reads a virtual asset following the full VFS lookup order:
-    /// loose overrides -> seekmap resource archive -> `first.dat` -> UMD root -> `PSP_GAME/USRDIR/<path>`.
+    /// loose overrides -> seekmap resource archive -> `first.dat` -> disc root -> `{game_root}/USRDIR/<path>`.
     pub fn read_virtual(&mut self, virtual_path: &str) -> Result<Vec<u8>> {
         if let Some(override_path) = self.resolve_override(virtual_path) {
             return Ok(std::fs::read(override_path)?);
@@ -459,7 +499,11 @@ impl MountedVfs {
             return self.umd.read_file(virtual_path);
         }
 
-        let usrdir_candidate = format!("PSP_GAME/USRDIR/{}", virtual_path.trim_start_matches('/'));
+        let usrdir_candidate = format!(
+            "{}/USRDIR/{}",
+            self.game_root(),
+            virtual_path.trim_start_matches('/')
+        );
         if self.umd.exists(&usrdir_candidate) {
             return self.umd.read_file(&usrdir_candidate);
         }
@@ -467,11 +511,12 @@ impl MountedVfs {
         Err(VfsError::NotFound(virtual_path.to_string()))
     }
 
-    /// Lists UMD files under `PSP_GAME/USRDIR/<prefix>` (case-insensitive), useful for Gen 1.0
-    /// loose-file layouts (`data/script/`, `data/bg/`, `data/mp_`, `sound/bgm/`, etc.).
+    /// Lists disc files under `{game_root}/USRDIR/<prefix>` (case-insensitive), useful for Gen 1.0
+    /// loose-file layouts (`data/script/`, `data/bg/`, `data/mp_`, `sound/bgm/`, etc.) and PS3 `ENV/` / `MOVIE/`.
     pub fn list_usrdir_files(&self, prefix: &str) -> Vec<crate::iso::UmdFileEntry> {
         let want = format!(
-            "psp_game/usrdir/{}",
+            "{}/usrdir/{}",
+            self.game_root().to_ascii_lowercase(),
             prefix
                 .replace('\\', "/")
                 .trim_start_matches('/')
@@ -490,26 +535,44 @@ impl MountedVfs {
         Ok(maybe_gunzip(&raw)?.into_owned())
     }
 
-    /// Reads raw `PSP_GAME/ICON0.PNG` bytes directly from the mounted UMD if present.
+    /// Reads raw `ICON0.PNG` bytes directly from the mounted PSP or PS3 disc if present.
     pub fn read_icon0_png(&mut self) -> Option<Vec<u8>> {
+        let (primary, fallback) = if self.features.is_ps3 {
+            (PS3_ICON0_PATH, UMD_ICON0_PATH)
+        } else {
+            (UMD_ICON0_PATH, PS3_ICON0_PATH)
+        };
         self.umd
-            .read_file(crate::disc_meta::UMD_ICON0_PATH)
+            .read_file(primary)
+            .or_else(|_| self.umd.read_file(fallback))
             .ok()
             .filter(|b| b.len() >= 8 && &b[0..8] == b"\x89PNG\r\n\x1a\n")
     }
 
-    /// Reads raw `PSP_GAME/PIC1.PNG` bytes directly from the mounted UMD if present.
+    /// Reads raw `PIC1.PNG` bytes directly from the mounted PSP or PS3 disc if present.
     pub fn read_pic1_png(&mut self) -> Option<Vec<u8>> {
+        let (primary, fallback) = if self.features.is_ps3 {
+            (PS3_PIC1_PATH, UMD_PIC1_PATH)
+        } else {
+            (UMD_PIC1_PATH, PS3_PIC1_PATH)
+        };
         self.umd
-            .read_file(crate::disc_meta::UMD_PIC1_PATH)
+            .read_file(primary)
+            .or_else(|_| self.umd.read_file(fallback))
             .ok()
             .filter(|b| b.len() >= 8 && &b[0..8] == b"\x89PNG\r\n\x1a\n")
     }
 
-    /// Reads and parses `PSP_GAME/PARAM.SFO` from the mounted UMD if present.
+    /// Reads and parses `PARAM.SFO` from the mounted PSP or PS3 disc if present.
     pub fn read_param_sfo(&mut self) -> Option<ParamSfo> {
+        let (primary, fallback) = if self.features.is_ps3 {
+            (PS3_PARAM_SFO_PATH, UMD_PARAM_SFO_PATH)
+        } else {
+            (UMD_PARAM_SFO_PATH, PS3_PARAM_SFO_PATH)
+        };
         self.umd
-            .read_file(crate::disc_meta::UMD_PARAM_SFO_PATH)
+            .read_file(primary)
+            .or_else(|_| self.umd.read_file(fallback))
             .ok()
             .and_then(|b| ParamSfo::parse(&b).ok())
     }
@@ -781,6 +844,75 @@ mod tests {
         );
         assert_eq!(vfs.read_cpk_file_by_id("SE.CPK", 6).unwrap(), b"HCA\0");
         assert_eq!(vfs.read_cpk_file("GRAPH", "BG01.PSP").unwrap(), b"PSP!");
+
+        let _ = std::fs::remove_dir_all(&umd_dir);
+    }
+
+    #[test]
+    fn mounts_ps3_disc_with_gpda64_and_streams_seekmap_and_metadata() {
+        use crate::gpda::build_synthetic_gpda64;
+
+        let umd_dir = make_temp_dir("ps3_mount");
+        let usrdir = umd_dir.join("PS3_GAME/USRDIR");
+        std::fs::create_dir_all(usrdir.join("ENV")).unwrap();
+        std::fs::create_dir_all(usrdir.join("MOVIE")).unwrap();
+
+        // Synthetic PARAM.SFO with TITLE_ID = BLJS10238
+        let mut sfo = Vec::new();
+        sfo.extend_from_slice(b"\x00PSF");
+        sfo.extend_from_slice(&0x0000_0101u32.to_le_bytes());
+        let key_start = 20u32 + 16;
+        let keys = b"TITLE_ID\0\0\0\0";
+        let data_start = key_start + keys.len() as u32;
+        sfo.extend_from_slice(&key_start.to_le_bytes());
+        sfo.extend_from_slice(&data_start.to_le_bytes());
+        sfo.extend_from_slice(&1u32.to_le_bytes());
+        sfo.extend_from_slice(&0u16.to_le_bytes());
+        sfo.extend_from_slice(&0x0204u16.to_le_bytes());
+        sfo.extend_from_slice(&10u32.to_le_bytes());
+        sfo.extend_from_slice(&12u32.to_le_bytes());
+        sfo.extend_from_slice(&0u32.to_le_bytes());
+        sfo.extend_from_slice(keys);
+        sfo.extend_from_slice(b"BLJS10238\0\0\0");
+        std::fs::write(umd_dir.join("PS3_GAME/PARAM.SFO"), &sfo).unwrap();
+
+        let payload = b"PHYRE_MODEL_PAYLOAD";
+        let mut res = vec![0u8; 4096];
+        res[2048..2048 + payload.len()].copy_from_slice(payload);
+        std::fs::write(usrdir.join("RESOURCE.DAT"), &res).unwrap();
+        std::fs::write(usrdir.join("ENV/SCENE.ENV"), b"STAGE").unwrap();
+        std::fs::write(usrdir.join("MOVIE/OP.USM"), b"CRID").unwrap();
+        std::fs::write(umd_dir.join("PS3_GAME/ICON0.PNG"), b"\x89PNG\r\n\x1a\nICON").unwrap();
+
+        let sm_text = format!(
+            "resource.dat 0 4096 0 0 1 \r\n\
+             \tmodels.dat 2048 2048 0 0 1 \r\n\
+             \t\tHERO.dae.phyre 2048 {} {} \r\n",
+            payload.len(),
+            crc32_mpeg2(payload)
+        );
+        let mut sm_gz = GzEncoder::new(Vec::new(), Compression::default());
+        sm_gz.write_all(sm_text.as_bytes()).unwrap();
+        let first = build_synthetic_gpda64(&[("seekmap.dat", &sm_gz.finish().unwrap(), 0)]);
+        std::fs::write(usrdir.join("FIRST.DAT"), &first).unwrap();
+
+        let mut vfs = MountedVfs::open(&umd_dir).unwrap();
+        vfs.set_verify_crc(true);
+        assert_eq!(vfs.game_root(), "PS3_GAME");
+        assert_eq!(vfs.disc_id(), Some("BLJS-10238"));
+        assert_eq!(vfs.features().generation, EngineGeneration::Gen3_0);
+        assert!(vfs.features().is_ps3);
+        assert!(vfs.features().has_gpda64);
+        assert!(vfs.features().has_phyre_assets);
+        assert_eq!(vfs.list_usrdir_files("ENV/").len(), 1);
+        assert_eq!(vfs.read_virtual("models/HERO.dae.phyre").unwrap(), payload);
+        assert_eq!(vfs.read_virtual("ENV/SCENE.ENV").unwrap(), b"STAGE");
+        assert!(vfs.read_icon0_png().is_some());
+        assert_eq!(
+            vfs.read_param_sfo()
+                .and_then(|s| s.title_id().map(str::to_string)),
+            Some("BLJS10238".to_string())
+        );
 
         let _ = std::fs::remove_dir_all(&umd_dir);
     }

@@ -522,7 +522,11 @@ fn collect_disc_candidates(dir: &Path, depth: usize, max_depth: usize, out: &mut
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.starts_with('.') || name_str.eq_ignore_ascii_case("PSP_GAME") {
+        if name_str.starts_with('.')
+            || name_str.eq_ignore_ascii_case("PSP_GAME")
+            || name_str.eq_ignore_ascii_case("PS3_GAME")
+            || name_str.eq_ignore_ascii_case("PS3_UPDATE")
+        {
             continue;
         }
         if path.is_file() {

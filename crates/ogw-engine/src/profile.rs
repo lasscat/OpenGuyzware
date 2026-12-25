@@ -172,6 +172,24 @@ pub const KNOWN_GAMES: &[KnownGame] = &[
         expected_portrait: PortraitBackend::Live2dAndLayeredSprite2d,
         disc_count: 1,
     },
+    KnownGame {
+        disc_id: "BLJS-10238",
+        title: "Ore no Imouto ga Konnani Kawaii Wake ga Nai. Happy End",
+        year: 2013,
+        expected_generation: EngineGeneration::Gen3_0,
+        expected_audio: AudioMiddleware::CriAwbHca,
+        expected_portrait: PortraitBackend::Phyre3dAndSprite2d,
+        disc_count: 1,
+    },
+    KnownGame {
+        disc_id: "NPJB-00412",
+        title: "Ore no Imouto ga Konnani Kawaii Wake ga Nai. Happy End (PSN)",
+        year: 2013,
+        expected_generation: EngineGeneration::Gen3_0,
+        expected_audio: AudioMiddleware::CriAwbHca,
+        expected_portrait: PortraitBackend::Phyre3dAndSprite2d,
+        disc_count: 1,
+    },
 ];
 
 /// Looks up a known game entry by serial (tolerates missing hyphen, e.g. `ULJS00358` == `ULJS-00358`).
@@ -196,6 +214,7 @@ pub fn canonical_series_save_id(disc_id: &str) -> String {
         "ULJM06114" | "ULJM06115" | "NPJH50625" => "ULJM-06115".to_string(),
         "NPJH50694" | "NPJH50700" => "NPJH-50700".to_string(),
         "ULJM06304" | "ULJM06305" | "NPJH50811" => "ULJM-06305".to_string(),
+        "BLJS10238" | "NPJB00412" => "BLJS-10238".to_string(),
         _ => ogw_vfs::format_disc_id(disc_id),
     }
 }
@@ -287,5 +306,23 @@ mod tests {
         assert!(lookup_known_game("NPJH-50625").is_none());
         assert!(lookup_known_game("NPJH-50694").is_none());
         assert!(lookup_known_game("NPJH-50811").is_none());
+
+        // Gen 3.0 PS3 PhyreEngine release
+        let happy_end = lookup_known_game("BLJS-10238").unwrap();
+        assert_eq!(happy_end.expected_generation, EngineGeneration::Gen3_0);
+        assert_eq!(happy_end.expected_audio, AudioMiddleware::CriAwbHca);
+        assert_eq!(
+            happy_end.expected_portrait,
+            PortraitBackend::Phyre3dAndSprite2d
+        );
+        assert_eq!(happy_end.disc_count, 1);
+        let happy_end_psn = lookup_known_game("NPJB00412").unwrap();
+        assert_eq!(happy_end_psn.expected_generation, EngineGeneration::Gen3_0);
+        assert_eq!(
+            happy_end_psn.expected_portrait,
+            PortraitBackend::Phyre3dAndSprite2d
+        );
+        assert_eq!(canonical_series_save_id("BLJS10238"), "BLJS-10238");
+        assert_eq!(canonical_series_save_id("NPJB-00412"), "BLJS-10238");
     }
 }

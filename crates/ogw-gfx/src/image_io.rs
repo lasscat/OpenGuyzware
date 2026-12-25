@@ -74,6 +74,35 @@ pub fn decode_png_rgba(bytes: &[u8]) -> Result<DecodedRgbaImage> {
     })
 }
 
+/// Auto-detects PNG, Sony PhyreEngine `PHYR` (`GCM\0`), or PSP `MIG.00.1PSP` GIM bytes
+/// (including gzip-compressed streams) and decodes them into tightly packed `RGBA8888`.
+pub fn decode_image_rgba(bytes: &[u8]) -> Result<DecodedRgbaImage> {
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return decode_png_rgba(bytes);
+    }
+    if crate::phyre_tex::is_phyre(bytes) {
+        return crate::phyre_tex::decode_phyre_texture(bytes);
+    }
+    if ogw_vfs::is_gzip(bytes) {
+        let dec = ogw_vfs::maybe_gunzip(bytes)?;
+        if crate::phyre_tex::is_phyre(&dec) {
+            return crate::phyre_tex::decode_phyre_texture(&dec);
+        }
+        let gim = crate::gim::decode_gim(&dec)?;
+        return Ok(DecodedRgbaImage {
+            width: gim.width,
+            height: gim.height,
+            rgba: gim.rgba,
+        });
+    }
+    let gim = crate::gim::decode_gim(bytes)?;
+    Ok(DecodedRgbaImage {
+        width: gim.width,
+        height: gim.height,
+        rgba: gim.rgba,
+    })
+}
+
 /// Encodes tightly packed `RGBA8888` pixels into PNG bytes in memory.
 pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
     let expected = (width as usize)

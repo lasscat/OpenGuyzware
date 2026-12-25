@@ -278,6 +278,22 @@ impl FlowchartGraph {
             }
         }
 
+        if generation == EngineGeneration::Gen3_0 {
+            let scene_list = host.tables().gen3_scene_list.clone();
+            let event_lists = host.tables().gen3_event_lists.clone();
+            let scripts: Vec<(usize, String)> = host
+                .resolved_scripts()
+                .iter()
+                .map(|r| (r.script_id, r.stem.clone()))
+                .collect();
+            return Self::extract_from_gen3_tables(
+                &disc_id,
+                scene_list.as_ref(),
+                &event_lists,
+                &scripts,
+            );
+        }
+
         let envpsp_titles = extract_envpsp_chapter_titles(host);
         let mut parsed_scripts: Vec<(usize, String, ObjScript)> = Vec::with_capacity(script_count);
         for sid in 0..script_count {
@@ -461,6 +477,154 @@ impl FlowchartGraph {
         Self {
             disc_id: disc_id.to_string(),
             generation: EngineGeneration::Gen2_2,
+            nodes,
+            edges,
+            max_column,
+            max_row,
+        }
+    }
+
+    /// Builds the route/scene flowchart for Gen 3.0 (*Oreimo Happy End*, `BLJS-10238`)
+    /// from `FIRST.DAT/text.dat/scene_list.csv` (grouped by heroine/route) and `EventList_01..05.csv`.
+    pub fn extract_from_gen3_tables(
+        disc_id: &str,
+        scene_list: Option<&ogw_script::SceneListCsv>,
+        event_lists: &[ogw_script::EventListCsv],
+        scripts: &[(usize, String)],
+    ) -> Self {
+        let mut nodes = Vec::new();
+        let mut edges = Vec::new();
+        let sid_by_stem: HashMap<String, usize> = scripts
+            .iter()
+            .map(|(sid, stem)| (stem.to_ascii_uppercase(), *sid))
+            .collect();
+
+        let mut route_col: BTreeMap<String, usize> = BTreeMap::new();
+        let mut route_prev: HashMap<String, String> = HashMap::new();
+        let mut route_rows: HashMap<String, usize> = HashMap::new();
+        let mut max_column = 0usize;
+        let mut max_row = 0usize;
+
+        if let Some(list) = scene_list {
+            for e in &list.entries {
+                let stem = e
+                    .script_filename
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&e.script_filename)
+                    .trim_end_matches(".obj")
+                    .trim_end_matches(".dat")
+                    .trim_end_matches(".OBJ")
+                    .trim_end_matches(".DAT")
+                    .to_string();
+                let script_id = sid_by_stem
+                    .get(&stem.to_ascii_uppercase())
+                    .copied()
+                    .unwrap_or(0);
+                let route_key = if e.chara_label.trim().is_empty() {
+                    "COMMON".to_string()
+                } else {
+                    e.chara_label.trim().to_ascii_uppercase()
+                };
+                let next_col = route_col.len();
+                let column = *route_col.entry(route_key.clone()).or_insert(next_col);
+                let row = *route_rows.entry(route_key.clone()).or_insert(0);
+                route_rows.insert(route_key.clone(), row + 1);
+                max_column = max_column.max(column);
+                max_row = max_row.max(row);
+
+                let id = format!("G3_{}", e.scene_id.trim());
+                let kind = if e.index == 0 && nodes.is_empty() {
+                    FlowchartNodeKind::Start
+                } else if e.type_flag == 2 || stem.to_ascii_uppercase().contains("END") {
+                    FlowchartNodeKind::Ending
+                } else if e.type_flag == 1 {
+                    FlowchartNodeKind::Branch
+                } else {
+                    FlowchartNodeKind::Chapter
+                };
+                let title = if !e.title.trim().is_empty() {
+                    e.title.trim().to_string()
+                } else if !e.date_str.trim().is_empty() {
+                    format!("{} ({})", e.date_str.trim(), stem)
+                } else {
+                    stem.clone()
+                };
+                nodes.push(FlowchartNode {
+                    id: id.clone(),
+                    title,
+                    script_id,
+                    script_stem: stem,
+                    insn_index: 0,
+                    requirements: Vec::new(),
+                    oreimo_node_id: None,
+                    column,
+                    row,
+                    kind,
+                });
+                if let Some(prev) = route_prev.insert(route_key, id.clone()) {
+                    edges.push(FlowchartEdge {
+                        from_id: prev,
+                        to_id: id,
+                        label: None,
+                        weight: 1,
+                    });
+                }
+            }
+        }
+
+        // Supplement any enabled EventList entries not already represented in `scene_list.csv`.
+        let mut seen_stems: BTreeSet<String> = nodes
+            .iter()
+            .map(|n| n.script_stem.to_ascii_uppercase())
+            .collect();
+        for (list_idx, ev_list) in event_lists.iter().enumerate() {
+            let route_key = format!("EVENT_{:02}", list_idx + 1);
+            let next_col = route_col.len();
+            let column = *route_col.entry(route_key.clone()).or_insert(next_col);
+            for (ei, e) in ev_list.entries.iter().enumerate() {
+                if !e.enabled {
+                    continue;
+                }
+                let up = e.script_stem.to_ascii_uppercase();
+                if seen_stems.contains(&up) {
+                    continue;
+                }
+                let Some(&script_id) = sid_by_stem.get(&up) else {
+                    continue;
+                };
+                seen_stems.insert(up);
+                let row = *route_rows.entry(route_key.clone()).or_insert(0);
+                route_rows.insert(route_key.clone(), row + 1);
+                max_column = max_column.max(column);
+                max_row = max_row.max(row);
+                let id = format!("G3EV_{:02}_{ei:03}", list_idx + 1);
+                nodes.push(FlowchartNode {
+                    id: id.clone(),
+                    title: format!("{:02}/{:02} {}", e.month, e.day, e.script_stem),
+                    script_id,
+                    script_stem: e.script_stem.clone(),
+                    insn_index: 0,
+                    requirements: Vec::new(),
+                    oreimo_node_id: None,
+                    column,
+                    row,
+                    kind: FlowchartNodeKind::Extra,
+                });
+                if let Some(prev) = route_prev.insert(route_key.clone(), id.clone()) {
+                    edges.push(FlowchartEdge {
+                        from_id: prev,
+                        to_id: id,
+                        label: None,
+                        weight: 1,
+                    });
+                }
+            }
+        }
+
+        Self {
+            disc_id: disc_id.to_string(),
+            generation: EngineGeneration::Gen3_0,
             nodes,
             edges,
             max_column,

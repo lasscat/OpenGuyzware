@@ -150,6 +150,9 @@ pub enum IrOp {
     ShowDialogue {
         voice_id: i16,
         speaker_id: i16,
+        /// Optional raw Gen 3.0 speaker expression (`"-1"`, `"0"`, or `"?L182"`).
+        #[serde(default)]
+        speaker_expr: Option<String>,
         line: DialogueLine,
         auto_wait_ms: Option<u32>,
         is_notice: bool,
@@ -309,6 +312,109 @@ pub enum IrOp {
         oy: i32,
         flag: i32,
     },
+    /// Gen 3.0 `OP 203`: PS3 BG/image layer show/clear.
+    Gen3BgImage {
+        mode: i32,
+        expr_id: String,
+        param_a: i32,
+        alpha_from: i32,
+        alpha_to: i32,
+        duration_ms: u32,
+        scale_pct: i32,
+        extra: Vec<i32>,
+    },
+    /// Gen 3.0 `OP 206`: PS3 BG/camera plane 3D offset.
+    Gen3BgOffset {
+        expr_id: String,
+        mode: i32,
+        x: f32,
+        y: f32,
+        z: f32,
+    },
+    /// Gen 3.0 `OP 207`: PS3 screen fade / transition rule.
+    Gen3FadeRule {
+        flag: i32,
+        rule_id: i32,
+        duration_ms: u32,
+        color_or_mode: i32,
+    },
+    /// Gen 3.0 `OP 208`: PS3 Event CG / Sky overlay.
+    Gen3EventCg {
+        mode: i32,
+        expr_id: String,
+        param_a: i32,
+        cg_id: i32,
+        param_b: i32,
+        duration_ms: u32,
+    },
+    /// Gen 3.0 `OP 500..=511`: PS3 2D portrait/sprite command.
+    Gen3Portrait {
+        opcode: u16,
+        slot_expr: String,
+        img_expr: Option<String>,
+        var_expr: Option<String>,
+        params: Vec<i32>,
+    },
+    /// Gen 3.0 `OP 600`: PS3 BGM play with string/var track expression.
+    Gen3BgmPlay {
+        track_expr: String,
+        volume_pct: u32,
+    },
+    /// Gen 3.0 `OP 604`: PS3 SE play with channel and loop flag.
+    Gen3SePlay {
+        se_id: u32,
+        channel: i32,
+        volume_pct: u32,
+        loop_flag: i32,
+    },
+    /// Gen 3.0 `OP 605`: PS3 SE stop with channel.
+    Gen3SeStop {
+        channel: i32,
+        fade_ms: u32,
+    },
+    /// Gen 3.0 `OP 718`: PS3 12-entry season×time selector.
+    Gen3TableSelect {
+        out_var: String,
+        idx_var: String,
+        table: Vec<i32>,
+    },
+    /// Gen 3.0 `OP 721`: PS3 route summary / confirm UI prompt.
+    Gen3RouteUi {
+        text_a: String,
+        text_b: String,
+        var_expr: String,
+        extra_i32: Vec<i32>,
+    },
+    /// Gen 3.0 `OP 1003..=1007, 1009, 1012, 1022, 1023, 1025, 1027, 1028`.
+    Gen3ActorCmd {
+        opcode: u16,
+        actor: String,
+        secondary: Option<String>,
+        mode: Option<i32>,
+        floats: Vec<f32>,
+        ints: Vec<i32>,
+        labels: Vec<String>,
+    },
+    /// Gen 3.0 `OP 1011`: PS3 scene unlock marker matching `scene_list.csv`.
+    Gen3SceneUnlock {
+        scene_id: String,
+    },
+    /// Gen 3.0 `OP 1016`: PS3 route selection (`0..=4`).
+    Gen3RouteSelect {
+        route_id: i32,
+    },
+    /// Gen 3.0 `OP 1705`: PS3 3D camera command (`subcmd`, `f32 params[5]`).
+    Gen3Camera {
+        subcmd: i32,
+        params: [f32; 5],
+    },
+    /// Gen 3.0 fixed/UI state ops (`303, 1008, 1010, 1014, 1015, 1017..=1021, 1024, 1026, 1031..=1033, 1600, 2201, 2202`).
+    Gen3StateOp {
+        opcode: u16,
+        mnemonic: String,
+        ints: Vec<i32>,
+        strings: Vec<String>,
+    },
     /// String-named speaker override (*Anohana* `0x00F8`).
     SetSpeakerName {
         name: String,
@@ -447,7 +553,203 @@ fn first_u32(v: &[i32], idx: usize) -> u32 {
 
 fn lower_instruction(insn: &ObjInstruction, generation: EngineGeneration) -> IrOp {
     let is_gen20c = matches!(generation, EngineGeneration::Gen2_0c);
+    let is_gen30 = matches!(generation, EngineGeneration::Gen3_0);
     match (insn.opcode, &insn.operands) {
+        (
+            203,
+            ObjOperands::Gen3BgImage {
+                mode,
+                expr_id,
+                param_a,
+                alpha_from,
+                alpha_to,
+                duration_ms,
+                scale_pct,
+                extra,
+            },
+        ) => IrOp::Gen3BgImage {
+            mode: *mode,
+            expr_id: expr_id.clone(),
+            param_a: *param_a,
+            alpha_from: *alpha_from,
+            alpha_to: *alpha_to,
+            duration_ms: (*duration_ms).max(0) as u32,
+            scale_pct: *scale_pct,
+            extra: extra.clone(),
+        },
+        (
+            206,
+            ObjOperands::Gen3BgOffset {
+                expr_id,
+                mode,
+                x,
+                y,
+                z,
+            },
+        ) => IrOp::Gen3BgOffset {
+            expr_id: expr_id.clone(),
+            mode: *mode,
+            x: *x,
+            y: *y,
+            z: *z,
+        },
+        (207, ObjOperands::FixedI32(v)) if is_gen30 => IrOp::Gen3FadeRule {
+            flag: v.first().copied().unwrap_or(0),
+            rule_id: v.get(1).copied().unwrap_or(0),
+            duration_ms: first_u32(v, 2),
+            color_or_mode: v.get(3).copied().unwrap_or(0),
+        },
+        (
+            208,
+            ObjOperands::Gen3EventCg {
+                mode,
+                expr_id,
+                param_a,
+                cg_id,
+                param_b,
+                duration_ms,
+            },
+        ) => IrOp::Gen3EventCg {
+            mode: *mode,
+            expr_id: expr_id.clone(),
+            param_a: *param_a,
+            cg_id: *cg_id,
+            param_b: *param_b,
+            duration_ms: (*duration_ms).max(0) as u32,
+        },
+        (
+            _,
+            ObjOperands::Gen3Portrait {
+                opcode,
+                slot_expr,
+                img_expr,
+                var_expr,
+                params,
+            },
+        ) => IrOp::Gen3Portrait {
+            opcode: *opcode,
+            slot_expr: slot_expr.clone(),
+            img_expr: img_expr.clone(),
+            var_expr: var_expr.clone(),
+            params: params.clone(),
+        },
+        (
+            600,
+            ObjOperands::Gen3BgmPlay {
+                track_expr,
+                volume_pct,
+            },
+        ) => IrOp::Gen3BgmPlay {
+            track_expr: track_expr.clone(),
+            volume_pct: (*volume_pct).max(0) as u32,
+        },
+        (604, ObjOperands::FixedI32(v)) if is_gen30 => IrOp::Gen3SePlay {
+            se_id: first_u32(v, 0),
+            channel: v.get(1).copied().unwrap_or(0),
+            volume_pct: v.get(2).copied().unwrap_or(100).max(0) as u32,
+            loop_flag: v.get(3).copied().unwrap_or(0),
+        },
+        (605, ObjOperands::FixedI32(v)) if is_gen30 => IrOp::Gen3SeStop {
+            channel: v.first().copied().unwrap_or(0),
+            fade_ms: first_u32(v, 1),
+        },
+        (
+            718,
+            ObjOperands::Gen3TableSelect {
+                out_var,
+                idx_var,
+                table,
+            },
+        ) => IrOp::Gen3TableSelect {
+            out_var: out_var.clone(),
+            idx_var: idx_var.clone(),
+            table: table.clone(),
+        },
+        (
+            721,
+            ObjOperands::Gen3RouteUi {
+                text_a,
+                text_b,
+                var_expr,
+                extra_i32,
+            },
+        ) => IrOp::Gen3RouteUi {
+            text_a: text_a.clone(),
+            text_b: text_b.clone(),
+            var_expr: var_expr.clone(),
+            extra_i32: extra_i32.clone(),
+        },
+        (1011, ObjOperands::Gen3ActorCmd { actor, .. }) if is_gen30 => IrOp::Gen3SceneUnlock {
+            scene_id: actor.clone(),
+        },
+        (1016, ObjOperands::FixedI32(v)) if is_gen30 => IrOp::Gen3RouteSelect {
+            route_id: v.first().copied().unwrap_or(0),
+        },
+        (
+            _,
+            ObjOperands::Gen3ActorCmd {
+                opcode,
+                actor,
+                secondary,
+                mode,
+                floats,
+                ints,
+                labels,
+            },
+        ) => IrOp::Gen3ActorCmd {
+            opcode: *opcode,
+            actor: actor.clone(),
+            secondary: secondary.clone(),
+            mode: *mode,
+            floats: floats.clone(),
+            ints: ints.clone(),
+            labels: labels.clone(),
+        },
+        (1705, ObjOperands::MixedWords { words }) if is_gen30 => {
+            let subcmd = words.first().copied().unwrap_or(0) as i32;
+            let mut params = [0.0f32; 5];
+            for (i, slot) in params.iter_mut().enumerate() {
+                if let Some(&w) = words.get(i + 1) {
+                    *slot = f32::from_bits(w);
+                }
+            }
+            IrOp::Gen3Camera { subcmd, params }
+        }
+        (
+            303
+            | 1008
+            | 1010
+            | 1014
+            | 1015
+            | 1017
+            | 1018
+            | 1019
+            | 1020
+            | 1021
+            | 1024
+            | 1026
+            | 1031..=1033
+            | 1600,
+            ObjOperands::FixedI32(v),
+        ) if is_gen30 => IrOp::Gen3StateOp {
+            opcode: insn.opcode,
+            mnemonic: insn.mnemonic.clone(),
+            ints: v.clone(),
+            strings: Vec::new(),
+        },
+        (
+            2201 | 2202,
+            ObjOperands::Gen3InstallUi {
+                opcode,
+                strings,
+                ints,
+            },
+        ) => IrOp::Gen3StateOp {
+            opcode: *opcode,
+            mnemonic: insn.mnemonic.clone(),
+            ints: ints.clone(),
+            strings: strings.clone(),
+        },
         (
             0,
             ObjOperands::VarAssign {
@@ -490,6 +792,7 @@ fn lower_instruction(insn: &ObjInstruction, generation: EngineGeneration) -> IrO
             ObjOperands::Dialogue {
                 voice_id,
                 speaker_id,
+                speaker_expr,
                 parsed,
                 auto_wait_ms,
                 ..
@@ -497,6 +800,7 @@ fn lower_instruction(insn: &ObjInstruction, generation: EngineGeneration) -> IrO
         ) => IrOp::ShowDialogue {
             voice_id: *voice_id,
             speaker_id: *speaker_id,
+            speaker_expr: speaker_expr.clone(),
             line: parsed.clone(),
             auto_wait_ms: *auto_wait_ms,
             is_notice: insn.opcode == 104,

@@ -496,6 +496,7 @@ impl AnoScript {
                     IrOp::ShowDialogue {
                         voice_id: -1,
                         speaker_id: -1,
+                        speaker_expr: None,
                         line: DialogueLine::parse(&raw),
                         auto_wait_ms: None,
                         is_notice: false,

@@ -10,5 +10,8 @@ mod android_shell;
 pub use audio::{AndroidAudioBridge, AndroidAudioMixer};
 pub use gamepad::{map_android_raw_keycode, AndroidGamepadState};
 pub use gesture::{TouchGesture, TouchGestureRecognizer, TouchPhase};
-pub use movie::{prepare_android_movie, prepare_from_demuxer, PreparedAndroidMovie, OGWV_MAGIC};
+pub use movie::{
+    format_usm_handoff_message, prepare_android_movie, prepare_android_movie_outcome,
+    prepare_from_demuxer, AndroidMovieOutcome, PreparedAndroidMovie, OGWV_MAGIC,
+};
 pub use session::{AndroidLaunchConfig, AndroidPlayerState, AndroidSession, AndroidSessionConfig};

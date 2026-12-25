@@ -239,6 +239,91 @@ pub enum VmYield {
     StepLimitReached,
 }
 
+/// Structured Gen 3.0 (PS3 PhyreEngine) visual/3D/2D/audio/camera/state event emitted via
+/// `VmHost::on_gen3_event`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum Gen3Event {
+    BgImage {
+        mode: i32,
+        expr_id: String,
+        param_a: i32,
+        alpha_from: i32,
+        alpha_to: i32,
+        duration_ms: u32,
+        scale_pct: i32,
+        extra: Vec<i32>,
+    },
+    BgOffset {
+        expr_id: String,
+        mode: i32,
+        x: f32,
+        y: f32,
+        z: f32,
+    },
+    FadeRule {
+        flag: i32,
+        rule_id: i32,
+        duration_ms: u32,
+        color_or_mode: i32,
+    },
+    EventCg {
+        mode: i32,
+        expr_id: String,
+        param_a: i32,
+        cg_id: i32,
+        param_b: i32,
+        duration_ms: u32,
+    },
+    Portrait {
+        opcode: u16,
+        slot_expr: String,
+        img_expr: Option<String>,
+        var_expr: Option<String>,
+        params: Vec<i32>,
+    },
+    SePlay {
+        se_id: u32,
+        channel: i32,
+        volume_pct: u32,
+        loop_flag: i32,
+    },
+    SeStop {
+        channel: i32,
+        fade_ms: u32,
+    },
+    RouteUi {
+        text_a: String,
+        text_b: String,
+        var_expr: String,
+        extra_i32: Vec<i32>,
+    },
+    ActorCmd {
+        opcode: u16,
+        actor: String,
+        secondary: Option<String>,
+        mode: Option<i32>,
+        floats: Vec<f32>,
+        ints: Vec<i32>,
+        labels: Vec<String>,
+    },
+    SceneUnlock {
+        scene_id: String,
+    },
+    RouteSelect {
+        route_id: i32,
+    },
+    Camera {
+        subcmd: i32,
+        params: [f32; 5],
+    },
+    StateOp {
+        opcode: u16,
+        mnemonic: String,
+        ints: Vec<i32>,
+        strings: Vec<String>,
+    },
+}
+
 /// Host interface allowing Milestone 3's renderer/UI or headless test harnesses to drive `ScriptVm`.
 pub trait VmHost {
     /// Loads and returns the lowered `IrScript` for `script_id`.
@@ -379,6 +464,8 @@ pub trait VmHost {
     fn on_load_sprite_by_name(&mut self, _slot: u16, _name: &str) {}
     /// *Anohana* `0x00DD` keyword unlock record.
     fn on_keyword_unlock_raw(&mut self, _raw: &[u8]) {}
+    /// Gen 3.0 (PS3 PhyreEngine) structured visual/3D/2D/audio/camera/state event.
+    fn on_gen3_event(&mut self, _event: &Gen3Event) {}
     fn on_game_command(&mut self, _opcode: u16, _mnemonic: &str, _operands: &ObjOperands) {}
 
     /// Return true for commands implemented by the host. The legacy callback
@@ -560,16 +647,81 @@ impl ScriptVm {
         }
     }
 
-    /// Evaluates an optional choice condition expression (e.g. `"?L1"` -> `L[1] != 0`, `"?G5"` -> `G[5] != 0`).
-    pub fn eval_choice_condition(&self, cond: &str) -> bool {
-        let trimmed = cond.trim();
-        let body = trimmed.strip_prefix('?').unwrap_or(trimmed);
+    /// Parses a variable reference like `"?L182"` or `"?G4"` into `(VarScope, var_id)`.
+    fn parse_var_ref(expr: &str) -> Option<(VarScope, u32)> {
+        let trimmed = expr.trim();
+        let body = trimmed.strip_prefix('?')?;
         if let Some(rest) = body.strip_prefix('L').or_else(|| body.strip_prefix('l')) {
+            rest.parse::<u32>().ok().map(|id| (VarScope::Local, id))
+        } else if let Some(rest) = body.strip_prefix('G').or_else(|| body.strip_prefix('g')) {
+            rest.parse::<u32>().ok().map(|id| (VarScope::Global, id))
+        } else {
+            None
+        }
+    }
+
+    /// Evaluates a signed integer literal or variable reference (`"?L182"`, `"?G4"`, `"-1"`, `"42"`).
+    pub fn eval_int_expr(&self, expr: &str) -> Option<i32> {
+        let trimmed = expr.trim();
+        if let Some((scope, id)) = Self::parse_var_ref(trimmed) {
+            return Some(self.get_var(scope, id));
+        }
+        trimmed.parse::<i32>().ok()
+    }
+
+    /// Resolves a Gen 3.0 integer/variable expression (trimming whitespace and stray trailing `)`)
+    /// to its decimal string when evaluable, leaving symbolic names untouched.
+    fn resolve_gen3_expr(&self, expr: &str) -> String {
+        let trimmed = expr.trim().trim_end_matches(')').trim();
+        if let Some(val) = self.eval_int_expr(trimmed) {
+            val.to_string()
+        } else {
+            expr.to_string()
+        }
+    }
+
+    /// Evaluates an optional choice condition expression (e.g. `"?L1"` -> `L[1] != 0`,
+    /// `"?G5"` -> `G[5] != 0`, or Gen 3.0 multi-line `conds[1]` boolean expression).
+    /// Unparseable / symbolic expressions return `true` so choices remain enabled.
+    pub fn eval_choice_condition(&self, cond: &str) -> bool {
+        let target = if cond.contains('\n') {
+            match cond.split('\n').nth(1) {
+                Some(second) if !second.trim().is_empty() => second,
+                _ => return true,
+            }
+        } else {
+            cond
+        };
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        if let Some((scope, id)) = Self::parse_var_ref(trimmed) {
+            return self.get_var(scope, id) != 0;
+        }
+        if trimmed.contains("==")
+            || trimmed.contains("!=")
+            || trimmed.contains(">=")
+            || trimmed.contains("<=")
+            || trimmed.contains('>')
+            || trimmed.contains('<')
+            || trimmed.contains("&&")
+            || trimmed.contains("||")
+        {
+            return crate::obj::try_eval_gen22_expr(trimmed, &self.state).unwrap_or(true);
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix('L')
+            .or_else(|| trimmed.strip_prefix('l'))
+        {
             if let Ok(id) = rest.parse::<u32>() {
                 return self.get_var(VarScope::Local, id) != 0;
             }
         }
-        if let Some(rest) = body.strip_prefix('G').or_else(|| body.strip_prefix('g')) {
+        if let Some(rest) = trimmed
+            .strip_prefix('G')
+            .or_else(|| trimmed.strip_prefix('g'))
+        {
             if let Ok(id) = rest.parse::<u32>() {
                 return self.get_var(VarScope::Global, id) != 0;
             }
@@ -1021,6 +1173,7 @@ impl ScriptVm {
                     AssignOp::Set => rhs,
                     AssignOp::Add => cur.saturating_add(rhs),
                     AssignOp::Sub => cur.saturating_sub(rhs),
+                    AssignOp::BitOr => cur | rhs,
                     AssignOp::Unknown(_) => cur,
                 };
                 if matches!(op, AssignOp::Unknown(_))
@@ -1151,10 +1304,16 @@ impl ScriptVm {
             IrOp::ShowDialogue {
                 voice_id,
                 speaker_id,
+                speaker_expr,
                 line,
                 auto_wait_ms,
                 is_notice,
             } => {
+                let resolved_speaker = speaker_expr
+                    .as_deref()
+                    .and_then(|e| self.eval_int_expr(e))
+                    .map(|v| v as i16)
+                    .unwrap_or(speaker_id);
                 let global_msg_id = if !is_notice {
                     self.zz3_index
                         .get(&(cur_script_id as u32, insn.source_index as u32))
@@ -1169,7 +1328,7 @@ impl ScriptVm {
                     cur_script_id,
                     insn.source_index,
                     voice_id,
-                    speaker_id,
+                    resolved_speaker,
                     &line,
                     is_notice,
                 );
@@ -1180,7 +1339,7 @@ impl ScriptVm {
                     global_msg_id,
                     already_read,
                     voice_id,
-                    speaker_id,
+                    speaker_id: resolved_speaker,
                     line,
                     auto_wait_ms,
                     is_notice,
@@ -1762,6 +1921,224 @@ impl ScriptVm {
                 })
             }
             IrOp::ScriptHeader { .. } => {
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::Gen3BgImage {
+                mode,
+                expr_id,
+                param_a,
+                alpha_from,
+                alpha_to,
+                duration_ms,
+                scale_pct,
+                extra,
+            } => {
+                let expr_id = self.resolve_gen3_expr(&expr_id);
+                host.on_gen3_event(&Gen3Event::BgImage {
+                    mode,
+                    expr_id,
+                    param_a,
+                    alpha_from,
+                    alpha_to,
+                    duration_ms,
+                    scale_pct,
+                    extra,
+                });
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::Gen3BgOffset {
+                expr_id,
+                mode,
+                x,
+                y,
+                z,
+            } => {
+                let expr_id = self.resolve_gen3_expr(&expr_id);
+                host.on_gen3_event(&Gen3Event::BgOffset {
+                    expr_id,
+                    mode,
+                    x,
+                    y,
+                    z,
+                });
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::Gen3FadeRule {
+                flag,
+                rule_id,
+                duration_ms,
+                color_or_mode,
+            } => {
+                host.on_gen3_event(&Gen3Event::FadeRule {
+                    flag,
+                    rule_id,
+                    duration_ms,
+                    color_or_mode,
+                });
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::Gen3EventCg {
+                mode,
+                expr_id,
+                param_a,
+                cg_id,
+                param_b,
+                duration_ms,
+            } => {
+                let expr_id = self.resolve_gen3_expr(&expr_id);
+                host.on_gen3_event(&Gen3Event::EventCg {
+                    mode,
+                    expr_id,
+                    param_a,
+                    cg_id,
+                    param_b,
+                    duration_ms,
+                });
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::Gen3Portrait {
+                opcode,
+                slot_expr,
+                img_expr,
+                var_expr,
+                params,
+            } => {
+                let slot_expr = self.resolve_gen3_expr(&slot_expr);
+                let img_expr = img_expr.as_deref().map(|s| self.resolve_gen3_expr(s));
+                let var_expr = var_expr.as_deref().map(|s| self.resolve_gen3_expr(s));
+                host.on_gen3_event(&Gen3Event::Portrait {
+                    opcode,
+                    slot_expr,
+                    img_expr,
+                    var_expr,
+                    params,
+                });
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::Gen3BgmPlay {
+                track_expr,
+                volume_pct,
+            } => {
+                if let Some(track_id) = self.eval_int_expr(&track_expr).filter(|&v| v >= 0) {
+                    let tid = track_id as u32;
+                    self.state.active_bgm[0] = Some(tid);
+                    host.on_play_bgm(0, tid, volume_pct);
+                }
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::Gen3SePlay {
+                se_id,
+                channel,
+                volume_pct,
+                loop_flag,
+            } => {
+                host.on_gen3_event(&Gen3Event::SePlay {
+                    se_id,
+                    channel,
+                    volume_pct,
+                    loop_flag,
+                });
+                host.on_play_se(se_id, volume_pct);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::Gen3SeStop { channel, fade_ms } => {
+                host.on_gen3_event(&Gen3Event::SeStop { channel, fade_ms });
+                host.on_stop_se(fade_ms);
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::Gen3TableSelect {
+                out_var,
+                idx_var,
+                table,
+            } => {
+                if !table.is_empty() {
+                    if let (Some((out_scope, out_id)), Some(raw_idx)) =
+                        (Self::parse_var_ref(&out_var), self.eval_int_expr(&idx_var))
+                    {
+                        let idx = raw_idx.clamp(0, (table.len() - 1) as i32) as usize;
+                        self.write_var(host, out_scope, out_id, table[idx]);
+                    }
+                }
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::Gen3RouteUi {
+                text_a,
+                text_b,
+                var_expr,
+                extra_i32,
+            } => {
+                host.on_gen3_event(&Gen3Event::RouteUi {
+                    text_a,
+                    text_b,
+                    var_expr,
+                    extra_i32,
+                });
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::Gen3ActorCmd {
+                opcode,
+                actor,
+                secondary,
+                mode,
+                floats,
+                ints,
+                labels,
+            } => {
+                let secondary = if opcode == 1022 {
+                    secondary.as_deref().map(|s| self.resolve_gen3_expr(s))
+                } else {
+                    secondary
+                };
+                host.on_gen3_event(&Gen3Event::ActorCmd {
+                    opcode,
+                    actor,
+                    secondary,
+                    mode,
+                    floats,
+                    ints,
+                    labels,
+                });
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::Gen3SceneUnlock { scene_id } => {
+                host.on_gen3_event(&Gen3Event::SceneUnlock { scene_id });
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::Gen3RouteSelect { route_id } => {
+                host.on_gen3_event(&Gen3Event::RouteSelect { route_id });
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::Gen3Camera { subcmd, params } => {
+                host.on_gen3_event(&Gen3Event::Camera { subcmd, params });
+                self.state.pc = cur_pc + 1;
+                Ok(VmYield::Continue)
+            }
+            IrOp::Gen3StateOp {
+                opcode,
+                mnemonic,
+                ints,
+                strings,
+            } => {
+                host.on_gen3_event(&Gen3Event::StateOp {
+                    opcode,
+                    mnemonic,
+                    ints,
+                    strings,
+                });
                 self.state.pc = cur_pc + 1;
                 Ok(VmYield::Continue)
             }
@@ -2556,5 +2933,349 @@ mod tests {
         assert_eq!(vm.run_until_yield(&mut host, 20).unwrap(), VmYield::Halted);
         assert_eq!(vm.get_var(VarScope::Local, 1), 1);
         assert!(vm.state().gen22_if_ends.is_empty());
+    }
+
+    #[test]
+    fn executes_gen30_bitor_table_select_dynamic_speaker_audio_and_events() {
+        struct Gen3Host {
+            script: IrScript,
+            bgm: Vec<(u32, u32)>,
+            se: Vec<(u32, u32)>,
+            gen3: Vec<Gen3Event>,
+            unhandled: Vec<u16>,
+        }
+        impl VmHost for Gen3Host {
+            fn load_script(&mut self, _script_id: usize) -> Result<IrScript> {
+                Ok(self.script.clone())
+            }
+            fn on_play_bgm(&mut self, _ch: u8, track_id: u32, volume_pct: u32) {
+                self.bgm.push((track_id, volume_pct));
+            }
+            fn on_play_se(&mut self, se_id: u32, volume_pct: u32) {
+                self.se.push((se_id, volume_pct));
+            }
+            fn on_gen3_event(&mut self, event: &Gen3Event) {
+                self.gen3.push(event.clone());
+            }
+            fn on_unhandled_op(&mut self, _sid: usize, _pc: usize, opcode: u16, _detail: &str) {
+                self.unhandled.push(opcode);
+            }
+        }
+
+        let op0_init: Vec<u8> = [0i32, 10, 0, 2, 0b0011, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let op0_bitor: Vec<u8> = [0i32, 10, 3, 2, 0b0110, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let op0_idx: Vec<u8> = [0i32, 21, 0, 2, 2, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let mut op718 = utf16_prefixed("?L182");
+        op718.extend_from_slice(&utf16_prefixed("?L21"));
+        op718.extend_from_slice(&3u32.to_le_bytes());
+        for v in [10i32, 20, 42] {
+            op718.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut op100 = Vec::new();
+        op100.extend_from_slice(&0i32.to_le_bytes());
+        op100.extend_from_slice(&55i32.to_le_bytes());
+        op100.extend_from_slice(&utf16_prefixed("?L182"));
+        op100.extend_from_slice(&utf16_prefixed("テスト"));
+        let mut op600 = utf16_prefixed("7");
+        op600.extend_from_slice(&85i32.to_le_bytes());
+        let op604: Vec<u8> = [9i32, 3, 70, 1]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let mut op706 = utf16_prefixed("op.usm");
+        op706.extend_from_slice(&1u32.to_le_bytes());
+        let op1011 = utf16_prefixed("SC_001");
+        let op1016: Vec<u8> = [3i32, 0].into_iter().flat_map(i32::to_le_bytes).collect();
+        let mut op1705 = 2i32.to_le_bytes().to_vec();
+        for f in [45.0f32, 0.0, 0.0, 0.0, 0.0] {
+            op1705.extend_from_slice(&f.to_bits().to_le_bytes());
+        }
+        let zero2 = [0u8; 8];
+
+        let raw = build_synthetic_obj(
+            "2013/09/26",
+            &[
+                (0, &op0_init),
+                (0, &op0_bitor),
+                (0, &op0_idx),
+                (718, &op718),
+                (100, &op100),
+                (600, &op600),
+                (604, &op604),
+                (1011, &op1011),
+                (1016, &op1016),
+                (1705, &op1705),
+                (1010, &zero2),
+                (1014, &zero2),
+                (303, &zero2),
+                (706, &op706),
+                (705, &zero2),
+            ],
+        );
+        let obj = ObjScript::parse(&raw, EngineGeneration::Gen3_0).unwrap();
+        let ir = IrScript::lower(&obj, Some(0), Some("GEN3".into()));
+
+        let mut host = Gen3Host {
+            script: ir,
+            bgm: Vec::new(),
+            se: Vec::new(),
+            gen3: Vec::new(),
+            unhandled: Vec::new(),
+        };
+        let mut vm = ScriptVm::new(None, None);
+        vm.start_script(&mut host, 0).unwrap();
+
+        let y1 = vm.run_until_yield(&mut host, 50).unwrap();
+        assert_eq!(vm.get_var(VarScope::Local, 10), 0b0111);
+        assert_eq!(vm.get_var(VarScope::Local, 182), 42);
+        assert!(matches!(
+            y1,
+            VmYield::Dialogue {
+                voice_id: 55,
+                speaker_id: 42,
+                ..
+            }
+        ));
+
+        let y2 = vm.run_until_yield(&mut host, 50).unwrap();
+        assert!(matches!(
+            y2,
+            VmYield::Movie {
+                ref filename,
+                skippable: true
+            } if filename == "op.usm"
+        ));
+        assert_eq!(host.bgm, vec![(7, 85)]);
+        assert_eq!(host.se, vec![(9, 70)]);
+        assert!(host.unhandled.is_empty());
+        assert!(host.gen3.iter().any(|e| matches!(
+            e,
+            Gen3Event::SePlay {
+                se_id: 9,
+                channel: 3,
+                volume_pct: 70,
+                loop_flag: 1
+            }
+        )));
+        assert!(host
+            .gen3
+            .iter()
+            .any(|e| matches!(e, Gen3Event::SceneUnlock { scene_id } if scene_id == "SC_001")));
+        assert!(host
+            .gen3
+            .iter()
+            .any(|e| matches!(e, Gen3Event::RouteSelect { route_id: 3 })));
+        assert!(host
+            .gen3
+            .iter()
+            .any(|e| matches!(e, Gen3Event::Camera { subcmd: 2, params } if (params[0] - 45.0).abs() < 1e-4)));
+
+        assert_eq!(vm.run_until_yield(&mut host, 50).unwrap(), VmYield::Halted);
+
+        // Verify OP 101 multi-condition evaluation (conds[1])
+        assert!(vm.eval_choice_condition("264)\n?L10 >= 7"));
+        assert!(!vm.eval_choice_condition("264)\n?L10 >= 8"));
+        assert!(vm.eval_choice_condition("264)\nVL_CHARA_PARAM_1 >= 100"));
+        assert!(vm.eval_choice_condition("264)"));
+    }
+
+    #[test]
+    fn resolves_gen3_visual_expressions_and_preserves_symbolic_actor_strings() {
+        struct RecordingHost {
+            script: IrScript,
+            gen3: Vec<Gen3Event>,
+        }
+
+        impl VmHost for RecordingHost {
+            fn load_script(&mut self, _script_id: usize) -> Result<IrScript> {
+                Ok(self.script.clone())
+            }
+
+            fn on_gen3_event(&mut self, event: &Gen3Event) {
+                self.gen3.push(event.clone());
+            }
+        }
+
+        let ops = vec![
+            (
+                718,
+                IrOp::Gen3TableSelect {
+                    out_var: "?L203".into(),
+                    idx_var: "?L1".into(),
+                    table: vec![10, 66, 99],
+                },
+            ),
+            (
+                718,
+                IrOp::Gen3TableSelect {
+                    out_var: "?G7".into(),
+                    idx_var: "0".into(),
+                    table: vec![42],
+                },
+            ),
+            (
+                203,
+                IrOp::Gen3BgImage {
+                    mode: 0,
+                    expr_id: "?L203".into(),
+                    param_a: 0,
+                    alpha_from: 0,
+                    alpha_to: 100,
+                    duration_ms: 300,
+                    scale_pct: 100,
+                    extra: vec![],
+                },
+            ),
+            (
+                206,
+                IrOp::Gen3BgOffset {
+                    expr_id: "193)".into(),
+                    mode: 0,
+                    x: 1.0,
+                    y: 2.0,
+                    z: 3.0,
+                },
+            ),
+            (
+                208,
+                IrOp::Gen3EventCg {
+                    mode: 0,
+                    expr_id: "?G7".into(),
+                    param_a: 0,
+                    cg_id: 5,
+                    param_b: 0,
+                    duration_ms: 200,
+                },
+            ),
+            (
+                500,
+                IrOp::Gen3Portrait {
+                    opcode: 500,
+                    slot_expr: "?L203".into(),
+                    img_expr: Some("193)".into()),
+                    var_expr: Some("?L255".into()),
+                    params: vec![],
+                },
+            ),
+            (
+                1022,
+                IrOp::Gen3ActorCmd {
+                    opcode: 1022,
+                    actor: "ayase".into(),
+                    secondary: Some("?L255".into()),
+                    mode: Some(0),
+                    floats: vec![],
+                    ints: vec![],
+                    labels: vec![],
+                },
+            ),
+            (
+                1007,
+                IrOp::Gen3ActorCmd {
+                    opcode: 1007,
+                    actor: "kirito".into(),
+                    secondary: Some("KIR_A1".into()),
+                    mode: Some(0),
+                    floats: vec![],
+                    ints: vec![],
+                    labels: vec![],
+                },
+            ),
+            (
+                1023,
+                IrOp::Gen3ActorCmd {
+                    opcode: 1023,
+                    actor: "ayase".into(),
+                    secondary: Some("ayase_grumpiness".into()),
+                    mode: Some(0),
+                    floats: vec![],
+                    ints: vec![],
+                    labels: vec![],
+                },
+            ),
+            (705, IrOp::Return),
+        ];
+
+        let mut host = RecordingHost {
+            script: IrScript {
+                script_id: Some(0),
+                name: Some("GEN3_EXPR".into()),
+                generation: EngineGeneration::Gen3_0,
+                compile_timestamp: "2013/09/26".into(),
+                instructions: ops
+                    .into_iter()
+                    .enumerate()
+                    .map(|(source_index, (opcode, op))| crate::IrInstruction {
+                        source_index,
+                        opcode,
+                        op,
+                    })
+                    .collect(),
+            },
+            gen3: Vec::new(),
+        };
+        let mut vm = ScriptVm::new(None, None);
+        vm.set_var(VarScope::Local, 1, 1);
+        vm.set_var(VarScope::Local, 255, 0);
+        vm.start_script(&mut host, 0).unwrap();
+
+        assert_eq!(vm.run_until_yield(&mut host, 50).unwrap(), VmYield::Halted);
+        assert_eq!(vm.get_var(VarScope::Local, 203), 66);
+        assert_eq!(vm.get_var(VarScope::Global, 7), 42);
+
+        assert!(host
+            .gen3
+            .iter()
+            .any(|e| matches!(e, Gen3Event::BgImage { expr_id, .. } if expr_id == "66")));
+        assert!(host
+            .gen3
+            .iter()
+            .any(|e| matches!(e, Gen3Event::BgOffset { expr_id, .. } if expr_id == "193")));
+        assert!(host
+            .gen3
+            .iter()
+            .any(|e| matches!(e, Gen3Event::EventCg { expr_id, .. } if expr_id == "42")));
+        assert!(host.gen3.iter().any(|e| matches!(
+            e,
+            Gen3Event::Portrait {
+                slot_expr,
+                img_expr: Some(img),
+                var_expr: Some(var),
+                ..
+            } if slot_expr == "66" && img == "193" && var == "0"
+        )));
+        assert!(host.gen3.iter().any(|e| matches!(
+            e,
+            Gen3Event::ActorCmd {
+                opcode: 1022,
+                secondary: Some(sec),
+                ..
+            } if sec == "0"
+        )));
+        assert!(host.gen3.iter().any(|e| matches!(
+            e,
+            Gen3Event::ActorCmd {
+                opcode: 1007,
+                secondary: Some(sec),
+                ..
+            } if sec == "KIR_A1"
+        )));
+        assert!(host.gen3.iter().any(|e| matches!(
+            e,
+            Gen3Event::ActorCmd {
+                opcode: 1023,
+                secondary: Some(sec),
+                ..
+            } if sec == "ayase_grumpiness"
+        )));
     }
 }

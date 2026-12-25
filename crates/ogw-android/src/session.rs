@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::audio::AndroidAudioBridge;
 use crate::gamepad::AndroidGamepadState;
 use crate::gesture::{TouchGesture, TouchGestureRecognizer, TouchPhase};
-use crate::movie::{prepare_android_movie, PreparedAndroidMovie};
+use crate::movie::{prepare_android_movie_outcome, AndroidMovieOutcome, PreparedAndroidMovie};
 
 #[cfg(target_os = "android")]
 fn log_diagnostic(event: &ogw_engine::DiagnosticEvent) {
@@ -286,7 +286,7 @@ impl AndroidPlayerState {
     /// Returns `Some((PreparedAndroidMovie, volume))` once per cutscene, or `None` if no new
     /// cutscene needs starting (or if demuxing failed, falling back to the skippable card).
     pub fn poll_pending_android_movie(&mut self) -> Option<(PreparedAndroidMovie, f32)> {
-        let player = self.player.as_ref()?;
+        let player = self.player.as_mut()?;
         if player.overlay_mode != PlayerOverlayMode::InGame
             || *player.runtime.block() != RuntimeBlock::Movie
         {
@@ -311,10 +311,15 @@ impl AndroidPlayerState {
             .join("movie_cache");
         let volume = (player.settings.master_volume * player.settings.bgm_volume).clamp(0.0, 1.0);
 
-        match prepare_android_movie(player.runtime.host().vfs(), &movie_file, &cache_dir) {
-            Ok(prepared) => {
+        match prepare_android_movie_outcome(player.runtime.host().vfs(), &movie_file, &cache_dir) {
+            Ok(AndroidMovieOutcome::Ready(prepared)) => {
                 self.movie_playing_externally = true;
                 Some((prepared, volume))
+            }
+            Ok(AndroidMovieOutcome::UsmFallback { message, .. }) => {
+                player.notify(message);
+                self.movie_playing_externally = false;
+                None
             }
             Err(err) => {
                 self.last_error = Some(err);

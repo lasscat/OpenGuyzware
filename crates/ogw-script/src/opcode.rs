@@ -102,6 +102,24 @@ pub enum OperandFormat {
     TimedChoice,
     /// Gen 2.2 `OP 1009`: Henneko Manpu emoticon overlay `(manpu_id, slot, ox, oy, flag, 0)`.
     ManpuOverlay,
+    /// Gen 3.0 `OP 203`: PS3 BG/image layer show/clear `(mode, utf16 expr_id, a, alpha_from, alpha_to, dur, scale, ...)`.
+    Gen3BgImage,
+    /// Gen 3.0 `OP 206`: PS3 BG/camera plane 3D offset `(utf16 expr_id, mode, f32 x, f32 y, f32 z)`.
+    Gen3BgOffset,
+    /// Gen 3.0 `OP 208`: PS3 Event CG / Sky overlay `(mode, utf16 expr_id, a, cg_id, b, dur)`.
+    Gen3EventCg,
+    /// Gen 3.0 `OP 500..=511`: PS3 2D portrait/sprite operations.
+    Gen3Portrait,
+    /// Gen 3.0 `OP 600`: PS3 BGM play `(utf16 track_id_str, unaligned i32 volume)`.
+    Gen3BgmPlay,
+    /// Gen 3.0 `OP 718`: PS3 12-entry season×time table selector `(utf16 out_var, utf16 idx_var, u32 count, i32[count])`.
+    Gen3TableSelect,
+    /// Gen 3.0 `OP 721`: PS3 route summary/confirm UI `(utf16 text_a, utf16 text_b, utf16 var_expr, ...)`.
+    Gen3RouteUi,
+    /// Gen 3.0 `OP 1003..=1007, 1009, 1011, 1012, 1022, 1023, 1025, 1027, 1028`: PS3 3D actor / scene commands.
+    Gen3ActorCmd,
+    /// Gen 3.0 `OP 2201, 2202`: PS3 install-screen UI commands.
+    Gen3InstallUi,
     /// Fixed float/int mixed records (`OP 407`, `OP 408`, `OP 811`, `OP 813`, `OP 815`, `OP 821`, `OP 1019`, `OP 1705`)
     MixedWords,
 }
@@ -170,12 +188,20 @@ impl OpcodeTable {
         matches!(self.generation, EngineGeneration::Gen2_2)
     }
 
+    /// Returns true if this engine generation uses the Gen 3.0 (PS3 PhyreEngine)
+    /// dialect (trailing Gen 2.2-compatible source-line footer, `OP 0` BitOr,
+    /// `OP 100` dynamic speaker expr, unaligned `OP 508`/`OP 600`, `OP 718`/`OP 721`,
+    /// `OP 1003..=1033`, `OP 1705`, `OP 2201`/`2202`).
+    pub const fn is_gen30(&self) -> bool {
+        matches!(self.generation, EngineGeneration::Gen3_0)
+    }
+
     /// Looks up the specification for `code`. Returns `None` only for genuinely unmapped opcodes.
     pub fn lookup(&self, code: u16) -> Option<&'static OpcodeSpec> {
         ALL_OPCODES.iter().find(|spec| spec.code == code)
     }
 
-    /// Returns all 143 registered opcode specifications.
+    /// Returns all 161 registered opcode specifications.
     pub fn all_specs() -> &'static [OpcodeSpec] {
         ALL_OPCODES
     }
@@ -1203,6 +1229,133 @@ pub const ALL_OPCODES: &[OpcodeSpec] = &[
         format: OperandFormat::Live2dCommand,
         description: "Gen 2.2 renumbered Live2D 1.x command dispatch (same schema as OP 1500)",
     },
+    // --- Gen 3.0 (PS3 PhyreEngine) Opcodes ---
+    OpcodeSpec {
+        code: 303,
+        mnemonic: "WIN_SYNC_303",
+        category: OpcodeCategory::TextWindow,
+        format: OperandFormat::FixedI32,
+        description: "Gen 3.0 text window sync marker (0, 0)",
+    },
+    OpcodeSpec {
+        code: 509,
+        mnemonic: "CHARA_PARAM_509",
+        category: OpcodeCategory::Portrait,
+        format: OperandFormat::Gen3Portrait,
+        description: "Gen 3.0 2D portrait parameter op (slot, mode, flag, param)",
+    },
+    OpcodeSpec {
+        code: 510,
+        mnemonic: "CHARA_PARAM_510",
+        category: OpcodeCategory::Portrait,
+        format: OperandFormat::Gen3Portrait,
+        description: "Gen 3.0 2D portrait parameter op (slot, mode, flag, param)",
+    },
+    OpcodeSpec {
+        code: 718,
+        mnemonic: "TABLE_SELECT_718",
+        category: OpcodeCategory::ControlFlow,
+        format: OperandFormat::Gen3TableSelect,
+        description: "Gen 3.0 12-entry season/time table selector (out_var, idx_var, table[])",
+    },
+    OpcodeSpec {
+        code: 721,
+        mnemonic: "ROUTE_UI_721",
+        category: OpcodeCategory::GameUi,
+        format: OperandFormat::Gen3RouteUi,
+        description: "Gen 3.0 route summary / confirmation UI prompt",
+    },
+    OpcodeSpec {
+        code: 1018,
+        mnemonic: "GEN3_STATE_1018",
+        category: OpcodeCategory::GameUi,
+        format: OperandFormat::FixedI32,
+        description: "Gen 3.0 ADV fixed-word state command",
+    },
+    OpcodeSpec {
+        code: 1020,
+        mnemonic: "GEN3_STATE_1020",
+        category: OpcodeCategory::GameUi,
+        format: OperandFormat::FixedI32,
+        description: "Gen 3.0 ADV fixed-word state command",
+    },
+    OpcodeSpec {
+        code: 1021,
+        mnemonic: "GEN3_STATE_1021",
+        category: OpcodeCategory::GameUi,
+        format: OperandFormat::FixedI32,
+        description: "Gen 3.0 ADV fixed-word state command",
+    },
+    OpcodeSpec {
+        code: 1022,
+        mnemonic: "PHYRE_COSTUME_TABLE",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::Gen3ActorCmd,
+        description: "Gen 3.0 3D character costume table (chara, var_expr, labels[])",
+    },
+    OpcodeSpec {
+        code: 1023,
+        mnemonic: "PHYRE_FACE_EXPR",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::Gen3ActorCmd,
+        description: "Gen 3.0 3D facial expression (chara, expr_name)",
+    },
+    OpcodeSpec {
+        code: 1024,
+        mnemonic: "GEN3_STATE_1024",
+        category: OpcodeCategory::GameUi,
+        format: OperandFormat::FixedI32,
+        description: "Gen 3.0 ADV fixed-word state command",
+    },
+    OpcodeSpec {
+        code: 1025,
+        mnemonic: "PHYRE_ACTOR_SHOW",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::Gen3ActorCmd,
+        description: "Gen 3.0 3D character commit / show (chara)",
+    },
+    OpcodeSpec {
+        code: 1028,
+        mnemonic: "PHYRE_ACTOR_ACCESSORY",
+        category: OpcodeCategory::MotionPortrait,
+        format: OperandFormat::Gen3ActorCmd,
+        description: "Gen 3.0 3D character accessory / state (chara, a, b)",
+    },
+    OpcodeSpec {
+        code: 1031,
+        mnemonic: "GEN3_STATE_1031",
+        category: OpcodeCategory::GameUi,
+        format: OperandFormat::FixedI32,
+        description: "Gen 3.0 ADV fixed-word state command",
+    },
+    OpcodeSpec {
+        code: 1032,
+        mnemonic: "GEN3_STATE_1032",
+        category: OpcodeCategory::GameUi,
+        format: OperandFormat::FixedI32,
+        description: "Gen 3.0 ADV fixed-word state command",
+    },
+    OpcodeSpec {
+        code: 1033,
+        mnemonic: "GEN3_STATE_1033",
+        category: OpcodeCategory::GameUi,
+        format: OperandFormat::FixedI32,
+        description: "Gen 3.0 ADV fixed-word state command",
+    },
+    OpcodeSpec {
+        code: 2201,
+        mnemonic: "INSTALL_UI_2201",
+        category: OpcodeCategory::GameUi,
+        format: OperandFormat::Gen3InstallUi,
+        description: "Gen 3.0 PS3 install screen UI command",
+    },
+    OpcodeSpec {
+        code: 2202,
+        mnemonic: "INSTALL_UI_2202",
+        category: OpcodeCategory::GameUi,
+        format: OperandFormat::Gen3InstallUi,
+        description: "Gen 3.0 PS3 install screen UI command",
+    },
 ];
 
 #[cfg(test)]
@@ -1211,12 +1364,12 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn opcode_table_has_143_unique_entries() {
+    fn opcode_table_has_161_unique_entries() {
         let mut codes = BTreeSet::new();
         for spec in ALL_OPCODES {
             assert!(codes.insert(spec.code), "duplicate opcode {}", spec.code);
         }
-        assert_eq!(codes.len(), 143);
+        assert_eq!(codes.len(), 161);
         let tbl = OpcodeTable::for_generation(EngineGeneration::Gen2_1);
         assert_eq!(tbl.lookup(100).unwrap().mnemonic, "MSG");
         assert_eq!(tbl.lookup(713).unwrap().mnemonic, "PLACE_DISPLAY");
@@ -1236,6 +1389,21 @@ mod tests {
         assert_eq!(tbl20c.lookup(1012).unwrap().mnemonic, "AAA_DIALOGUE");
         assert_eq!(tbl20c.lookup(1019).unwrap().mnemonic, "AAA_SLOT_SCALE");
         assert_eq!(tbl20c.lookup(1901).unwrap().mnemonic, "TOMO_RANK_CHECK");
+        let tbl30 = OpcodeTable::for_generation(EngineGeneration::Gen3_0);
+        assert!(tbl30.is_gen30());
+        assert!(!tbl30.has_gen2_dialogue_header());
+        for code in [
+            0u16, 1, 100, 101, 102, 200, 201, 202, 203, 206, 207, 208, 300, 301, 303, 500, 502,
+            503, 506, 507, 508, 509, 510, 511, 600, 601, 604, 605, 702, 703, 704, 705, 706, 707,
+            718, 721, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1014, 1015, 1016,
+            1017, 1018, 1019, 1020, 1021, 1022, 1023, 1024, 1025, 1026, 1027, 1028, 1031, 1032,
+            1033, 1600, 1705, 2201, 2202,
+        ] {
+            assert!(
+                tbl30.lookup(code).is_some(),
+                "missing Gen 3.0 opcode {code}"
+            );
+        }
         assert!(tbl.lookup(9999).is_none());
     }
 }

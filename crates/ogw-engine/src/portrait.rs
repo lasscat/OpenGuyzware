@@ -135,6 +135,8 @@ pub struct SavedPortraitState {
     pub visible: bool,
     pub expression_id: u32,
     pub pose_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_path: Option<String>,
 }
 
 impl StaticSpritePortrait {
@@ -324,7 +326,7 @@ impl StaticSpritePortrait {
     fn current_face_row(&self) -> usize {
         if self.blink_active {
             let t = (self.blink_elapsed / 0.16).clamp(0.0, 1.0);
-            if t < 0.28 || t > 0.72 {
+            if !(0.28..=0.72).contains(&t) {
                 1
             } else {
                 2
@@ -597,6 +599,7 @@ impl StaticSpritePortrait {
             visible: self.visible,
             expression_id: self.expression_id,
             pose_id: self.pose_id,
+            asset_path: self.asset_path.clone(),
         }
     }
 
@@ -609,6 +612,7 @@ impl StaticSpritePortrait {
         p.visible = saved.visible;
         p.expression_id = saved.expression_id;
         p.pose_id = saved.pose_id;
+        p.asset_path = saved.asset_path.clone();
         p
     }
 }
