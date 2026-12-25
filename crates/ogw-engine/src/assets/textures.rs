@@ -1,0 +1,1249 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use ogw_gfx::{
+    decode_gim, decode_phyre_texture_as_gim, decode_psp_tex, is_phyre, BustUpBundle, DecodedGim,
+    DecodedPspTex, GimPixelFormat, SbdStrip, SupSprite, GIM_MAGIC,
+};
+use ogw_motionportrait::{FuniArchive, FuniEntryKind};
+use ogw_script::LayerSlot;
+use ogw_vfs::{
+    maybe_gunzip, CpkArchive, EngineGeneration, GpdaArchive, MountedVfs, SeekmapEntry, TarArchive,
+};
+
+use crate::fingerprint::{EngineError, Result};
+use crate::portrait::{ExpressionFrameLayers, SpriteSheetLayout};
+
+use super::{AssetCacheKey, ResolvedGimAsset, SceneAssetResolver};
+
+impl SceneAssetResolver {
+    /// Resolves and caches a loose Gen 1.0 `.gim` file by relative path (`data/bg/bg001_0.gim`)
+    /// or stem (`bg001_0`, `bg/bg001_0`, `cg001_0`, etc.).
+    pub fn resolve_loose_gim(
+        &mut self,
+        vfs: &mut MountedVfs,
+        query: &str,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        let q = query.trim().replace('\\', "/").to_ascii_lowercase();
+        if q.is_empty() {
+            return Ok(None);
+        }
+        let q_no_ext = q.strip_suffix(".gim").unwrap_or(&q);
+        let q_leaf = q_no_ext.rsplit('/').next().unwrap_or(q_no_ext);
+
+        let found_path = self
+            .loose_gim_by_stem
+            .get(&q)
+            .or_else(|| self.loose_gim_by_stem.get(q_no_ext))
+            .or_else(|| self.loose_gim_by_stem.get(&format!("data/bg/{q_leaf}.gim")))
+            .or_else(|| self.loose_gim_by_stem.get(&format!("data/bu/{q_leaf}.gim")))
+            .or_else(|| {
+                self.loose_gim_by_stem
+                    .get(&format!("data/obj/{q_leaf}.gim"))
+            })
+            .or_else(|| self.loose_gim_by_stem.get(q_leaf))
+            .cloned();
+
+        let Some(usrdir_path) = found_path else {
+            return Ok(None);
+        };
+        if let Some(cached) = self.loose_gim_cache.get(&usrdir_path) {
+            return Ok(Some(cached.clone()));
+        }
+        let raw = vfs.read_virtual(&usrdir_path)?;
+        let mut layers = decode_gim_or_bundle(&usrdir_path, &raw)?;
+        if self.generation == EngineGeneration::Gen1_0
+            && usrdir_path.to_ascii_lowercase().contains("/data/bg/")
+        {
+            for layer in &mut layers {
+                if let Some(cropped) = crop_padded_512_top_layer(layer) {
+                    *layer = cropped;
+                }
+            }
+        }
+        let asset = ResolvedGimAsset {
+            path: usrdir_path.clone(),
+            layers: Arc::new(layers),
+        };
+        self.loose_gim_cache.insert(usrdir_path, asset.clone());
+        Ok(Some(asset))
+    }
+
+    /// Resolves a static background-only Gen 2.0b `.funi` (e.g. `MG_BG002A.funi`, which carries
+    /// a `background` `.fmdl` quad and a `.gim` texture with no `.fskl` skeleton) into a
+    /// `ResolvedGimAsset` suitable for `LayerSlot::Background`.
+    pub fn load_funi_bg_gim(
+        &mut self,
+        vfs: &mut MountedVfs,
+        entry: &SeekmapEntry,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        let raw = vfs.read_seekmap_entry(entry)?;
+        let funi = FuniArchive::parse(&raw)
+            .map_err(|e| EngineError::Runtime(format!(".funi {}: {e}", entry.path)))?;
+        if funi
+            .entries
+            .iter()
+            .any(|e| e.kind == FuniEntryKind::Fskl && e.size > 0)
+        {
+            return Ok(None);
+        }
+        for (idx, sub) in funi.entries.iter().enumerate() {
+            if sub.size > 0 && sub.kind == FuniEntryKind::Gim {
+                if let Some(sub_bytes) = funi.entry_bytes(idx) {
+                    let mut gim = decode_gim(sub_bytes)?;
+                    if let Some(cropped) = crop_padded_512_right_black_bar(&gim) {
+                        gim = cropped;
+                    }
+                    return Ok(Some(ResolvedGimAsset {
+                        path: format!("{}/{}", entry.path, sub.name),
+                        layers: Arc::new(vec![gim]),
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves a named `.gim` / `.gim.gz` entry from the seekmap (e.g. Gen 2.0b `OP 1800`
+    /// graphic chapter banners such as `"sg_titlename14"`), caching decoded output.
+    pub fn resolve_seekmap_gim(
+        &mut self,
+        vfs: &mut MountedVfs,
+        query: &str,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        let clean = query.trim().to_ascii_lowercase();
+        let stem = clean
+            .strip_suffix(".gim.gz")
+            .or_else(|| clean.strip_suffix(".gim"))
+            .unwrap_or(&clean);
+        if stem.is_empty() {
+            return Ok(None);
+        }
+        let cache_key = format!("seekmap_gim/{stem}");
+        if let Some(cached) = self.loose_gim_cache.get(&cache_key) {
+            return Ok(Some(cached.clone()));
+        }
+        let Some(entry) = self.seekmap_gim_by_stem.get(stem).cloned() else {
+            return Ok(None);
+        };
+        let raw = vfs.read_seekmap_entry(&entry)?;
+        let gim = decode_gim(&raw)?;
+        let asset = ResolvedGimAsset {
+            path: entry.path,
+            layers: Arc::new(vec![gim]),
+        };
+        self.loose_gim_cache.insert(cache_key, asset.clone());
+        Ok(Some(asset))
+    }
+
+    /// Looks up the seekmap entry for a `(LayerSlot, image_id)` pair across Gen 1.1–2.1.
+    pub fn locate_layer_entry(
+        &self,
+        layer: LayerSlot,
+        image_id: i32,
+    ) -> Option<(String, SeekmapEntry)> {
+        if image_id < 0 {
+            return None;
+        }
+        let idx = image_id as usize;
+        let candidates: &[&str] = if self.generation == EngineGeneration::Gen2_0c {
+            // Verified empirically on ULJS-00459 (_a171ess0 & all 674 scripts):
+            // OP 204/205/206/208 index into `image_bg.dat` (114 entries);
+            // OP 212/213 index into `image_event.dat` (119 entries; `image_cutin.dat` has only 1 file).
+            match layer {
+                LayerSlot::Background
+                | LayerSlot::BackgroundOverlay
+                | LayerSlot::BackgroundSub
+                | LayerSlot::EventCg => &["image_bg"],
+                LayerSlot::EventCgDiff | LayerSlot::CutIn | LayerSlot::CutInAlt => {
+                    &["image_event", "image_cutin"]
+                }
+                LayerSlot::EffectOverlay => &["image_main", "image_event"],
+                LayerSlot::Auxiliary(_) => &["image_main", "image_event", "image_bg"],
+            }
+        } else if self.generation == EngineGeneration::Gen2_2 {
+            // Verified empirically on ULJM-06305 (*Henneko*): `script_bg`, `script_event`, `script_eye_catch`, `script_free`.
+            match layer {
+                LayerSlot::Background | LayerSlot::BackgroundOverlay | LayerSlot::BackgroundSub => {
+                    &["script_bg", "image_bg"]
+                }
+                LayerSlot::EventCg | LayerSlot::EventCgDiff => &["script_event", "image_event"],
+                LayerSlot::CutIn | LayerSlot::CutInAlt => {
+                    &["script_eye_catch", "script_free", "script_event"]
+                }
+                LayerSlot::EffectOverlay => &["main_image", "system_image", "script_free"],
+                LayerSlot::Auxiliary(_) => &["main_image", "script_free", "script_bg"],
+            }
+        } else if self.generation == EngineGeneration::Gen3_0 {
+            // Gen 3.0 PS3 (*Oreimo Happy End*): exact 0-based GPDA/seekmap entry order.
+            match layer {
+                LayerSlot::Background | LayerSlot::BackgroundOverlay | LayerSlot::BackgroundSub => {
+                    &["script_bg", "script_chat_bg"]
+                }
+                LayerSlot::EventCg => &["script_event", "old_image_event"],
+                LayerSlot::EventCgDiff => &["old_image_event", "script_event"],
+                LayerSlot::CutIn | LayerSlot::CutInAlt => &["script_event", "extra"],
+                LayerSlot::EffectOverlay => &["script_fade", "logo", "extra"],
+                LayerSlot::Auxiliary(_) => &["script_window_face", "script_chat_bg", "title"],
+            }
+        } else if self.generation == EngineGeneration::Gen2_1 {
+            // Verified empirically on NPJH-50568/50569 (*Oreimo Tsuzuku*, all 569 scripts):
+            // OP 204/205/206/208/209 (`BG_SET`/`BG_OVERLAY_SET`/`BG_SUB_SET`/`EVENT_CG_SET`/
+            // `EVENT_CG_DIFF`) index `image_bg` (75 entries) — `EVENT_CG_*` carries the sepia
+            // flashback/memory backgrounds used by the prologue and memoir scenes.
+            // OP 212/213 (`CUTIN_SET`/`CUTIN_ALT_SET`) index `image_event` (211 full-screen CGs),
+            // not `image_cutin` (69 cut-in ornaments unused by story scripts).
+            match layer {
+                LayerSlot::Background
+                | LayerSlot::BackgroundOverlay
+                | LayerSlot::BackgroundSub
+                | LayerSlot::EventCg
+                | LayerSlot::EventCgDiff => &["image_bg"],
+                LayerSlot::CutIn | LayerSlot::CutInAlt => &["image_event"],
+                LayerSlot::EffectOverlay => &["image_ornament", "image_main"],
+                LayerSlot::Auxiliary(_) => {
+                    &["image_ornament", "image_main", "image_event", "image_bg"]
+                }
+            }
+        } else if matches!(
+            self.generation,
+            EngineGeneration::Gen1_1 | EngineGeneration::Gen1_1b
+        ) {
+            // Toradora / Ookami Kakushi: no `image_cutin`/`image_ornament` containers.
+            // `OP 214` (`EFFECT_IMG_SET`, e.g. img=0 = birdcage cover `BG017E`) and
+            // `OP 215` (`BG_EXTRA_TD`, e.g. CG090A/EF06..EF17) index `image_event.dat`.
+            match layer {
+                LayerSlot::Background | LayerSlot::BackgroundOverlay | LayerSlot::BackgroundSub => {
+                    &["image_bg"]
+                }
+                LayerSlot::EventCg
+                | LayerSlot::EventCgDiff
+                | LayerSlot::CutIn
+                | LayerSlot::CutInAlt
+                | LayerSlot::EffectOverlay
+                | LayerSlot::Auxiliary(_) => &["image_event"],
+            }
+        } else {
+            match layer {
+                LayerSlot::Background | LayerSlot::BackgroundOverlay | LayerSlot::BackgroundSub => {
+                    &["image_bg"]
+                }
+                LayerSlot::EventCg | LayerSlot::EventCgDiff => &["image_event"],
+                LayerSlot::CutIn | LayerSlot::CutInAlt => &["image_cutin", "image_event"],
+                LayerSlot::EffectOverlay => &["image_ornament", "image_main"],
+                LayerSlot::Auxiliary(_) => {
+                    &["image_ornament", "image_main", "image_event", "image_bg"]
+                }
+            }
+        };
+
+        for &container in candidates {
+            if let Some(entries) = self.containers.get(container) {
+                if let Some(entry) = entries.get(idx) {
+                    return Some((container.to_string(), entry.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    fn load_indexed_gim(
+        &mut self,
+        vfs: &mut MountedVfs,
+        container: &str,
+        index: usize,
+        entry: &SeekmapEntry,
+    ) -> Result<ResolvedGimAsset> {
+        let key = AssetCacheKey {
+            container: container.to_string(),
+            index,
+        };
+        if let Some(cached) = self.gim_cache.get(&key) {
+            return Ok(cached.clone());
+        }
+        let raw = vfs.read_seekmap_entry(entry)?;
+        let layers = decode_gim_or_bundle(&entry.path, &raw)?;
+        let asset = ResolvedGimAsset {
+            path: entry.path.clone(),
+            layers: Arc::new(layers),
+        };
+        self.gim_cache.insert(key, asset.clone());
+        Ok(asset)
+    }
+
+    /// Resolves a full-screen event CG from `image_event` (or Gen 3.0 `script_event`) by 0-based index,
+    /// independent of generation-specific gameplay layer remapping (used by CG gallery full-screen viewer).
+    pub fn resolve_image_event_gim(
+        &mut self,
+        vfs: &mut MountedVfs,
+        image_id: i32,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        if image_id < 0 {
+            return Ok(None);
+        }
+        let idx = image_id as usize;
+        let container_candidates: &[&str] = if self.generation == EngineGeneration::Gen3_0 {
+            &["script_event", "image_event", "old_image_event"]
+        } else {
+            &["image_event", "script_event"]
+        };
+        for &container in container_candidates {
+            if let Some(entry) = self
+                .containers
+                .get(container)
+                .and_then(|c| c.get(idx))
+                .cloned()
+            {
+                return self.load_indexed_gim(vfs, container, idx, &entry).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves a Gen 3.0 image entry by exact 0-based GPDA/seekmap index inside one of
+    /// `script_bg`, `script_event`, `old_image_event`, `script_character`, `script_window_face`,
+    /// `script_fade`, `script_chat_bg`, `title`, `logo`, or `extra`.
+    pub fn resolve_gen3_container_image(
+        &mut self,
+        vfs: &mut MountedVfs,
+        container: &str,
+        index: usize,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        let key = container
+            .trim()
+            .trim_end_matches(".dat")
+            .to_ascii_lowercase();
+        let Some(entry) = self
+            .containers
+            .get(&key)
+            .and_then(|c| c.get(index))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        self.load_indexed_gim(vfs, &key, index, &entry).map(Some)
+    }
+
+    /// Resolves a Gen 3.0 `script_window_face.dat` entry matching an `OP 1023` `*_FACE` label
+    /// such as `KYO_01_FACE` -> `ADV_KYO_01.dds.phyre`.
+    pub fn resolve_gen3_window_face_by_code(
+        &mut self,
+        vfs: &mut MountedVfs,
+        expr_name: &str,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        let stem = expr_name.trim().to_ascii_lowercase();
+        let trimmed = stem.strip_suffix("_face").unwrap_or(&stem);
+        let candidate = format!("adv_{trimmed}");
+        let found = self
+            .containers
+            .get("script_window_face")
+            .and_then(|entries| {
+                entries.iter().enumerate().find(|(_, e)| {
+                    let en = e
+                        .name
+                        .trim()
+                        .to_ascii_lowercase()
+                        .trim_end_matches(".phyre")
+                        .trim_end_matches(".dds")
+                        .to_string();
+                    en == candidate || en == trimmed
+                })
+            })
+            .map(|(idx, e)| (idx, e.clone()));
+        let Some((idx, entry)) = found else {
+            return Ok(None);
+        };
+        self.load_indexed_gim(vfs, "script_window_face", idx, &entry)
+            .map(Some)
+    }
+
+    /// Decodes (and caches) the GIM texture(s) for a visual layer command (`OP 204..220`).
+    pub fn resolve_layer_gim(
+        &mut self,
+        vfs: &mut MountedVfs,
+        layer: LayerSlot,
+        image_id: i32,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        if image_id < 0 {
+            return Ok(None);
+        }
+        if let Some((container, entry)) = self.locate_layer_entry(layer, image_id) {
+            let idx = image_id as usize;
+            let asset = self.load_indexed_gim(vfs, &container, idx, &entry)?;
+            return Ok(Some(asset));
+        }
+
+        // Gen 1.1 fallback for `EffectOverlay`: check `first.dat/image_sharing` by index.
+        if layer == LayerSlot::EffectOverlay {
+            let idx = image_id as usize;
+            if let Some(name) = self.first_dat_sharing_names.get(idx).cloned() {
+                if let Some(img) = self.load_ui_atlas(vfs, &name)? {
+                    return Ok(Some(ResolvedGimAsset {
+                        path: format!("first.dat/image_sharing/{name}"),
+                        layers: Arc::new(vec![(*img).clone()]),
+                    }));
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Resolves and decodes a `.PSP` or `.gim` texture by filename from *Anohana* `GRAPH.CPK`.
+    pub fn resolve_ano_psp_tex(
+        &mut self,
+        vfs: &mut MountedVfs,
+        name: &str,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        let cache_key = format!("ano_graph/{}", clean.to_ascii_lowercase());
+        if let Some(cached) = self.loose_gim_cache.get(&cache_key) {
+            return Ok(Some(cached.clone()));
+        }
+        if !vfs.umd().exists("PSP_GAME/USRDIR/GRAPH.CPK") {
+            return Ok(None);
+        }
+        let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/GRAPH.CPK")?;
+        let cpk = CpkArchive::parse(&cpk_bytes)?;
+        let Some(entry) = cpk.find(clean) else {
+            return Ok(None);
+        };
+        let raw = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
+        let gim = if entry.file_name.to_ascii_lowercase().ends_with(".psp") {
+            let psp = decode_psp_tex(&raw)?;
+            let psp = maybe_crop_ano_fullscreen(&entry.file_name, psp)?;
+            psp_tex_to_gim(psp, Some(entry.file_name.clone()))
+        } else {
+            decode_gim(&raw)?
+        };
+        let asset = ResolvedGimAsset {
+            path: format!("GRAPH.CPK/{}", entry.file_name),
+            layers: Arc::new(vec![gim]),
+        };
+        self.loose_gim_cache.insert(cache_key, asset.clone());
+        Ok(Some(asset))
+    }
+
+    /// Resolves and decodes a `.gim`, `.sup` stand-up sprite, or `.sbd` strip from *Toaru* `DATA.cpk`.
+    pub fn resolve_toaru_gim(
+        &mut self,
+        vfs: &mut MountedVfs,
+        name: &str,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        let cache_key = format!("toaru_data/{}", clean.to_ascii_lowercase());
+        if let Some(cached) = self.loose_gim_cache.get(&cache_key) {
+            return Ok(Some(cached.clone()));
+        }
+        if !vfs.umd().exists("PSP_GAME/USRDIR/DATA.cpk") {
+            return Ok(None);
+        }
+        let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/DATA.cpk")?;
+        let cpk = CpkArchive::parse(&cpk_bytes)?;
+        let Some(entry) = cpk.find(clean) else {
+            return Ok(None);
+        };
+        let raw = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
+        let low = entry.file_name.to_ascii_lowercase();
+        let gim = if low.ends_with(".sup") {
+            let sup = SupSprite::parse(&raw)?;
+            sup.decode_rgba()?
+        } else if low.ends_with(".sbd") {
+            let sbd = SbdStrip::parse(&raw)?;
+            sbd.decode_rgba()?
+        } else {
+            decode_gim(&raw)?
+        };
+        let asset = ResolvedGimAsset {
+            path: format!("DATA.cpk/{}", entry.file_name),
+            layers: Arc::new(vec![gim]),
+        };
+        self.loose_gim_cache.insert(cache_key, asset.clone());
+        Ok(Some(asset))
+    }
+
+    /// Decodes (and caches) a Tsukkomi cut-in texture from `image_tukkomi`.
+    pub fn resolve_tukkomi_gim(
+        &mut self,
+        vfs: &mut MountedVfs,
+        cutin_id: u32,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        let idx = cutin_id as usize;
+        let key = AssetCacheKey {
+            container: "image_tukkomi".to_string(),
+            index: idx,
+        };
+        if let Some(cached) = self.gim_cache.get(&key) {
+            return Ok(Some(cached.clone()));
+        }
+        let Some(entry) = self
+            .containers
+            .get("image_tukkomi")
+            .and_then(|v| v.get(idx))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let raw = vfs.read_seekmap_entry(&entry)?;
+        let layers = decode_gim_or_bundle(&entry.path, &raw)?;
+        let asset = ResolvedGimAsset {
+            path: entry.path,
+            layers: Arc::new(layers),
+        };
+        self.gim_cache.insert(key, asset.clone());
+        Ok(Some(asset))
+    }
+
+    /// Loads (and caches) a resident UI atlas GIM or Phyre texture from `first.dat/image_sharing`
+    /// (e.g. `sg_megwin.gim`, `*.dds.phyre`, `*.tga.phyre`).
+    pub fn load_ui_atlas(
+        &mut self,
+        vfs: &mut MountedVfs,
+        name: &str,
+    ) -> Result<Option<Arc<DecodedGim>>> {
+        fn strip_tex_ext(s: &str) -> &str {
+            s.strip_suffix(".gim.gz")
+                .or_else(|| s.strip_suffix(".gim"))
+                .or_else(|| s.strip_suffix(".dds.phyre"))
+                .or_else(|| s.strip_suffix(".tga.phyre"))
+                .unwrap_or(s)
+        }
+        let low = name.to_ascii_lowercase();
+        let stem = strip_tex_ext(&low).to_string();
+        if let Some(cached) = self.ui_cache.get(&stem) {
+            return Ok(Some(Arc::clone(cached)));
+        }
+
+        let matched = self.first_dat_sharing_names.iter().find(|n| {
+            let nl = n.to_ascii_lowercase();
+            let ns = strip_tex_ext(&nl);
+            nl == low || ns == stem
+        });
+        let Some(actual_name) = matched.cloned() else {
+            return Ok(None);
+        };
+        let vpath = format!("first.dat/image_sharing/{actual_name}");
+        let raw = vfs.read_virtual(&vpath)?;
+        let layers = decode_gim_or_bundle(&actual_name, &raw)?;
+        let Some(first_layer) = layers.into_iter().next() else {
+            return Ok(None);
+        };
+        let img = Arc::new(first_layer);
+        self.ui_cache.insert(stem, Arc::clone(&img));
+        Ok(Some(img))
+    }
+
+    /// Resolves the best real Title Screen backdrop GIM from `image_title` (e.g. `id_bg.gim.gz`,
+    /// `image_music.dat/ABG01.gim.gz`, `tt_bgka.gim.gz`) or landscape opaque `first.dat/logo` fallback.
+    /// Excludes minigame/block-breaker containers, portrait/narrow UI sprites, and alpha masks.
+    pub fn resolve_title_backdrop(
+        &mut self,
+        vfs: &mut MountedVfs,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        // Gen 1.0 loose filesystem title backdrop (`data/title/*.gim` or opening `data/bg/bg001_0.gim`)
+        if vfs.features().is_loose_filesystem {
+            for cand in [
+                "data/title/title_bg.gim",
+                "data/bg/cg001_0.gim",
+                "data/bg/bg001_0.gim",
+            ] {
+                if let Some(asset) = self.resolve_loose_gim(vfs, cand)? {
+                    return Ok(Some(asset));
+                }
+            }
+            if let Some(any_bg) = self
+                .loose_gim_by_stem
+                .values()
+                .find(|p| p.to_ascii_lowercase().starts_with("data/bg/"))
+                .cloned()
+            {
+                if let Some(asset) = self.resolve_loose_gim(vfs, &any_bg)? {
+                    return Ok(Some(asset));
+                }
+            }
+        }
+
+        // `CpkAno` (*Anohana*): check `GRAPH.CPK` for `TITLE*.PSP` / `BG*.PSP`.
+        if self.generation == EngineGeneration::CpkAno {
+            for cand in ["TITLE_BG.PSP", "TITLE.PSP", "BG000_00_00.PSP"] {
+                if let Ok(Some(asset)) = self.resolve_ano_psp_tex(vfs, cand) {
+                    return Ok(Some(asset));
+                }
+            }
+            return Ok(None);
+        }
+
+        // `CpkSsb` (*Toaru Ensemble*): check `DATA.cpk/TITLE_RESOURCE.TAR` for `title_bg.gim`.
+        if self.generation == EngineGeneration::CpkSsb {
+            if vfs.umd().exists("PSP_GAME/USRDIR/DATA.cpk") {
+                if let Ok(cpk_bytes) = vfs.umd_mut().read_file("PSP_GAME/USRDIR/DATA.cpk") {
+                    if let Ok(cpk) = CpkArchive::parse(&cpk_bytes) {
+                        if let Some(te) = cpk.find("TITLE_RESOURCE.TAR") {
+                            if let Ok(tar_bytes) = cpk.read_entry_decompressed(&cpk_bytes, te) {
+                                if let Ok(tar) = TarArchive::parse(&tar_bytes) {
+                                    if let Ok(gim_bytes) = tar.read_entry("title_bg.gim") {
+                                        if let Ok(gim) = decode_gim(gim_bytes) {
+                                            return Ok(Some(ResolvedGimAsset {
+                                                path: "DATA.cpk/TITLE_RESOURCE.TAR/title_bg.gim"
+                                                    .to_string(),
+                                                layers: Arc::new(vec![gim]),
+                                            }));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(None);
+        }
+
+        // `Gen3_0` (*Oreimo Happy End*): check `title.dat` container or `PS3_GAME/PIC1.PNG`.
+        if self.generation == EngineGeneration::Gen3_0 {
+            if let Some(entries) = self.containers.get("title").cloned() {
+                if let Some((idx, entry)) = entries.iter().enumerate().find(|(_, e)| {
+                    let low = e.name.to_ascii_lowercase();
+                    low.contains("bg")
+                        && (low.ends_with(".phyre")
+                            || low.ends_with(".dds")
+                            || low.ends_with(".gim"))
+                }) {
+                    if let Ok(asset) = self.load_indexed_gim(vfs, "title", idx, entry) {
+                        return Ok(Some(asset));
+                    }
+                }
+                if let Some(entry) = entries.first() {
+                    if let Ok(asset) = self.load_indexed_gim(vfs, "title", 0, entry) {
+                        return Ok(Some(asset));
+                    }
+                }
+            }
+            if let Some(png_bytes) = vfs.read_pic1_png() {
+                if let Ok(img) = ogw_gfx::decode_png_rgba(&png_bytes) {
+                    return Ok(Some(ResolvedGimAsset {
+                        path: "PS3_GAME/PIC1.PNG".to_string(),
+                        layers: Arc::new(vec![DecodedGim {
+                            width: img.width,
+                            height: img.height,
+                            rgba: img.rgba,
+                            pixel_format: GimPixelFormat::Rgba8888,
+                            swizzled: false,
+                            file_info: Some("PS3_GAME/PIC1.PNG".to_string()),
+                        }]),
+                    }));
+                }
+            }
+            return Ok(None);
+        }
+
+        let preferred_names = [
+            "id_bg.gim.gz",
+            "abg01.gim.gz",
+            "tt_bgka.gim.gz",
+            "tt_bgro.gim.gz",
+            "tt_bgky1.gim.gz",
+            "tt_bgak.gim.gz",
+            "tt_bg.gim.gz",
+            "et_bg.gim.gz",
+        ];
+        let mut candidate_entries: Vec<SeekmapEntry> = Vec::new();
+        if let Some(map) = vfs.seekmap() {
+            for want in preferred_names {
+                if let Some(e) = map
+                    .leaf_entries()
+                    .find(|e| {
+                        let pl = e.path.to_ascii_lowercase();
+                        e.name.eq_ignore_ascii_case(want) && !is_excluded_title_backdrop_path(&pl)
+                    })
+                    .cloned()
+                {
+                    candidate_entries.push(e);
+                }
+            }
+            for e in map.leaf_entries() {
+                let pl = e.path.to_ascii_lowercase();
+                let nl = e.name.to_ascii_lowercase();
+                if pl.contains("title")
+                    && (nl.ends_with(".gim") || nl.ends_with(".gim.gz"))
+                    && !is_excluded_title_backdrop_path(&pl)
+                    && !is_excluded_title_backdrop_name(&nl)
+                    && !candidate_entries.iter().any(|c| c.path == e.path)
+                {
+                    candidate_entries.push(e.clone());
+                }
+            }
+        }
+        for entry in candidate_entries {
+            if let Ok(raw) = vfs.read_seekmap_entry(&entry) {
+                if let Ok(layers) = decode_gim_or_bundle(&entry.path, &raw) {
+                    if layers.first().is_some_and(is_valid_title_backdrop_image) {
+                        return Ok(Some(ResolvedGimAsset {
+                            path: entry.path,
+                            layers: Arc::new(layers),
+                        }));
+                    }
+                }
+            }
+        }
+        // Fallback: first landscape opaque GIM in `first.dat/logo`
+        if let Ok(first) = vfs.first_dat() {
+            if let Ok(logo) = first.open_nested("logo") {
+                for (i, e) in logo.entries().iter().enumerate() {
+                    let low = e.name.to_ascii_lowercase();
+                    if low.ends_with(".gim") || low.ends_with(".gim.gz") {
+                        let raw = logo.entry_bytes(i)?.to_vec();
+                        if let Ok(layers) = decode_gim_or_bundle(&e.name, &raw) {
+                            if layers.first().is_some_and(is_valid_title_backdrop_image) {
+                                return Ok(Some(ResolvedGimAsset {
+                                    path: format!("first.dat/logo/{}", e.name),
+                                    layers: Arc::new(layers),
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves the real Title Screen logo GIM (`sg_title_logo.gim.gz`, `image_block_title.dat/logo.gim.gz`,
+    /// `first.dat/image_sharing/sg_logo.gim.gz`, `first.dat/logo/tt_guyzware.gim`, or Gen 3.0 `title.dat/title_unique_image.dat/title_logo_*.dds.phyre`).
+    pub fn resolve_title_logo(&mut self, vfs: &mut MountedVfs) -> Result<Option<ResolvedGimAsset>> {
+        if self.generation == EngineGeneration::Gen3_0 {
+            let found_title_logo: Option<SeekmapEntry> = vfs.seekmap().and_then(|map| {
+                let mut candidates: Vec<SeekmapEntry> = map
+                    .leaf_entries()
+                    .filter(|e| {
+                        let path = e.path.to_ascii_lowercase();
+                        let name = e.name.to_ascii_lowercase();
+                        path.contains("title.dat/")
+                            && name.starts_with("title_logo")
+                            && (name.ends_with(".dds.phyre") || name.ends_with(".tga.phyre"))
+                    })
+                    .cloned()
+                    .collect();
+                candidates.sort_by(|a, b| a.name.cmp(&b.name));
+                candidates
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case("title_logo_1.dds.phyre"))
+                    .cloned()
+                    .or_else(|| candidates.into_iter().next())
+            });
+            if let Some(entry) = found_title_logo {
+                if let Ok(raw) = vfs.read_seekmap_entry(&entry) {
+                    if let Ok(layers) = decode_gim_or_bundle(&entry.name, &raw) {
+                        if layers.first().is_some_and(is_valid_title_logo_image) {
+                            return Ok(Some(ResolvedGimAsset {
+                                path: entry.path,
+                                layers: Arc::new(layers),
+                            }));
+                        }
+                    }
+                }
+            }
+            // Never fall back to `first.dat/logo` on Gen 3.0 — it contains opaque splash/warning
+            // cards (`cero`, `tt00_bannamu`, ..., `tt04_attention`) rather than a game logo.
+            return Ok(None);
+        }
+        let preferred_seekmap = ["sg_title_logo.gim.gz", "logo.gim.gz"];
+        let mut candidate_entries: Vec<SeekmapEntry> = Vec::new();
+        if let Some(map) = vfs.seekmap() {
+            for want in preferred_seekmap {
+                for entry in map.leaf_entries() {
+                    let pl = entry.path.to_ascii_lowercase();
+                    if entry.name.eq_ignore_ascii_case(want)
+                        && pl.contains("title")
+                        && !is_excluded_title_logo_path(&pl)
+                        && !candidate_entries.iter().any(|c| c.path == entry.path)
+                    {
+                        candidate_entries.push(entry.clone());
+                    }
+                }
+            }
+        }
+        for entry in candidate_entries {
+            if let Ok(raw) = vfs.read_seekmap_entry(&entry) {
+                if let Ok(layers) = decode_gim_or_bundle(&entry.path, &raw) {
+                    if layers.first().is_some_and(is_valid_title_logo_image) {
+                        return Ok(Some(ResolvedGimAsset {
+                            path: entry.path,
+                            layers: Arc::new(layers),
+                        }));
+                    }
+                }
+            }
+        }
+        if let Some(img) = self.load_ui_atlas(vfs, "sg_logo")? {
+            if is_valid_title_logo_image(&img) {
+                return Ok(Some(ResolvedGimAsset {
+                    path: "first.dat/image_sharing/sg_logo".into(),
+                    layers: Arc::new(vec![(*img).clone()]),
+                }));
+            }
+        }
+        if let Ok(first) = vfs.first_dat() {
+            if let Ok(logo) = first.open_nested("logo") {
+                for (i, e) in logo.entries().iter().enumerate() {
+                    let low = e.name.to_ascii_lowercase();
+                    if low.contains("guyzware")
+                        && (low.ends_with(".gim") || low.ends_with(".gim.gz"))
+                    {
+                        let raw = logo.entry_bytes(i)?.to_vec();
+                        if let Ok(layers) = decode_gim_or_bundle(&e.name, &raw) {
+                            if layers.first().is_some_and(is_valid_title_logo_image) {
+                                return Ok(Some(ResolvedGimAsset {
+                                    path: format!("first.dat/logo/{}", e.name),
+                                    layers: Arc::new(layers),
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Decodes a GIM (or GPDA GIM bundle) by exact seekmap path (used by Gallery CG viewer, Card Album, Clock Mode).
+    pub fn decode_seekmap_gim_path(
+        &mut self,
+        vfs: &mut MountedVfs,
+        seekmap_path: &str,
+    ) -> Result<Option<ResolvedGimAsset>> {
+        let Some(entry) = vfs
+            .seekmap()
+            .and_then(|m| m.find_flexible(seekmap_path))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let raw = vfs.read_seekmap_entry(&entry)?;
+        let layers = decode_gim_or_bundle(&entry.path, &raw)?;
+        Ok(Some(ResolvedGimAsset {
+            path: entry.path,
+            layers: Arc::new(layers),
+        }))
+    }
+}
+
+pub(super) fn psp_tex_to_gim(tex: DecodedPspTex, file_info: Option<String>) -> DecodedGim {
+    DecodedGim {
+        width: tex.width,
+        height: tex.height,
+        rgba: tex.rgba,
+        pixel_format: GimPixelFormat::Rgba8888,
+        swizzled: true,
+        file_info,
+    }
+}
+
+fn is_ano_fullscreen_psp(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    [
+        "BG", "EVE", "SUB", "END", "LOG", "MEM", "OMA", "TITLE_0", "TODAY_BG", "HOME", "MAP_BG",
+        "EMOTION",
+    ]
+    .iter()
+    .any(|prefix| up.starts_with(prefix))
+}
+
+pub(super) fn maybe_crop_ano_fullscreen(name: &str, tex: DecodedPspTex) -> Result<DecodedPspTex> {
+    // Anohana full-screen `.PSP` textures are power-of-two 512×512 with 480×272
+    // artwork in the top-left corner and chroma/solid padding outside it.
+    if tex.width == 512 && tex.height == 512 && is_ano_fullscreen_psp(name) {
+        Ok(tex.crop(0, 0, 480, 272)?)
+    } else {
+        Ok(tex)
+    }
+}
+
+/// Decodes either a standalone GIM (raw or gzipped), a 13/22-slot nameless-GPDA bust-up bundle,
+/// or a GPDA-wrapped multi-layer GIM sprite bundle.
+pub fn decode_gim_or_bundle(label: &str, raw: &[u8]) -> Result<Vec<DecodedGim>> {
+    Ok(decode_gim_bundle_with_layout(label, raw)?.0)
+}
+
+/// Parses `x,y,w,h` comma-separated lines from a layered character-sprite metadata entry.
+fn parse_rect_list(text: &str) -> Vec<[f32; 4]> {
+    text.lines()
+        .filter_map(|line| {
+            let vals: Vec<f32> = line
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| s.parse::<f32>().ok())
+                .collect();
+            if vals.len() >= 4
+                && vals[0].is_finite()
+                && vals[1].is_finite()
+                && vals[2].is_finite()
+                && vals[3].is_finite()
+                && vals[2] > 0.0
+                && vals[3] > 0.0
+            {
+                Some([vals[0], vals[1], vals[2], vals[3]])
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Crops a `512×512` background `.gim` (e.g. Gen 2.0b `MG_BG*.funi` textures) whose right
+/// margin (`482..512`, allowing 1–2 px bilinear edge bleed past `480`) and/or bottom margin
+/// (`274..512`) are solid near-black padding down to `480×512` or `480×272`.
+pub(crate) fn crop_padded_512_right_black_bar(src: &DecodedGim) -> Option<DecodedGim> {
+    if src.width != 512 || src.height != 512 || src.rgba.len() != 512 * 512 * 4 {
+        return None;
+    }
+    let has_content_in_right_pad = (0..512usize).any(|y| {
+        let row_start = (y * 512 + 482) * 4;
+        let row_end = (y * 512 + 512) * 4;
+        src.rgba[row_start..row_end]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] > 4 || px[1] > 4 || px[2] > 4)
+    });
+    if has_content_in_right_pad {
+        return None;
+    }
+    let has_content_in_bottom_pad = (274..512usize).any(|y| {
+        let row_start = y * 512 * 4;
+        let row_end = (y * 512 + 480) * 4;
+        src.rgba[row_start..row_end]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] > 4 || px[1] > 4 || px[2] > 4)
+    });
+    let h = if has_content_in_bottom_pad { 512 } else { 272 };
+    Some(crop_gim(src, 0, 0, 480, h))
+}
+
+/// Crops a `512×512` top-aligned Gen 1.0 background/CG texture whose bottom rows are 100%
+/// transparent padding (e.g. `cg001_0.gim` = `512×300`, `bg001_0.gim` = `512×405`).
+/// Returns `None` when the texture is not a padded `512×512` layer.
+pub(crate) fn crop_padded_512_top_layer(src: &DecodedGim) -> Option<DecodedGim> {
+    if src.width != 512 || src.height != 512 || src.rgba.len() != 512 * 512 * 4 {
+        return None;
+    }
+    let mut last_opaque_row: Option<u32> = None;
+    for y in (0..src.height).rev() {
+        let row_start = (y as usize) * 512 * 4;
+        let row_end = row_start + 512 * 4;
+        if src.rgba[row_start..row_end]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[3] > 0)
+        {
+            last_opaque_row = Some(y);
+            break;
+        }
+    }
+    let h = last_opaque_row? + 1;
+    if (200..508).contains(&h) {
+        Some(crop_gim(src, 0, 0, 512, h))
+    } else {
+        None
+    }
+}
+
+fn crop_gim(src: &DecodedGim, x: u32, y: u32, w: u32, h: u32) -> DecodedGim {
+    let w = w.max(1);
+    let h = h.max(1);
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    for row in 0..h {
+        let sy = y + row;
+        if sy >= src.height {
+            break;
+        }
+        for col in 0..w {
+            let sx = x + col;
+            if sx >= src.width {
+                break;
+            }
+            let si = ((sy as usize) * (src.width as usize) + (sx as usize)) * 4;
+            let di = ((row as usize) * (w as usize) + (col as usize)) * 4;
+            rgba[di..di + 4].copy_from_slice(&src.rgba[si..si + 4]);
+        }
+    }
+    DecodedGim {
+        width: w,
+        height: h,
+        rgba,
+        pixel_format: src.pixel_format,
+        swizzled: src.swizzled,
+        file_info: src.file_info.clone(),
+    }
+}
+
+/// Attempts to parse a Gen 1.1 Toradora-style layered character GPDA sprite bundle:
+/// entry 0 = base placement rect, entry 1 = face + mouth frame rects, entry 2 = base body GIM,
+/// entries `3 + k` = expression `k` face/blink/mouth atlas GIMs (some may be empty padding slots).
+/// Each base/frame is pre-cropped into its own texture so sub-rect sampling never bleeds
+/// adjacent atlas frames or transparent padding into visible sprite seams.
+fn try_decode_layered_character_sprite(
+    bundle: &GpdaArchive<'_>,
+) -> Result<Option<(Vec<DecodedGim>, SpriteSheetLayout)>> {
+    if bundle.entries().len() < 4 {
+        return Ok(None);
+    }
+    let meta0 = match std::str::from_utf8(bundle.entry_bytes(0)?) {
+        Ok(s) => s,
+        Err(_) => return Ok(None),
+    };
+    let meta1 = match std::str::from_utf8(bundle.entry_bytes(1)?) {
+        Ok(s) => s,
+        Err(_) => return Ok(None),
+    };
+    let base_rects = parse_rect_list(meta0);
+    let frame_rects = parse_rect_list(meta1);
+    if base_rects.is_empty() || frame_rects.len() < 2 {
+        return Ok(None);
+    }
+    let base_rect = base_rects[0];
+    let face_rect = frame_rects[0];
+    let mouth_rect = frame_rects[1];
+    let base_w = base_rect[2].round().max(1.0) as u32;
+    let base_h = base_rect[3].round().max(1.0) as u32;
+    let face_w = face_rect[2].round().max(1.0) as u32;
+    let face_h = face_rect[3].round().max(1.0) as u32;
+    let mouth_w = mouth_rect[2].round().max(1.0) as u32;
+    let mouth_h = mouth_rect[3].round().max(1.0) as u32;
+
+    let base_raw = bundle.entry_bytes(2)?;
+    if base_raw.is_empty() {
+        return Ok(None);
+    }
+    let base_dec = maybe_gunzip(base_raw)?;
+    if base_dec.len() < GIM_MAGIC.len() || &base_dec[0..GIM_MAGIC.len()] != GIM_MAGIC {
+        return Ok(None);
+    }
+    let base_gim = decode_gim(&base_dec)?;
+    if base_gim.width < base_w || base_gim.height < base_h {
+        return Ok(None);
+    }
+    let cropped_base = crop_gim(
+        &base_gim,
+        base_rect[0].round().max(0.0) as u32,
+        base_rect[1].round().max(0.0) as u32,
+        base_w,
+        base_h,
+    );
+    let mut layers = vec![cropped_base];
+    let mut expression_layers = BTreeMap::new();
+    let min_sheet_w = face_w.max(mouth_w);
+    let min_sheet_h = face_h * 3 + mouth_h * 3;
+    for entry_idx in 3..bundle.entries().len() {
+        let raw = bundle.entry_bytes(entry_idx)?;
+        if raw.is_empty() {
+            continue;
+        }
+        let sub_dec = maybe_gunzip(raw)?;
+        if sub_dec.len() < GIM_MAGIC.len() || &sub_dec[0..GIM_MAGIC.len()] != GIM_MAGIC {
+            continue;
+        }
+        let Ok(sheet) = decode_gim(&sub_dec) else {
+            continue;
+        };
+        if sheet.width < min_sheet_w || sheet.height < min_sheet_h {
+            continue;
+        }
+        let mut face = [0usize; 3];
+        for (row, slot) in face.iter_mut().enumerate() {
+            let frame = crop_gim(&sheet, 0, row as u32 * face_h, face_w, face_h);
+            *slot = layers.len();
+            layers.push(frame);
+        }
+        let mut mouth = [0usize; 3];
+        for (row, slot) in mouth.iter_mut().enumerate() {
+            let frame = crop_gim(
+                &sheet,
+                0,
+                face_h * 3 + row as u32 * mouth_h,
+                mouth_w,
+                mouth_h,
+            );
+            *slot = layers.len();
+            layers.push(frame);
+        }
+        expression_layers.insert(
+            (entry_idx - 3) as u32,
+            ExpressionFrameLayers { face, mouth },
+        );
+    }
+    if expression_layers.is_empty() {
+        return Ok(None);
+    }
+    let default_expression = if expression_layers.contains_key(&0) {
+        0
+    } else {
+        expression_layers.keys().next().copied().unwrap_or(0)
+    };
+    let layout = SpriteSheetLayout {
+        canvas_size: [base_rect[2], base_rect[3]],
+        base_rect,
+        face_rect,
+        mouth_rect,
+        expression_layers,
+        default_expression,
+    };
+    Ok(Some((layers, layout)))
+}
+
+/// Decodes a GIM / sprite bundle and returns optional layered character-sheet layout metadata
+/// (`image_charactor/*.gim` GPDA bundles with base + face/mouth expression atlas sheets).
+pub fn decode_gim_bundle_with_layout(
+    label: &str,
+    raw: &[u8],
+) -> Result<(Vec<DecodedGim>, Option<Arc<SpriteSheetLayout>>)> {
+    let dec = maybe_gunzip(raw)?;
+    if GpdaArchive::is_gpda(&dec) {
+        let bundle = GpdaArchive::parse(&dec)?;
+        if let Some((layers, layout)) = try_decode_layered_character_sprite(&bundle)? {
+            return Ok((layers, Some(Arc::new(layout))));
+        }
+    }
+    if is_phyre(&dec) {
+        return Ok((vec![decode_phyre_texture_as_gim(&dec)?], None));
+    }
+    if BustUpBundle::is_bustup_bundle(&dec) {
+        let bundle = BustUpBundle::parse(&dec)?;
+        let mut layers = vec![bundle.decode_base()?];
+        for slot in bundle.non_empty_patch_slots() {
+            if let Some(patch) = bundle.decode_patch(slot)? {
+                layers.push(patch);
+            }
+        }
+        return Ok((layers, None));
+    }
+    if GpdaArchive::is_gpda(&dec) {
+        let bundle = GpdaArchive::parse(&dec)?;
+        let mut layers = Vec::new();
+        for idx in 0..bundle.entries().len() {
+            let sub_raw = bundle.entry_bytes(idx)?;
+            if sub_raw.is_empty() {
+                continue;
+            }
+            let sub_dec = maybe_gunzip(sub_raw)?;
+            if sub_dec.len() >= GIM_MAGIC.len() && &sub_dec[0..GIM_MAGIC.len()] == GIM_MAGIC {
+                layers.push(decode_gim(&sub_dec)?);
+            } else if is_phyre(&sub_dec) {
+                layers.push(decode_phyre_texture_as_gim(&sub_dec)?);
+            }
+        }
+        if layers.is_empty() {
+            return Err(EngineError::Runtime(format!(
+                "GPDA sprite bundle {label} contains 0 GIM layers"
+            )));
+        }
+        Ok((layers, None))
+    } else if is_phyre(&dec) {
+        Ok((vec![decode_phyre_texture_as_gim(&dec)?], None))
+    } else {
+        Ok((vec![decode_gim(&dec)?], None))
+    }
+}
+
+pub(super) fn is_excluded_title_backdrop_path(path_lower: &str) -> bool {
+    path_lower.contains("image_block")
+        || path_lower.contains("block_title")
+        || path_lower.contains("minigame")
+        || path_lower.contains("/logo/")
+}
+
+pub(super) fn is_excluded_title_logo_path(path_lower: &str) -> bool {
+    path_lower.contains("image_block")
+        || path_lower.contains("block_title")
+        || path_lower.contains("minigame")
+}
+
+pub(super) fn is_valid_title_logo_image(img: &DecodedGim) -> bool {
+    if img.width == 0 || img.height == 0 {
+        return false;
+    }
+    if img.height > img.width && img.height as f32 > img.width as f32 * 1.15 {
+        return false;
+    }
+    let total = (img.width as usize).saturating_mul(img.height as usize);
+    if total == 0 || img.rgba.len() < total * 4 {
+        return false;
+    }
+    // Reject opaque full-rectangle splash cards (require meaningful alpha transparency).
+    let opaque = img
+        .rgba
+        .chunks_exact(4)
+        .take(total)
+        .filter(|px| px[3] >= 220)
+        .count();
+    opaque.saturating_mul(100) / total < 96
+}
+
+pub(super) fn is_excluded_title_backdrop_name(name_lower: &str) -> bool {
+    const EXCLUDED_SUBSTRS: &[&str] = &[
+        "logo",
+        "cursor",
+        "cursol",
+        "icon",
+        "slider",
+        "thumb",
+        "help",
+        "menu",
+        "button",
+        "pointer",
+        "bar.",
+        "line.",
+        "star.",
+        "plus.",
+        "select",
+        "copyright",
+        "chara",
+        "empty",
+        "blank",
+        "focus",
+        "item",
+        "window",
+        "disc",
+        "new.",
+        "page.",
+        "start.",
+        "go.",
+        "scg",
+        "ex_",
+    ];
+    EXCLUDED_SUBSTRS.iter().any(|s| name_lower.contains(s))
+}
+
+pub(super) fn is_valid_title_backdrop_image(img: &DecodedGim) -> bool {
+    if img.width < 320 || img.height < 180 || img.width < img.height {
+        return false;
+    }
+    let total = (img.width as usize).saturating_mul(img.height as usize);
+    if total == 0 || img.rgba.len() < total * 4 {
+        return false;
+    }
+    let mut opaque = 0usize;
+    let mut pure_white = 0usize;
+    for px in img.rgba.chunks_exact(4).take(total) {
+        if px[3] >= 220 {
+            opaque += 1;
+            if px[0] >= 245 && px[1] >= 245 && px[2] >= 245 {
+                pure_white += 1;
+            }
+        }
+    }
+    let opaque_ratio = opaque as f32 / total as f32;
+    let white_ratio = pure_white as f32 / total as f32;
+    // Reject alpha-mask overlays (<75% opaque) and blank/nearly-white cutout canvases (>80% pure white).
+    opaque_ratio >= 0.75 && white_ratio <= 0.80
+}

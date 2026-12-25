@@ -2,7 +2,7 @@
 
 ## Prerequisites (All Platforms)
 
-- **Rust** (stable, edition 2021 / rustc 1.85+): install via [rustup.rs](https://rustup.rs/)
+- **Rust** (stable, edition 2021 / rustc 1.88+): install via [rustup.rs](https://rustup.rs/)
 - **Git**
 
 ## Desktop (Windows, macOS, Linux)
@@ -78,7 +78,7 @@ On first launch (or whenever selecting **Game Library** from the native Title Sc
 
 ## Automated Release Packaging (`.github/workflows/release.yml`)
 
-Pushing a version tag (`git tag v0.1.0 && git push origin v0.1.0`) or running the `Release` workflow manually builds and publishes:
+Pushing a version tag (`git tag v0.2.0 && git push origin v0.2.0`) or running the `Release` workflow manually builds and publishes:
 - `openguyzware-macos-arm64.tar.gz` (`ogw-cli` + `ogw-desktop` for Apple Silicon)
 - `openguyzware-macos-x86_64.tar.gz` (`ogw-cli` + `ogw-desktop` for Intel macOS)
 - `openguyzware-linux-x86_64.tar.gz` (`ogw-cli` + `ogw-desktop` for Linux / Steam Deck)

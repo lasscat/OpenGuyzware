@@ -110,7 +110,7 @@ jobs:
           cp target/aarch64-linux-android/release/libogw_android.so dist/libogw_android-arm64-v8a.so
           cp target/aarch64-linux-android/release/libogw_android.so dist/openguyzware-android-arm64-v8a/jniLibs/arm64-v8a/libogw_android.so
           cp target/aarch64-linux-android/release/libogw_android.so android/app/src/main/jniLibs/arm64-v8a/libogw_android.so
-          cp README.md LICENSE-MIT LICENSE-APACHE LEGAL.md dist/openguyzware-android-arm64-v8a/
+          cp README.md LICENSE LEGAL.md dist/openguyzware-android-arm64-v8a/
           tar -C dist -czf dist/openguyzware-android-arm64-v8a.tar.gz openguyzware-android-arm64-v8a
       - uses: actions/setup-java@v4
         with:

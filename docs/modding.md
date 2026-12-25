@@ -1,6 +1,6 @@
 # Modding & Fan-Translation Guide
 
-OpenGuyzware makes fan translations, HD texture packs, and audio mods completely non-destructive—you **never need to repack `.obj.gz`, `RES.DAT`, `resource.dat`, or `.iso` disc images**.
+OpenGuyzware makes fan translations, HD texture packs, and audio mods completely non-destructive—you **never need to repack `.obj.gz`, `RES.DAT`, `resource.dat`, `RESOURCE.DAT`, or `.iso` disc images**.
 
 ---
 
@@ -15,7 +15,7 @@ OpenGuyzware resolves loose overrides per Game ID before falling back to the mou
 
 ```text
 <override_dir>/
-└── <GAME_ID>/                          # e.g. ULJS-00186, ULJS-00358, NPJH-50568, NPJH-50569
+└── <GAME_ID>/                          # e.g. ULJS-00186, ULJS-00358, NPJH-50568, NPJH-50569, BLJS-10238
     ├── translations/                   # Runtime JSON script translation overrides
     │   ├── AKYO_0000A.json
     │   ├── _0000ESS1.json

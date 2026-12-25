@@ -1,0 +1,1367 @@
+use super::*;
+use crate::save::{OreimoDocumentKind, SaveSnapshot};
+use ogw_gfx::{ColorFilterKind, TransitionKind};
+use ogw_motionportrait::MpEmotionLevel;
+use ogw_vfs::MultiDiscMount;
+
+mod gen3;
+mod subsystems;
+
+use crate::save::SaveManager;
+use ogw_audio::{build_synthetic_adx, build_synthetic_afs2};
+use ogw_script::build_synthetic_obj;
+use ogw_vfs::{build_synthetic_gpda, crc32_mpeg2};
+
+pub(super) fn utf16_prefixed(s: &str) -> Vec<u8> {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let mut out = Vec::with_capacity(4 + units.len() * 2);
+    out.extend_from_slice(&(units.len() as u32).to_le_bytes());
+    for u in units {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out
+}
+
+pub(super) fn build_synthetic_gim(width: u16, height: u16) -> Vec<u8> {
+    let pixel_bytes = usize::from(width) * usize::from(height) * 4;
+    let img_data_len = 0x40 + pixel_bytes;
+    let img_chunk_size = 16 + img_data_len;
+    let pic_chunk_size = 16 + img_chunk_size;
+    let root_chunk_size = 16 + pic_chunk_size;
+
+    let mut out = Vec::with_capacity(16 + root_chunk_size);
+    out.extend_from_slice(b"MIG.00.1PSP\0\0\0\0\0");
+
+    let push_chunk = |buf: &mut Vec<u8>, ctype: u16, next: u32, child: u32, data: u32| {
+        buf.extend_from_slice(&ctype.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&next.to_le_bytes());
+        buf.extend_from_slice(&child.to_le_bytes());
+        buf.extend_from_slice(&data.to_le_bytes());
+    };
+
+    push_chunk(&mut out, 0x0002, root_chunk_size as u32, 16, 16);
+    push_chunk(&mut out, 0x0003, pic_chunk_size as u32, 16, 16);
+    push_chunk(
+        &mut out,
+        0x0004,
+        img_chunk_size as u32,
+        img_chunk_size as u32,
+        16,
+    );
+
+    let mut hdr = [0u8; 0x40];
+    hdr[0x00..0x02].copy_from_slice(&48u16.to_le_bytes());
+    hdr[0x04..0x06].copy_from_slice(&3u16.to_le_bytes()); // RGBA8888
+    hdr[0x06..0x08].copy_from_slice(&0u16.to_le_bytes()); // Linear
+    hdr[0x08..0x0A].copy_from_slice(&width.to_le_bytes());
+    hdr[0x0A..0x0C].copy_from_slice(&height.to_le_bytes());
+    hdr[0x0C..0x0E].copy_from_slice(&32u16.to_le_bytes());
+    hdr[0x0E..0x10].copy_from_slice(&4u16.to_le_bytes());
+    hdr[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
+    hdr[0x12..0x14].copy_from_slice(&2u16.to_le_bytes());
+    hdr[0x18..0x1C].copy_from_slice(&0x30u32.to_le_bytes());
+    hdr[0x1C..0x20].copy_from_slice(&0x40u32.to_le_bytes());
+    hdr[0x20..0x24].copy_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    hdr[0x2A..0x2C].copy_from_slice(&1u16.to_le_bytes());
+    hdr[0x2E..0x30].copy_from_slice(&1u16.to_le_bytes());
+    hdr[0x30..0x34].copy_from_slice(&0x40u32.to_le_bytes());
+    out.extend_from_slice(&hdr);
+
+    for _ in 0..(usize::from(width) * usize::from(height)) {
+        out.extend_from_slice(&[64, 128, 220, 255]);
+    }
+    out
+}
+
+#[test]
+fn drives_synthetic_scene_with_layers_portraits_lipsync_audio_choices_and_saves() {
+    let unique = format!(
+        "ogw_scene_runtime_test_{}_{}",
+        std::process::id(),
+        SaveSnapshot::now_unix()
+    );
+    let root = std::env::temp_dir().join(&unique);
+    let save_dir = std::env::temp_dir().join(format!("{unique}_saves"));
+    std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+    std::fs::create_dir_all(root.join("PSP_GAME/INSDIR")).unwrap();
+    std::fs::write(
+        root.join("UMD_DATA.BIN"),
+        b"NPJH-50568|0000000000000000|0001|G             |",
+    )
+    .unwrap();
+
+    // Build synthetic GIMs for BG0 and Portrait slot 0 (2-layer GPDA bundle)
+    let bg_gim = build_synthetic_gim(16, 16);
+    let chara_layer0 = build_synthetic_gim(8, 8);
+    let chara_layer1 = build_synthetic_gim(8, 8);
+    let chara_bundle =
+        build_synthetic_gpda(&[("00.gim", &chara_layer0), ("01.gim", &chara_layer1)]);
+
+    // Build synthetic CRI AWB banks wrapping ADX tracks
+    let pcm = vec![1000i16; 128];
+    let adx = build_synthetic_adx(
+        &pcm,
+        1,
+        44100,
+        Some(ogw_audio::LoopPoints {
+            start_sample: 32,
+            end_sample: 96,
+        }),
+        0,
+    );
+    let bgm_awb = build_synthetic_afs2(&[(0, &adx)], 32);
+    let se_awb = build_synthetic_afs2(&[(0, &adx)], 32);
+    let voice_awb = build_synthetic_afs2(&[(0, &adx)], 32);
+    std::fs::write(root.join("PSP_GAME/USRDIR/bgm.awb"), &bgm_awb).unwrap();
+    std::fs::write(root.join("PSP_GAME/USRDIR/se.awb"), &se_awb).unwrap();
+    std::fs::write(root.join("PSP_GAME/USRDIR/voice.awb"), &voice_awb).unwrap();
+
+    // Build script #0:
+    // [0] BG_SET img=0 alpha=0->255 dur=500ms
+    // [1] CHARA_POS slot=0 (240, 10)
+    // [2] CHARA_SHOW slot=0 alpha=0->255 dur=500ms
+    // [3] BGM_PLAY track=0 vol=80
+    // [4] SE_PLAY id=0 vol=100
+    // [5] MSG voice=0 spk=0 "桐乃「テスト《漢字：かんじ》」"
+    // [6] CHOICE ("Go" -> @7, "End" -> @8)
+    // [7] MOVIE "OP.pmf" skippable=true
+    // [8] RETURN
+    let mut bg_cmd = Vec::new();
+    for w in [0i32, 0, 255, 500, 0, 100] {
+        bg_cmd.extend_from_slice(&w.to_le_bytes());
+    }
+    let mut c_pos = Vec::new();
+    c_pos.extend_from_slice(&0u16.to_le_bytes());
+    c_pos.extend_from_slice(&240i16.to_le_bytes());
+    c_pos.extend_from_slice(&10i16.to_le_bytes());
+    let mut c_show = Vec::new();
+    c_show.extend_from_slice(&0u16.to_le_bytes());
+    c_show.extend_from_slice(&0u32.to_le_bytes());
+    c_show.extend_from_slice(&255u32.to_le_bytes());
+    c_show.extend_from_slice(&500u32.to_le_bytes());
+    c_show.extend_from_slice(&1u32.to_le_bytes());
+    let mut bgm_play = Vec::new();
+    bgm_play.extend_from_slice(&0i32.to_le_bytes());
+    bgm_play.extend_from_slice(&80i32.to_le_bytes());
+    let mut se_play = Vec::new();
+    se_play.extend_from_slice(&0i32.to_le_bytes());
+    se_play.extend_from_slice(&100i32.to_le_bytes());
+    let mut msg = vec![0u8];
+    msg.extend_from_slice(&0i16.to_le_bytes());
+    msg.extend_from_slice(&0i16.to_le_bytes());
+    msg.extend_from_slice(&utf16_prefixed("桐乃「テスト《漢字：かんじ》」"));
+    let mut choice = Vec::new();
+    choice.extend_from_slice(&2u32.to_le_bytes());
+    choice.extend_from_slice(&7u32.to_le_bytes());
+    choice.extend_from_slice(&utf16_prefixed("Go"));
+    choice.extend_from_slice(&0u32.to_le_bytes());
+    choice.extend_from_slice(&8u32.to_le_bytes());
+    choice.extend_from_slice(&utf16_prefixed("End"));
+    choice.extend_from_slice(&0u32.to_le_bytes());
+    let mut movie = utf16_prefixed("OP.pmf");
+    movie.extend_from_slice(&1u32.to_le_bytes());
+
+    let obj_bytes = build_synthetic_obj(
+        "2012/01/01 00:00:00",
+        &[
+            (204, &bg_cmd),
+            (501, &c_pos),
+            (500, &c_show),
+            (600, &bgm_play),
+            (604, &se_play),
+            (100, &msg),
+            (103, &choice),
+            (706, &movie),
+            (705, &[0; 4]),
+        ],
+    );
+    let vp_bytes = build_synthetic_gpda(&[("TEST_0000.wav.vol", b"1000,1110")]);
+
+    // Pack into INSDIR/RES.DAT
+    let mut archive = vec![0u8; 32768];
+    archive[2048..2048 + bg_gim.len()].copy_from_slice(&bg_gim);
+    archive[4096..4096 + chara_bundle.len()].copy_from_slice(&chara_bundle);
+    archive[16384..16384 + obj_bytes.len()].copy_from_slice(&obj_bytes);
+    archive[24576..24576 + vp_bytes.len()].copy_from_slice(&vp_bytes);
+    std::fs::write(root.join("PSP_GAME/INSDIR/RES.DAT"), &archive).unwrap();
+
+    let sm_text = format!(
+        "res.dat 0 32768 0 0 3 \r\n\
+         \timage_bg 2048 2048 0 0 1 \r\n\
+         \t\tBG00A.gim 2048 {} {} \r\n\
+         \timage_charactor 4096 12288 0 0 1 \r\n\
+         \t\tKI_00.gim 4096 {} {} \r\n\
+         \tscript 16384 16384 0 0 1 \r\n\
+         \t\tAASTARTPOINT 16384 16384 0 0 1 \r\n\
+         \t\t\t000 16384 16384 0 0 2 \r\n\
+         \t\t\t\t000scriptAASTARTPOINT.obj.gz 16384 {} {} \r\n\
+         \t\t\t\t001voicepack.gz 24576 {} {} \r\n",
+        bg_gim.len(),
+        crc32_mpeg2(&bg_gim),
+        chara_bundle.len(),
+        crc32_mpeg2(&chara_bundle),
+        obj_bytes.len(),
+        crc32_mpeg2(&obj_bytes),
+        vp_bytes.len(),
+        crc32_mpeg2(&vp_bytes),
+    );
+    let sm_gpda = build_synthetic_gpda(&[("res.map.gz", sm_text.as_bytes())]);
+    let text_gpda = build_synthetic_gpda(&[
+        ("scriptname.txt", b"AASTARTPOINT.txt\r\n"),
+        ("selist.txt", b"SE000.hca\r\n"),
+    ]);
+    let mut z1 = Vec::new();
+    z1.extend_from_slice(&1u32.to_le_bytes());
+    z1.extend_from_slice(&9u32.to_le_bytes());
+    let mut z2 = Vec::new();
+    z2.extend_from_slice(&1u32.to_le_bytes());
+    z2.extend_from_slice(&0u32.to_le_bytes());
+    z2.extend_from_slice(&6u32.to_le_bytes());
+    z2.extend_from_slice(&0u32.to_le_bytes());
+    let mut z3 = Vec::new();
+    z3.extend_from_slice(&1u32.to_le_bytes());
+    z3.extend_from_slice(&0u32.to_le_bytes());
+    z3.extend_from_slice(&5u32.to_le_bytes());
+    let script_gpda = build_synthetic_gpda(&[("zz1.tmp", &z1), ("zz2.tmp", &z2), ("zz3.tmp", &z3)]);
+    let first_dat = build_synthetic_gpda(&[
+        ("seekmap", &sm_gpda),
+        ("text", &text_gpda),
+        ("script", &script_gpda),
+    ]);
+    std::fs::write(root.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+
+    let vfs = MountedVfs::open(&root).unwrap();
+    let mut rt = SceneRuntime::open(vfs, None).unwrap();
+    rt.set_verify_audio_headers(true);
+
+    // Step frame 1: lands on Dialogue #5
+    rt.update(0.1).unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+    assert_eq!(rt.state().stats.bg_resolved, 1);
+    assert_eq!(rt.state().stats.portrait_resolved, 1);
+    assert_eq!(rt.state().stats.bgm_headers_ok, 1);
+    assert_eq!(rt.state().stats.se_headers_ok, 1);
+    assert_eq!(rt.state().stats.voice_headers_ok, 1);
+    assert_eq!(rt.state().stats.voicepack_entries_synced, 1);
+    assert!(rt.state().stats.resolution_errors.is_empty());
+
+    // Typewriter & fade interpolation + VoicePack lip-sync (step in <=0.1s frames per dt clamp)
+    for _ in 0..3 {
+        rt.update(0.1).unwrap();
+    }
+    assert!(rt.state().portraits.get(&0).unwrap().mouth_open > 0.5);
+    assert!(rt.state().layers.get(&LayerSlot::Background).unwrap().alpha > 0.4);
+
+    // First advance finishes typewriter, second advances to Choice #6
+    rt.advance().unwrap();
+    if *rt.block() == RuntimeBlock::Dialogue {
+        rt.advance().unwrap();
+    }
+    assert_eq!(*rt.block(), RuntimeBlock::Choice);
+
+    // Save snapshot at Choice, reload via SaveManager, and verify round-trip
+    let mgr = SaveManager::new(&save_dir);
+    let snap = rt.save_snapshot();
+    mgr.save_slot(0, &snap).unwrap();
+    let loaded = mgr.load_slot(0).unwrap();
+    assert_eq!(loaded.vm_state, snap.vm_state);
+    rt.restore_snapshot(loaded).unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Choice);
+
+    // Choose option 0 -> Movie "OP.pmf" -> skip -> Halted
+    rt.choose(0).unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Movie);
+    assert_eq!(rt.state().movie.as_ref().unwrap().filename, "OP.pmf");
+    rt.skip_movie().unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Halted);
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+#[test]
+fn drives_synthetic_op1500_live2d_scene_with_motion_lipsync_and_save_restore() {
+    let unique = format!(
+        "ogw_live2d_scene_test_{}_{}",
+        std::process::id(),
+        SaveSnapshot::now_unix()
+    );
+    let root = std::env::temp_dir().join(&unique);
+    let save_dir = std::env::temp_dir().join(format!("{unique}_saves"));
+    std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+    std::fs::create_dir_all(root.join("PSP_GAME/INSDIR")).unwrap();
+    std::fs::write(
+        root.join("UMD_DATA.BIN"),
+        b"NPJH-50569|0000000000000000|0002|G             |",
+    )
+    .unwrap();
+    let bgm_awb = build_synthetic_afs2(&[(0, b"HCA\0")], 32);
+    std::fs::write(root.join("PSP_GAME/USRDIR/bgm.awb"), &bgm_awb).unwrap();
+
+    let moc_bytes = ogw_live2d::build_synthetic_moc(1280, 1380, ogw_live2d::BlendMode::Alpha);
+    let mtn_bytes = b"# Live2D Animator Motion Data\r\n$fps=30\r\nPARAM_ANGLE_X=0,10,20,30\r\nPARAM_ANGLE_Z=0,5,10,15\r\n";
+    let tex_gim = build_synthetic_gim(16, 16);
+
+    let build_l2d_cmd = |sub: u32, slot: u32, words: &[u32]| -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&sub.to_le_bytes());
+        v.extend_from_slice(&slot.to_le_bytes());
+        for &w in words {
+            v.extend_from_slice(&w.to_le_bytes());
+        }
+        v
+    };
+
+    let load_cmd = build_l2d_cmd(2, 1, &[0, 1, 1, 0]);
+    let pivot_cmd = build_l2d_cmd(14, 0, &[640.0f32.to_bits(), 690.0f32.to_bits()]);
+    let scale_cmd = build_l2d_cmd(13, 0, &[0.32f32.to_bits(), 0.32f32.to_bits(), 0]);
+    let pos_cmd = build_l2d_cmd(12, 0, &[240.0f32.to_bits(), 100.0f32.to_bits(), 0]);
+    let idle_cmd = build_l2d_cmd(16, 0, &[0]);
+    let expr_cmd = build_l2d_cmd(6, 0, &[1, 1.0f32.to_bits()]);
+    let tint_cmd = build_l2d_cmd(21, 0, &[255, 200, 220, 255]);
+    let show_cmd = build_l2d_cmd(3, 0, &[1]);
+    let mut msg = vec![0u8];
+    msg.extend_from_slice(&0i16.to_le_bytes());
+    msg.extend_from_slice(&200i16.to_le_bytes()); // Oreimo 2 D2 speaker 200 -> Live2D slot 0
+    msg.extend_from_slice(&utf16_prefixed("桐乃「Live2Dテスト！」"));
+
+    let obj_bytes = build_synthetic_obj(
+        "2012/05/17 00:00:00",
+        &[
+            (1500, &load_cmd),
+            (1500, &pivot_cmd),
+            (1500, &scale_cmd),
+            (1500, &pos_cmd),
+            (1500, &idle_cmd),
+            (1500, &expr_cmd),
+            (1500, &tint_cmd),
+            (1500, &show_cmd),
+            (100, &msg),
+            (705, &[0; 4]),
+        ],
+    );
+    let vp_bytes = build_synthetic_gpda(&[("L2D_0000.wav.vol", b"1000,1111")]);
+
+    let mut archive = vec![0u8; 65536];
+    archive[2048..2048 + moc_bytes.len()].copy_from_slice(&moc_bytes);
+    archive[8192..8192 + mtn_bytes.len()].copy_from_slice(mtn_bytes);
+    archive[12288..12288 + tex_gim.len()].copy_from_slice(&tex_gim);
+    archive[16384..16384 + obj_bytes.len()].copy_from_slice(&obj_bytes);
+    archive[24576..24576 + vp_bytes.len()].copy_from_slice(&vp_bytes);
+    std::fs::write(root.join("PSP_GAME/INSDIR/RES.DAT"), &archive).unwrap();
+
+    let sm_text = format!(
+        "res.dat 0 65536 0 0 2 \r\n\
+         \tlive2d 2048 14336 0 0 3 \r\n\
+         \t\tlive2d_model 2048 6144 0 0 1 \r\n\
+         \t\t\ttest.moc 2048 {} {} \r\n\
+         \t\tlive2d_motion 8192 4096 0 0 1 \r\n\
+         \t\t\tidle.mtn 8192 {} {} \r\n\
+         \t\tlive2d_texture 12288 4096 0 0 1 \r\n\
+         \t\t\ttex0.gim 12288 {} {} \r\n\
+         \tscript 16384 16384 0 0 1 \r\n\
+         \t\tAASTARTPOINT 16384 16384 0 0 1 \r\n\
+         \t\t\t000 16384 16384 0 0 2 \r\n\
+         \t\t\t\t000scriptAASTARTPOINT.obj.gz 16384 {} {} \r\n\
+         \t\t\t\t001voicepack.gz 24576 {} {} \r\n",
+        moc_bytes.len(),
+        crc32_mpeg2(&moc_bytes),
+        mtn_bytes.len(),
+        crc32_mpeg2(mtn_bytes),
+        tex_gim.len(),
+        crc32_mpeg2(&tex_gim),
+        obj_bytes.len(),
+        crc32_mpeg2(&obj_bytes),
+        vp_bytes.len(),
+        crc32_mpeg2(&vp_bytes),
+    );
+    let sm_gpda = build_synthetic_gpda(&[("res.map.gz", sm_text.as_bytes())]);
+    let text_gpda = build_synthetic_gpda(&[("scriptname.txt", b"AASTARTPOINT.txt\r\n")]);
+    let mut z1 = Vec::new();
+    z1.extend_from_slice(&1u32.to_le_bytes());
+    z1.extend_from_slice(&10u32.to_le_bytes());
+    let mut z2 = Vec::new();
+    z2.extend_from_slice(&0u32.to_le_bytes());
+    let mut z3 = Vec::new();
+    z3.extend_from_slice(&1u32.to_le_bytes());
+    z3.extend_from_slice(&0u32.to_le_bytes());
+    z3.extend_from_slice(&8u32.to_le_bytes());
+    let script_gpda = build_synthetic_gpda(&[("zz1.tmp", &z1), ("zz2.tmp", &z2), ("zz3.tmp", &z3)]);
+    let first_dat = build_synthetic_gpda(&[
+        ("seekmap", &sm_gpda),
+        ("text", &text_gpda),
+        ("script", &script_gpda),
+    ]);
+    std::fs::write(root.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+
+    let vfs = MountedVfs::open(&root).unwrap();
+    let mut rt = SceneRuntime::open(vfs, None).unwrap();
+    rt.set_verify_audio_headers(true);
+
+    rt.update(0.1).unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+    assert_eq!(rt.state().stats.live2d_models_loaded, 1);
+    assert_eq!(rt.state().stats.live2d_motions_loaded, 1);
+    assert_eq!(rt.state().stats.live2d_textures_loaded, 1);
+    assert_eq!(rt.state().stats.live2d_commands_handled, 8);
+    assert!(rt.state().stats.resolution_errors.is_empty());
+
+    rt.update(0.1).unwrap();
+    assert!(rt.state().stats.live2d_meshes_evaluated >= 2);
+    let actor = rt.state().live2d_portraits.get(&0).unwrap();
+    assert!(actor.visible);
+    assert!(actor.instance.mouth_open() > 0.5);
+    assert!((actor.tint[1] - 200.0 / 255.0).abs() < 1e-3);
+
+    // Verify SaveManager JSON snapshot persists & restores Live2D actor cleanly
+    let mgr = SaveManager::new(&save_dir);
+    let snap = rt.save_snapshot();
+    assert_eq!(snap.live2d_portraits.len(), 1);
+    mgr.save_slot(0, &snap).unwrap();
+    let loaded = mgr.load_slot(0).unwrap();
+    assert_eq!(loaded, snap);
+    rt.restore_snapshot(loaded).unwrap();
+    assert!(rt.state().live2d_portraits.contains_key(&0));
+    assert!(rt.state().live2d_portraits.get(&0).unwrap().visible);
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+#[test]
+fn drives_synthetic_op8xx_motionportrait_scene_with_lipsync_and_save_restore() {
+    let unique = format!(
+        "ogw_mp_scene_test_{}_{}",
+        std::process::id(),
+        SaveSnapshot::now_unix()
+    );
+    let root = std::env::temp_dir().join(&unique);
+    let save_dir = std::env::temp_dir().join(format!("{unique}_saves"));
+    std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+    std::fs::write(
+        root.join("UMD_DATA.BIN"),
+        b"ULJS-00186|0000000000000000|0001|G             |",
+    )
+    .unwrap();
+
+    let face_dat = ogw_motionportrait::build_synthetic_itom();
+    let zmap_dat = ogw_motionportrait::build_synthetic_zmap();
+    let cl_dat = b"backhair.gim,,,,\r\nbody01.gim,,,,\r\n,,,,\r\n,,,,\r\nmayu01s.gim,,,,\r\n,,,,\r\nmayu01.gim,,,,\r\nkuti011.gim,kuti012.gim,kuti013.gim,,\r\nhoho.gim,,,,\r\n";
+    let face_gim = build_synthetic_gim(16, 16);
+    let kuti_gim = build_synthetic_gim(8, 8);
+
+    let pack_i32 =
+        |vals: &[i32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let pack_i16 =
+        |vals: &[i16]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let pack_f32_i32 = |fs: &[f32], is: &[i32]| -> Vec<u8> {
+        let mut v: Vec<u8> = fs.iter().flat_map(|x| x.to_le_bytes()).collect();
+        v.extend(is.iter().flat_map(|x| x.to_le_bytes()));
+        v
+    };
+
+    let op816 = pack_i32(&[1500, 3500, 35]);
+    let op815 = pack_f32_i32(&[0.8, 0.5, 2.0], &[]);
+    let op821 = pack_f32_i32(&[0.01, 0.01], &[]);
+    let op800 = pack_i16(&[16, 6, 0, 40, 0, -88, -1, 400, 0, 400]);
+    let op807 = pack_i32(&[0]);
+    let op822 = pack_i32(&[255]);
+    let op820 = pack_i32(&[0]);
+    let op813 = pack_f32_i32(&[-1.5, 1.0, 2.0], &[200, 1]);
+    let op811 = pack_f32_i32(&[0.02, -0.01, 0.02, -0.01], &[200, 1]);
+    let op805 = pack_i32(&[0]);
+    // Gen 1.1 OP 100 dialogue: i16 voice_id, i16 speaker_id, utf16_prefixed
+    let mut msg = Vec::new();
+    msg.extend_from_slice(&0i16.to_le_bytes());
+    msg.extend_from_slice(&1i16.to_le_bytes());
+    msg.extend_from_slice(&utf16_prefixed("大河「モーションポートレートテスト！」"));
+
+    let obj_bytes = build_synthetic_obj(
+        "2009/03/23 00:00:00",
+        &[
+            (816, &op816),
+            (815, &op815),
+            (821, &op821),
+            (800, &op800),
+            (807, &op807),
+            (822, &op822),
+            (820, &op820),
+            (813, &op813),
+            (811, &op811),
+            (805, &op805),
+            (100, &msg),
+            (705, &[0; 4]),
+        ],
+    );
+    let vp_bytes = build_synthetic_gpda(&[("", b"1000,1111")]);
+
+    let mut archive = vec![0u8; 98304];
+    archive[2048..2048 + obj_bytes.len()].copy_from_slice(&obj_bytes);
+    archive[8192..8192 + vp_bytes.len()].copy_from_slice(&vp_bytes);
+    archive[16384..16384 + face_dat.len()].copy_from_slice(&face_dat);
+    archive[36864..36864 + zmap_dat.len()].copy_from_slice(&zmap_dat);
+    archive[53248..53248 + cl_dat.len()].copy_from_slice(cl_dat);
+    archive[57344..57344 + face_gim.len()].copy_from_slice(&face_gim);
+    archive[61440..61440 + kuti_gim.len()].copy_from_slice(&kuti_gim);
+    std::fs::write(root.join("PSP_GAME/USRDIR/resource.dat"), &archive).unwrap();
+
+    let sm_text = format!(
+        "resource.dat 0 98304 0 0 1 \r\n\
+         \tscript.dat 2048 96256 0 0 1 \r\n\
+         \t\t_MP_TIG1.dat 2048 96256 0 0 1 \r\n\
+         \t\t\t_MP_TIG1.dat 2048 96256 0 0 3 \r\n\
+         \t\t\t\t_MP_TIG1.obj.gz 2048 {} {} \r\n\
+         \t\t\t\t_MP_TIG1.dat.gz 8192 {} {} \r\n\
+         \t\t\t\t_MP_TIG1.dat 16384 65536 0 0 1 \r\n\
+         \t\t\t\t\tMP_TAIGA03.dat 16384 65536 0 0 5 \r\n\
+         \t\t\t\t\t\tface.dat 16384 {} {} \r\n\
+         \t\t\t\t\t\tzmap.dat 36864 {} {} \r\n\
+         \t\t\t\t\t\tchangelist.dat 53248 {} {} \r\n\
+         \t\t\t\t\t\tbase.dat 57344 4096 0 0 1 \r\n\
+         \t\t\t\t\t\t\tface.gim.gz 57344 {} {} \r\n\
+         \t\t\t\t\t\tlayer.dat 61440 4096 0 0 1 \r\n\
+         \t\t\t\t\t\t\tkuti013.gim.gz 61440 {} {} \r\n",
+        obj_bytes.len(),
+        crc32_mpeg2(&obj_bytes),
+        vp_bytes.len(),
+        crc32_mpeg2(&vp_bytes),
+        face_dat.len(),
+        crc32_mpeg2(&face_dat),
+        zmap_dat.len(),
+        crc32_mpeg2(&zmap_dat),
+        cl_dat.len(),
+        crc32_mpeg2(cl_dat),
+        face_gim.len(),
+        crc32_mpeg2(&face_gim),
+        kuti_gim.len(),
+        crc32_mpeg2(&kuti_gim),
+    );
+    let text_gpda = build_synthetic_gpda(&[
+        ("scriptlist.txt.gz", b"_MP_TIG1\r\n"),
+        ("scriptname.txt.gz", b"_MP_TIG1.txt\r\n"),
+    ]);
+    let mut z1 = Vec::new();
+    z1.extend_from_slice(&1u32.to_le_bytes());
+    z1.extend_from_slice(&12u32.to_le_bytes());
+    let mut z2 = Vec::new();
+    z2.extend_from_slice(&0u32.to_le_bytes());
+    let mut z3 = Vec::new();
+    z3.extend_from_slice(&1u32.to_le_bytes());
+    z3.extend_from_slice(&0u32.to_le_bytes());
+    z3.extend_from_slice(&10u32.to_le_bytes());
+    let script_gpda = build_synthetic_gpda(&[("zz1.tmp", &z1), ("zz2.tmp", &z2), ("zz3.tmp", &z3)]);
+    let first_dat = build_synthetic_gpda(&[
+        ("seekmap.dat", sm_text.as_bytes()),
+        ("text.dat", &text_gpda),
+        ("script.dat", &script_gpda),
+    ]);
+    std::fs::write(root.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+
+    let vfs = MountedVfs::open(&root).unwrap();
+    let mut rt = SceneRuntime::open(vfs, Some("_MP_TIG1")).unwrap();
+    rt.set_verify_audio_headers(true);
+
+    rt.update(0.1).unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+    assert_eq!(rt.state().stats.mp_models_loaded, 1);
+    assert_eq!(rt.state().stats.mp_textures_loaded, 2);
+    assert_eq!(rt.state().stats.mp_commands_handled, 10);
+    assert!(rt.state().stats.resolution_errors.is_empty());
+
+    for _ in 0..3 {
+        rt.update(0.1).unwrap();
+    }
+    assert!(rt.state().stats.mp_meshes_evaluated >= 2);
+    let mp = rt.state().motion_portrait.as_ref().unwrap();
+    assert!(mp.instance.visible);
+    assert!(mp.in_interactive_block);
+    assert!(mp.instance.mouth_open > 0.5);
+    assert_eq!(mp.instance.blink_min_ms, 1500);
+    assert!((mp.instance.head_pose[0] + 1.5).abs() < 0.05);
+
+    let mgr = SaveManager::new(&save_dir);
+    let snap = rt.save_snapshot();
+    assert!(snap.motion_portrait.is_some());
+    mgr.save_slot(0, &snap).unwrap();
+    let loaded = mgr.load_slot(0).unwrap();
+    assert_eq!(loaded, snap);
+    rt.restore_snapshot(loaded).unwrap();
+    let restored = rt.state().motion_portrait.as_ref().unwrap();
+    assert_eq!(restored.bundle_name, "MP_TAIGA03");
+    assert!(restored.instance.visible);
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+#[test]
+fn drives_toradora_op803_topic_emotion_routing_location_and_inventory() {
+    let unique = format!(
+        "ogw_td_m6_test_{}_{}",
+        std::process::id(),
+        SaveSnapshot::now_unix()
+    );
+    let root = std::env::temp_dir().join(&unique);
+    let save_dir = std::env::temp_dir().join(format!("{unique}_saves"));
+    std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+    std::fs::write(
+        root.join("UMD_DATA.BIN"),
+        b"ULJS-00186|0000000000000000|0001|G             |",
+    )
+    .unwrap();
+
+    let face_dat = ogw_motionportrait::build_synthetic_itom();
+    let zmap_dat = ogw_motionportrait::build_synthetic_zmap();
+    let cl_dat = b"backhair.gim,,,,\r\nbody01.gim,,,,\r\n,,,,\r\n,,,,\r\n,,,,\r\n,,,,\r\n,,,,\r\nkuti011.gim,,,,\r\n,,,,\r\n";
+    let face_gim = build_synthetic_gim(16, 16);
+
+    // Build mptable.dat (taiga.csv: index 0 = 喜① [slot 0], index 1 = 怒② [slot 3])
+    let (taiga_csv, _, _) = encoding_rs::SHIFT_JIS.encode("喜①\r\n怒②\r\n哀①\r\n楽②\r\n");
+    let mptable_gpda = build_synthetic_gpda(&[("taiga.csv", taiga_csv.as_ref())]);
+
+    let (place_sjis, _, _) =
+        encoding_rs::SHIFT_JIS.encode("BG007,２年Ｃ組教室,360,150,120,30,\r\n");
+    let (item_sjis, _, _) = encoding_rs::SHIFT_JIS.encode("木刀,手乗りタイガーの愛用品\r\n");
+
+    let pack_i32 =
+        |vals: &[i32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let pack_i16 =
+        |vals: &[i16]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+
+    // OP 803: slot=0, entry_count=2, title="見つめる"
+    // Option 0 ("熱く見つめる"): slot 0 (喜①) -> @9, slot 3 (怒②) -> @10
+    // Option 1 ("そっと見つめる"): slot 0 (喜①) -> @9, slot 3 (怒②) -> @10
+    let mut op803 = Vec::new();
+    op803.extend_from_slice(&0u32.to_le_bytes());
+    op803.extend_from_slice(&2u32.to_le_bytes());
+    op803.extend_from_slice(&utf16_prefixed("見つめる"));
+    for label in ["熱く見つめる", "そっと見つめる"] {
+        op803.extend_from_slice(&utf16_prefixed(label));
+        op803.extend_from_slice(&0u32.to_le_bytes()); // flag
+        let targets: [u32; 8] = [9, 9, 9, 10, 9, 9, 9, 9];
+        for t in targets {
+            op803.extend_from_slice(&t.to_le_bytes());
+        }
+    }
+
+    let op1004 = pack_i32(&[1, 12, 30]); // Calendar 12/30
+    let op713 = pack_i32(&[0]); // Place index 0 -> ２年Ｃ組教室
+    let op712 = pack_i16(&[1, 10, 20, -1, -1, -1]); // Multi-speaker mask
+    let op904 = utf16_prefixed("D_ITM_000"); // Acquire item #0 (木刀)
+    let mut op1102 = utf16_prefixed("駅前");
+    op1102.extend_from_slice(&144i32.to_le_bytes());
+    op1102.extend_from_slice(&82i32.to_le_bytes());
+    let op1100 = pack_i32(&[0]);
+    let op800 = pack_i16(&[16, 1, 0, 40, 0, -88, -1, 400, 0, 400]); // MP_TAIGA03
+    let op804 = pack_i32(&[1, 0]); // Present slot 0
+
+    let mut msg_joy = Vec::new();
+    msg_joy.extend_from_slice(&(-1i16).to_le_bytes());
+    msg_joy.extend_from_slice(&(-1i16).to_le_bytes());
+    msg_joy.extend_from_slice(&utf16_prefixed("大河「喜①ルート！」"));
+
+    let mut msg_anger = Vec::new();
+    msg_anger.extend_from_slice(&(-1i16).to_le_bytes());
+    msg_anger.extend_from_slice(&(-1i16).to_le_bytes());
+    msg_anger.extend_from_slice(&utf16_prefixed("大河「怒②ルート！」"));
+
+    let obj_bytes = build_synthetic_obj(
+        "2009/03/23 00:00:00",
+        &[
+            (803, &op803),     // 0
+            (1004, &op1004),   // 1
+            (713, &op713),     // 2
+            (712, &op712),     // 3
+            (904, &op904),     // 4
+            (1102, &op1102),   // 5
+            (1100, &op1100),   // 6
+            (800, &op800),     // 7
+            (804, &op804),     // 8 -> yields MpTopicMenu!
+            (100, &msg_joy),   // 9
+            (100, &msg_anger), // 10
+            (705, &[0; 4]),    // 11
+        ],
+    );
+    let vp_bytes = build_synthetic_gpda(&[]);
+
+    let mut archive = vec![0u8; 98304];
+    archive[2048..2048 + obj_bytes.len()].copy_from_slice(&obj_bytes);
+    archive[8192..8192 + vp_bytes.len()].copy_from_slice(&vp_bytes);
+    archive[16384..16384 + face_dat.len()].copy_from_slice(&face_dat);
+    archive[36864..36864 + zmap_dat.len()].copy_from_slice(&zmap_dat);
+    archive[53248..53248 + cl_dat.len()].copy_from_slice(cl_dat);
+    archive[57344..57344 + face_gim.len()].copy_from_slice(&face_gim);
+    std::fs::write(root.join("PSP_GAME/USRDIR/resource.dat"), &archive).unwrap();
+
+    let sm_text = format!(
+        "resource.dat 0 98304 0 0 1 \r\n\
+         \tscript.dat 2048 96256 0 0 1 \r\n\
+         \t\t_MP_TIG1.dat 2048 96256 0 0 1 \r\n\
+         \t\t\t_MP_TIG1.dat 2048 96256 0 0 3 \r\n\
+         \t\t\t\t_MP_TIG1.obj.gz 2048 {} {} \r\n\
+         \t\t\t\t_MP_TIG1.dat.gz 8192 {} {} \r\n\
+         \t\t\t\t_MP_TIG1.dat 16384 65536 0 0 1 \r\n\
+         \t\t\t\t\tMP_TAIGA03.dat 16384 65536 0 0 4 \r\n\
+         \t\t\t\t\t\tface.dat 16384 {} {} \r\n\
+         \t\t\t\t\t\tzmap.dat 36864 {} {} \r\n\
+         \t\t\t\t\t\tchangelist.dat 53248 {} {} \r\n\
+         \t\t\t\t\t\tbase.dat 57344 4096 0 0 1 \r\n\
+         \t\t\t\t\t\t\tface.gim.gz 57344 {} {} \r\n",
+        obj_bytes.len(),
+        crc32_mpeg2(&obj_bytes),
+        vp_bytes.len(),
+        crc32_mpeg2(&vp_bytes),
+        face_dat.len(),
+        crc32_mpeg2(&face_dat),
+        zmap_dat.len(),
+        crc32_mpeg2(&zmap_dat),
+        cl_dat.len(),
+        crc32_mpeg2(cl_dat),
+        face_gim.len(),
+        crc32_mpeg2(&face_gim),
+    );
+    let text_gpda = build_synthetic_gpda(&[
+        ("scriptlist.txt.gz", b"_MP_TIG1\r\n"),
+        ("scriptname.txt.gz", b"_MP_TIG1.txt\r\n"),
+        ("placename.txt.gz", place_sjis.as_ref()),
+        ("ItemList.csv.gz", item_sjis.as_ref()),
+        ("mptable.dat.gz", &mptable_gpda),
+    ]);
+    let mut z1 = Vec::new();
+    z1.extend_from_slice(&1u32.to_le_bytes());
+    z1.extend_from_slice(&12u32.to_le_bytes());
+    let z2 = 0u32.to_le_bytes().to_vec();
+    let mut z3 = Vec::new();
+    z3.extend_from_slice(&2u32.to_le_bytes());
+    for insn in [9u32, 10u32] {
+        z3.extend_from_slice(&0u32.to_le_bytes());
+        z3.extend_from_slice(&insn.to_le_bytes());
+    }
+    let script_gpda = build_synthetic_gpda(&[("zz1.tmp", &z1), ("zz2.tmp", &z2), ("zz3.tmp", &z3)]);
+    let first_dat = build_synthetic_gpda(&[
+        ("seekmap.dat", sm_text.as_bytes()),
+        ("text.dat", &text_gpda),
+        ("script.dat", &script_gpda),
+    ]);
+    std::fs::write(root.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+
+    let vfs = MountedVfs::open(&root).unwrap();
+    let mut rt = SceneRuntime::open(vfs, Some("_MP_TIG1")).unwrap();
+    rt.update(0.05).unwrap();
+
+    // Stopped cleanly at OP 804 interactive MotionPortrait topic menu
+    assert_eq!(*rt.block(), RuntimeBlock::MpTopicMenu);
+    assert_eq!(rt.state().calendar_date, Some((1, 12, 30)));
+    assert_eq!(rt.state().active_speaker_slots, vec![10, 20]);
+    assert_eq!(rt.state().inventory.len(), 1);
+    assert_eq!(rt.state().inventory[0].name, "木刀");
+    assert_eq!(rt.state().map_pins.len(), 1);
+    assert_eq!(rt.state().map_pins[0].name, "駅前");
+    assert!(rt.state().map_overlay_active);
+
+    let menu = rt.state().mp_topic_menu.as_ref().unwrap();
+    assert_eq!(menu.character_key, "taiga");
+    assert_eq!(menu.emotion_level, MpEmotionLevel::Joy1);
+    assert_eq!(menu.slots.len(), 1);
+    assert_eq!(menu.slots[0].title, "見つめる");
+
+    // Expand topic 0 and pick intensity option 1 -> state_index(0) + option(1) = 1 -> 怒② (slot 3 -> @10!)
+    rt.expand_mp_topic(0);
+    let jumped = rt.choose_mp_topic_option(0, 1).unwrap();
+    assert_eq!(jumped, 10);
+    assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+    assert!(rt
+        .state()
+        .dialogue
+        .as_ref()
+        .unwrap()
+        .line
+        .plain_text()
+        .contains("怒②ルート"));
+
+    // SaveSnapshot round-trips Toradora location, calendar, map pins, and inventory cleanly
+    let mgr = SaveManager::new(&save_dir);
+    let snap = rt.save_snapshot();
+    mgr.save_slot(0, &snap).unwrap();
+    let loaded = mgr.load_slot(0).unwrap();
+    assert_eq!(loaded.calendar_date, Some((1, 12, 30)));
+    assert_eq!(loaded.inventory.len(), 1);
+    assert_eq!(loaded.inventory[0].name, "木刀");
+    rt.restore_snapshot(loaded).unwrap();
+    assert_eq!(rt.state().inventory[0].name, "木刀");
+    assert_eq!(rt.state().map_pins[0].name, "駅前");
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+#[test]
+fn drives_oreimo_ois_hit_mask_and_op1600_op1700_document_popups() {
+    let unique = format!(
+        "ogw_oreimo_m6_test_{}_{}",
+        std::process::id(),
+        SaveSnapshot::now_unix()
+    );
+    let root = std::env::temp_dir().join(&unique);
+    std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+    std::fs::create_dir_all(root.join("PSP_GAME/INSDIR")).unwrap();
+    std::fs::write(
+        root.join("UMD_DATA.BIN"),
+        b"NPJH-50568|0000000000000000|0001|G             |",
+    )
+    .unwrap();
+    let bgm_awb = build_synthetic_afs2(&[(0, b"HCA\0")], 32);
+    std::fs::write(root.join("PSP_GAME/USRDIR/bgm.awb"), &bgm_awb).unwrap();
+
+    let moc_bytes = ogw_live2d::build_synthetic_moc(1000, 1000, ogw_live2d::BlendMode::Alpha);
+    let tex_gim = build_synthetic_gim(16, 16);
+    let hit_txt = b"0000\r\n0110\r\n0110\r\n0000\r\n";
+
+    let build_l2d_cmd = |sub: u32, slot: u32, words: &[u32]| -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&sub.to_le_bytes());
+        v.extend_from_slice(&slot.to_le_bytes());
+        for &w in words {
+            v.extend_from_slice(&w.to_le_bytes());
+        }
+        v
+    };
+    let load_cmd = build_l2d_cmd(2, 1, &[0, 1, 1, 0]);
+    let pivot_cmd = build_l2d_cmd(14, 0, &[500.0f32.to_bits(), 500.0f32.to_bits()]);
+    let scale_cmd = build_l2d_cmd(13, 0, &[0.20f32.to_bits(), 0.20f32.to_bits(), 0]);
+    let pos_cmd = build_l2d_cmd(12, 0, &[240.0f32.to_bits(), 136.0f32.to_bits(), 0]);
+    let show_cmd = build_l2d_cmd(3, 0, &[1]);
+
+    let ois_mode = [0i32, 63]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect::<Vec<_>>();
+    let doc_open = 0u32.to_le_bytes().to_vec();
+    let mut doc_clue = 2u32.to_le_bytes().to_vec();
+    doc_clue.extend_from_slice(&utf16_prefixed("ＤＶＤの持ち主は桐乃"));
+    let doc_close = 1u32.to_le_bytes().to_vec();
+
+    let mut doc_mail = 2u32.to_le_bytes().to_vec();
+    for s in ["件名テスト", "黒猫", "2010年7月20日", "本文です"] {
+        doc_mail.extend_from_slice(&utf16_prefixed(s));
+    }
+
+    let obj_bytes = build_synthetic_obj(
+        "2012/05/17 00:00:00",
+        &[
+            (1500, &load_cmd),
+            (1500, &pivot_cmd),
+            (1500, &scale_cmd),
+            (1500, &pos_cmd),
+            (1500, &show_cmd),
+            (1300, &ois_mode),
+            (1600, &doc_open),
+            (1600, &doc_clue),
+            (1600, &doc_close),
+            (1700, &doc_open),
+            (1700, &doc_mail),
+            (1700, &doc_close),
+            (705, &[0; 4]),
+        ],
+    );
+    let vp_bytes = build_synthetic_gpda(&[]);
+
+    let mut archive = vec![0u8; 65536];
+    archive[2048..2048 + moc_bytes.len()].copy_from_slice(&moc_bytes);
+    archive[8192..8192 + tex_gim.len()].copy_from_slice(&tex_gim);
+    archive[12288..12288 + hit_txt.len()].copy_from_slice(hit_txt);
+    archive[16384..16384 + obj_bytes.len()].copy_from_slice(&obj_bytes);
+    archive[24576..24576 + vp_bytes.len()].copy_from_slice(&vp_bytes);
+    std::fs::write(root.join("PSP_GAME/INSDIR/RES.DAT"), &archive).unwrap();
+
+    let sm_text = format!(
+        "res.dat 0 65536 0 0 3 \r\n\
+         \tlive2d 2048 10240 0 0 2 \r\n\
+         \t\tlive2d_model 2048 6144 0 0 1 \r\n\
+         \t\t\tkirino.moc 2048 {} {} \r\n\
+         \t\tlive2d_texture 8192 4096 0 0 1 \r\n\
+         \t\t\ttex0.gim 8192 {} {} \r\n\
+         \timage_block 12288 4096 0 0 1 \r\n\
+         \t\tblock_data 12288 4096 0 0 1 \r\n\
+         \t\t\thit00.txt 12288 {} {} \r\n\
+         \tscript 16384 16384 0 0 1 \r\n\
+         \t\tAASTARTPOINT 16384 16384 0 0 1 \r\n\
+         \t\t\t000 16384 16384 0 0 2 \r\n\
+         \t\t\t\t000scriptAASTARTPOINT.obj.gz 16384 {} {} \r\n\
+         \t\t\t\t001voicepack.gz 24576 {} {} \r\n",
+        moc_bytes.len(),
+        crc32_mpeg2(&moc_bytes),
+        tex_gim.len(),
+        crc32_mpeg2(&tex_gim),
+        hit_txt.len(),
+        crc32_mpeg2(hit_txt),
+        obj_bytes.len(),
+        crc32_mpeg2(&obj_bytes),
+        vp_bytes.len(),
+        crc32_mpeg2(&vp_bytes),
+    );
+    let sm_gpda = build_synthetic_gpda(&[("res.map.gz", sm_text.as_bytes())]);
+    let text_gpda = build_synthetic_gpda(&[("scriptname.txt", b"AASTARTPOINT.txt\r\n")]);
+    let mut z1 = Vec::new();
+    z1.extend_from_slice(&1u32.to_le_bytes());
+    z1.extend_from_slice(&13u32.to_le_bytes());
+    let z2 = 0u32.to_le_bytes().to_vec();
+    let z3 = 0u32.to_le_bytes().to_vec();
+    let script_gpda = build_synthetic_gpda(&[("zz1.tmp", &z1), ("zz2.tmp", &z2), ("zz3.tmp", &z3)]);
+    let first_dat = build_synthetic_gpda(&[
+        ("seekmap", &sm_gpda),
+        ("text", &text_gpda),
+        ("script", &script_gpda),
+    ]);
+    std::fs::write(root.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+
+    let vfs = MountedVfs::open(&root).unwrap();
+    let mut rt = SceneRuntime::open(vfs, None).unwrap();
+
+    // Step 1: stops at OP 1600 Clue popup
+    rt.update(0.05).unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::DocumentPopup);
+    assert!(rt.state().ois_active);
+    let popup = rt.state().document_popup.as_ref().unwrap();
+    assert!(popup.visible);
+    assert_eq!(popup.kind, OreimoDocumentKind::ClueChat);
+    assert_eq!(popup.lines, vec!["ＤＶＤの持ち主は桐乃"]);
+
+    // Test Live2D hit*.txt hit-testing: center (240, 136) maps to (u=0.5, v=0.5) -> HIT!
+    let hit = rt.hit_test_live2d_virtual(240.0, 136.0).unwrap();
+    assert_eq!(hit.mask_name, "hit00.txt");
+    assert_eq!(hit.zone_index, 0);
+    assert!(rt.state().live2d_portraits.get(&0).unwrap().blush);
+    // Edge corner (145, 45) maps to (u~0.025, v~0.045) -> MISS!
+    assert!(rt.hit_test_live2d_virtual(145.0, 45.0).is_none());
+
+    // Advance past Clue popup -> OP 1700 Mail/BBS popup
+    rt.advance().unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::DocumentPopup);
+    let mail = rt.state().document_popup.as_ref().unwrap();
+    assert!(mail.visible);
+    assert_eq!(mail.kind, OreimoDocumentKind::MailBbs);
+    assert_eq!(mail.title.as_deref(), Some("件名テスト"));
+    assert_eq!(mail.author.as_deref(), Some("黒猫"));
+    assert_eq!(mail.date.as_deref(), Some("2010年7月20日"));
+    assert_eq!(mail.lines, vec!["本文です"]);
+
+    // Advance past Mail popup -> closes & halts
+    rt.advance().unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Halted);
+    assert!(!rt.state().document_popup.as_ref().unwrap().visible);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn oreimo_tsuzuku_maps_flashback_bg_cutin_cg_and_flashback_filter() {
+    let unique = format!(
+        "ogw_oreimo_gen21_layers_{}_{}",
+        std::process::id(),
+        SaveSnapshot::now_unix()
+    );
+    let root = std::env::temp_dir().join(&unique);
+    std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+    std::fs::create_dir_all(root.join("PSP_GAME/INSDIR")).unwrap();
+    std::fs::write(
+        root.join("UMD_DATA.BIN"),
+        b"NPJH-50568|0000000000000000|0001|G             |",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("PSP_GAME/USRDIR/bgm.awb"),
+        build_synthetic_afs2(&[(0, b"HCA\0")], 32),
+    )
+    .unwrap();
+
+    let mut env = Vec::new();
+    env.extend_from_slice(&1u16.to_le_bytes());
+    env.extend_from_slice(&[1u8, 0u8]);
+    for s in ["ULJS00358", "Prequel", "Save", "Detail"] {
+        env.extend_from_slice(&utf16_prefixed(s));
+    }
+    env.extend_from_slice(&5u32.to_le_bytes());
+    for s in [
+        "NPJH50568",
+        "NPJH50569",
+        "NPJH50568",
+        "Oreimo Tsuzuku Disc 1",
+        "Save",
+        "Detail",
+    ] {
+        env.extend_from_slice(&utf16_prefixed(s));
+    }
+    env.extend_from_slice(&7u32.to_le_bytes());
+    std::fs::write(root.join("PSP_GAME/USRDIR/envpsp.dat"), &env).unwrap();
+
+    let layer = |img: i32| -> Vec<u8> {
+        [img, 255, 255, 0, 0, 100]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect()
+    };
+    let msg = |text: &str| -> Vec<u8> {
+        let mut m = vec![0u8];
+        m.extend_from_slice(&(-1i16).to_le_bytes());
+        m.extend_from_slice(&(-1i16).to_le_bytes());
+        m.extend_from_slice(&utf16_prefixed(text));
+        m
+    };
+    let msg1 = msg("回想シーン");
+    let msg2 = msg("ＣＧ表示");
+    let msg3 = msg("通常へ戻る");
+    let obj_bytes = build_synthetic_obj(
+        "2012/05/17 00:00:00",
+        &[
+            (204, &layer(0)), // BG_SET img=0 -> image_bg[0]
+            (208, &layer(6)), // EVENT_CG_SET img=6 -> image_bg[6] + flashback filter
+            (100, &msg1),
+            (212, &layer(0)), // CUTIN_SET img=0 -> image_event[0]
+            (100, &msg2),
+            (208, &layer(-1)), // clear flashback
+            (100, &msg3),
+            (705, &[0; 4]),
+        ],
+    );
+    let vp_bytes = build_synthetic_gpda(&[]);
+
+    let gim = build_synthetic_gim(16, 16);
+    let mut archive = vec![0u8; 131072];
+    let mut cursor = 2048usize;
+    let mut put = |bytes: &[u8]| -> (usize, usize, u32) {
+        let off = cursor;
+        archive[off..off + bytes.len()].copy_from_slice(bytes);
+        cursor = (off + bytes.len() + 2047) & !2047;
+        (off, bytes.len(), crc32_mpeg2(bytes))
+    };
+    let mut bg_meta = Vec::new();
+    for _ in 0..7 {
+        bg_meta.push(put(&gim));
+    }
+    let event_meta = put(&gim);
+    let (obj_off, obj_len, obj_crc) = put(&obj_bytes);
+    let (vp_off, vp_len, vp_crc) = put(&vp_bytes);
+    std::fs::write(root.join("PSP_GAME/INSDIR/RES.DAT"), &archive).unwrap();
+
+    let bg_names = [
+        "BG00A.gim",
+        "BG00B.gim",
+        "BG00C.gim",
+        "BG00D.gim",
+        "BG01A.gim",
+        "BG01B.gim",
+        "BG01C.gim",
+    ];
+    let mut sm = String::from("res.dat 0 131072 0 0 3 \r\n");
+    sm.push_str("\timage_bg 2048 32768 0 0 7 \r\n");
+    for (name, (off, len, crc)) in bg_names.iter().zip(bg_meta.iter()) {
+        sm.push_str(&format!("\t\t{name} {off} {len} {crc} \r\n"));
+    }
+    sm.push_str("\timage_event 49152 16384 0 0 1 \r\n");
+    sm.push_str(&format!(
+        "\t\tCG001A.gim {} {} {} \r\n",
+        event_meta.0, event_meta.1, event_meta.2
+    ));
+    sm.push_str("\tscript 65536 32768 0 0 1 \r\n");
+    sm.push_str("\t\tAASTARTPOINT 65536 32768 0 0 1 \r\n");
+    sm.push_str("\t\t\t000 65536 32768 0 0 2 \r\n");
+    sm.push_str(&format!(
+        "\t\t\t\t000scriptAASTARTPOINT.obj.gz {obj_off} {obj_len} {obj_crc} \r\n"
+    ));
+    sm.push_str(&format!(
+        "\t\t\t\t001voicepack.gz {vp_off} {vp_len} {vp_crc} \r\n"
+    ));
+    let sm_gpda = build_synthetic_gpda(&[("res.map.gz", sm.as_bytes())]);
+    let text_gpda = build_synthetic_gpda(&[("scriptname.txt", b"AASTARTPOINT.txt\r\n")]);
+    let mut z1 = Vec::new();
+    z1.extend_from_slice(&1u32.to_le_bytes());
+    z1.extend_from_slice(&3u32.to_le_bytes());
+    let z2 = 0u32.to_le_bytes().to_vec();
+    let mut z3 = Vec::new();
+    z3.extend_from_slice(&1u32.to_le_bytes());
+    z3.extend_from_slice(&0u32.to_le_bytes());
+    z3.extend_from_slice(&1u32.to_le_bytes());
+    let script_gpda = build_synthetic_gpda(&[("zz1.tmp", &z1), ("zz2.tmp", &z2), ("zz3.tmp", &z3)]);
+    let first_dat = build_synthetic_gpda(&[
+        ("seekmap", &sm_gpda),
+        ("text", &text_gpda),
+        ("script", &script_gpda),
+    ]);
+    std::fs::write(root.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+
+    let vfs = MountedVfs::open(&root).unwrap();
+    assert_eq!(vfs.features().generation, EngineGeneration::Gen2_1);
+    let mut rt = SceneRuntime::open(vfs, None).unwrap();
+    for _ in 0..5 {
+        rt.update(0.1).unwrap();
+    }
+
+    // First dialogue: EVENT_CG_SET img=6 resolves image_bg/BG01C (not image_event/CG005A!),
+    // counts as a background, and enables the sepia flashback filter.
+    assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+    let layers = &rt.state().layers;
+    assert_eq!(
+        layers[&LayerSlot::Background].asset_path.as_deref(),
+        Some("res.dat/image_bg/BG00A.gim")
+    );
+    assert_eq!(
+        layers[&LayerSlot::EventCg].asset_path.as_deref(),
+        Some("res.dat/image_bg/BG01C.gim")
+    );
+    assert_eq!(
+        rt.state().build_post_effect_state().filter_kind,
+        ColorFilterKind::Flashback
+    );
+    assert_eq!(rt.state().stats.bg_resolved, 2);
+    assert_eq!(rt.state().stats.cg_resolved, 0);
+    let flashback_snap = rt.save_snapshot();
+
+    // Advance: CUTIN_SET img=0 resolves image_event/CG001A, records CG unlock,
+    // and the flashback filter stays active while EventCg is still present.
+    rt.advance().unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+    assert_eq!(
+        rt.state().layers[&LayerSlot::CutIn].asset_path.as_deref(),
+        Some("res.dat/image_event/CG001A.gim")
+    );
+    assert_eq!(rt.state().stats.cg_resolved, 1);
+    assert!(rt.state().unlocked_cgs.contains("NPJH-50568:0"));
+    assert_eq!(
+        rt.state().build_post_effect_state().filter_kind,
+        ColorFilterKind::Flashback
+    );
+
+    // Gallery full-screen CG resolution still indexes image_event directly on Gen 2.1.
+    let gallery_cg = rt
+        .host_mut()
+        .resolve_event_cg_asset(0)
+        .expect("gallery CG 0");
+    assert_eq!(gallery_cg.path, "res.dat/image_event/CG001A.gim");
+
+    // Advance: clearing EVENT_CG_SET removes the flashback filter.
+    rt.update(0.25).unwrap();
+    rt.advance().unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+    assert!(!rt.state().layers.contains_key(&LayerSlot::EventCg));
+    assert_eq!(
+        rt.state().build_post_effect_state().filter_kind,
+        ColorFilterKind::None
+    );
+
+    // Restoring a mid-flashback snapshot re-derives the flashback filter after reset.
+    rt.restore_snapshot(flashback_snap).unwrap();
+    assert!(rt.state().layers.contains_key(&LayerSlot::EventCg));
+    assert_eq!(
+        rt.state().build_post_effect_state().filter_kind,
+        ColorFilterKind::Flashback
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn hot_swaps_multi_disc_preserving_shared_system_save() {
+    let base = std::env::temp_dir().join(format!(
+        "ogw_multidisc_runtime_test_{}_{}",
+        std::process::id(),
+        SaveSnapshot::now_unix()
+    ));
+    let save_dir = base.join("saves");
+    let d1 = base.join("disc1");
+    let d2 = base.join("disc2");
+
+    let build_disc = |root: &std::path::Path, disc_num: u8, g_var: u32, g_val: i32, line: &str| {
+        std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+        std::fs::create_dir_all(root.join("PSP_GAME/INSDIR")).unwrap();
+        let (disc_id, flags) = if disc_num == 1 {
+            ("NPJH-50568", [1u8, 0u8])
+        } else {
+            ("NPJH-50569", [0u8, 1u8])
+        };
+        let active_no_dash = disc_id.replace('-', "");
+        std::fs::write(
+            root.join("UMD_DATA.BIN"),
+            format!("{disc_id}|0000000000000000|0001|G             |"),
+        )
+        .unwrap();
+        std::fs::write(root.join("PSP_GAME/USRDIR/bgm.awb"), b"AFS2").unwrap();
+
+        let mut env = Vec::new();
+        env.extend_from_slice(&1u16.to_le_bytes());
+        env.extend_from_slice(&flags);
+        for s in ["ULJS00358", "Prequel", "Save", "Detail"] {
+            env.extend_from_slice(&utf16_prefixed(s));
+        }
+        env.extend_from_slice(&5u32.to_le_bytes());
+        for s in [
+            "NPJH50568",
+            "NPJH50569",
+            &active_no_dash,
+            &format!("Oreimo Tsuzuku Disc {disc_num}"),
+            "Save",
+            "Detail",
+        ] {
+            env.extend_from_slice(&utf16_prefixed(s));
+        }
+        env.extend_from_slice(&7u32.to_le_bytes());
+        std::fs::write(root.join("PSP_GAME/USRDIR/envpsp.dat"), &env).unwrap();
+
+        // OP 0: G[g_var] = g_val; OP 100: MSG; OP 705: RETURN
+        let mut set_g = Vec::new();
+        set_g.extend_from_slice(&1u32.to_le_bytes()); // Global
+        set_g.extend_from_slice(&g_var.to_le_bytes());
+        set_g.extend_from_slice(&0u32.to_le_bytes()); // Set
+        set_g.extend_from_slice(&g_val.to_le_bytes());
+
+        let mut msg = vec![0u8];
+        msg.extend_from_slice(&(-1i16).to_le_bytes());
+        msg.extend_from_slice(&(-1i16).to_le_bytes());
+        msg.extend_from_slice(&utf16_prefixed(line));
+
+        let obj = build_synthetic_obj(
+            "2012/05/17 00:00:00",
+            &[(0, &set_g), (100, &msg), (705, &[0; 4])],
+        );
+        let vp = build_synthetic_gpda(&[]);
+        let mut archive = vec![0u8; 16384];
+        archive[2048..2048 + obj.len()].copy_from_slice(&obj);
+        archive[8192..8192 + vp.len()].copy_from_slice(&vp);
+        std::fs::write(root.join("PSP_GAME/INSDIR/RES.DAT"), &archive).unwrap();
+
+        let sm = format!(
+            "res.dat 0 16384 0 0 1 \r\n\
+             \tscript 2048 12288 0 0 1 \r\n\
+             \t\tAASTARTPOINT 2048 12288 0 0 1 \r\n\
+             \t\t\t000 2048 12288 0 0 2 \r\n\
+             \t\t\t\t000scriptAASTARTPOINT.obj.gz 2048 {} {} \r\n\
+             \t\t\t\t001voicepack.gz 8192 {} {} \r\n",
+            obj.len(),
+            crc32_mpeg2(&obj),
+            vp.len(),
+            crc32_mpeg2(&vp),
+        );
+        let sm_gpda = build_synthetic_gpda(&[("res.map.gz", sm.as_bytes())]);
+        let text_gpda = build_synthetic_gpda(&[("scriptname.txt", b"AASTARTPOINT.txt\r\n")]);
+        let mut z1 = Vec::new();
+        z1.extend_from_slice(&1u32.to_le_bytes());
+        z1.extend_from_slice(&3u32.to_le_bytes());
+        let z2 = 0u32.to_le_bytes().to_vec();
+        let mut z3 = Vec::new();
+        z3.extend_from_slice(&1u32.to_le_bytes());
+        z3.extend_from_slice(&0u32.to_le_bytes());
+        z3.extend_from_slice(&1u32.to_le_bytes());
+        let script_gpda =
+            build_synthetic_gpda(&[("zz1.tmp", &z1), ("zz2.tmp", &z2), ("zz3.tmp", &z3)]);
+        let first_dat = build_synthetic_gpda(&[
+            ("seekmap", &sm_gpda),
+            ("text", &text_gpda),
+            ("script", &script_gpda),
+        ]);
+        std::fs::write(root.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+    };
+
+    build_disc(&d1, 1, 7, 42, "ディスク１のテスト");
+    build_disc(&d2, 2, 8, 99, "ディスク２のテスト");
+
+    let mount = MultiDiscMount::open_discs(&[d1.clone(), d2.clone()], &[], true).unwrap();
+    let mut rt = SceneRuntime::open_multi_disc(mount, None).unwrap();
+    assert_eq!(rt.logical_series_id(), "NPJH-50568");
+    assert!(rt.can_switch_disc());
+
+    let mgr = SaveManager::new(&save_dir);
+    let mut sys = mgr
+        .load_or_init_system_save(rt.logical_series_id())
+        .unwrap();
+
+    // Execute Disc 1: sets G[7]=42 and marks Disc 1 msg #0 read
+    rt.update(0.05).unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+    assert_eq!(rt.vm().get_var(ogw_script::VarScope::Global, 7), 42);
+    assert!(rt.vm().state().read_messages.contains(&0));
+
+    // Hot-swap to Disc 2 and persist system.json
+    let new_disc = rt.switch_next_disc(None, &mut sys).unwrap();
+    assert_eq!(new_disc, "NPJH-50569");
+    mgr.save_system_save(&sys).unwrap();
+    assert_eq!(rt.vm().get_var(ogw_script::VarScope::Global, 7), 42);
+
+    // Execute Disc 2: sets G[8]=99 and marks Disc 2 msg #0 read
+    rt.update(0.05).unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+    assert_eq!(rt.vm().get_var(ogw_script::VarScope::Global, 8), 99);
+    sys = rt.export_system_save(Some(&sys));
+    mgr.save_system_save(&sys).unwrap();
+
+    // Reload system.json fresh from disk & hot-swap back to Disc 1
+    let mut reloaded_sys = mgr.load_system_save().unwrap().unwrap();
+    let back_disc = rt.switch_disc(0, None, &mut reloaded_sys).unwrap();
+    assert_eq!(back_disc, "NPJH-50568");
+    assert_eq!(rt.vm().get_var(ogw_script::VarScope::Global, 7), 42);
+    assert_eq!(rt.vm().get_var(ogw_script::VarScope::Global, 8), 99);
+    assert!(rt.vm().state().read_messages.contains(&0));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn drives_gpu_transitions_flash_shake_and_color_grading_filters() {
+    let mut state = SceneState::default();
+    assert!(state.build_post_effect_state().is_identity());
+
+    // Trigger iris transition to black (`OP 202` mode 5)
+    state
+        .scene_transition
+        .start(TransitionKind::IrisIn, 400, true, [0.0, 0.0, 0.0]);
+    state.scene_transition.update(0.2);
+    let eff = state.build_post_effect_state();
+    assert_eq!(eff.transition_kind, TransitionKind::IrisIn);
+    assert!((eff.transition_progress - 0.5).abs() < 0.02);
+    assert!(eff.transition_to_color);
+
+    // Trigger crossfade snapshot flag (`OP 204` BG transition)
+    state
+        .scene_transition
+        .start(TransitionKind::WipeLeft, 500, false, [0.0; 3]);
+    assert!(state.scene_transition.take_snapshot_flag());
+    assert!(!state.scene_transition.take_snapshot_flag());
+
+    // Trigger full-screen white flash (`OP 203`), camera shake (`OP 407`), and sepia flashback filter (`OP 403`)
+    state.screen_overlay.apply(0xFFFFFF, 255, 0, 500, 0, true);
+    state.camera.start_shake(10.0, 6.0, 500);
+    state
+        .color_grading
+        .set(ColorFilterKind::Sepia, 0.9, [1.0, 0.9, 0.78], 0);
+    state.screen_overlay.update(0.1);
+    state.camera.update(0.05);
+    state.color_grading.update(0.05);
+
+    let pe = state.build_post_effect_state();
+    assert!(!pe.is_identity());
+    assert_eq!(pe.filter_kind, ColorFilterKind::Sepia);
+    assert!((pe.filter_strength - 0.9).abs() < 1e-4);
+    assert!(pe.flash_alpha > 0.5);
+    assert!(pe.shake_offset_uv[0].abs() > 0.0 || pe.shake_offset_uv[1].abs() > 0.0);
+
+    // Monochrome and tint switches + clear
+    state
+        .color_grading
+        .set(ColorFilterKind::Monochrome, 1.0, [1.0; 3], 0);
+    assert_eq!(
+        state.build_post_effect_state().filter_kind,
+        ColorFilterKind::Monochrome
+    );
+    state
+        .color_grading
+        .set(ColorFilterKind::Tint, 0.75, [0.7, 0.8, 1.2], 0);
+    assert_eq!(
+        state.build_post_effect_state().filter_kind,
+        ColorFilterKind::Tint
+    );
+    state.color_grading.clear(0);
+    assert_eq!(
+        state.build_post_effect_state().filter_kind,
+        ColorFilterKind::None
+    );
+}

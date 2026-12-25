@@ -1,0 +1,452 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use ogw_audio::AwbEntry;
+use ogw_gfx::{DecodedGim, DecodedPspTex, GimPixelFormat};
+use ogw_script::{AnoUvEntry, AnoUvTable};
+
+use super::audio_tables::resolve_cached_awb_index;
+use super::phyre3d::{
+    infer_gen3_part_role, match_gen3_texture_key, should_keep_gen3_mesh, DecodedBundleTex,
+    Gen3PhyrePartRole,
+};
+use super::portraits::{build_ano_portrait_asset, find_ano_uv_entry};
+use super::textures::{
+    crop_padded_512_right_black_bar, crop_padded_512_top_layer, is_excluded_title_backdrop_name,
+    is_excluded_title_backdrop_path, is_excluded_title_logo_path, is_valid_title_backdrop_image,
+    is_valid_title_logo_image, maybe_crop_ano_fullscreen,
+};
+
+#[test]
+fn crops_padded_512x512_top_aligned_layers_and_preserves_full_frames() {
+    let mut rgba = vec![0u8; 512 * 512 * 4];
+    for y in 0..300 {
+        for x in 0..512 {
+            let i = (y * 512 + x) * 4;
+            rgba[i] = 120;
+            rgba[i + 1] = 180;
+            rgba[i + 2] = 220;
+            rgba[i + 3] = 255;
+        }
+    }
+    let padded = DecodedGim {
+        width: 512,
+        height: 512,
+        rgba,
+        pixel_format: GimPixelFormat::Rgba8888,
+        swizzled: false,
+        file_info: None,
+    };
+    let cropped = crop_padded_512_top_layer(&padded).expect("crops 512x300 content");
+    assert_eq!(cropped.width, 512);
+    assert_eq!(cropped.height, 300);
+    assert_eq!(cropped.rgba.len(), 512 * 300 * 4);
+
+    let full = DecodedGim {
+        width: 512,
+        height: 512,
+        rgba: vec![255u8; 512 * 512 * 4],
+        pixel_format: GimPixelFormat::Rgba8888,
+        swizzled: false,
+        file_info: None,
+    };
+    assert!(crop_padded_512_top_layer(&full).is_none());
+}
+
+#[test]
+fn crops_padded_512x512_right_black_bar() {
+    let mut rgba = vec![0u8; 512 * 512 * 4];
+    for y in 0..512 {
+        for x in 0..480 {
+            let i = (y * 512 + x) * 4;
+            rgba[i..i + 4].copy_from_slice(&[120, 90, 60, 255]);
+        }
+        for x in 480..512 {
+            let i = (y * 512 + x) * 4;
+            rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+        }
+    }
+    let padded = DecodedGim {
+        width: 512,
+        height: 512,
+        rgba,
+        pixel_format: ogw_gfx::GimPixelFormat::Rgba5650,
+        swizzled: false,
+        file_info: None,
+    };
+    let cropped = crop_padded_512_right_black_bar(&padded).expect("crops 480x512");
+    assert_eq!((cropped.width, cropped.height), (480, 512));
+
+    // 480x272 content embedded in 512x512 with 1px bleed at x=480 crops to 480x272
+    let mut rgba272 = vec![0u8; 512 * 512 * 4];
+    for y in 0..272 {
+        for x in 0..=480 {
+            let i = (y * 512 + x) * 4;
+            rgba272[i..i + 4].copy_from_slice(&[80, 120, 160, 255]);
+        }
+    }
+    let padded272 = DecodedGim {
+        width: 512,
+        height: 512,
+        rgba: rgba272,
+        pixel_format: ogw_gfx::GimPixelFormat::Rgba5650,
+        swizzled: false,
+        file_info: None,
+    };
+    let cropped272 = crop_padded_512_right_black_bar(&padded272).expect("crops 480x272");
+    assert_eq!((cropped272.width, cropped272.height), (480, 272));
+
+    let mut non_black = padded;
+    let idx = (10 * 512 + 500) * 4;
+    non_black.rgba[idx] = 200;
+    assert!(crop_padded_512_right_black_bar(&non_black).is_none());
+}
+
+#[cfg(test)]
+mod ano_tests {
+    use super::*;
+    use ogw_gfx::PspTexFormat;
+
+    fn make_solid_psp(w: u32, h: u32) -> DecodedPspTex {
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                rgba[off] = (x & 0xFF) as u8;
+                rgba[off + 1] = (y & 0xFF) as u8;
+                rgba[off + 2] = 0xAA;
+                rgba[off + 3] = 0xFF;
+            }
+        }
+        DecodedPspTex {
+            width: w,
+            height: h,
+            format: PspTexFormat::Index8Rgba8888,
+            id_or_hash: 0,
+            pad0: 0,
+            pad1: 0,
+            rgba,
+        }
+    }
+
+    #[test]
+    fn crops_fullscreen_ano_bg_only() {
+        let bg = make_solid_psp(512, 512);
+        let cropped = maybe_crop_ano_fullscreen("BG051_01_00.PSP", bg.clone()).unwrap();
+        assert_eq!((cropped.width, cropped.height), (480, 272));
+        let ui = maybe_crop_ano_fullscreen("ADV_00.PSP", bg).unwrap();
+        assert_eq!((ui.width, ui.height), (512, 512));
+    }
+
+    #[test]
+    fn slices_ano_portrait_for_all_three_uv_layouts() {
+        let tex = make_solid_psp(256, 512);
+        let uv_table = AnoUvTable {
+            entries: vec![
+                AnoUvEntry {
+                    tex_id: 0x0100,
+                    mouth_rect: [0, 396, 24, 20],
+                    mouth_dst: [101, 84],
+                    eye_rect: [0, 288, 52, 36],
+                    eye_dst: [86, 59],
+                    layout_flag: 0,
+                },
+                AnoUvEntry {
+                    tex_id: 0x2100,
+                    mouth_rect: [224, 0, 28, 24],
+                    mouth_dst: [96, 108],
+                    eye_rect: [0, 288, 64, 44],
+                    eye_dst: [77, 73],
+                    layout_flag: 1,
+                },
+                AnoUvEntry {
+                    tex_id: 0x2500,
+                    mouth_rect: [224, 0, 24, 20],
+                    mouth_dst: [98, 113],
+                    eye_rect: [0, 288, 76, 56],
+                    eye_dst: [72, 71],
+                    layout_flag: 2,
+                },
+            ],
+        };
+
+        assert_eq!(
+            find_ano_uv_entry(&uv_table, "CHR01_00_00_01.PSP")
+                .unwrap()
+                .tex_id,
+            0x0100
+        );
+        // Layout 0: body 256x288, expression 1 eye starts at x=52, y=288; mouth starts at x=52, y=396
+        let p0 = build_ano_portrait_asset(&tex, &uv_table.entries[0], "CHR01.PSP".into()).unwrap();
+        let l0 = p0.layout.as_ref().unwrap();
+        assert_eq!(l0.canvas_size, [256.0, 288.0]);
+        let e1 = &l0.expression_layers[&1];
+        assert_eq!(
+            &p0.layers[e1.face[0]].rgba[0..4],
+            &[52, 288u32 as u8, 0xAA, 0xFF]
+        );
+        assert_eq!(
+            &p0.layers[e1.mouth[0]].rgba[0..4],
+            &[52, 396u32 as u8, 0xAA, 0xFF]
+        );
+
+        // Layout 1: body 224x288, expression 1 mouth 2 is at x=224, y=(1*3+2)*24=120
+        let p1 = build_ano_portrait_asset(&tex, &uv_table.entries[1], "CHR21.PSP".into()).unwrap();
+        let l1 = p1.layout.as_ref().unwrap();
+        assert_eq!(l1.canvas_size, [224.0, 288.0]);
+        let e1_m2 = l1.expression_layers[&1].mouth[2];
+        assert_eq!(&p1.layers[e1_m2].rgba[0..4], &[224, 120, 0xAA, 0xFF]);
+
+        // Layout 2: body 224x288, expression 1 blink 2 is at x=2*76=152, y=288+56=344
+        let p2 = build_ano_portrait_asset(&tex, &uv_table.entries[2], "CHR25.PSP".into()).unwrap();
+        let l2 = p2.layout.as_ref().unwrap();
+        assert_eq!(l2.canvas_size, [224.0, 288.0]);
+        let e1_b2 = l2.expression_layers[&1].face[2];
+        assert_eq!(
+            &p2.layers[e1_b2].rgba[0..4],
+            &[152, 344u32 as u8, 0xAA, 0xFF]
+        );
+    }
+
+    #[test]
+    fn gen3_bundle_filter_and_duplicate_face_texture_disambiguation() {
+        // Fallback costumes embedded inside `kirino_uni_a.dat` and `kanako_bla.dat` must be excluded.
+        assert!(should_keep_gen3_mesh(
+            "kirino_uni_a",
+            "kirino_uni_a_body.dae.phyre",
+            false
+        ));
+        assert!(should_keep_gen3_mesh(
+            "kirino_uni_a",
+            "kirino_uni_a_hair.dae.phyre",
+            false
+        ));
+        assert!(should_keep_gen3_mesh(
+            "kirino_uni_a",
+            "kirino_base_face.dae.phyre",
+            false
+        ));
+        assert!(!should_keep_gen3_mesh(
+            "kirino_uni_a",
+            "kirino_uni_b_body.dae.phyre",
+            false
+        ));
+        assert!(!should_keep_gen3_mesh(
+            "kirino_uni_a",
+            "kirino_uni_b_hair.dae.phyre",
+            false
+        ));
+        assert!(should_keep_gen3_mesh(
+            "kanako_bla",
+            "kanako_bla_body.dae.phyre",
+            false
+        ));
+        assert!(!should_keep_gen3_mesh(
+            "kanako_bla",
+            "kanako_whi_body.dae.phyre",
+            false
+        ));
+        assert!(should_keep_gen3_mesh(
+            "kanako_clo_b_h",
+            "kanako_clo_b_body.dae.phyre",
+            false
+        ));
+        assert!(should_keep_gen3_mesh(
+            "kirino_uni_a",
+            "kirino_acce_headphone+head_top.dae.phyre",
+            false
+        ));
+        assert_eq!(
+            infer_gen3_part_role("kanako_mel_stick+palm_r.dae.phyre", false),
+            Gen3PhyrePartRole::Accessory {
+                attach_bone: "palm_r".to_string()
+            }
+        );
+
+        let dummy_img = Arc::new(DecodedGim {
+            width: 1,
+            height: 1,
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            rgba: vec![255, 255, 255, 255],
+            file_info: None,
+        });
+        let textures = vec![
+            DecodedBundleTex {
+                key: "uni_b_face".into(),
+                name_low: "kirino_base_face.dds.phyre".into(),
+                header_low: "mysis/chara/kirino/kirino_uni_b/sourceimages/kirino_base_face.dds"
+                    .into(),
+                raw_len: 10_000,
+                img: Arc::clone(&dummy_img),
+            },
+            DecodedBundleTex {
+                key: "main_face".into(),
+                name_low: "kirino_base_face.dds.phyre".into(),
+                header_low: "mysis/chara/kirino/kirino_face/sourceimages/kirino_base_face.dds"
+                    .into(),
+                raw_len: 1_000_000,
+                img: Arc::clone(&dummy_img),
+            },
+            DecodedBundleTex {
+                key: "facial_face".into(),
+                name_low: "kirino_base_face.dds.phyre".into(),
+                header_low: "mysis/chara/kirino/kirino_facial/sourceimages/kirino_base_face.dds"
+                    .into(),
+                raw_len: 10_000,
+                img: dummy_img,
+            },
+        ];
+        assert_eq!(
+            match_gen3_texture_key(
+                "mysis/chara/kirino/kirino_face/sourceimages/kirino_base_face.dds",
+                &textures
+            )
+            .as_deref(),
+            Some("main_face")
+        );
+        // Stem fallback prefers highest-resolution entry.
+        assert_eq!(
+            match_gen3_texture_key("kirino_base_face.dds", &textures).as_deref(),
+            Some("main_face")
+        );
+    }
+
+    #[test]
+    fn cached_awb_index_lookup_matches_cue_id_and_positional_fallback() {
+        let entries = vec![
+            AwbEntry {
+                index: 0,
+                cue_id: 10,
+                offset: 128,
+                size: 64,
+            },
+            AwbEntry {
+                index: 1,
+                cue_id: 25,
+                offset: 192,
+                size: 64,
+            },
+        ];
+        let mut cue_to_idx = HashMap::new();
+        for (i, e) in entries.iter().enumerate() {
+            cue_to_idx.entry(e.cue_id).or_insert(i);
+        }
+        assert_eq!(resolve_cached_awb_index(&entries, &cue_to_idx, 25), Some(1));
+        assert_eq!(resolve_cached_awb_index(&entries, &cue_to_idx, 10), Some(0));
+        assert_eq!(resolve_cached_awb_index(&entries, &cue_to_idx, 1), Some(1));
+        assert_eq!(resolve_cached_awb_index(&entries, &cue_to_idx, 99), None);
+    }
+
+    #[test]
+    fn title_backdrop_filters_reject_minigames_masks_and_portrait_sprites() {
+        assert!(is_excluded_title_backdrop_path(
+            "resource.dat/image_block.dat/image_block_title.dat/title_chara.gim.gz"
+        ));
+        assert!(!is_excluded_title_backdrop_path(
+            "res.dat/image_title/image_title/id_bg.gim.gz"
+        ));
+        assert!(is_excluded_title_backdrop_name("sg_title_logo.gim.gz"));
+        assert!(is_excluded_title_backdrop_name("ex_thu_01.gim.gz"));
+        assert!(!is_excluded_title_backdrop_name("id_bg.gim.gz"));
+
+        let portrait = DecodedGim {
+            width: 128,
+            height: 256,
+            rgba: vec![255; 128 * 256 * 4],
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        assert!(!is_valid_title_backdrop_image(&portrait));
+
+        let mask = DecodedGim {
+            width: 512,
+            height: 272,
+            rgba: vec![0; 512 * 272 * 4],
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        assert!(!is_valid_title_backdrop_image(&mask));
+
+        let mut landscape = DecodedGim {
+            width: 512,
+            height: 272,
+            rgba: vec![255; 512 * 272 * 4],
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        // Give it a dark sky color so it isn't mostly flat white.
+        for px in landscape.rgba.as_chunks_mut::<4>().0 {
+            *px = [64, 140, 220, 255];
+        }
+        assert!(is_valid_title_backdrop_image(&landscape));
+    }
+
+    #[test]
+    fn title_logo_filters_reject_minigame_and_vertical_sprites() {
+        assert!(is_excluded_title_logo_path(
+            "resource.dat/image_block.dat/image_block_title.dat/logo.gim.gz"
+        ));
+        assert!(is_excluded_title_logo_path(
+            "resource.dat/minigame/title/logo.gim.gz"
+        ));
+        assert!(!is_excluded_title_logo_path(
+            "res.dat/image_title/sg_title_logo.gim.gz"
+        ));
+
+        let make_logo_rgba = |w: u32, h: u32, fill_ratio_pct: usize| -> Vec<u8> {
+            let total = (w as usize) * (h as usize);
+            let opaque_count = total * fill_ratio_pct / 100;
+            let mut rgba = vec![0u8; total * 4];
+            for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+                if i < opaque_count {
+                    px.copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+            rgba
+        };
+
+        let vertical = DecodedGim {
+            width: 128,
+            height: 256,
+            rgba: make_logo_rgba(128, 256, 35),
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        assert!(!is_valid_title_logo_image(&vertical));
+
+        let opaque_splash = DecodedGim {
+            width: 480,
+            height: 272,
+            rgba: make_logo_rgba(480, 272, 100),
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        assert!(!is_valid_title_logo_image(&opaque_splash));
+
+        let horizontal = DecodedGim {
+            width: 320,
+            height: 120,
+            rgba: make_logo_rgba(320, 120, 35),
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        assert!(is_valid_title_logo_image(&horizontal));
+
+        let near_square = DecodedGim {
+            width: 100,
+            height: 110,
+            rgba: make_logo_rgba(100, 110, 50),
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        assert!(is_valid_title_logo_image(&near_square));
+    }
+}

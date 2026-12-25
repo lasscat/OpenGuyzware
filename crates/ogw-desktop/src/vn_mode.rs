@@ -1,0 +1,551 @@
+use std::time::Instant;
+
+use egui::{Color32, RichText};
+use ogw_engine::{PlayerAction, PlayerOverlayMode};
+
+use crate::app::{AppMode, DesktopApp};
+use crate::diagnostics;
+use crate::library_ui::truncate_with_ellipsis;
+
+impl DesktopApp {
+    pub(crate) fn render_playable_frame(&mut self) {
+        if !self.ensure_vn_session() {
+            self.mode = AppMode::Library;
+            self.update_window_title();
+            return;
+        }
+
+        // Check if the user selected "Game Library" on the native Title Screen
+        if self
+            .vn
+            .as_mut()
+            .is_some_and(|v| v.core.take_return_to_library_request())
+        {
+            self.switch_mode(AppMode::Library);
+            return;
+        }
+
+        // Keep window fullscreen synchronized with persisted `settings.fullscreen` (including in-game Settings toggles)
+        self.sync_window_fullscreen_from_vn();
+
+        // Poll standard gamepad input (buttons, left-stick nav, right-stick overlay scroll)
+        let gp_now = Instant::now();
+        let gp_dt = gp_now
+            .duration_since(self.last_gamepad_poll)
+            .as_secs_f32()
+            .min(0.1);
+        self.last_gamepad_poll = gp_now;
+        let gp_input = self.gamepad.poll_inputs(gp_dt);
+        if !gp_input.actions.is_empty() || gp_input.scroll_lines != 0 {
+            if let Some(ref mut vn) = self.vn {
+                for act in gp_input.actions {
+                    vn.handle_action(act, &mut self.audio);
+                }
+                if gp_input.scroll_lines != 0 {
+                    vn.handle_mouse_wheel(gp_input.scroll_lines, &mut self.audio);
+                }
+            }
+        }
+        self.sync_window_fullscreen_from_vn();
+
+        let Some(gpu) = self.gpu.as_mut() else {
+            return;
+        };
+
+        if let Some(ref mut vn) = self.vn {
+            if let Err(err) = vn.tick(
+                &mut self.audio,
+                &gpu.device,
+                &gpu.queue,
+                &mut gpu.compositor,
+            ) {
+                self.status_message = format!("VN runtime error: {err}");
+            }
+        }
+
+        let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
+        let ctx = gpu.egui_ctx.clone();
+        let ppp = gpu.window.scale_factor() as f32;
+        let is_fullscreen = gpu.window.fullscreen().is_some();
+
+        let mut switch_to_library = false;
+        let mut switch_to_explorer = false;
+        let mut req_quick_save = false;
+        let mut req_quick_load = false;
+        let mut req_open_save_slots = false;
+        let mut req_open_load_slots = false;
+        let mut req_toggle_movie_pause = false;
+        let mut req_toggle_fullscreen = false;
+        let mut req_jump_script: Option<usize> = None;
+        let mut req_switch_disc = false;
+        let mut req_overlay_action: Option<PlayerAction> = None;
+
+        let ui_hidden = self.vn.as_ref().is_some_and(|v| {
+            v.core.overlay_mode == PlayerOverlayMode::InGame && v.core.runtime.ui_hidden
+        });
+        let mut measured_hud_h = if ui_hidden {
+            0.0
+        } else {
+            self.vn_hud_height_logical.max(28.0)
+        };
+
+        let full_output = ctx.run(raw_input, |ctx| {
+            let Some(ref mut vn) = self.vn else {
+                return;
+            };
+            vn.show_diagnostic_toast(ctx);
+            if vn.core.overlay_mode == PlayerOverlayMode::InGame && vn.core.runtime.ui_hidden {
+                return;
+            }
+
+            if vn.core.overlay_mode == PlayerOverlayMode::Flowchart
+                && self.flowchart_search_buf != vn.core.flowchart_search_query
+                && !ctx.wants_keyboard_input()
+            {
+                self.flowchart_search_buf = vn.core.flowchart_search_query.clone();
+            }
+
+            let panel_resp = egui::TopBottomPanel::top("vn_hud_bar").show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let mode = vn.core.overlay_mode;
+
+                    // Primary playback & overlay controls
+                    if ui
+                        .selectable_label(vn.core.runtime.auto_mode, "Auto")
+                        .on_hover_text("Toggle Auto-Advance (A)")
+                        .clicked()
+                    {
+                        vn.core.runtime.toggle_auto();
+                    }
+                    if ui
+                        .selectable_label(vn.core.runtime.skip_read_mode, "Skip")
+                        .on_hover_text("Toggle Skip-Read (S / Tab)")
+                        .clicked()
+                    {
+                        vn.core.runtime.toggle_skip_read();
+                    }
+                    if ui
+                        .selectable_label(vn.core.runtime.backlog_open, "Log")
+                        .on_hover_text("Toggle Backlog (B / L)")
+                        .clicked()
+                    {
+                        vn.core.runtime.toggle_backlog();
+                    }
+                    let save_open = mode == PlayerOverlayMode::SaveSlot;
+                    let load_open = mode == PlayerOverlayMode::LoadSlot;
+                    if ui
+                        .selectable_label(save_open, "Save")
+                        .on_hover_text("Open Save Slots (F6) • Quick Save (F5)")
+                        .clicked()
+                    {
+                        req_open_save_slots = true;
+                    }
+                    if ui
+                        .selectable_label(load_open, "Load")
+                        .on_hover_text("Open Load Slots • Quick Load (F9)")
+                        .clicked()
+                    {
+                        req_open_load_slots = true;
+                    }
+                    if ui
+                        .selectable_label(mode == PlayerOverlayMode::Flowchart, "Flow")
+                        .on_hover_text("Open Route Flowchart (F)")
+                        .clicked()
+                    {
+                        req_overlay_action = Some(PlayerAction::OpenFlowchart);
+                    }
+                    if ui
+                        .selectable_label(mode == PlayerOverlayMode::Gallery, "Gallery")
+                        .on_hover_text("Open CG / Music / Movie Gallery (G)")
+                        .clicked()
+                    {
+                        req_overlay_action = Some(PlayerAction::OpenGallery);
+                    }
+                    if ui
+                        .selectable_label(mode == PlayerOverlayMode::Settings, "Settings")
+                        .on_hover_text("Open Settings (O / F7)")
+                        .clicked()
+                    {
+                        req_overlay_action = Some(PlayerAction::OpenSettings);
+                    }
+                    if ui
+                        .button("Hide")
+                        .on_hover_text("Hide HUD & dialogue window (H)")
+                        .clicked()
+                    {
+                        vn.core.runtime.toggle_ui_hidden();
+                    }
+                    if ui
+                        .selectable_label(mode == PlayerOverlayMode::TitleMenu, "Title")
+                        .on_hover_text("Open Title Menu (F4)")
+                        .clicked()
+                    {
+                        req_overlay_action = Some(PlayerAction::OpenTitleMenu);
+                    }
+                    if ui
+                        .selectable_label(is_fullscreen, "Full")
+                        .on_hover_text("Toggle Fullscreen (Alt+Enter / F12)")
+                        .clicked()
+                    {
+                        req_toggle_fullscreen = true;
+                    }
+
+                    ui.separator();
+
+                    // Live Flowchart search input when Flowchart overlay is active
+                    if mode == PlayerOverlayMode::Flowchart {
+                        ui.label(RichText::new("Search:").size(11.5).weak());
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.flowchart_search_buf)
+                                .desired_width(135.0)
+                                .hint_text("Node / script..."),
+                        );
+                        if resp.changed() {
+                            vn.core.set_flowchart_search(&self.flowchart_search_buf);
+                        }
+                        if (!self.flowchart_search_buf.is_empty()
+                            || !vn.core.flowchart_search_query.is_empty())
+                            && ui
+                                .small_button("×")
+                                .on_hover_text("Clear flowchart search")
+                                .clicked()
+                        {
+                            self.flowchart_search_buf.clear();
+                            vn.core.clear_flowchart_search();
+                        }
+                        if !vn.core.flowchart_search_query.is_empty() {
+                            let matches = vn.core.matching_flowchart_indices().len();
+                            ui.label(
+                                RichText::new(format!("{matches} match"))
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(135, 225, 195)),
+                            );
+                        }
+                        ui.separator();
+                    }
+
+                    // Secondary quick utilities
+                    if ui
+                        .button("Q.Save")
+                        .on_hover_text("Quick Save (F5)")
+                        .clicked()
+                    {
+                        req_quick_save = true;
+                    }
+                    if ui
+                        .button("Q.Load")
+                        .on_hover_text("Quick Load (F9)")
+                        .clicked()
+                    {
+                        req_quick_load = true;
+                    }
+                    if !vn.core.runtime.state().inventory.is_empty()
+                        && ui
+                            .selectable_label(vn.core.inventory_open, "Items")
+                            .on_hover_text("Toggle Inventory (I)")
+                            .clicked()
+                    {
+                        vn.core.inventory_open = !vn.core.inventory_open;
+                    }
+                    if vn.core.runtime.can_switch_disc() {
+                        let dnum = vn.core.runtime.active_disc_index() + 1;
+                        let total = vn.core.runtime.disc_count();
+                        if ui
+                            .button(format!("D{dnum}/{total}"))
+                            .on_hover_text("Hot-swap Disc 1 ↔ Disc 2 (F8)")
+                            .clicked()
+                        {
+                            req_switch_disc = true;
+                        }
+                    }
+                    if ui
+                        .selectable_label(vn.chapter_picker_open, "Chapters")
+                        .on_hover_text("Chapter / Script Jump (F3)")
+                        .clicked()
+                    {
+                        vn.chapter_picker_open = !vn.chapter_picker_open;
+                    }
+                    if ui
+                        .button("Explorer")
+                        .on_hover_text("Switch to Asset Explorer (F1)")
+                        .clicked()
+                    {
+                        switch_to_explorer = true;
+                    }
+                    if ui
+                        .button("Lib")
+                        .on_hover_text("Return to Game Library")
+                        .clicked()
+                    {
+                        switch_to_library = true;
+                    }
+                    if vn.pmf_player.is_decoding_live() {
+                        let progress_txt = vn
+                            .pmf_player
+                            .playback_progress(&self.audio)
+                            .map(|(e, d)| format!(" {e:.0}/{d:.0}s"))
+                            .unwrap_or_default();
+                        let mlbl = if vn.pmf_player.is_paused() {
+                            format!("▶ Movie{progress_txt}")
+                        } else {
+                            format!("⏸ Movie{progress_txt}")
+                        };
+                        if ui
+                            .button(mlbl)
+                            .on_hover_text("Pause / Resume Cutscene (P)")
+                            .clicked()
+                        {
+                            req_toggle_movie_pause = true;
+                        }
+                    }
+
+                    // Concise chapter & BGM pills
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(ref bgm) = vn.core.runtime.state().active_bgm_label[0] {
+                            let bgm_short = truncate_with_ellipsis(bgm, 20);
+                            ui.colored_label(
+                                Color32::from_rgb(135, 210, 255),
+                                format!("♪ {bgm_short}"),
+                            )
+                            .on_hover_text(bgm);
+                        }
+                        if let Some(ref ch) = vn.core.runtime.state().chapter_title {
+                            let ch_short = truncate_with_ellipsis(ch, 24);
+                            ui.label(RichText::new(ch_short).weak().size(11.5))
+                                .on_hover_text(ch);
+                        } else {
+                            let sid = vn.core.runtime.vm().state().script_id;
+                            let sname = vn
+                                .core
+                                .runtime
+                                .host()
+                                .resolved_scripts()
+                                .get(sid)
+                                .map(|r| r.stem.as_str())
+                                .unwrap_or("?");
+                            let pill = truncate_with_ellipsis(&format!("#{sid} {sname}"), 22);
+                            ui.label(RichText::new(pill).weak().size(11.5));
+                        }
+                    });
+                });
+            });
+            measured_hud_h = panel_resp.response.rect.height();
+
+            // Optional Chapter / Script Selector modal
+            if vn.chapter_picker_open {
+                let mut open = vn.chapter_picker_open;
+                egui::Window::new("Chapter / Script Jump (F3)")
+                    .open(&mut open)
+                    .default_width(360.0)
+                    .default_height(420.0)
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Filter:");
+                            ui.text_edit_singleline(&mut vn.chapter_filter);
+                        });
+                        ui.separator();
+                        let q = vn.chapter_filter.trim().to_ascii_lowercase();
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            for entry in vn.core.runtime.host().resolved_scripts() {
+                                if !q.is_empty()
+                                    && !entry.stem.to_ascii_lowercase().contains(&q)
+                                    && !entry.script_id.to_string().contains(&q)
+                                {
+                                    continue;
+                                }
+                                let active =
+                                    vn.core.runtime.vm().state().script_id == entry.script_id;
+                                let label = format!("[{:03}] {}", entry.script_id, entry.stem);
+                                if ui.selectable_label(active, label).clicked() {
+                                    req_jump_script = Some(entry.script_id);
+                                }
+                            }
+                        });
+                    });
+                vn.chapter_picker_open = open;
+            }
+        });
+
+        gpu.egui_state
+            .handle_platform_output(&gpu.window, full_output.platform_output);
+        let tris = gpu
+            .egui_ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+        for (id, delta) in &full_output.textures_delta.set {
+            gpu.egui_renderer
+                .update_texture(&gpu.device, &gpu.queue, *id, delta);
+        }
+
+        let screen_desc = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [gpu.config.width, gpu.config.height],
+            pixels_per_point: full_output.pixels_per_point,
+        };
+
+        let output_frame = match gpu.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                gpu.surface.configure(&gpu.device, &gpu.config);
+                return;
+            }
+            Err(_) => return,
+        };
+
+        // Consume F11 only after acquiring a valid frame, so resize/loss can retry.
+        let dump = self
+            .vn
+            .as_mut()
+            .is_some_and(|vn| vn.core.take_diagnostic_dump_request());
+        let offscreen = if dump {
+            diagnostics::capture_target(&gpu.device, &output_frame.texture)
+        } else {
+            None
+        };
+        let view = offscreen
+            .as_ref()
+            .unwrap_or(&output_frame.texture)
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ogw-desktop-vn-encoder"),
+            });
+
+        if !ui_hidden {
+            self.vn_hud_height_logical = measured_hud_h;
+        }
+        let top_bar_logical_h = if ui_hidden { 0.0 } else { measured_hud_h };
+
+        // Pass 1: Native HiDPI wgpu 2D scene compositor + Japanese ruby text & VN UI
+        if let Some(ref mut vn) = self.vn {
+            vn.render_scene(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                &view,
+                &mut gpu.compositor,
+                gpu.config.width,
+                gpu.config.height,
+                top_bar_logical_h * ppp,
+                &self.audio,
+            );
+        }
+
+        // Pass 2: Slim egui HUD bar & optional Save/Chapter modals layered on top (`LoadOp::Load`)
+        gpu.egui_renderer.update_buffers(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &tris,
+            &screen_desc,
+        );
+        {
+            let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ogw-desktop-vn-hud-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+            let mut rpass = rpass.forget_lifetime();
+            gpu.egui_renderer.render(&mut rpass, &tris, &screen_desc);
+        }
+
+        let readback = dump.then(|| {
+            diagnostics::Readback::record(
+                &gpu.device,
+                &mut encoder,
+                &output_frame.texture,
+                offscreen.as_ref(),
+            )
+        });
+        gpu.queue.submit(Some(encoder.finish()));
+        output_frame.present();
+
+        if let (Some(vn), Some(readback)) = (&mut self.vn, readback) {
+            let dir = self.library_path.with_file_name("diagnostics");
+            vn.dump_diagnostics(&dir, readback.png(&gpu.device));
+        }
+
+        for id in &full_output.textures_delta.free {
+            gpu.egui_renderer.free_texture(id);
+        }
+
+        // Process deferred VN actions
+        if switch_to_library {
+            self.switch_mode(AppMode::Library);
+            return;
+        }
+        if switch_to_explorer {
+            self.switch_mode(AppMode::Explorer);
+            return;
+        }
+        if req_toggle_fullscreen {
+            self.toggle_fullscreen();
+        }
+        if let Some(ref mut vn) = self.vn {
+            if req_quick_save {
+                if let Some(ref gpu) = self.gpu {
+                    if vn.core.overlay_mode == PlayerOverlayMode::InGame {
+                        vn.refresh_gpu_thumbnail(&gpu.device, &gpu.queue, &gpu.compositor);
+                    }
+                }
+                vn.quick_save();
+            }
+            if req_quick_load {
+                vn.quick_load(&mut self.audio);
+            }
+            if req_open_save_slots {
+                if vn.core.overlay_mode == PlayerOverlayMode::SaveSlot {
+                    vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
+                } else {
+                    if let Some(ref gpu) = self.gpu {
+                        if vn.core.overlay_mode == PlayerOverlayMode::InGame {
+                            vn.refresh_gpu_thumbnail(&gpu.device, &gpu.queue, &gpu.compositor);
+                        }
+                    }
+                    vn.core.open_save_slot_overlay(PlayerOverlayMode::InGame);
+                }
+            }
+            if req_open_load_slots {
+                if vn.core.overlay_mode == PlayerOverlayMode::LoadSlot {
+                    vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
+                } else {
+                    vn.core.open_load_slot_overlay(PlayerOverlayMode::InGame);
+                }
+            }
+            if req_toggle_movie_pause {
+                vn.toggle_movie_pause(&self.audio);
+            }
+            if let Some(sid) = req_jump_script {
+                vn.stop_movie(&mut self.audio);
+                self.audio.stop_vn_all();
+                match vn.core.runtime.start_script_id(sid) {
+                    Ok(()) => {
+                        vn.core.overlay_mode = PlayerOverlayMode::InGame;
+                        vn.chapter_picker_open = false;
+                        vn.notify(format!("Jumped to script #{sid}"));
+                    }
+                    Err(err) => vn.notify(format!("Jump failed: {err}")),
+                }
+            }
+            if req_switch_disc {
+                vn.switch_next_disc(&mut self.audio);
+            }
+            if let Some(act) = req_overlay_action {
+                vn.stop_movie(&mut self.audio);
+                vn.handle_action(act, &mut self.audio);
+            }
+            if vn.core.take_return_to_library_request() {
+                self.switch_mode(AppMode::Library);
+            }
+        }
+    }
+}
