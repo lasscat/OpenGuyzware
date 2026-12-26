@@ -1061,6 +1061,12 @@ mod tests {
             repro_command: format!("diagnose <path-to-iso> --script {stem}"),
             clean_screenshot: "clean.png".to_string(),
             annotated_screenshot: "annotated.png".to_string(),
+            title: None,
+            status: crate::audit::ReviewStatus::Pending,
+            updated_at_unix_secs: 1_700_000_000,
+            ppsspp_screenshot: None,
+            compare_screenshot: None,
+            github_issue_url: None,
         }
     }
 

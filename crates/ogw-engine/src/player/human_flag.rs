@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::VnPlayerCore;
-use crate::audit::sanitize_for_issue;
+use crate::audit::{
+    sanitize_for_issue, ReviewStatus, BUG_KEY_MARKER_PREFIX, BUG_KEY_MARKER_SUFFIX,
+};
 
 /// Category assigned by a human reviewer when flagging a defect during live play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -100,6 +102,86 @@ pub struct HumanBugFlag {
     pub repro_command: String,
     pub clean_screenshot: String,
     pub annotated_screenshot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub status: ReviewStatus,
+    #[serde(default)]
+    pub updated_at_unix_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ppsspp_screenshot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_screenshot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_issue_url: Option<String>,
+}
+
+/// On-disk human bug flag bundle resolved from `diagnostics/human-flags/<bundle>/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HumanFlagBundleRecord {
+    pub bundle_dir: PathBuf,
+    pub bundle_name: String,
+    pub flag: HumanBugFlag,
+    pub clean_image_path: Option<PathBuf>,
+    pub annotated_image_path: Option<PathBuf>,
+    pub ppsspp_image_path: Option<PathBuf>,
+    pub compare_image_path: Option<PathBuf>,
+}
+
+/// Returns the default workspace directory used to persist human bug flag bundles.
+pub fn default_human_flags_dir() -> PathBuf {
+    PathBuf::from("diagnostics").join("human-flags")
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn is_safe_single_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+        && name != "."
+        && name != ".."
+}
+
+fn sanitize_optional_title(title: Option<&str>) -> Option<String> {
+    let clean = sanitize_for_issue(title?);
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+fn sanitize_github_issue_url(url: Option<&str>) -> Option<String> {
+    let trimmed = url?.trim();
+    if trimmed.is_empty()
+        || !trimmed.starts_with("https://github.com/")
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn resolve_bundle_image_path(
+    bundle_dir: &Path,
+    candidate: &str,
+    fallback: &str,
+) -> Option<PathBuf> {
+    let fname = if is_safe_single_filename(candidate) {
+        candidate
+    } else {
+        fallback
+    };
+    let full = bundle_dir.join(fname);
+    full.is_file().then_some(full)
 }
 
 /// Computes a deterministic 16-hex-char SHA-256 fingerprint for a human-flagged defect spot.
@@ -253,10 +335,7 @@ impl VnPlayerCore {
             .unwrap_or_else(|| "?".to_string());
         let pc = vm.pc;
         let bug_key = compute_human_flag_bug_key(&disc_id, &script_stem, pc, category);
-        let created_at_unix_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let created_at_unix_secs = now_unix_secs();
         let (visible_layers, visible_portraits, visible_3d_actors) = self.current_scene_counts();
         let clean_note = sanitize_for_issue(note);
         let repro_command = build_human_flag_repro_command(&script_stem);
@@ -288,8 +367,112 @@ impl VnPlayerCore {
             repro_command,
             clean_screenshot: "clean.png".to_string(),
             annotated_screenshot: "annotated.png".to_string(),
+            title: None,
+            status: ReviewStatus::Pending,
+            updated_at_unix_secs: created_at_unix_secs,
+            ppsspp_screenshot: None,
+            compare_screenshot: None,
+            github_issue_url: None,
         }
     }
+}
+
+/// Composes a labeled `480×272`-per-tile side-by-side PNG comparing an OpenGuyzware capture
+/// against a PPSSPP reference screenshot.
+pub fn compose_side_by_side_comparison_png(
+    engine_png: &[u8],
+    ppsspp_png: &[u8],
+) -> std::result::Result<Vec<u8>, String> {
+    let engine = ogw_gfx::decode_png_rgba(engine_png)
+        .map_err(|e| format!("failed to decode engine PNG: {e}"))?;
+    let ppsspp = ogw_gfx::decode_png_rgba(ppsspp_png)
+        .map_err(|e| format!("failed to decode PPSSPP PNG: {e}"))?;
+    let tile_engine = ogw_gfx::ContactSheetTile {
+        label: "OPENGUYZWARE",
+        width: engine.width,
+        height: engine.height,
+        rgba: &engine.rgba,
+    };
+    let tile_ppsspp = ogw_gfx::ContactSheetTile {
+        label: "PPSSPP",
+        width: ppsspp.width,
+        height: ppsspp.height,
+        rgba: &ppsspp.rgba,
+    };
+    let (w, h, rgba) =
+        ogw_gfx::compose_contact_sheet_rgba(&[tile_engine, tile_ppsspp], 2, 480, 272);
+    if w == 0 || h == 0 || rgba.is_empty() {
+        return Err("failed to compose side-by-side comparison sheet".to_string());
+    }
+    ogw_gfx::encode_png_rgba(w, h, &rgba)
+        .map_err(|e| format!("failed to encode comparison PNG: {e}"))
+}
+
+/// Writes a self-contained human bug flag bundle (`clean.png`, `annotated.png`, optional
+/// `ppsspp.png`, optional `compare.png`, and `flag.json`) into
+/// `<base_dir>/<disc_id>_<sanitized_script>_pc<pc>_<timestamp>/`.
+pub fn write_human_flag_bundle_with_reference(
+    base_dir: &Path,
+    flag: &HumanBugFlag,
+    clean_png: &[u8],
+    annotated_png: &[u8],
+    ppsspp_png: Option<&[u8]>,
+    compare_png: Option<&[u8]>,
+) -> std::io::Result<PathBuf> {
+    let safe_disc = sanitize_path_component(&flag.disc_id, "UNKNOWN");
+    let safe_script = sanitize_path_component(&flag.script_stem, "unknown");
+    let folder = format!(
+        "{safe_disc}_{safe_script}_pc{}_{}",
+        flag.pc, flag.created_at_unix_secs
+    );
+    let bundle_dir = base_dir.join(folder);
+    std::fs::create_dir_all(&bundle_dir)?;
+
+    let mut persisted = flag.clone();
+    persisted.title = sanitize_optional_title(persisted.title.as_deref());
+    persisted.note = sanitize_for_issue(&persisted.note);
+    persisted.github_issue_url = sanitize_github_issue_url(persisted.github_issue_url.as_deref());
+
+    let clean_name = if is_safe_single_filename(&persisted.clean_screenshot) {
+        persisted.clean_screenshot.clone()
+    } else {
+        "clean.png".to_string()
+    };
+    let annotated_name = if is_safe_single_filename(&persisted.annotated_screenshot) {
+        persisted.annotated_screenshot.clone()
+    } else {
+        "annotated.png".to_string()
+    };
+    persisted.clean_screenshot = clean_name.clone();
+    persisted.annotated_screenshot = annotated_name.clone();
+    std::fs::write(bundle_dir.join(&clean_name), clean_png)?;
+    std::fs::write(bundle_dir.join(&annotated_name), annotated_png)?;
+
+    if let Some(bytes) = ppsspp_png {
+        let ppsspp_name = persisted
+            .ppsspp_screenshot
+            .as_deref()
+            .filter(|s| is_safe_single_filename(s))
+            .unwrap_or("ppsspp.png")
+            .to_string();
+        std::fs::write(bundle_dir.join(&ppsspp_name), bytes)?;
+        persisted.ppsspp_screenshot = Some(ppsspp_name);
+    }
+    if let Some(bytes) = compare_png {
+        let compare_name = persisted
+            .compare_screenshot
+            .as_deref()
+            .filter(|s| is_safe_single_filename(s))
+            .unwrap_or("compare.png")
+            .to_string();
+        std::fs::write(bundle_dir.join(&compare_name), bytes)?;
+        persisted.compare_screenshot = Some(compare_name);
+    }
+
+    let json = serde_json::to_vec_pretty(&persisted)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(bundle_dir.join("flag.json"), json)?;
+    Ok(bundle_dir)
 }
 
 /// Writes a self-contained human bug flag bundle (`clean.png`, `annotated.png`, `flag.json`)
@@ -300,18 +483,242 @@ pub fn write_human_flag_bundle(
     clean_png: &[u8],
     annotated_png: &[u8],
 ) -> std::io::Result<PathBuf> {
-    let safe_disc = sanitize_path_component(&flag.disc_id, "UNKNOWN");
-    let safe_script = sanitize_path_component(&flag.script_stem, "unknown");
-    let folder = format!(
-        "{safe_disc}_{safe_script}_pc{}_{}",
-        flag.pc, flag.created_at_unix_secs
-    );
-    let bundle_dir = base_dir.join(folder);
-    std::fs::create_dir_all(&bundle_dir)?;
-    std::fs::write(bundle_dir.join(&flag.clean_screenshot), clean_png)?;
-    std::fs::write(bundle_dir.join(&flag.annotated_screenshot), annotated_png)?;
+    write_human_flag_bundle_with_reference(base_dir, flag, clean_png, annotated_png, None, None)
+}
+
+/// Lists all valid human bug flag bundles inside `base_dir`, sorted newest-first
+/// (`created_at_unix_secs` descending, then `bundle_name` ascending).
+pub fn list_human_flag_bundles(base_dir: &Path) -> Vec<HumanFlagBundleRecord> {
+    let Ok(read_dir) = std::fs::read_dir(base_dir) else {
+        return Vec::new();
+    };
+    let mut records = Vec::new();
+    for entry in read_dir.filter_map(|e| e.ok()) {
+        let bundle_dir = entry.path();
+        if !bundle_dir.is_dir() {
+            continue;
+        }
+        let flag_path = bundle_dir.join("flag.json");
+        let Ok(raw) = std::fs::read_to_string(&flag_path) else {
+            continue;
+        };
+        let Ok(flag) = serde_json::from_str::<HumanBugFlag>(&raw) else {
+            continue;
+        };
+        let bundle_name = bundle_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("flag")
+            .to_string();
+        let clean_image_path =
+            resolve_bundle_image_path(&bundle_dir, &flag.clean_screenshot, "clean.png");
+        let annotated_image_path =
+            resolve_bundle_image_path(&bundle_dir, &flag.annotated_screenshot, "annotated.png");
+        let ppsspp_image_path = resolve_bundle_image_path(
+            &bundle_dir,
+            flag.ppsspp_screenshot.as_deref().unwrap_or("ppsspp.png"),
+            "ppsspp.png",
+        );
+        let compare_image_path = resolve_bundle_image_path(
+            &bundle_dir,
+            flag.compare_screenshot.as_deref().unwrap_or("compare.png"),
+            "compare.png",
+        );
+        records.push(HumanFlagBundleRecord {
+            bundle_dir,
+            bundle_name,
+            flag,
+            clean_image_path,
+            annotated_image_path,
+            ppsspp_image_path,
+            compare_image_path,
+        });
+    }
+    records.sort_by(|a, b| {
+        b.flag
+            .created_at_unix_secs
+            .cmp(&a.flag.created_at_unix_secs)
+            .then_with(|| a.bundle_name.cmp(&b.bundle_name))
+    });
+    records
+}
+
+/// Sanitizes editable metadata on `flag`, advances `updated_at_unix_secs`, and rewrites
+/// `flag.json` inside an existing bundle directory.
+pub fn update_human_flag_bundle(bundle_dir: &Path, flag: &mut HumanBugFlag) -> std::io::Result<()> {
+    let flag_path = bundle_dir.join("flag.json");
+    if !flag_path.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "flag.json not found in bundle directory",
+        ));
+    }
+    flag.note = sanitize_for_issue(&flag.note);
+    flag.title = sanitize_optional_title(flag.title.as_deref());
+    flag.github_issue_url = sanitize_github_issue_url(flag.github_issue_url.as_deref());
+    flag.updated_at_unix_secs = flag.updated_at_unix_secs.max(now_unix_secs());
     let json = serde_json::to_vec_pretty(flag)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(bundle_dir.join("flag.json"), json)?;
-    Ok(bundle_dir)
+    std::fs::write(flag_path, json)
+}
+
+/// Writes a PPSSPP reference screenshot (`ppsspp.png`) into an existing bundle directory,
+/// auto-generates `compare.png` when `clean.png` is present and decodable, and persists `flag.json`.
+pub fn attach_ppsspp_reference_to_bundle(
+    bundle_dir: &Path,
+    flag: &mut HumanBugFlag,
+    ppsspp_png: &[u8],
+) -> std::io::Result<()> {
+    let flag_path = bundle_dir.join("flag.json");
+    if !flag_path.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "flag.json not found in bundle directory",
+        ));
+    }
+    std::fs::write(bundle_dir.join("ppsspp.png"), ppsspp_png)?;
+    flag.ppsspp_screenshot = Some("ppsspp.png".to_string());
+
+    let clean_path = resolve_bundle_image_path(bundle_dir, &flag.clean_screenshot, "clean.png")
+        .or_else(|| {
+            let fallback = bundle_dir.join("clean.png");
+            fallback.is_file().then_some(fallback)
+        });
+    if let Some(clean_path) = clean_path {
+        if let Ok(clean_bytes) = std::fs::read(clean_path) {
+            if let Ok(compare_png) = compose_side_by_side_comparison_png(&clean_bytes, ppsspp_png) {
+                std::fs::write(bundle_dir.join("compare.png"), compare_png)?;
+                flag.compare_screenshot = Some("compare.png".to_string());
+            }
+        }
+    }
+
+    update_human_flag_bundle(bundle_dir, flag)
+}
+
+/// Safely deletes an existing human bug flag bundle directory containing `flag.json`.
+pub fn delete_human_flag_bundle(bundle_dir: &Path) -> std::io::Result<()> {
+    if !bundle_dir.is_dir() || !bundle_dir.join("flag.json").is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to delete directory without flag.json",
+        ));
+    }
+    std::fs::remove_dir_all(bundle_dir)
+}
+
+/// Formats a clean-room GitHub issue title for a [`HumanBugFlag`].
+pub fn format_human_flag_issue_title(flag: &HumanBugFlag) -> String {
+    let disc_id = sanitize_for_issue(&flag.disc_id);
+    if let Some(custom) = sanitize_optional_title(flag.title.as_deref()) {
+        if !disc_id.is_empty() && custom.contains(&disc_id) {
+            custom
+        } else {
+            format!("[{disc_id}] {custom}")
+        }
+    } else {
+        let script = sanitize_for_issue(&flag.script_stem);
+        format!(
+            "[{disc_id}] {} @ {script}#{}",
+            flag.category.label(),
+            flag.pc
+        )
+    }
+}
+
+/// Formats a clean-room GitHub issue body for a [`HumanBugFlag`], including the
+/// `ogw-bug-key` deduplication marker and Markdown screenshot embeds.
+pub fn format_human_flag_issue_body(
+    flag: &HumanBugFlag,
+    screenshot_urls: &[(&str, &str)],
+) -> String {
+    use std::fmt::Write as _;
+
+    let bug_key = sanitize_for_issue(&flag.bug_key);
+    let disc_id = sanitize_for_issue(&flag.disc_id);
+    let generation = sanitize_for_issue(&flag.generation);
+    let overlay_mode = sanitize_for_issue(&flag.overlay_mode);
+    let script_stem = sanitize_for_issue(&flag.script_stem);
+    let note = sanitize_for_issue(&flag.note);
+    let repro_command = sanitize_for_issue(&flag.repro_command);
+
+    let mut out = String::new();
+    let _ = writeln!(out, "### Human-Reported Bug Flag");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "| Field | Value |");
+    let _ = writeln!(out, "| :--- | :--- |");
+    let _ = writeln!(out, "| **Disc ID** | `{disc_id}` |");
+    let _ = writeln!(out, "| **Generation** | `{generation}` |");
+    let _ = writeln!(out, "| **Overlay Mode** | `{overlay_mode}` |");
+    let _ = writeln!(
+        out,
+        "| **Script** | `{script_stem}` (id `{}`) |",
+        flag.script_id
+    );
+    let _ = writeln!(out, "| **PC** | `{}` |", flag.pc);
+    let _ = writeln!(out, "| **Category** | {} |", flag.category.label());
+    let _ = writeln!(out, "| **Severity** | {} |", flag.severity.label());
+    let _ = writeln!(out, "| **Status** | {} |", flag.status.label());
+    let _ = writeln!(
+        out,
+        "| **Visible Scene Counts** | layers=`{}`, portraits=`{}`, 3d_actors=`{}` |",
+        flag.visible_layers, flag.visible_portraits, flag.visible_3d_actors
+    );
+    let _ = writeln!(out, "| **Bug Key** | `{bug_key}` |");
+    let _ = writeln!(out);
+
+    if !note.is_empty() {
+        let _ = writeln!(out, "### Note");
+        let _ = writeln!(out, "{note}");
+        let _ = writeln!(out);
+    }
+
+    let clean_urls: Vec<(String, String)> = screenshot_urls
+        .iter()
+        .map(|(label, url)| (sanitize_for_issue(label), sanitize_for_issue(url)))
+        .filter(|(_, url)| !url.is_empty())
+        .collect();
+    if !clean_urls.is_empty() {
+        let _ = writeln!(out, "### Screenshots");
+        for (label, url) in &clean_urls {
+            let _ = writeln!(out, "![{label}]({url})");
+        }
+        let _ = writeln!(out);
+    }
+
+    if !flag.qa_flag_codes.is_empty() {
+        let _ = writeln!(out, "### QA Flag Codes");
+        for code in &flag.qa_flag_codes {
+            let clean = sanitize_for_issue(code);
+            if !clean.is_empty() {
+                let _ = writeln!(out, "- `{clean}`");
+            }
+        }
+        let _ = writeln!(out);
+    }
+
+    if !flag.vm_trace_tail.is_empty() {
+        let _ = writeln!(out, "### Clean VM Trace Tail");
+        let _ = writeln!(out, "```text");
+        for line in &flag.vm_trace_tail {
+            let _ = writeln!(out, "{}", sanitize_for_issue(line));
+        }
+        let _ = writeln!(out, "```");
+        let _ = writeln!(out);
+    }
+
+    let _ = writeln!(out, "### Reproduction");
+    let _ = writeln!(out, "```bash");
+    let _ = writeln!(out, "{repro_command}");
+    let _ = writeln!(out, "```");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "> Filed from a local OpenGuyzware human bug flag bundle. Contains structural metadata only (no copyrighted assets or dialogue)."
+    );
+    let _ = writeln!(
+        out,
+        "{BUG_KEY_MARKER_PREFIX}{bug_key}{BUG_KEY_MARKER_SUFFIX}"
+    );
+    out
 }

@@ -1391,6 +1391,187 @@ fn visual_debug_bounds_toggle_and_human_flag_bundle_roundtrip() {
 }
 
 #[test]
+fn human_flag_legacy_deserialization_crud_ppsspp_compare_and_issue_formatting() {
+    let base = std::env::temp_dir().join(format!(
+        "ogw_human_flag_crud_test_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let flags_dir = base.join("human-flags");
+    std::fs::create_dir_all(&flags_dir).unwrap();
+
+    // 1. Legacy flag.json without the new fields deserializes cleanly.
+    let legacy_json = r#"{
+        "bug_key": "deadbeef01234567",
+        "created_at_unix_secs": 1000,
+        "disc_id": "ULJS-00293",
+        "generation": "Gen2_0b",
+        "overlay_mode": "InGame",
+        "script_id": 1,
+        "script_stem": "SCR_01",
+        "pc": 12,
+        "category": "portrait_alignment",
+        "severity": "medium",
+        "note": "legacy note",
+        "visible_layers": 1,
+        "visible_portraits": 1,
+        "visible_3d_actors": 0,
+        "qa_flag_codes": ["ui_quad_oob"],
+        "vm_trace_tail": ["1:12 OP 5"],
+        "repro_command": "cargo run --release -p ogw-cli -- diagnose <path-to-iso>",
+        "clean_screenshot": "clean.png",
+        "annotated_screenshot": "annotated.png"
+    }"#;
+    let legacy: HumanBugFlag = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy.title, None);
+    assert_eq!(legacy.status, crate::audit::ReviewStatus::Pending);
+    assert_eq!(legacy.updated_at_unix_secs, 0);
+    assert_eq!(legacy.ppsspp_screenshot, None);
+    assert_eq!(legacy.compare_screenshot, None);
+    assert_eq!(legacy.github_issue_url, None);
+
+    // 2. Real PNG encoding + side-by-side comparison PNG composition.
+    let red_rgba = [220u8, 40, 40, 255].repeat(16 * 9);
+    let blue_rgba = [40u8, 80, 220, 255].repeat(16 * 9);
+    let engine_png = ogw_gfx::encode_png_rgba(16, 9, &red_rgba).unwrap();
+    let ppsspp_png = ogw_gfx::encode_png_rgba(16, 9, &blue_rgba).unwrap();
+    let compare_png = compose_side_by_side_comparison_png(&engine_png, &ppsspp_png).unwrap();
+    let decoded_compare = ogw_gfx::decode_png_rgba(&compare_png).unwrap();
+    assert!(decoded_compare.width >= 480 * 2);
+    assert!(decoded_compare.height >= 272);
+
+    // 3. write_human_flag_bundle_with_reference writes all files and sanitizes title/note.
+    let mut older_flag = legacy.clone();
+    older_flag.title = Some("Portrait shifted /Users/alice/rom.iso".to_string());
+    older_flag.note = "Check C:\\Users\\bob\\game.iso".to_string();
+    let older_dir = write_human_flag_bundle_with_reference(
+        &flags_dir,
+        &older_flag,
+        &engine_png,
+        &engine_png,
+        Some(&ppsspp_png),
+        Some(&compare_png),
+    )
+    .unwrap();
+    assert!(older_dir.join("clean.png").is_file());
+    assert!(older_dir.join("annotated.png").is_file());
+    assert!(older_dir.join("ppsspp.png").is_file());
+    assert!(older_dir.join("compare.png").is_file());
+
+    // Newer bundle without reference initially; attach PPSSPP reference afterwards.
+    let mut newer_flag = legacy.clone();
+    newer_flag.bug_key = "1122334455667788".to_string();
+    newer_flag.created_at_unix_secs = 2000;
+    newer_flag.script_stem = "SCR_02".to_string();
+    let newer_dir =
+        write_human_flag_bundle(&flags_dir, &newer_flag, &engine_png, &engine_png).unwrap();
+    assert!(!newer_dir.join("ppsspp.png").exists());
+    assert!(!newer_dir.join("compare.png").exists());
+
+    // 4. list_human_flag_bundles returns newest-first with resolved image paths.
+    let listed = list_human_flag_bundles(&flags_dir);
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].flag.bug_key, "1122334455667788");
+    assert_eq!(listed[1].flag.bug_key, "deadbeef01234567");
+    assert!(!listed[1]
+        .flag
+        .title
+        .as_deref()
+        .unwrap()
+        .contains("/Users/alice"));
+    assert!(!listed[1].flag.note.contains("C:\\Users\\bob"));
+    assert!(listed[1].ppsspp_image_path.is_some());
+    assert!(listed[1].compare_image_path.is_some());
+    assert!(listed[0].ppsspp_image_path.is_none());
+    assert!(listed[0].compare_image_path.is_none());
+
+    // 5. attach_ppsspp_reference_to_bundle generates ppsspp.png + compare.png and updates flag.json.
+    attach_ppsspp_reference_to_bundle(&newer_dir, &mut newer_flag, &ppsspp_png).unwrap();
+    assert!(newer_dir.join("ppsspp.png").is_file());
+    assert!(newer_dir.join("compare.png").is_file());
+    assert_eq!(newer_flag.ppsspp_screenshot.as_deref(), Some("ppsspp.png"));
+    assert_eq!(
+        newer_flag.compare_screenshot.as_deref(),
+        Some("compare.png")
+    );
+    assert!(newer_flag.updated_at_unix_secs > 0);
+
+    // 6. update_human_flag_bundle sanitizes fields and rejects invalid github_issue_url.
+    newer_flag.title = Some("   ".to_string());
+    newer_flag.note = "Updated note /home/charlie/dump.iso".to_string();
+    newer_flag.status = crate::audit::ReviewStatus::ConfirmedFix;
+    newer_flag.github_issue_url = Some("https://evil.example/issue/1".to_string());
+    update_human_flag_bundle(&newer_dir, &mut newer_flag).unwrap();
+    assert_eq!(newer_flag.title, None);
+    assert_eq!(newer_flag.github_issue_url, None);
+    assert!(!newer_flag.note.contains("/home/charlie"));
+
+    newer_flag.github_issue_url = Some("https://github.com/org/repo/issues/42".to_string());
+    update_human_flag_bundle(&newer_dir, &mut newer_flag).unwrap();
+    let reloaded: HumanBugFlag =
+        serde_json::from_slice(&std::fs::read(newer_dir.join("flag.json")).unwrap()).unwrap();
+    assert_eq!(
+        reloaded.github_issue_url.as_deref(),
+        Some("https://github.com/org/repo/issues/42")
+    );
+    assert_eq!(reloaded.status, crate::audit::ReviewStatus::ConfirmedFix);
+
+    // 7. Issue title & body formatting (dedup marker + local path redaction).
+    assert_eq!(
+        format_human_flag_issue_title(&reloaded),
+        "[ULJS-00293] Portrait Alignment @ SCR_02#12"
+    );
+    let mut titled_flag = reloaded.clone();
+    titled_flag.title = Some("Misaligned bustup /Users/alice/test.iso".to_string());
+    assert_eq!(
+        format_human_flag_issue_title(&titled_flag),
+        "[ULJS-00293] Misaligned bustup <local-path>"
+    );
+    titled_flag.title = Some("[ULJS-00293] Already tagged".to_string());
+    assert_eq!(
+        format_human_flag_issue_title(&titled_flag),
+        "[ULJS-00293] Already tagged"
+    );
+    titled_flag.vm_trace_tail = vec!["1:12 OP 5 /Users/alice/trace".to_string()];
+    let body = format_human_flag_issue_body(
+        &titled_flag,
+        &[
+            ("Clean", "https://github.com/org/repo/releases/clean.png"),
+            ("Local", "/Users/alice/secret.png"),
+        ],
+    );
+    assert!(body.contains(&format!(
+        "{}{}{}",
+        crate::audit::BUG_KEY_MARKER_PREFIX,
+        titled_flag.bug_key,
+        crate::audit::BUG_KEY_MARKER_SUFFIX
+    )));
+    assert_eq!(
+        crate::audit::extract_bug_key_from_issue_body(&body),
+        Some(titled_flag.bug_key.as_str())
+    );
+    assert!(body.contains("![Clean](https://github.com/org/repo/releases/clean.png)"));
+    assert!(!body.contains("/Users/alice"));
+    assert!(!body.contains("/home/charlie"));
+
+    // 8. delete_human_flag_bundle refuses directory without flag.json, deletes valid bundle.
+    let unrelated_dir = base.join("not-a-bundle");
+    std::fs::create_dir_all(&unrelated_dir).unwrap();
+    let err = delete_human_flag_bundle(&unrelated_dir).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(unrelated_dir.is_dir());
+
+    delete_human_flag_bundle(&older_dir).unwrap();
+    assert!(!older_dir.exists());
+    assert_eq!(list_human_flag_bundles(&flags_dir).len(), 1);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn legacy_vs_modern_ui_mode_defaults_settings_row_14_and_persists() {
     use ogw_gfx::UiThemeMode;
 

@@ -146,6 +146,9 @@ pub(super) fn find_gen3_anim_clip<'a>(
     stem: &str,
     part_suffix: &str,
 ) -> Option<&'a ogw_gfx::PhyreAnimationClip> {
+    if stem.trim().is_empty() {
+        return None;
+    }
     let candidates = [
         format!("{stem}_{part_suffix}"),
         stem.to_string(),
@@ -157,11 +160,26 @@ pub(super) fn find_gen3_anim_clip<'a>(
         }
     }
     let low_stem = stem.to_ascii_lowercase();
-    let low_part = format!("{low_stem}_{part_suffix}");
-    anim_set.clips.iter().find(|c| {
+    let low_suffix = part_suffix.to_ascii_lowercase();
+    let low_part = format!("{low_stem}_{low_suffix}");
+    if let Some(exact) = anim_set.clips.iter().find(|c| {
         let sn = c.short_name().to_ascii_lowercase();
         sn == low_part || sn == low_stem
-    })
+    }) {
+        return Some(exact);
+    }
+    // Fallback for costume-suffixed clips (e.g. `AYA_C2` -> `./ADV/exp/AYA_C2_clo_a_body`)
+    // when no exact match exists. Pick the shortest matching basename deterministically.
+    let prefix = format!("{low_stem}_");
+    let suffix = format!("_{low_suffix}");
+    anim_set
+        .clips
+        .iter()
+        .filter(|c| {
+            let sn = c.short_name().to_ascii_lowercase();
+            sn.starts_with(&prefix) && sn.ends_with(&suffix)
+        })
+        .min_by_key(|c| c.short_name().len())
 }
 
 fn find_gen3_face_clip<'a>(
@@ -193,6 +211,16 @@ fn find_gen3_face_clip<'a>(
         }
     }
     None
+}
+
+/// Cached resolved idle clip identifiers stored per actor key on [`Gen3SubsystemState`]
+/// so `BEHAVE -> IDLE` transitions preserve exact CSV-resolved clips without altering
+/// [`Gen3ActorState`]'s public struct layout.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Gen3IdleClipCache {
+    pub clip_stem: Option<String>,
+    pub body_clip: Option<String>,
+    pub hair_clip: Option<String>,
 }
 
 /// Single active Gen 3.0 PS3 PhyreEngine 3D actor tracked via `OP 1003..1028`.
@@ -232,7 +260,16 @@ pub struct Gen3ActorState {
 impl Gen3ActorState {
     /// Advances real-time `.ags.phyre` skeletal playback, cross-fade blending, blink, and
     /// `BEHAVE -> IDLE` return transitions.
-    pub fn advance_animation(&mut self, dt: f32, _mouth_open: f32) {
+    pub fn advance_animation(&mut self, dt: f32, mouth_open: f32) {
+        self.advance_animation_with_idle(dt, mouth_open, None);
+    }
+
+    pub(crate) fn advance_animation_with_idle(
+        &mut self,
+        dt: f32,
+        _mouth_open: f32,
+        idle_cache: Option<&Gen3IdleClipCache>,
+    ) {
         if !self.visible || dt <= 0.0 {
             return;
         }
@@ -261,7 +298,45 @@ impl Gen3ActorState {
                 .map(|c| c.duration());
             if let Some(dur) = clip_dur {
                 if dur > 0.0 && self.clip_time_secs >= dur {
-                    if let Some(idle_name) = self.idle_motion_name.clone() {
+                    let (next_body, next_hair) = if let Some(ref mb) = self.motion_bundle {
+                        let body = mb.body_anim.as_ref().and_then(|body_set| {
+                            idle_cache
+                                .and_then(|c| c.body_clip.as_deref())
+                                .and_then(|n| body_set.find_clip(n))
+                                .or_else(|| {
+                                    idle_cache.and_then(|c| c.clip_stem.as_deref()).and_then(
+                                        |stem| find_gen3_anim_clip(body_set, stem, "body"),
+                                    )
+                                })
+                                .or_else(|| {
+                                    self.idle_motion_name.as_deref().and_then(|stem| {
+                                        find_gen3_anim_clip(body_set, stem, "body")
+                                    })
+                                })
+                                .map(|c| c.name.clone())
+                        });
+                        let hair = mb.hair_anim.as_ref().and_then(|hair_set| {
+                            idle_cache
+                                .and_then(|c| c.hair_clip.as_deref())
+                                .and_then(|n| hair_set.find_clip(n))
+                                .or_else(|| {
+                                    idle_cache.and_then(|c| c.clip_stem.as_deref()).and_then(
+                                        |stem| find_gen3_anim_clip(hair_set, stem, "hair"),
+                                    )
+                                })
+                                .or_else(|| {
+                                    self.idle_motion_name.as_deref().and_then(|stem| {
+                                        find_gen3_anim_clip(hair_set, stem, "hair")
+                                    })
+                                })
+                                .map(|c| c.name.clone())
+                        });
+                        (body, hair)
+                    } else {
+                        (None, None)
+                    };
+
+                    if next_body.is_some() || next_hair.is_some() {
                         let prev_body = self.sample_current_body_pose();
                         let prev_hair = self.sample_current_hair_pose();
                         self.prev_body_pose = prev_body;
@@ -269,23 +344,25 @@ impl Gen3ActorState {
                         self.blend_elapsed_secs = 0.0;
                         self.blend_duration_secs = 0.25;
                         self.blend_ease = PhyreAnimEase::EaseInOut;
-                        self.motion_name = Some(idle_name.clone());
+                        if let Some(idle_name) = self
+                            .idle_motion_name
+                            .clone()
+                            .or_else(|| idle_cache.and_then(|c| c.clip_stem.clone()))
+                        {
+                            self.motion_name = Some(idle_name);
+                        }
                         self.motion_is_behave = false;
                         self.motion_id = Some(0);
                         self.clip_time_secs = 0.0;
-                        if let Some(ref mb) = self.motion_bundle {
-                            if let Some(ref body_set) = mb.body_anim {
-                                self.active_body_clip =
-                                    find_gen3_anim_clip(body_set, &idle_name, "body")
-                                        .map(|c| c.name.clone());
-                            }
-                            if let Some(ref hair_set) = mb.hair_anim {
-                                self.active_hair_clip =
-                                    find_gen3_anim_clip(hair_set, &idle_name, "hair")
-                                        .map(|c| c.name.clone());
-                            }
+                        if let Some(b) = next_body {
+                            self.active_body_clip = Some(b);
+                        }
+                        if let Some(h) = next_hair {
+                            self.active_hair_clip = Some(h);
                         }
                     } else {
+                        // Never snap into an unrigged T/A-pose when no idle clip can be resolved:
+                        // hold the final frame of the current clip instead.
                         self.clip_time_secs = dur;
                     }
                 }
@@ -507,6 +584,7 @@ pub struct Gen3ProgressionState {
 #[derive(Debug, Clone)]
 pub struct Gen3SubsystemState {
     pub actors: BTreeMap<String, Gen3ActorState>,
+    pub(crate) idle_clips: BTreeMap<String, Gen3IdleClipCache>,
     pub slot_sprites: BTreeMap<u16, usize>,
     pub slot_speaker_names: BTreeMap<u16, String>,
     pub camera: PhyreCameraParams,
@@ -539,6 +617,7 @@ impl Default for Gen3SubsystemState {
         let default_eye = [0.0, 1.22, 8.0];
         Self {
             actors: BTreeMap::new(),
+            idle_clips: BTreeMap::new(),
             slot_sprites: BTreeMap::new(),
             slot_speaker_names: BTreeMap::new(),
             camera: PhyreCameraParams {
@@ -631,6 +710,15 @@ impl Gen3SubsystemState {
             if self.camera_shake_offset == [0.0; 3] && self.camera_shake_target == [0.0; 3] {
                 self.camera_shake_duration = 0.0;
             }
+        }
+    }
+
+    /// Advances skeletal playback and `BEHAVE -> IDLE` transitions for all active actors,
+    /// using cached resolved idle clips so transitions never drop to T/A-pose.
+    pub fn advance_animations(&mut self, dt: f32, mouth_open: f32) {
+        let idle_clips = &self.idle_clips;
+        for (key, actor) in &mut self.actors {
+            actor.advance_animation_with_idle(dt, mouth_open, idle_clips.get(key));
         }
     }
 

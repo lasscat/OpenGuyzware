@@ -2,8 +2,8 @@ use std::time::Instant;
 
 use egui::{Color32, RichText};
 use ogw_engine::{
-    write_human_flag_bundle, HumanFlagCategory, HumanFlagSeverity, PlayerAction, PlayerOverlayMode,
-    RuntimeBlock,
+    compose_side_by_side_comparison_png, write_human_flag_bundle_with_reference, HumanFlagCategory,
+    HumanFlagSeverity, PlayerAction, PlayerOverlayMode, RuntimeBlock, SaveSnapshot,
 };
 
 use crate::app::{AppMode, DesktopApp};
@@ -11,6 +11,8 @@ use crate::diagnostics;
 use crate::library_ui::truncate_with_ellipsis;
 use crate::patch_ui::{render_patch_overlays, PatchModalAction};
 use crate::pmf_player::{ENDING_OVERLAY_REF_HEIGHT, ENDING_OVERLAY_REF_WIDTH};
+use crate::ppsspp::{render_ppsspp_panel, PpssppUiAction};
+use crate::reports_ui::{render_reports_window, ReportsUiAction};
 
 /// Fits a 16:9 movie viewport rectangle inside the usable screen area below `top_inset`.
 fn fit_movie_viewport(screen: egui::Rect, top_inset: f32) -> egui::Rect {
@@ -60,6 +62,7 @@ impl DesktopApp {
             if let Some(ref mut vn) = self.vn {
                 for act in gp_input.actions {
                     vn.handle_action(act, &mut self.audio);
+                    self.ppsspp.mirror_player_action(act);
                 }
                 if gp_input.scroll_lines != 0 {
                     vn.handle_mouse_wheel(gp_input.scroll_lines, &mut self.audio);
@@ -102,6 +105,15 @@ impl DesktopApp {
         let mut req_overlay_action: Option<PlayerAction> = None;
         let mut req_open_patch_credits: Option<(String, String)> = None;
         let mut patch_modal_action: Option<PatchModalAction> = None;
+        let mut ppsspp_action: Option<PpssppUiAction> = None;
+        let mut reports_action: Option<ReportsUiAction> = None;
+        let current_iso = self.umd_path.clone();
+        let current_disc_id = self
+            .vn
+            .as_ref()
+            .map(|v| v.core.runtime.host().disc_id().to_string());
+        let ppsspp_connected = self.ppsspp.client.is_connected();
+        let ppsspp_has_frame = self.ppsspp.latest_frame_png().is_some();
 
         let active_patch_badge = self
             .playing_series_id
@@ -129,7 +141,26 @@ impl DesktopApp {
         };
 
         let full_output = ctx.run(raw_input, |ctx| {
+            let gpu_ref = &mut *gpu;
             patch_modal_action = render_patch_overlays(ctx, &mut self.patch_ui, &self.library);
+            ppsspp_action = render_ppsspp_panel(
+                ctx,
+                &mut self.ppsspp,
+                current_iso.as_deref(),
+                current_disc_id.as_deref(),
+                |w, h, rgba| {
+                    gpu_ref.upload_rgba_texture(w, h, rgba, wgpu::FilterMode::Linear, None)
+                },
+            );
+            reports_action = render_reports_window(
+                ctx,
+                &mut self.reports_ui,
+                current_disc_id.as_deref(),
+                ppsspp_has_frame,
+                |w, h, rgba| {
+                    gpu_ref.upload_rgba_texture(w, h, rgba, wgpu::FilterMode::Linear, None)
+                },
+            );
             let Some(ref mut vn) = self.vn else {
                 return;
             };
@@ -337,6 +368,34 @@ impl DesktopApp {
                             vn.human_flag_modal.open = false;
                         } else {
                             vn.open_human_flag_modal();
+                        }
+                    }
+                    let ppsspp_syncing = ppsspp_connected && self.ppsspp.config.sync_enabled;
+                    let ppsspp_label = if ppsspp_syncing {
+                        RichText::new("PPSSPP • SYNC").color(Color32::from_rgb(130, 240, 165))
+                    } else if ppsspp_connected {
+                        RichText::new("PPSSPP ●")
+                    } else {
+                        RichText::new("PPSSPP")
+                    };
+                    if ui
+                        .selectable_label(self.ppsspp.panel_open, ppsspp_label)
+                        .on_hover_text("Side-by-Side PPSSPP Sync & Teleports (Shift+F8)")
+                        .clicked()
+                    {
+                        self.ppsspp.panel_open = !self.ppsspp.panel_open;
+                    }
+                    if ui
+                        .selectable_label(self.reports_ui.open, "Reports")
+                        .on_hover_text(
+                            "View, edit, and raise GitHub issues for bug reports (Shift+F9)",
+                        )
+                        .clicked()
+                    {
+                        if self.reports_ui.open {
+                            self.reports_ui.open = false;
+                        } else {
+                            self.reports_ui.open_and_reload();
                         }
                     }
                     if ui
@@ -592,6 +651,13 @@ impl DesktopApp {
                     .show(ctx, |ui| {
                         ui.label(RichText::new(ctx_line).weak().size(11.5));
                         ui.add_space(4.0);
+                        ui.label(RichText::new("Title (optional)").strong());
+                        ui.add(
+                            egui::TextEdit::singleline(&mut vn.human_flag_modal.title)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Short summary (no dialogue or local paths)..."),
+                        );
+                        ui.add_space(4.0);
                         ui.label(RichText::new("Category").strong());
                         ui.horizontal_wrapped(|ui| {
                             for cat in HumanFlagCategory::ALL {
@@ -627,12 +693,32 @@ impl DesktopApp {
                             note_resp.request_focus();
                             vn.human_flag_modal.focus_note = false;
                         }
+                        if ppsspp_connected || ppsspp_has_frame {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(
+                                    &mut vn.human_flag_modal.attach_ppsspp,
+                                    "Attach PPSSPP Reference + Side-by-Side Compare",
+                                );
+                                if ppsspp_connected
+                                    && ui.small_button("Grab Fresh PPSSPP Frame").clicked()
+                                {
+                                    self.ppsspp.client.request_screenshot();
+                                }
+                            });
+                        }
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if ui.button("Submit Flag").clicked() {
+                                vn.human_flag_modal.open_reports_after_submit = false;
+                                vn.human_flag_modal.submit_requested = true;
+                            }
+                            if ui.button("Submit & View Reports").clicked() {
+                                vn.human_flag_modal.open_reports_after_submit = true;
                                 vn.human_flag_modal.submit_requested = true;
                             }
                             if ui.button("Cancel").clicked() {
+                                vn.human_flag_modal.open_reports_after_submit = false;
                                 vn.human_flag_modal.submit_requested = false;
                                 vn.human_flag_modal.open = false;
                             }
@@ -793,23 +879,59 @@ impl DesktopApp {
 
                 match (clean_png, ann_png) {
                     (Ok(clean_bytes), Ok(ann_bytes)) => {
-                        let flag = vn.core.build_human_bug_flag(
+                        let open_reports_after_submit =
+                            std::mem::take(&mut vn.human_flag_modal.open_reports_after_submit);
+                        let mut flag = vn.core.build_human_bug_flag(
                             vn.human_flag_modal.category,
                             vn.human_flag_modal.severity,
                             &vn.human_flag_modal.note,
                             qa_flag_codes,
                         );
-                        let base_dir = std::path::PathBuf::from("diagnostics").join("human-flags");
-                        match write_human_flag_bundle(&base_dir, &flag, &clean_bytes, &ann_bytes) {
+                        let trimmed_title = vn.human_flag_modal.title.trim();
+                        flag.title = (!trimmed_title.is_empty()).then(|| trimmed_title.to_string());
+                        let ppsspp_opt = if vn.human_flag_modal.attach_ppsspp {
+                            self.ppsspp.latest_frame_png()
+                        } else {
+                            None
+                        };
+                        let compare_bytes = ppsspp_opt.and_then(|ppsspp_bytes| {
+                            compose_side_by_side_comparison_png(&clean_bytes, ppsspp_bytes).ok()
+                        });
+                        let base_dir = self.reports_ui.flags_dir.clone();
+                        match write_human_flag_bundle_with_reference(
+                            &base_dir,
+                            &flag,
+                            &clean_bytes,
+                            &ann_bytes,
+                            ppsspp_opt,
+                            compare_bytes.as_deref(),
+                        ) {
                             Ok(bundle_path) => {
+                                if let Ok(snap_bytes) =
+                                    serde_json::to_vec_pretty(&vn.core.runtime.save_snapshot())
+                                {
+                                    let _ = std::fs::write(
+                                        bundle_path.join("engine_state.json"),
+                                        snap_bytes,
+                                    );
+                                }
+                                if self.ppsspp.client.is_connected() {
+                                    self.ppsspp
+                                        .client
+                                        .save_state_to_path(bundle_path.join("ppsspp_state.ppst"));
+                                }
                                 let folder = bundle_path
                                     .file_name()
                                     .map(|s| s.to_string_lossy().into_owned())
                                     .unwrap_or_else(|| bundle_path.display().to_string());
+                                vn.human_flag_modal.title.clear();
                                 vn.human_flag_modal.note.clear();
                                 let msg = format!("Flagged {} -> {folder}", flag.bug_key);
                                 eprintln!("{msg}");
                                 vn.set_diagnostic_toast(msg);
+                                if open_reports_after_submit || self.reports_ui.open {
+                                    self.reports_ui.open_select_bundle(&folder);
+                                }
                             }
                             Err(err) => {
                                 let msg = format!("Failed to save bug flag bundle: {err}");
@@ -954,7 +1076,183 @@ impl DesktopApp {
         if req_toggle_fullscreen {
             self.toggle_fullscreen();
         }
+        if let Some(ract) = reports_action {
+            match ract {
+                ReportsUiAction::JumpToScript {
+                    disc_id,
+                    script_id,
+                    script_stem,
+                } => {
+                    let bundle_dir = self
+                        .reports_ui
+                        .selected_bundle
+                        .as_deref()
+                        .and_then(|sel| {
+                            self.reports_ui.records.iter().find(|r| {
+                                r.bundle_name == sel
+                                    && r.flag.disc_id == disc_id
+                                    && r.flag.script_id == script_id
+                            })
+                        })
+                        .or_else(|| {
+                            self.reports_ui.records.iter().find(|r| {
+                                r.flag.disc_id == disc_id
+                                    && r.flag.script_id == script_id
+                                    && r.flag.script_stem.eq_ignore_ascii_case(&script_stem)
+                            })
+                        })
+                        .map(|r| r.bundle_dir.clone());
+                    if let Some(ref mut vn) = self.vn {
+                        vn.stop_movie(&mut self.audio);
+                        self.audio.stop_vn_all();
+                        let mut restored_exact = false;
+                        if let Some(ref dir) = bundle_dir {
+                            let snap_path = dir.join("engine_state.json");
+                            if let Ok(bytes) = std::fs::read(&snap_path) {
+                                if let Ok(snap) = serde_json::from_slice::<SaveSnapshot>(&bytes) {
+                                    if vn.core.runtime.restore_snapshot(snap).is_ok() {
+                                        vn.core.overlay_mode = PlayerOverlayMode::InGame;
+                                        vn.core.dispatch_audio(&mut self.audio);
+                                        restored_exact = true;
+                                    }
+                                }
+                            }
+                        }
+                        if !restored_exact {
+                            let _ = vn.core.runtime.start_script_id(script_id);
+                            vn.core.overlay_mode = PlayerOverlayMode::InGame;
+                        }
+                        let ppst_path = bundle_dir
+                            .as_ref()
+                            .map(|dir| dir.join("ppsspp_state.ppst"))
+                            .filter(|p| p.is_file());
+                        let ppsspp_msg = if let Some(ref path) = ppst_path {
+                            if self.ppsspp.client.is_connected()
+                                && self.ppsspp.teleport_ppsspp_to_state_file(path)
+                            {
+                                " + PPSSPP state"
+                            } else {
+                                ""
+                            }
+                        } else if self
+                            .ppsspp
+                            .teleport_ppsspp_for_script(&disc_id, &script_stem)
+                        {
+                            " + PPSSPP bookmark"
+                        } else {
+                            ""
+                        };
+                        self.reports_ui.open = false;
+                        let mode_lbl = if restored_exact {
+                            "Restored exact report scene"
+                        } else {
+                            "Jumped to report script"
+                        };
+                        vn.notify(format!("{mode_lbl}: {script_stem}{ppsspp_msg}"));
+                    }
+                }
+                ReportsUiAction::CapturePpssppIntoReport { bundle_dir } => {
+                    self.capture_ppsspp_into_report(&bundle_dir);
+                }
+            }
+        }
         if let Some(ref mut vn) = self.vn {
+            if let Some(p_act) = ppsspp_action {
+                match p_act {
+                    PpssppUiAction::StepBoth => {
+                        vn.handle_action(PlayerAction::Advance, &mut self.audio);
+                        let confirm = self.ppsspp.config.confirm_button.confirm_button();
+                        self.ppsspp.mirror_button(confirm);
+                    }
+                    PpssppUiAction::NudgeEngineAdvance => {
+                        vn.handle_action(PlayerAction::Advance, &mut self.audio);
+                    }
+                    PpssppUiAction::OpenFlagBugWithComparison => {
+                        self.ppsspp.pending_flag_capture = false;
+                        if self.ppsspp.client.is_connected() {
+                            self.ppsspp.client.request_screenshot();
+                        }
+                        vn.open_human_flag_modal();
+                        vn.human_flag_modal.attach_ppsspp = true;
+                    }
+                    PpssppUiAction::OpenReports => {
+                        self.reports_ui.open_and_reload();
+                    }
+                    PpssppUiAction::PinPairedTeleport => {
+                        let disc_id = vn.core.runtime.host().disc_id().to_string();
+                        let vm = vn.core.runtime.vm().state();
+                        let script_id = vm.script_id;
+                        let pc = vm.pc;
+                        let script_stem = vn
+                            .core
+                            .runtime
+                            .host()
+                            .resolved_scripts()
+                            .get(script_id)
+                            .map(|r| r.stem.clone())
+                            .unwrap_or_else(|| format!("script_{script_id}"));
+                        match serde_json::to_vec_pretty(&vn.core.runtime.save_snapshot()) {
+                            Ok(json_bytes) => {
+                                match self.ppsspp.save_paired_bookmark(
+                                    &disc_id,
+                                    script_id,
+                                    &script_stem,
+                                    pc,
+                                    &json_bytes,
+                                ) {
+                                    Ok(_) => vn.notify(self.ppsspp.last_status.clone()),
+                                    Err(err) => vn.notify(format!("Bookmark failed: {err}")),
+                                }
+                            }
+                            Err(err) => {
+                                vn.notify(format!("Failed to serialize snapshot: {err}"));
+                            }
+                        }
+                    }
+                    PpssppUiAction::LoadPairedTeleport {
+                        bookmark,
+                        engine_save_path,
+                        ppsspp_state_path,
+                    } => {
+                        vn.stop_movie(&mut self.audio);
+                        self.audio.stop_vn_all();
+                        let restored_exact = std::fs::read(&engine_save_path)
+                            .ok()
+                            .and_then(|bytes| serde_json::from_slice::<SaveSnapshot>(&bytes).ok())
+                            .is_some_and(|snap| vn.core.runtime.restore_snapshot(snap).is_ok());
+                        if restored_exact {
+                            vn.core.overlay_mode = PlayerOverlayMode::InGame;
+                            vn.core.dispatch_audio(&mut self.audio);
+                        } else {
+                            let _ = vn.core.runtime.start_script_id(bookmark.script_id);
+                            vn.core.overlay_mode = PlayerOverlayMode::InGame;
+                        }
+                        let ppsspp_ok = self
+                            .ppsspp
+                            .teleport_ppsspp_to_state_file(&ppsspp_state_path);
+                        let msg = if ppsspp_ok {
+                            format!("Teleported both to {}", bookmark.label)
+                        } else if restored_exact {
+                            format!(
+                                "Restored engine to {} (PPSSPP not teleported)",
+                                bookmark.label
+                            )
+                        } else {
+                            format!(
+                                "Jumped engine to {} (PPSSPP not teleported)",
+                                bookmark.label
+                            )
+                        };
+                        vn.notify(msg);
+                    }
+                    PpssppUiAction::SyncQuickSave => {
+                        req_quick_save = true;
+                    }
+                    PpssppUiAction::SyncQuickLoad => {
+                        req_quick_load = true;
+                    }
+                }
+            }
             if req_quick_save {
                 if let Some(ref gpu) = self.gpu {
                     if vn.core.overlay_mode == PlayerOverlayMode::InGame {
@@ -962,9 +1260,13 @@ impl DesktopApp {
                     }
                 }
                 vn.quick_save();
+                let disc_id = vn.core.runtime.host().disc_id().to_string();
+                self.ppsspp.sync_quick_save(&disc_id);
             }
             if req_quick_load {
                 vn.quick_load(&mut self.audio);
+                let disc_id = vn.core.runtime.host().disc_id().to_string();
+                self.ppsspp.sync_quick_load(&disc_id);
             }
             if req_open_save_slots {
                 if vn.core.overlay_mode == PlayerOverlayMode::SaveSlot {
@@ -995,7 +1297,28 @@ impl DesktopApp {
                     Ok(()) => {
                         vn.core.overlay_mode = PlayerOverlayMode::InGame;
                         vn.chapter_picker_open = false;
-                        vn.notify(format!("Jumped to script #{sid}"));
+                        let disc_id = vn.core.runtime.host().disc_id().to_string();
+                        let script_stem = vn
+                            .core
+                            .runtime
+                            .host()
+                            .resolved_scripts()
+                            .get(sid)
+                            .map(|r| r.stem.clone())
+                            .unwrap_or_default();
+                        let teleported = self
+                            .ppsspp
+                            .teleport_ppsspp_for_script(&disc_id, &script_stem);
+                        let msg = if self.ppsspp.client.is_connected() {
+                            if teleported {
+                                format!("Jumped to script #{sid} (PPSSPP teleported)")
+                            } else {
+                                format!("Jumped to script #{sid} (no pinned PPSSPP state)")
+                            }
+                        } else {
+                            format!("Jumped to script #{sid}")
+                        };
+                        vn.notify(msg);
                     }
                     Err(err) => vn.notify(format!("Jump failed: {err}")),
                 }

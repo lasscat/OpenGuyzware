@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use ogw_audio::DecodedAudio;
 use ogw_gfx::{
-    DecodedRgbaImage, GlyphAtlas, JapaneseFont, SceneCompositor, TouchHudHitRect, UiHitRect,
-    ViewportRect,
+    DecodedRgbaImage, FontStylePreference, GlyphAtlas, JapaneseFont, SceneCompositor,
+    TouchHudHitRect, UiHitRect, ViewportRect,
 };
 use ogw_motionportrait::{Fgeo2Geometry, MotionPortraitInstance};
 use ogw_vfs::MultiDiscMount;
@@ -33,8 +33,11 @@ mod session;
 mod tests;
 
 pub use human_flag::{
-    compute_human_flag_bug_key, write_human_flag_bundle, HumanBugFlag, HumanFlagCategory,
-    HumanFlagSeverity,
+    attach_ppsspp_reference_to_bundle, compose_side_by_side_comparison_png,
+    compute_human_flag_bug_key, default_human_flags_dir, delete_human_flag_bundle,
+    format_human_flag_issue_body, format_human_flag_issue_title, list_human_flag_bundles,
+    update_human_flag_bundle, write_human_flag_bundle, write_human_flag_bundle_with_reference,
+    HumanBugFlag, HumanFlagBundleRecord, HumanFlagCategory, HumanFlagSeverity,
 };
 pub use session::{dispatch_audio_cues, AudioOutputBackend, NullAudioBackend};
 
@@ -397,8 +400,10 @@ impl VnPlayerCore {
         runtime.apply_system_save(&system_save);
         runtime.apply_settings(&settings);
 
-        let font =
-            JapaneseFont::load_preferred(settings.custom_font_path.as_deref().map(Path::new));
+        let font = JapaneseFont::load_preferred_with_style(
+            settings.custom_font_path.as_deref().map(Path::new),
+            settings.font_style,
+        );
         let glyph_atlas = GlyphAtlas::new(font);
 
         let mut core = Self {
@@ -529,8 +534,9 @@ impl VnPlayerCore {
     fn reload_title_assets(&mut self) {
         self.title_backdrop = self.runtime.host_mut().resolve_title_backdrop_asset();
         self.title_logo = self.runtime.host_mut().resolve_title_logo_asset();
-        self.resolved_ui_skin = Some(crate::ui_skin::UiSkinResolver::load_for_host(
+        self.resolved_ui_skin = Some(crate::ui_skin::UiSkinResolver::load_for_host_recomp(
             self.runtime.host_mut(),
+            self.settings.recomp_ui_upscale,
         ));
         self.ui_skin_textures_uploaded = false;
         self.ui_sfx_cache.clear();
@@ -557,6 +563,35 @@ impl VnPlayerCore {
         self.persist_settings();
     }
 
+    /// Switches the preferred system Japanese font style (`VN Rounded`, `Sharp Gothic`, `Mincho`),
+    /// reloading the glyph atlas immediately when no custom font file override is active.
+    pub fn set_font_style(&mut self, style: FontStylePreference) {
+        self.settings.font_style = style;
+        if self.settings.custom_font_path.is_none() {
+            self.glyph_atlas
+                .set_font(JapaneseFont::discover_system_for_style(style));
+        }
+        self.persist_settings();
+        self.notify(format!("Font style: {}", style.label()));
+    }
+
+    /// Enables or disables pure-Rust 2× `LanczosSharpen` PC-recomp upscaling for Legacy UI textures.
+    pub fn set_recomp_ui_upscale(&mut self, enabled: bool) {
+        self.settings.recomp_ui_upscale = enabled;
+        self.resolved_ui_skin = Some(crate::ui_skin::UiSkinResolver::load_for_host_recomp(
+            self.runtime.host_mut(),
+            enabled,
+        ));
+        self.ui_skin_textures_uploaded = false;
+        self.compositor_cache_dirty = true;
+        self.persist_settings();
+        self.notify(if enabled {
+            "UI Upscale (2x Recomp): ON"
+        } else {
+            "UI Upscale (2x Recomp): OFF (Native 1x)"
+        });
+    }
+
     /// Loads or resets the active font (e.g. from `--font` CLI flag or Settings).
     pub fn set_custom_font(
         &mut self,
@@ -580,7 +615,10 @@ impl VnPlayerCore {
                 Ok(())
             }
             None => {
-                self.glyph_atlas.set_font(JapaneseFont::discover_system());
+                self.glyph_atlas
+                    .set_font(JapaneseFont::discover_system_for_style(
+                        self.settings.font_style,
+                    ));
                 self.settings.custom_font_path = None;
                 if persist {
                     self.persist_settings();

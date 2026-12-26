@@ -94,7 +94,10 @@ pub use sup::{
     build_synthetic_sbd, build_synthetic_sup, SbdStrip, SupAnimFrame, SupAnimPart, SupAnimTrack,
     SupRect, SupSprite, SupSubRect,
 };
-pub use text::{BitmapGlyphProvider, GlyphAtlas, JapaneseFont, RasterizedGlyph, TextRenderOptions};
+pub use text::{
+    BitmapGlyphProvider, FontStylePreference, GlyphAtlas, JapaneseFont, RasterizedGlyph,
+    TextRenderOptions,
+};
 pub use tga::{
     build_synthetic_grayscale_tga, decode_tga_grayscale, decode_tga_rgba, DecodedGrayscaleImage,
 };
@@ -104,7 +107,8 @@ pub use ui_skin::{
     UiPaletteTokens, UiRenderStyle, UiSkinSet, UiSpriteSlice, UiThemeMode, UiTitleButtonSprites,
 };
 pub use ui_upscale::{
-    PassthroughUiUpscaler, UiTextureMeta, UiTextureUpscaler, UiUpscaleConfig, UiUpscaleMethod,
+    PassthroughUiUpscaler, RecompUiUpscaler, UiTextureMeta, UiTextureUpscaler, UiUpscaleConfig,
+    UiUpscaleMethod,
 };
 pub use vn_ui::{
     push_backlog_overlay_interactive, push_backlog_overlay_interactive_styled,

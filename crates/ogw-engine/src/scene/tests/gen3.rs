@@ -1270,3 +1270,495 @@ fn gen3_event_list_per_heroine_csvs_and_op303_tutorial_prompt() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn gen3_find_anim_clip_suffix_fallback_and_exact_priority() {
+    use ogw_gfx::{PhyreAnimationClip, PhyreAnimationSet};
+
+    let clip = |name: &str, dur: f32| PhyreAnimationClip {
+        name: name.to_string(),
+        start_time: 0.0,
+        end_time: dur,
+        channels: Vec::new(),
+        constant_channels: Vec::new(),
+    };
+
+    let anim_set = PhyreAnimationSet {
+        clips: vec![
+            clip("./ADV/exp/AYA_C20_clo_a_body", 1.0),
+            clip("./ADV/exp/AYA_C2_long_variant_body", 1.0),
+            clip("./ADV/exp/AYA_C2_clo_a_body", 1.0),
+            clip("./ADV/exp/AYA_E1_clo_a_body", 1.0),
+            clip("./ADV/exp/AYA_E1_body", 1.0),
+        ],
+        targets: Vec::new(),
+        slot_indices: Vec::new(),
+    };
+
+    // Suffix fallback matches `AYA_C2` -> `./ADV/exp/AYA_C2_clo_a_body` (ignores `AYA_C20_*`,
+    // picks shortest basename deterministically over `AYA_C2_long_variant_body`).
+    assert_eq!(
+        crate::scene::find_gen3_anim_clip(&anim_set, "AYA_C2", "body").map(|c| c.name.as_str()),
+        Some("./ADV/exp/AYA_C2_clo_a_body")
+    );
+    // Exact match still wins over suffixed variants.
+    assert_eq!(
+        crate::scene::find_gen3_anim_clip(&anim_set, "AYA_E1", "body").map(|c| c.name.as_str()),
+        Some("./ADV/exp/AYA_E1_body")
+    );
+    // Empty stem never matches arbitrary clips.
+    assert!(crate::scene::find_gen3_anim_clip(&anim_set, "", "body").is_none());
+}
+
+#[test]
+fn gen3_behave_to_idle_preserves_clips_and_clamps_without_tpose() {
+    use crate::assets::Gen3PhyreMotionBundle;
+    use crate::scene::gen3::Gen3IdleClipCache;
+    use ogw_gfx::{PhyreAnimEase, PhyreAnimationClip, PhyreAnimationSet};
+
+    let clip = |name: &str, dur: f32| PhyreAnimationClip {
+        name: name.to_string(),
+        start_time: 0.0,
+        end_time: dur,
+        channels: Vec::new(),
+        constant_channels: Vec::new(),
+    };
+    let mb = Arc::new(Gen3PhyreMotionBundle {
+        bundle_name: "adv_h_ayas_clo_a".into(),
+        body_anim: Some(Arc::new(PhyreAnimationSet {
+            clips: vec![
+                clip("./ADV/exp/AYA_C2_clo_a_body", 2.0),
+                clip("./ADV/exp/AYA_G1_clo_a_body", 0.5),
+            ],
+            targets: Vec::new(),
+            slot_indices: Vec::new(),
+        })),
+        hair_anim: Some(Arc::new(PhyreAnimationSet {
+            clips: vec![
+                clip("./ADV/exp/AYA_C2_clo_a_hair", 2.0),
+                clip("./ADV/exp/AYA_G1_clo_a_hair", 0.5),
+            ],
+            targets: Vec::new(),
+            slot_indices: Vec::new(),
+        })),
+        face_anim: None,
+    });
+
+    let make_actor = |idle_motion_name: Option<&str>| Gen3ActorState {
+        name: "ayase".into(),
+        visible: true,
+        x_offset: 0.0,
+        yaw_rad: 0.0,
+        scale: 1.0,
+        motion_id: Some(1),
+        motion_name: Some("AYA_G1".into()),
+        motion_is_behave: true,
+        idle_motion_name: idle_motion_name.map(str::to_string),
+        motion_bundle_name: Some("adv_h_ayas_clo_a".into()),
+        motion_bundle: Some(Arc::clone(&mb)),
+        active_body_clip: Some("./ADV/exp/AYA_G1_clo_a_body".into()),
+        active_hair_clip: Some("./ADV/exp/AYA_G1_clo_a_hair".into()),
+        clip_time_secs: 0.0,
+        prev_body_pose: None,
+        prev_hair_pose: None,
+        blend_elapsed_secs: 0.0,
+        blend_duration_secs: 0.0,
+        blend_ease: PhyreAnimEase::EaseInOut,
+        expression: None,
+        face_clip_name: None,
+        face_clip_time_secs: 0.0,
+        blink_timer_secs: 0.0,
+        costume_var: None,
+        costume_labels: Vec::new(),
+        bundle_name: Some("ayase_clo_a".into()),
+        bundle: None,
+        accessories: Vec::new(),
+        fallback_sprite_slot: None,
+    };
+
+    // Case A: Cached resolved idle clip survives BEHAVE -> IDLE even when motion key != clip stem.
+    let mut g3 = Gen3SubsystemState::default();
+    g3.actors
+        .insert("ayase".into(), make_actor(Some("AYA_IDLE_ALIAS")));
+    g3.idle_clips.insert(
+        "ayase".into(),
+        Gen3IdleClipCache {
+            clip_stem: Some("AYA_C2_clo_a".into()),
+            body_clip: Some("./ADV/exp/AYA_C2_clo_a_body".into()),
+            hair_clip: Some("./ADV/exp/AYA_C2_clo_a_hair".into()),
+        },
+    );
+    g3.advance_animations(0.6, 0.0);
+    let a = g3.actors.get("ayase").unwrap();
+    assert!(!a.motion_is_behave);
+    assert_eq!(
+        a.active_body_clip.as_deref(),
+        Some("./ADV/exp/AYA_C2_clo_a_body")
+    );
+    assert_eq!(
+        a.active_hair_clip.as_deref(),
+        Some("./ADV/exp/AYA_C2_clo_a_hair")
+    );
+
+    // Case B: Raw `idle_motion_name = "AYA_C2"` without CSV/cache falls back to suffixed clip.
+    let mut raw_actor = make_actor(Some("AYA_C2"));
+    raw_actor.advance_animation(0.6, 0.0);
+    assert!(!raw_actor.motion_is_behave);
+    assert_eq!(
+        raw_actor.active_body_clip.as_deref(),
+        Some("./ADV/exp/AYA_C2_clo_a_body")
+    );
+    assert_eq!(
+        raw_actor.active_hair_clip.as_deref(),
+        Some("./ADV/exp/AYA_C2_clo_a_hair")
+    );
+
+    // Case C: Missing/unresolvable idle clamps at final frame rather than clearing to T/A-pose.
+    for missing in [None, Some("UNKNOWN_IDLE")] {
+        let mut clamped = make_actor(missing);
+        clamped.advance_animation(0.9, 0.0);
+        assert!(clamped.motion_is_behave);
+        assert!((clamped.clip_time_secs - 0.5).abs() < 1e-5);
+        assert_eq!(
+            clamped.active_body_clip.as_deref(),
+            Some("./ADV/exp/AYA_G1_clo_a_body")
+        );
+        assert_eq!(
+            clamped.active_hair_clip.as_deref(),
+            Some("./ADV/exp/AYA_G1_clo_a_hair")
+        );
+    }
+}
+
+#[test]
+fn gen3_motion_bundle_costume_selection_op1022_switch_and_save_restore() {
+    use ogw_gfx::{build_synthetic_phyre_anim, build_synthetic_phyre_mesh, SyntheticAnimClipDesc};
+    use ogw_script::{build_synthetic_obj, MotionChangeListCsv, MotionListCsv};
+    use ogw_vfs::build_synthetic_gpda64;
+
+    let dir = std::env::temp_dir().join(format!(
+        "ogw_gen3_motion_fix_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let usrdir = dir.join("PS3_GAME/USRDIR");
+    std::fs::create_dir_all(&usrdir).unwrap();
+    std::fs::write(dir.join("PS3_DISC.SFB"), b"BLJS-10238\0").unwrap();
+
+    let syn_mesh = build_synthetic_phyre_mesh(
+        &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        &[[0.0, 0.0, 1.0]; 3],
+        &[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        &[0, 1, 2],
+        &[],
+    );
+    let make_model_bundle = |stem: &str| {
+        let entry_name = format!("{stem}_body.dae.phyre");
+        build_synthetic_gpda64(&[(&entry_name, &syn_mesh, 0)])
+    };
+    let make_motion_bundle = |suffix: &str| {
+        let idle_body = format!("./ADV/exp/AYA_C2_{suffix}_body");
+        let behave_body = format!("./ADV/exp/AYA_G1_{suffix}_body");
+        let idle_hair = format!("./ADV/exp/AYA_C2_{suffix}_hair");
+        let behave_hair = format!("./ADV/exp/AYA_G1_{suffix}_hair");
+        let body_ags = build_synthetic_phyre_anim(&[
+            SyntheticAnimClipDesc {
+                name: &idle_body,
+                start_time: 0.0,
+                end_time: 2.0,
+                channels: &[],
+                constant_channels: &[],
+            },
+            SyntheticAnimClipDesc {
+                name: &behave_body,
+                start_time: 0.0,
+                end_time: 0.5,
+                channels: &[],
+                constant_channels: &[],
+            },
+        ]);
+        let hair_ags = build_synthetic_phyre_anim(&[
+            SyntheticAnimClipDesc {
+                name: &idle_hair,
+                start_time: 0.0,
+                end_time: 2.0,
+                channels: &[],
+                constant_channels: &[],
+            },
+            SyntheticAnimClipDesc {
+                name: &behave_hair,
+                start_time: 0.0,
+                end_time: 0.5,
+                channels: &[],
+                constant_channels: &[],
+            },
+        ]);
+        let body_name = format!("adv_h_ayas_{suffix}_body.ags.phyre");
+        let hair_name = format!("adv_h_ayas_{suffix}_hair.ags.phyre");
+        build_synthetic_gpda64(&[(&body_name, &body_ags, 0), (&hair_name, &hair_ags, 0)])
+    };
+
+    let m_uni = make_model_bundle("ayase_uni_a");
+    let m_clo = make_model_bundle("ayase_clo_a");
+    let m_san = make_model_bundle("ayase_san");
+    let model_dat = build_synthetic_gpda64(&[
+        ("ayase_uni_a.dat", &m_uni, 0),
+        ("ayase_clo_a.dat", &m_clo, 0),
+        ("ayase_san.dat", &m_san, 0),
+    ]);
+
+    let mb_uni = make_motion_bundle("uni_a");
+    let mb_clo = make_motion_bundle("clo_a");
+    let mb_san = make_motion_bundle("san");
+    let motion_dat = build_synthetic_gpda64(&[
+        ("adv_h_ayas_uni_a.dat", &mb_uni, 0),
+        ("adv_h_ayas_clo_a.dat", &mb_clo, 0),
+        ("adv_h_ayas_san.dat", &mb_san, 0),
+    ]);
+
+    let dummy_obj = build_synthetic_obj("2013/08/01 00:00:00", &[]);
+    let dummy_vp = ogw_vfs::build_synthetic_gpda(&[]);
+    let scene_bundle = build_synthetic_gpda64(&[
+        ("TEST_MOTION.obj.gz", &dummy_obj, 0),
+        ("TEST_MOTION.dat.gz", &dummy_vp, 0),
+    ]);
+    let script_dat = build_synthetic_gpda64(&[("TEST_MOTION.dat", &scene_bundle, 0)]);
+    let resource_dat = build_synthetic_gpda64(&[
+        ("model.dat", &model_dat, 0),
+        ("motion.dat", &motion_dat, 0),
+        ("script.dat", &script_dat, 0),
+    ]);
+    std::fs::write(usrdir.join("RESOURCE.DAT"), &resource_dat).unwrap();
+
+    let res_gpda = GpdaArchive::parse(&resource_dat).unwrap();
+    let mut sm_lines = vec![format!("RESOURCE.DAT 0 {} 0 0 3", resource_dat.len())];
+    for (i, e) in res_gpda.entries().iter().enumerate() {
+        let child_bytes = res_gpda.entry_bytes(i).unwrap();
+        let child_gpda = GpdaArchive::parse(child_bytes).unwrap();
+        sm_lines.push(format!(
+            "\t{} {} {} 0 0 {}",
+            e.name,
+            e.offset,
+            e.size,
+            child_gpda.entries().len()
+        ));
+        for ce in child_gpda.entries() {
+            sm_lines.push(format!(
+                "\t\t{} {} {} 0",
+                ce.name,
+                e.offset + ce.offset,
+                ce.size
+            ));
+        }
+    }
+    let sm_str = sm_lines.join("\r\n") + "\r\n";
+
+    let model_csv = b"uniform,ayase_uni_a\r\ncasual,ayase_clo_a\r\nsanta,ayase_san\r\n";
+    let mcl_csv = b"uniform,adv_h_ayas_uni_a\r\ncasual,adv_h_ayas_clo_a\r\nsanta,adv_h_ayas_san\r\nmissing_label,adv_h_ayas_missing\r\n";
+    let ml_uni = b"ON,AYA_IDLE,IDLE,AYA_C2_uni_a\r\nON,AYA_REACT,BEHAVE,AYA_G1_uni_a\r\n";
+    let ml_clo = b"ON,AYA_IDLE,IDLE,AYA_C2_clo_a\r\nON,AYA_REACT,BEHAVE,AYA_G1_clo_a\r\n";
+    let ml_san = b"ON,AYA_IDLE,IDLE,AYA_C2_san\r\nON,AYA_REACT,BEHAVE,AYA_G1_san\r\n";
+    let motion_list_gpda = build_synthetic_gpda64(&[
+        ("adv_h_ayas_uni_a.csv", ml_uni, 0),
+        ("adv_h_ayas_clo_a.csv", ml_clo, 0),
+        ("adv_h_ayas_san.csv", ml_san, 0),
+    ]);
+    let first_script = build_synthetic_gpda64(&[
+        ("zz1.tmp", &[0u8; 4], 0),
+        ("zz2.tmp", &[0u8; 4], 0),
+        ("zz3.tmp", &[0u8; 4], 0),
+    ]);
+    let first_text = build_synthetic_gpda64(&[
+        ("scriptname.txt", b"TEST_MOTION\r\n", 0),
+        ("model.csv", model_csv, 0),
+        ("motion_change_list.csv", mcl_csv, 0),
+        ("motion_list", &motion_list_gpda, 0),
+    ]);
+    let seekmap_gpda = build_synthetic_gpda64(&[("res.map", sm_str.as_bytes(), 0)]);
+    let first_dat = build_synthetic_gpda64(&[
+        ("seekmap", &seekmap_gpda, 0),
+        ("script.dat", &first_script, 0),
+        ("text.dat", &first_text, 0),
+    ]);
+    std::fs::write(usrdir.join("FIRST.DAT"), &first_dat).unwrap();
+
+    let mut rt = SceneRuntime::open(MountedVfs::open(&dir).unwrap(), None).unwrap();
+    // Ensure motion_change_list and motion_lists loaded cleanly (also populate if table loader
+    // expects a different extension in synthetic tests).
+    if rt.host().tables().gen3_motion_change_list.is_none() {
+        rt.host_mut().tables.gen3_motion_change_list =
+            Some(MotionChangeListCsv::parse(mcl_csv).unwrap());
+    }
+    if rt.host().tables().gen3_motion_lists.is_empty() {
+        rt.host_mut().tables.gen3_motion_lists.insert(
+            "adv_h_ayas_uni_a".into(),
+            MotionListCsv::parse(ml_uni).unwrap(),
+        );
+        rt.host_mut().tables.gen3_motion_lists.insert(
+            "adv_h_ayas_clo_a".into(),
+            MotionListCsv::parse(ml_clo).unwrap(),
+        );
+        rt.host_mut().tables.gen3_motion_lists.insert(
+            "adv_h_ayas_san".into(),
+            MotionListCsv::parse(ml_san).unwrap(),
+        );
+    }
+
+    let labels = vec![
+        "uniform".to_string(),
+        "casual".to_string(),
+        "santa".to_string(),
+    ];
+    // 1. `costume_idx` picks the exact costume's motion bundle.
+    assert_eq!(
+        rt.host()
+            .resolve_gen3_motion_bundle_stem(Some("ayase_uni_a"), &labels, Some(2))
+            .as_deref(),
+        Some("adv_h_ayas_san")
+    );
+    // 2. When `costume_idx` is unknown, `actor_bundle` suffix matching runs BEFORE `costume_labels[0]`.
+    assert_eq!(
+        rt.host()
+            .resolve_gen3_motion_bundle_stem(Some("ayase_san"), &labels, None)
+            .as_deref(),
+        Some("adv_h_ayas_san")
+    );
+    // 3. When `costume_idx` maps to a stem absent from `motion_lists`, fall through to suffix match.
+    let bad_labels = vec!["missing_label".to_string(), "uniform".to_string()];
+    assert_eq!(
+        rt.host()
+            .resolve_gen3_motion_bundle_stem(Some("ayase_clo_a"), &bad_labels, Some(0))
+            .as_deref(),
+        Some("adv_h_ayas_clo_a")
+    );
+    // 4. When `actor_bundle` suffix doesn't match, fall back to scanning `costume_labels[0..]`.
+    assert_eq!(
+        rt.host()
+            .resolve_gen3_motion_bundle_stem(Some("ayase_unknown"), &labels, None)
+            .as_deref(),
+        Some("adv_h_ayas_uni_a")
+    );
+
+    // Drive OP 1022 (uniform) -> OP 1025 -> OP 1007 IDLE -> OP 1022 (santa costume switch on visible actor).
+    let host = rt.host_mut();
+    host.on_gen3_event(&Gen3Event::ActorCmd {
+        opcode: 1022,
+        actor: "ayase".into(),
+        secondary: Some("0".into()),
+        mode: None,
+        floats: vec![],
+        ints: vec![],
+        labels: labels.clone(),
+    });
+    host.on_gen3_event(&Gen3Event::ActorCmd {
+        opcode: 1025,
+        actor: "ayase".into(),
+        secondary: None,
+        mode: None,
+        floats: vec![0.0],
+        ints: vec![],
+        labels: vec![],
+    });
+    host.on_gen3_event(&Gen3Event::ActorCmd {
+        opcode: 1007,
+        actor: "ayase".into(),
+        secondary: Some("AYA_IDLE".into()),
+        mode: Some(0),
+        floats: vec![],
+        ints: vec![0],
+        labels: vec!["AYA_IDLE".into()],
+    });
+    {
+        let a = &host.state.gen3.actors["ayase"];
+        assert_eq!(a.motion_bundle_name.as_deref(), Some("adv_h_ayas_uni_a"));
+        assert_eq!(
+            a.active_body_clip.as_deref(),
+            Some("./ADV/exp/AYA_C2_uni_a_body")
+        );
+    }
+
+    // Switch visible actor costume to Santa (index 2) — motion_bundle and clips must refresh.
+    host.on_gen3_event(&Gen3Event::ActorCmd {
+        opcode: 1022,
+        actor: "ayase".into(),
+        secondary: Some("2".into()),
+        mode: None,
+        floats: vec![],
+        ints: vec![],
+        labels,
+    });
+    {
+        let a = &host.state.gen3.actors["ayase"];
+        assert_eq!(a.bundle_name.as_deref(), Some("ayase_san"));
+        assert_eq!(a.motion_bundle_name.as_deref(), Some("adv_h_ayas_san"));
+        assert_eq!(
+            a.active_body_clip.as_deref(),
+            Some("./ADV/exp/AYA_C2_san_body")
+        );
+        assert_eq!(
+            a.active_hair_clip.as_deref(),
+            Some("./ADV/exp/AYA_C2_san_hair")
+        );
+    }
+
+    // Play BEHAVE -> advance past end -> transitions cleanly back to Santa IDLE clip.
+    host.on_gen3_event(&Gen3Event::ActorCmd {
+        opcode: 1007,
+        actor: "ayase".into(),
+        secondary: Some("AYA_REACT".into()),
+        mode: Some(1),
+        floats: vec![],
+        ints: vec![1],
+        labels: vec!["AYA_REACT".into()],
+    });
+    assert!(host.state.gen3.actors["ayase"].motion_is_behave);
+    assert_eq!(
+        host.state.gen3.actors["ayase"].active_body_clip.as_deref(),
+        Some("./ADV/exp/AYA_G1_san_body")
+    );
+    host.state.gen3.advance_animations(0.6, 0.0);
+    {
+        let a = &host.state.gen3.actors["ayase"];
+        assert!(!a.motion_is_behave);
+        assert_eq!(
+            a.active_body_clip.as_deref(),
+            Some("./ADV/exp/AYA_C2_san_body")
+        );
+        assert_eq!(
+            a.active_hair_clip.as_deref(),
+            Some("./ADV/exp/AYA_C2_san_hair")
+        );
+    }
+
+    // SaveSnapshot save & restore preserves resolved active and idle animation clips.
+    let snap = rt.save_snapshot();
+    rt.host_mut().state.gen3.actors.clear();
+    rt.host_mut().state.gen3.idle_clips.clear();
+    rt.restore_snapshot(snap).unwrap();
+    {
+        let a = &rt.state().gen3.actors["ayase"];
+        assert_eq!(a.motion_bundle_name.as_deref(), Some("adv_h_ayas_san"));
+        assert_eq!(
+            a.active_body_clip.as_deref(),
+            Some("./ADV/exp/AYA_C2_san_body")
+        );
+        assert_eq!(
+            a.active_hair_clip.as_deref(),
+            Some("./ADV/exp/AYA_C2_san_hair")
+        );
+        let cache = rt.state().gen3.idle_clips.get("ayase").unwrap();
+        assert_eq!(
+            cache.body_clip.as_deref(),
+            Some("./ADV/exp/AYA_C2_san_body")
+        );
+        assert_eq!(
+            cache.hair_clip.as_deref(),
+            Some("./ADV/exp/AYA_C2_san_hair")
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

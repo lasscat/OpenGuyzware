@@ -242,6 +242,8 @@ pub struct LoadedHumanFlag {
     pub bundle_name: String,
     pub clean_image_rel: Option<String>,
     pub annotated_image_rel: Option<String>,
+    pub ppsspp_image_rel: Option<String>,
+    pub compare_image_rel: Option<String>,
 }
 
 fn is_safe_single_filename(name: &str) -> bool {
@@ -378,12 +380,22 @@ pub fn load_human_flags_from_dir(dir: &Path, relative_to: Option<&Path>) -> Vec<
 
         let clean_image_rel = resolve_img(&flag.clean_screenshot, "clean.png");
         let annotated_image_rel = resolve_img(&flag.annotated_screenshot, "annotated.png");
+        let ppsspp_image_rel = resolve_img(
+            flag.ppsspp_screenshot.as_deref().unwrap_or("ppsspp.png"),
+            "ppsspp.png",
+        );
+        let compare_image_rel = resolve_img(
+            flag.compare_screenshot.as_deref().unwrap_or("compare.png"),
+            "compare.png",
+        );
 
         out.push(LoadedHumanFlag {
             flag,
             bundle_name,
             clean_image_rel,
             annotated_image_rel,
+            ppsspp_image_rel,
+            compare_image_rel,
         });
     }
     out
@@ -891,7 +903,35 @@ fn collect_unified_items_with_verify_fix(
             continue;
         }
         let (severity, severity_rank) = human_severity_to_wire(flag.severity);
-        let status = input.decisions.status_for(&flag.bug_key);
+        let decision_status = input.decisions.status_for(&flag.bug_key);
+        let status =
+            if decision_status == ReviewStatus::Pending && flag.status != ReviewStatus::Pending {
+                flag.status
+            } else {
+                decision_status
+            };
+        let decision_ts = input.decisions.updated_at_for(&flag.bug_key);
+        let updated_at_unix_secs = if decision_ts > 0 {
+            decision_ts
+        } else {
+            flag.updated_at_unix_secs
+        };
+        let clean_title = flag
+            .title
+            .as_deref()
+            .map(sanitize_for_issue)
+            .unwrap_or_default();
+        let title = if clean_title.is_empty() {
+            format!(
+                "[Flag][{}] {} @ {}#{}",
+                sanitize_for_issue(&flag.disc_id),
+                flag.category.label(),
+                sanitize_for_issue(&flag.script_stem),
+                flag.pc
+            )
+        } else {
+            clean_title
+        };
         let clean_note = sanitize_for_issue(&flag.note);
         let initial_note = if !input.decisions.note_for(&flag.bug_key).is_empty() {
             sanitize_for_issue(input.decisions.note_for(&flag.bug_key))
@@ -920,13 +960,7 @@ fn collect_unified_items_with_verify_fix(
             severity_rank,
             category: flag.category.slug().to_string(),
             code: format!("human_{}", flag.category.slug()),
-            title: format!(
-                "[Flag][{}] {} @ {}#{}",
-                sanitize_for_issue(&flag.disc_id),
-                flag.category.label(),
-                sanitize_for_issue(&flag.script_stem),
-                flag.pc
-            ),
+            title,
             summary,
             script_stem: sanitize_for_issue(&flag.script_stem),
             pc: Some(flag.pc),
@@ -942,12 +976,12 @@ fn collect_unified_items_with_verify_fix(
                 clean: sanitize_rel_standalone(loaded.clean_image_rel.as_deref()),
                 annotated: sanitize_rel_standalone(loaded.annotated_image_rel.as_deref()),
                 diff: None,
-                baseline: None,
-                side_by_side: None,
+                baseline: sanitize_rel_standalone(loaded.ppsspp_image_rel.as_deref()),
+                side_by_side: sanitize_rel_standalone(loaded.compare_image_rel.as_deref()),
             },
             initial_status: status.as_str(),
             initial_note,
-            updated_at_unix_secs: input.decisions.updated_at_for(&flag.bug_key),
+            updated_at_unix_secs,
         });
     }
 
@@ -1683,11 +1717,27 @@ const DASHBOARD_AFTER_JSON: &str = r##"</script>
     const im = it.images || {};
     const hasPair = Boolean(im.baseline && im.clean);
     if (it.is_verify_fix) {
-      if (hasPair) views.push({ key: "slider", label: "Before / After Slider", before: im.baseline, after: im.clean });
+      if (it.source === "human_flag") {
+      if (hasPair) views.push({ key: "slider", label: "Wipe Slider", before: im.baseline, after: im.clean, beforeLabel: "PPSSPP", afterLabel: "OGW" });
+      if (im.clean) views.push({ key: "clean", label: "Clean", src: im.clean });
+      if (im.annotated) views.push({ key: "annotated", label: "Annotated", src: im.annotated });
+      if (im.baseline) views.push({ key: "baseline", label: "PPSSPP", src: im.baseline });
+      if (im.side_by_side) views.push({ key: "side_by_side", label: "Side-by-Side", src: im.side_by_side });
+      return views;
+    }
+    if (hasPair) views.push({ key: "slider", label: "Before / After Slider", before: im.baseline, after: im.clean });
       if (im.side_by_side || im.annotated) views.push({ key: "side_by_side", label: "3-Up Strip", src: im.side_by_side || im.annotated });
       if (im.baseline) views.push({ key: "baseline", label: "Before", src: im.baseline });
       if (im.clean) views.push({ key: "clean", label: "After", src: im.clean });
       if (im.diff) views.push({ key: "diff", label: "Diff", src: im.diff });
+      return views;
+    }
+    if (it.source === "human_flag") {
+      if (hasPair) views.push({ key: "slider", label: "Wipe Slider", before: im.baseline, after: im.clean, beforeLabel: "PPSSPP", afterLabel: "OGW" });
+      if (im.clean) views.push({ key: "clean", label: "Clean", src: im.clean });
+      if (im.annotated) views.push({ key: "annotated", label: "Annotated", src: im.annotated });
+      if (im.baseline) views.push({ key: "baseline", label: "PPSSPP", src: im.baseline });
+      if (im.side_by_side) views.push({ key: "side_by_side", label: "Side-by-Side", src: im.side_by_side });
       return views;
     }
     if (hasPair) views.push({ key: "slider", label: "Before / After Slider", before: im.baseline, after: im.clean });
@@ -1879,8 +1929,8 @@ const DASHBOARD_AFTER_JSON: &str = r##"</script>
           const line = el("div", "wipe-line");
           line.appendChild(el("div", "wipe-handle", "↔"));
 
-          const lblBefore = el("span", "wipe-label wipe-label-before", "BEFORE");
-          const lblAfter = el("span", "wipe-label wipe-label-after", "AFTER");
+          const lblBefore = el("span", "wipe-label wipe-label-before", activeView.beforeLabel || "BEFORE");
+          const lblAfter = el("span", "wipe-label wipe-label-after", activeView.afterLabel || "AFTER");
 
           const range = document.createElement("input");
           range.type = "range";
@@ -2343,10 +2393,18 @@ mod tests {
                     .to_string(),
                 clean_screenshot: "clean.png".to_string(),
                 annotated_screenshot: "annotated.png".to_string(),
+                title: None,
+                status: ReviewStatus::Pending,
+                updated_at_unix_secs: 123,
+                ppsspp_screenshot: None,
+                compare_screenshot: None,
+                github_issue_url: None,
             },
             bundle_name: "BLJS-10238_S02_pc9_123".to_string(),
             clean_image_rel: Some("flags/BLJS-10238_S02_pc9_123/clean.png".to_string()),
             annotated_image_rel: Some("flags/BLJS-10238_S02_pc9_123/annotated.png".to_string()),
+            ppsspp_image_rel: None,
+            compare_image_rel: None,
         }];
         let diff_report = FrameDiffBatchReport {
             generated_at_unix_secs: 123,
@@ -2673,5 +2731,111 @@ mod tests {
             .collect();
         assert_eq!(vf_matches.len(), 1);
         assert_eq!(vf_matches[0]["source"], "verify_fix");
+    }
+
+    #[test]
+    fn review_dashboard_renders_human_flag_ppsspp_compare_custom_title_and_status() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ogw_human_flag_review_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let flags_dir = tmp.join("human-flags");
+        let review_dir = tmp.join("review");
+        std::fs::create_dir_all(&review_dir).unwrap();
+
+        let flag = HumanBugFlag {
+            bug_key: "hflag_ref_0001".to_string(),
+            created_at_unix_secs: 777,
+            disc_id: "ULJS-00293".to_string(),
+            generation: "Gen2_0b".to_string(),
+            overlay_mode: "InGame".to_string(),
+            script_id: 3,
+            script_stem: "SCR_03".to_string(),
+            pc: 17,
+            category: HumanFlagCategory::MissingLayerBg,
+            severity: HumanFlagSeverity::High,
+            note: "Missing sky layer /Users/alice/secret.iso".to_string(),
+            visible_layers: 1,
+            visible_portraits: 0,
+            visible_3d_actors: 0,
+            qa_flag_codes: vec!["pixel_solid_black_frame".to_string()],
+            vm_trace_tail: vec!["3:17 OP 12".to_string()],
+            repro_command: "cargo run --release -p ogw-cli -- diagnose <path-to-iso>".to_string(),
+            clean_screenshot: "clean.png".to_string(),
+            annotated_screenshot: "annotated.png".to_string(),
+            title: Some("Sky layer missing /Users/alice/rom.iso".to_string()),
+            status: ReviewStatus::ConfirmedFix,
+            updated_at_unix_secs: 888,
+            ppsspp_screenshot: None,
+            compare_screenshot: None,
+            github_issue_url: None,
+        };
+        crate::write_human_flag_bundle_with_reference(
+            &flags_dir,
+            &flag,
+            b"clean",
+            b"annotated",
+            Some(b"ppsspp"),
+            Some(b"compare"),
+        )
+        .unwrap();
+
+        let loaded = load_human_flags_from_dir(&flags_dir, Some(&review_dir));
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0]
+            .ppsspp_image_rel
+            .as_deref()
+            .is_some_and(|p| p.ends_with("/ppsspp.png")));
+        assert!(loaded[0]
+            .compare_image_rel
+            .as_deref()
+            .is_some_and(|p| p.ends_with("/compare.png")));
+
+        let decisions = TriageDecisionSet::default();
+        let input = ReviewDashboardInput {
+            audit_report: None,
+            pixel_qa_findings: &[],
+            human_flags: &loaded,
+            diff_report: None,
+            decisions: &decisions,
+            title: "Human Flag Reference Review",
+            audit_image_prefix: "",
+            diff_image_prefix: "",
+        };
+        let html = render_review_dashboard_html(&input);
+        assert!(!html.contains("/Users/alice"));
+        assert!(html.contains("Wipe Slider"));
+        assert!(html.contains("PPSSPP"));
+        assert!(html.contains("Side-by-Side"));
+        assert!(html.contains("beforeLabel"));
+        assert!(html.contains("afterLabel"));
+
+        let marker = "<script id=\"ogw-review-data\" type=\"application/json\">";
+        let json_start = html.find(marker).unwrap() + marker.len();
+        let json_end = html[json_start..].find("</script>").unwrap() + json_start;
+        let parsed: serde_json::Value = serde_json::from_str(&html[json_start..json_end]).unwrap();
+        let item = &parsed["items"][0];
+        assert_eq!(item["source"], "human_flag");
+        assert_eq!(item["title"], "Sky layer missing <local-path>");
+        assert_eq!(item["initial_status"], "confirmed_fix");
+        assert_eq!(item["updated_at_unix_secs"], 888);
+        assert!(item["images"]["clean"]
+            .as_str()
+            .is_some_and(|s| s.ends_with("/clean.png")));
+        assert!(item["images"]["annotated"]
+            .as_str()
+            .is_some_and(|s| s.ends_with("/annotated.png")));
+        assert!(item["images"]["baseline"]
+            .as_str()
+            .is_some_and(|s| s.ends_with("/ppsspp.png")));
+        assert!(item["images"]["side_by_side"]
+            .as_str()
+            .is_some_and(|s| s.ends_with("/compare.png")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

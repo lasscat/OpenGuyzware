@@ -3,11 +3,44 @@ use std::path::{Path, PathBuf};
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use ogw_script::{DialogueLine, TextSegment};
+use serde::{Deserialize, Serialize};
 
 use crate::compositor::QuadCommand;
 
 const ATLAS_SIZE: u32 = 2048;
 const ATLAS_PAD: u32 = 2;
+
+/// Preferred Japanese typeface family for crisp PC-recomp dialogue and UI typography.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontStylePreference {
+    /// Rounded Japanese gothic matching PSP/PS3 anime VNs (FOT-Seurat / NewRodin style).
+    #[default]
+    VnRounded,
+    /// Clean contemporary neo-grotesque gothic.
+    SharpGothic,
+    /// High-contrast Mincho serif for dramatic or literary presentation.
+    Mincho,
+}
+
+impl FontStylePreference {
+    pub const ALL: [Self; 3] = [Self::VnRounded, Self::SharpGothic, Self::Mincho];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::VnRounded => "VN Rounded (PSP/PS3)",
+            Self::SharpGothic => "Sharp Gothic",
+            Self::Mincho => "Mincho Serif",
+        }
+    }
+
+    pub fn cycle(self, delta: isize) -> Self {
+        let len = Self::ALL.len() as isize;
+        let idx = Self::ALL.iter().position(|&s| s == self).unwrap_or(0) as isize;
+        let next = (idx + delta).rem_euclid(len) as usize;
+        Self::ALL[next]
+    }
+}
 
 /// Clean-room hook allowing optional game-bundled bitmap font providers to supply glyph
 /// metrics and alpha bitmaps without coupling `ogw-gfx` to any specific title.
@@ -51,8 +84,18 @@ pub struct JapaneseFont {
 
 impl JapaneseFont {
     /// Loads a user-specified `.ttf`/`.otf`/`.ttc` font when provided and readable,
-    /// otherwise falls back cleanly to automatic Japanese system font discovery.
+    /// otherwise falls back cleanly to automatic Japanese system font discovery using
+    /// [`FontStylePreference::VnRounded`].
     pub fn load_preferred(custom_path: Option<&Path>) -> Self {
+        Self::load_preferred_with_style(custom_path, FontStylePreference::VnRounded)
+    }
+
+    /// Loads a user-specified `.ttf`/`.otf`/`.ttc` font when provided and readable,
+    /// otherwise falls back cleanly to automatic Japanese system font discovery for `style`.
+    pub fn load_preferred_with_style(
+        custom_path: Option<&Path>,
+        style: FontStylePreference,
+    ) -> Self {
         if let Some(path) = custom_path {
             if path.is_file() {
                 if let Ok(loaded) = Self::from_file(path) {
@@ -60,13 +103,20 @@ impl JapaneseFont {
                 }
             }
         }
-        Self::discover_system()
+        Self::discover_system_for_style(style)
     }
 
-    /// Attempts automatic Japanese system font discovery across macOS, Windows, Linux, and Android,
-    /// falling back cleanly to the procedural bitmap font if none is available.
+    /// Attempts automatic Japanese system font discovery across macOS, Windows, Linux, and Android
+    /// preferring rounded VN gothic (`FontStylePreference::VnRounded`), falling back cleanly to the
+    /// procedural bitmap font if none is available.
     pub fn discover_system() -> Self {
-        for candidate in system_japanese_font_candidates() {
+        Self::discover_system_for_style(FontStylePreference::VnRounded)
+    }
+
+    /// Attempts automatic Japanese system font discovery tuned for `style` across macOS, Windows,
+    /// Linux, and Android, falling back cleanly to the procedural bitmap font if none is available.
+    pub fn discover_system_for_style(style: FontStylePreference) -> Self {
+        for candidate in system_japanese_font_candidates_for_style(style) {
             if candidate.is_file() {
                 if let Ok(loaded) = Self::from_file(&candidate) {
                     return loaded;
@@ -445,8 +495,9 @@ impl GlyphAtlas {
         text.to_string()
     }
 
-    /// Emits crisp HiDPI quads (with subtle 4-direction outline & drop shadow when `shadow` is true)
-    /// for a single-line plain text string anchored at virtual `(x, y)` (top-left of line box).
+    /// Emits crisp HiDPI quads (with an 8-direction outline halo & directional drop shadow when
+    /// `shadow` is true) for a single-line plain text string anchored at virtual `(x, y)`
+    /// (top-left of line box).
     #[allow(clippy::too_many_arguments)]
     pub fn push_plain_text(
         &mut self,
@@ -1141,7 +1192,8 @@ fn wrap_layout_units<'a>(units: &[LayoutUnit<'a>], max_width: f32) -> Vec<Vec<La
     lines
 }
 
-/// Emits a glyph with an optional 4-direction outline halo + subtle bottom-right drop shadow.
+/// Emits a glyph with an optional crisp 8-direction outline halo (4 cardinal + 4 diagonal)
+/// plus a directional bottom-right drop shadow tuned for HiDPI PC recomp typography.
 /// Shadow alpha is multiplied by `color[3]`; passing `None` skips all shadow quads.
 #[allow(clippy::too_many_arguments)]
 fn push_outlined_glyph(
@@ -1159,26 +1211,30 @@ fn push_outlined_glyph(
     if let Some(sc) = shadow_color {
         let base_a = (sc[3] * color[3] * shadow_mul).clamp(0.0, 1.0);
         if base_a > 0.001 {
-            let d = (0.38 * (virtual_size / 10.0)).clamp(0.24, 0.50);
-            let halo_a = base_a * 0.48;
-            let drop_a = base_a * 0.90;
+            let r = (0.34 * (virtual_size / 10.0)).clamp(0.22, 0.48);
+            let diag = r * std::f32::consts::FRAC_1_SQRT_2;
+            let cardinal_a = base_a * 0.52;
+            let diag_a = base_a * 0.36;
+            let drop_a = base_a * 0.88;
+            // 4 cardinal outline halo quads
+            for (dx, dy) in [(-r, 0.0), (r, 0.0), (0.0, -r), (0.0, r)] {
+                out.push(QuadCommand::glyph(
+                    [gx + dx, gy + dy, gw, gh],
+                    uv,
+                    [sc[0], sc[1], sc[2], cardinal_a],
+                ));
+            }
+            // 4 diagonal soft outline halo quads
+            for (dx, dy) in [(-diag, -diag), (diag, -diag), (-diag, diag), (diag, diag)] {
+                out.push(QuadCommand::glyph(
+                    [gx + dx, gy + dy, gw, gh],
+                    uv,
+                    [sc[0], sc[1], sc[2], diag_a],
+                ));
+            }
+            // Crisp directional bottom-right drop shadow
             out.push(QuadCommand::glyph(
-                [gx - d, gy - d, gw, gh],
-                uv,
-                [sc[0], sc[1], sc[2], halo_a],
-            ));
-            out.push(QuadCommand::glyph(
-                [gx + d, gy - d, gw, gh],
-                uv,
-                [sc[0], sc[1], sc[2], halo_a],
-            ));
-            out.push(QuadCommand::glyph(
-                [gx - d, gy + d, gw, gh],
-                uv,
-                [sc[0], sc[1], sc[2], halo_a * 1.1],
-            ));
-            out.push(QuadCommand::glyph(
-                [gx + d * 1.25, gy + d * 1.35, gw, gh],
+                [gx + r * 1.25, gy + r * 1.40, gw, gh],
                 uv,
                 [sc[0], sc[1], sc[2], drop_a],
             ));
@@ -1248,45 +1304,108 @@ fn parse_hex_rgb(code: &str) -> Option<[f32; 3]> {
     Some([r, g, b])
 }
 
-fn system_japanese_font_candidates() -> Vec<PathBuf> {
+fn system_japanese_font_candidates_for_style(style: FontStylePreference) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     #[cfg(target_os = "macos")]
     {
-        for p in [
-            "/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc",
-            "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
-            "/System/Library/Fonts/ヒラギノ角ゴシック W5.ttc",
-            "/System/Library/Fonts/Hiragino Sans GB.ttc",
-            "/System/Library/Fonts/ヒラギノ丸ゴ ProN W4.ttc",
-            "/Library/Fonts/Arial Unicode.ttf",
-        ] {
+        let candidates: &[&str] = match style {
+            FontStylePreference::VnRounded => &[
+                "/System/Library/Fonts/ヒラギノ丸ゴ ProN W4.ttc",
+                "/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc",
+                "/System/Library/Fonts/ヒラギノ角ゴシック W5.ttc",
+                "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+                "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                "/Library/Fonts/Arial Unicode.ttf",
+            ],
+            FontStylePreference::SharpGothic => &[
+                "/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc",
+                "/System/Library/Fonts/ヒラギノ角ゴシック W5.ttc",
+                "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+                "/System/Library/Fonts/ヒラギノ丸ゴ ProN W4.ttc",
+                "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                "/Library/Fonts/Arial Unicode.ttf",
+            ],
+            FontStylePreference::Mincho => &[
+                "/System/Library/Fonts/ヒラギノ明朝 ProN.ttc",
+                "/System/Library/Fonts/ヒラギノ丸ゴ ProN W4.ttc",
+                "/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc",
+                "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                "/Library/Fonts/Arial Unicode.ttf",
+            ],
+        };
+        for p in candidates {
             paths.push(PathBuf::from(p));
         }
     }
     #[cfg(target_os = "windows")]
     {
         let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-        for name in [
-            "meiryo.ttc",
-            "YuGothM.ttc",
-            "YuGothR.ttc",
-            "msgothic.ttc",
-            "NotoSansCJKjp-Regular.otf",
-        ] {
+        let names: &[&str] = match style {
+            FontStylePreference::VnRounded => &[
+                "BIZ-UDGothicR.ttc",
+                "meiryo.ttc",
+                "YuGothM.ttc",
+                "YuGothR.ttc",
+                "msgothic.ttc",
+                "NotoSansCJKjp-Regular.otf",
+            ],
+            FontStylePreference::SharpGothic => &[
+                "YuGothM.ttc",
+                "meiryo.ttc",
+                "YuGothR.ttc",
+                "msgothic.ttc",
+                "NotoSansCJKjp-Regular.otf",
+            ],
+            FontStylePreference::Mincho => &[
+                "YuMincho.ttc",
+                "yumin.ttf",
+                "msmincho.ttc",
+                "meiryo.ttc",
+                "YuGothM.ttc",
+            ],
+        };
+        for name in names {
             paths.push(PathBuf::from(&windir).join("Fonts").join(name));
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        for p in [
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.ttf",
-            "/usr/share/fonts/truetype/ipagothic/ipag.ttf",
-            "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
-            "/system/fonts/NotoSansCJK-Regular.ttc",
-            "/system/fonts/DroidSansFallback.ttf",
-        ] {
+        let candidates: &[&str] = match style {
+            FontStylePreference::VnRounded => &[
+                "/usr/share/fonts/truetype/kosugi-maru/KosugiMaru-Regular.ttf",
+                "/usr/share/fonts/truetype/mplus/mplus-1p-rounded-regular.ttf",
+                "/usr/share/fonts/truetype/mplus/mplus-1c-regular.ttf",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.ttf",
+                "/usr/share/fonts/truetype/ipagothic/ipag.ttf",
+                "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
+                "/system/fonts/NotoSansCJK-Regular.ttc",
+                "/system/fonts/DroidSansFallback.ttf",
+            ],
+            FontStylePreference::SharpGothic => &[
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.ttf",
+                "/usr/share/fonts/truetype/ipagothic/ipag.ttf",
+                "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
+                "/system/fonts/NotoSansCJK-Regular.ttc",
+                "/system/fonts/DroidSansFallback.ttf",
+            ],
+            FontStylePreference::Mincho => &[
+                "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSerifJP-Regular.ttf",
+                "/usr/share/fonts/truetype/ipamincho/ipam.ttf",
+                "/usr/share/fonts/opentype/ipafont-mincho/ipam.ttf",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.ttf",
+                "/system/fonts/NotoSansCJK-Regular.ttc",
+                "/system/fonts/DroidSansFallback.ttf",
+            ],
+        };
+        for p in candidates {
             paths.push(PathBuf::from(p));
         }
     }
@@ -1523,8 +1642,8 @@ mod tests {
             Some(1),
             TextRenderOptions::default(),
         );
-        // Only 1 base glyph (5 quads incl 4-dir outline), zero ruby glyphs yet
-        assert_eq!(q_mid.len(), 5);
+        // Only 1 base glyph (10 quads: 8-dir halo + drop shadow + fg), zero ruby glyphs yet
+        assert_eq!(q_mid.len(), 10);
     }
 
     #[test]
@@ -1565,9 +1684,13 @@ mod tests {
             [0.15, 0.18, 0.22, 0.5],
             Some([1.0, 1.0, 1.0, 0.40]),
         );
-        assert_eq!(white_halo.len(), 5);
+        assert_eq!(white_halo.len(), 10);
         assert!((white_halo[0].color[0] - 1.0).abs() < 1e-6);
-        assert!((white_halo[3].color[3] - (0.40 * 0.5 * 0.90)).abs() < 1e-5);
+        // 4 cardinal halos (0..4), 4 diagonal halos (4..8), directional drop shadow (8), fg (9)
+        assert!((white_halo[0].color[3] - (0.40 * 0.5 * 0.52)).abs() < 1e-5);
+        assert!((white_halo[4].color[3] - (0.40 * 0.5 * 0.36)).abs() < 1e-5);
+        assert!((white_halo[8].color[3] - (0.40 * 0.5 * 0.88)).abs() < 1e-5);
+        assert_eq!(white_halo[9].color, [0.15, 0.18, 0.22, 0.5]);
 
         let mut dlg_no_shadow = Vec::new();
         let line = DialogueLine::parse("AB");
@@ -1587,5 +1710,50 @@ mod tests {
             },
         );
         assert_eq!(dlg_no_shadow.len(), 2);
+    }
+
+    #[test]
+    fn font_style_preference_labels_cycles_and_discovers() {
+        assert_eq!(
+            FontStylePreference::default(),
+            FontStylePreference::VnRounded
+        );
+        assert_eq!(
+            FontStylePreference::VnRounded.label(),
+            "VN Rounded (PSP/PS3)"
+        );
+        assert_eq!(FontStylePreference::SharpGothic.label(), "Sharp Gothic");
+        assert_eq!(FontStylePreference::Mincho.label(), "Mincho Serif");
+        assert_eq!(
+            FontStylePreference::VnRounded.cycle(1),
+            FontStylePreference::SharpGothic
+        );
+        assert_eq!(
+            FontStylePreference::SharpGothic.cycle(1),
+            FontStylePreference::Mincho
+        );
+        assert_eq!(
+            FontStylePreference::Mincho.cycle(1),
+            FontStylePreference::VnRounded
+        );
+        assert_eq!(
+            FontStylePreference::VnRounded.cycle(-1),
+            FontStylePreference::Mincho
+        );
+
+        for style in FontStylePreference::ALL {
+            let candidates = system_japanese_font_candidates_for_style(style);
+            assert!(!candidates.is_empty());
+            let _ = JapaneseFont::load_preferred_with_style(None, style);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let rounded = system_japanese_font_candidates_for_style(FontStylePreference::VnRounded);
+            assert!(rounded[0].to_string_lossy().contains("ヒラギノ丸ゴ"));
+            let sharp = system_japanese_font_candidates_for_style(FontStylePreference::SharpGothic);
+            assert!(sharp[0].to_string_lossy().contains("ヒラギノ角ゴシック"));
+            let mincho = system_japanese_font_candidates_for_style(FontStylePreference::Mincho);
+            assert!(mincho[0].to_string_lossy().contains("ヒラギノ明朝"));
+        }
     }
 }

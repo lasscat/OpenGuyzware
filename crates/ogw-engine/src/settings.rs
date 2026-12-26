@@ -41,6 +41,17 @@ pub struct UserSettings {
     /// using the game's original native UI textures and palette (Legacy mode).
     /// When `true`, uses OpenGuyzware's procedural HiDPI dark-slate Modern UI.
     pub modern_ui: bool,
+    /// Preferred Japanese font style for dialogue & UI typography.
+    #[serde(default)]
+    pub font_style: ogw_gfx::FontStylePreference,
+    /// When `true` (default), applies pure-Rust 2× LanczosSharpen upscaling to PSP-resolution
+    /// Legacy UI textures (skipping already-HD `>= 1024px` plates).
+    #[serde(default = "default_true")]
+    pub recomp_ui_upscale: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for UserSettings {
@@ -62,6 +73,8 @@ impl Default for UserSettings {
             confirm_destructive_actions: true,
             fullscreen: false,
             modern_ui: false,
+            font_style: ogw_gfx::FontStylePreference::VnRounded,
+            recomp_ui_upscale: true,
         }
     }
 }
@@ -136,6 +149,8 @@ mod tests {
             confirm_destructive_actions: false,
             fullscreen: true,
             modern_ui: true,
+            font_style: ogw_gfx::FontStylePreference::Mincho,
+            recomp_ui_upscale: false,
             ..Default::default()
         };
         let json = s.to_json().unwrap();
@@ -158,6 +173,8 @@ mod tests {
         assert!(!loaded.confirm_destructive_actions);
         assert!(loaded.fullscreen);
         assert!(loaded.modern_ui);
+        assert_eq!(loaded.font_style, ogw_gfx::FontStylePreference::Mincho);
+        assert!(!loaded.recomp_ui_upscale);
         assert_eq!(loaded.ui_theme_mode(), ogw_gfx::UiThemeMode::Modern);
 
         // Partial JSON uses sane defaults for missing fields
@@ -171,8 +188,15 @@ mod tests {
         assert!(partial.confirm_destructive_actions);
         assert!(!partial.fullscreen);
         assert!(!partial.modern_ui);
+        assert_eq!(partial.font_style, ogw_gfx::FontStylePreference::VnRounded);
+        assert!(partial.recomp_ui_upscale);
         assert_eq!(partial.ui_theme_mode(), ogw_gfx::UiThemeMode::Legacy);
         assert!(!UserSettings::default().modern_ui);
+        assert_eq!(
+            UserSettings::default().font_style,
+            ogw_gfx::FontStylePreference::VnRounded
+        );
+        assert!(UserSettings::default().recomp_ui_upscale);
         assert_eq!(
             UserSettings::default().ui_theme_mode(),
             ogw_gfx::UiThemeMode::Legacy

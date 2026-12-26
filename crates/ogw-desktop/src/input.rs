@@ -169,7 +169,26 @@ impl DesktopApp {
         };
         match code {
             KeyCode::Space | KeyCode::Enter => {
+                let prev_mode = vn.core.overlay_mode;
                 vn.handle_action(PlayerAction::Advance, &mut self.audio);
+                if prev_mode == PlayerOverlayMode::Flowchart
+                    && vn.core.overlay_mode == PlayerOverlayMode::InGame
+                {
+                    let disc_id = vn.core.runtime.host().disc_id().to_string();
+                    let sid = vn.core.runtime.vm().state().script_id;
+                    let script_stem = vn
+                        .core
+                        .runtime
+                        .host()
+                        .resolved_scripts()
+                        .get(sid)
+                        .map(|r| r.stem.clone())
+                        .unwrap_or_default();
+                    self.ppsspp
+                        .teleport_ppsspp_for_script(&disc_id, &script_stem);
+                } else {
+                    self.ppsspp.mirror_player_action(PlayerAction::Advance);
+                }
             }
             KeyCode::KeyP => {
                 if *vn.core.runtime.block() == RuntimeBlock::Movie {
@@ -178,15 +197,20 @@ impl DesktopApp {
             }
             KeyCode::ArrowUp => {
                 vn.handle_action(PlayerAction::NavigateUp, &mut self.audio);
+                self.ppsspp.mirror_player_action(PlayerAction::NavigateUp);
             }
             KeyCode::ArrowDown => {
                 vn.handle_action(PlayerAction::NavigateDown, &mut self.audio);
+                self.ppsspp.mirror_player_action(PlayerAction::NavigateDown);
             }
             KeyCode::ArrowLeft => {
                 vn.handle_action(PlayerAction::NavigateLeft, &mut self.audio);
+                self.ppsspp.mirror_player_action(PlayerAction::NavigateLeft);
             }
             KeyCode::ArrowRight => {
                 vn.handle_action(PlayerAction::NavigateRight, &mut self.audio);
+                self.ppsspp
+                    .mirror_player_action(PlayerAction::NavigateRight);
             }
             KeyCode::KeyA => {
                 vn.handle_action(PlayerAction::ToggleAuto, &mut self.audio);
@@ -196,6 +220,8 @@ impl DesktopApp {
             }
             KeyCode::KeyB | KeyCode::KeyL => {
                 vn.handle_action(PlayerAction::ToggleBacklog, &mut self.audio);
+                self.ppsspp
+                    .mirror_player_action(PlayerAction::ToggleBacklog);
             }
             KeyCode::KeyH => {
                 vn.handle_action(PlayerAction::ToggleUiHidden, &mut self.audio);
@@ -206,6 +232,8 @@ impl DesktopApp {
             KeyCode::KeyF => {
                 if vn.core.overlay_mode == PlayerOverlayMode::Flowchart {
                     vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
+                    self.ppsspp
+                        .mirror_player_action(PlayerAction::CancelOrHideUi);
                 } else {
                     vn.stop_movie(&mut self.audio);
                     vn.handle_action(PlayerAction::OpenFlowchart, &mut self.audio);
@@ -214,6 +242,8 @@ impl DesktopApp {
             KeyCode::KeyG => {
                 if vn.core.overlay_mode == PlayerOverlayMode::Gallery {
                     vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
+                    self.ppsspp
+                        .mirror_player_action(PlayerAction::CancelOrHideUi);
                 } else {
                     vn.stop_movie(&mut self.audio);
                     vn.handle_action(PlayerAction::OpenGallery, &mut self.audio);
@@ -222,6 +252,8 @@ impl DesktopApp {
             KeyCode::KeyO => {
                 if vn.core.overlay_mode == PlayerOverlayMode::Settings {
                     vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
+                    self.ppsspp
+                        .mirror_player_action(PlayerAction::CancelOrHideUi);
                 } else {
                     vn.handle_action(PlayerAction::OpenSettings, &mut self.audio);
                 }
@@ -229,6 +261,8 @@ impl DesktopApp {
             KeyCode::Escape => {
                 if vn.core.overlay_mode != PlayerOverlayMode::InGame {
                     vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
+                    self.ppsspp
+                        .mirror_player_action(PlayerAction::CancelOrHideUi);
                 } else if vn.chapter_picker_open {
                     vn.chapter_picker_open = false;
                 } else if vn.core.inventory_open {
@@ -247,9 +281,13 @@ impl DesktopApp {
                 vn.stop_movie(&mut self.audio);
                 self.audio.stop_vn_all();
                 if vn.core.runtime.host().resolved_scripts().len() > 1 {
+                    let disc_id = vn.core.runtime.host().disc_id().to_string();
+                    let script_stem = vn.core.runtime.host().resolved_scripts()[1].stem.clone();
                     let _ = vn.core.runtime.start_script_id(1);
                     vn.core.overlay_mode = PlayerOverlayMode::InGame;
                     vn.notify("Jumped to Script #1");
+                    self.ppsspp
+                        .teleport_ppsspp_for_script(&disc_id, &script_stem);
                 }
             }
             KeyCode::F3 => {
@@ -266,6 +304,8 @@ impl DesktopApp {
                     }
                 }
                 vn.quick_save();
+                let disc_id = vn.core.runtime.host().disc_id().to_string();
+                self.ppsspp.sync_quick_save(&disc_id);
             }
             KeyCode::F6 => {
                 if matches!(
@@ -273,6 +313,8 @@ impl DesktopApp {
                     PlayerOverlayMode::SaveSlot | PlayerOverlayMode::LoadSlot
                 ) {
                     vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
+                    self.ppsspp
+                        .mirror_player_action(PlayerAction::CancelOrHideUi);
                 } else {
                     if let Some(ref gpu) = self.gpu {
                         if vn.core.overlay_mode == PlayerOverlayMode::InGame {
@@ -290,11 +332,23 @@ impl DesktopApp {
             KeyCode::F7 => {
                 vn.handle_action(PlayerAction::OpenSettings, &mut self.audio);
             }
+            KeyCode::F8 if self.modifiers.shift_key() => {
+                self.ppsspp.panel_open = !self.ppsspp.panel_open;
+            }
             KeyCode::F8 => {
                 vn.switch_next_disc(&mut self.audio);
             }
+            KeyCode::F9 if self.modifiers.shift_key() => {
+                if self.reports_ui.open {
+                    self.reports_ui.open = false;
+                } else {
+                    self.reports_ui.open_and_reload();
+                }
+            }
             KeyCode::F9 => {
                 vn.quick_load(&mut self.audio);
+                let disc_id = vn.core.runtime.host().disc_id().to_string();
+                self.ppsspp.sync_quick_load(&disc_id);
             }
             KeyCode::F10 if self.modifiers.shift_key() => {
                 vn.handle_action(PlayerAction::ToggleVisualDebugBounds, &mut self.audio);

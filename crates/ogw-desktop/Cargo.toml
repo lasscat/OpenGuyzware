@@ -27,5 +27,7 @@ ogw-video.workspace = true
 pollster = "0.4"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal"] }
 rodio = { version = "0.20", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
 wgpu.workspace = true
 winit = "0.30"

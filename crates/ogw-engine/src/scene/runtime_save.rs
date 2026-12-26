@@ -345,7 +345,7 @@ impl SceneRuntime {
                 });
                 let key = saved_actor.name.trim().to_ascii_lowercase();
                 self.host.state.gen3.actors.insert(
-                    key,
+                    key.clone(),
                     Gen3ActorState {
                         name: saved_actor.name.clone(),
                         visible: saved_actor.visible,
@@ -378,6 +378,7 @@ impl SceneRuntime {
                         fallback_sprite_slot: None,
                     },
                 );
+                self.host.refresh_gen3_actor_anim_clips(&key);
             }
             if let Some(ref bg_panel) = g3_saved.chat_bg_slot {
                 if bg_panel.image_id >= 0 {

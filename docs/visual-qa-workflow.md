@@ -144,7 +144,8 @@ Toggle via **`Shift+F10`**, the top HUD **`Bounds`** button, or `PlayerAction::T
 
 Press **`Shift+F11`** (or click the top HUD **`Flag Bug`** button) to open a non-blocking modal without losing your place in the scene:
 
-1. Select a **Defect Category**:
+1. Optionally enter a short **Title** (clean-room summary).
+2. Select a **Defect Category**:
    - `Portrait Alignment`
    - `Text/Ruby Clipping`
    - `Missing Layer/BG`
@@ -152,15 +153,50 @@ Press **`Shift+F11`** (or click the top HUD **`Flag Bug`** button) to open a non
    - `UI Overlap`
    - `Audio/LipSync`
    - `Other`
-2. Select a **Severity**: `Low`, `Medium`, or `High`.
-3. Add a short human note describing what looks wrong.
-4. Submit to write a clean-room paired bundle under:
+3. Select a **Severity**: `Low`, `Medium`, or `High`.
+4. Add a short human note describing what looks wrong.
+5. When **PPSSPP** is connected (or a live PPSSPP frame is cached), keep **"Attach PPSSPP Reference + Side-by-Side Compare"** checked to automatically capture `ppsspp.png`, compose `[OPENGUYZWARE | PPSSPP]` as `compare.png`, and save paired `engine_state.json` + `ppsspp_state.ppst` snapshots so jumping back to the report teleports both engines to the exact frame.
+6. Submit (**Submit Flag** or **Submit & View Reports**) to write a clean-room bundle under:
    ```text
    diagnostics/human-flags/<disc_id>_<script>_pc<pc>_<timestamp>/
-   ├── clean.png       # Unannotated rendered frame
-   ├── annotated.png   # Frame with live visual debug bounds overlaid
-   └── flag.json       # HumanBugFlag metadata (deterministic bug_key, counts, repro command, sanitized trace tail)
+   ├── clean.png        # Unannotated rendered frame
+   ├── annotated.png    # Frame with live visual debug bounds overlaid
+   ├── ppsspp.png       # (Optional) Live PPSSPP reference framebuffer capture
+   ├── compare.png      # (Optional) Labeled 2-up [OPENGUYZWARE | PPSSPP] comparison strip
+   ├── engine_state.json# (Optional) Exact OpenGuyzware SaveSnapshot for 1-click jump-back
+   ├── ppsspp_state.ppst# (Optional) Paired PPSSPP save state for 1-click teleport-back
+   └── flag.json        # HumanBugFlag metadata (title, status, bug_key, counts, repro command, trace tail)
    ```
+
+### Side-by-Side PPSSPP Sync & Paired Teleports (`Shift+F8` / HUD `PPSSPP`)
+
+Compare OpenGuyzware 1:1 alongside **PPSSPP** using PPSSPP's built-in WebSocket debugger API (`/debugger`, subprotocol `debugger.ppsspp.org`) — no window-focus stealing or OS accessibility permissions required:
+
+```bash
+# Auto-launch PPSSPP alongside OpenGuyzware with --debugger=10256 enabled
+cargo run --release -p ogw-desktop -- "roms/<game>.iso" --play --launch-ppsspp
+
+# Or connect to an already-running PPSSPP instance
+# (enable Settings -> Tools -> Developer Tools -> Allow remote debugger, or run PPSSPP with --debugger=10256)
+cargo run --release -p ogw-desktop -- "roms/<game>.iso" --play --ppsspp 127.0.0.1:10256
+```
+
+Press **`Shift+F8`** (or click **`PPSSPP`** in the top HUD) to open the **PPSSPP Side-by-Side Sync** panel:
+- **Co-Advance Input Mirroring**: toggle **Sync Inputs** so advancing (`Space`/`Enter`/Left-click/Gamepad), D-pad navigation, and Cancel automatically mirror to PPSSPP (`○ Circle` default for Japanese PSP VNs, switchable to `× Cross`, with configurable hold duration in frames).
+- **Re-Alignment Controls**: use **Step Both (Advance)**, **Nudge Engine**, or the compact **Nudge PPSSPP** virtual PSP pad (`↑↓←→`, `○×△□`, `L R Start Select`) whenever one side has an extra splash or screen.
+- **Live Preview & Comparison Capture**: grab live PPSSPP framebuffers (`gpu.buffer.screenshot`) right inside the panel (with optional auto-refresh after advances) and launch **Flag Comparison Bug (`Shift+F11`)** in one click.
+- **Paired Teleports & Save-State Sync**:
+  - **Quick Save (`F5`) / Quick Load (`F9`)** automatically sync a paired `quicksave.ppst` when PPSSPP Sync is enabled.
+  - Click **Pin Current Scene Teleport** to store a paired OpenGuyzware snapshot + PPSSPP `.ppst` under `diagnostics/ppsspp-bookmarks/<disc_id>/`. Afterward, **Chapter Jump (`F3`)**, **Route Flowchart (`F`)**, and **Reports → Jump to Script** automatically teleport **both** OpenGuyzware and PPSSPP together!
+  - Quick **PPSSPP Slots 1–5** (`S1..S5` / `L1..L5`) and **Reset PPSSPP** (`game.reset`) are also available inline.
+
+### In-App Bug Reports Viewer, Editor & GitHub Issue Filer (`Shift+F9` / `Reports`)
+
+Open **`Reports`** from either the **Playable top HUD (`Shift+F9`)** or the **Game Library toolbar** to manage all reports in `diagnostics/human-flags/` without leaving the desktop app:
+- **Browse & Filter**: search by title/disc/script/note/`bug_key`, filter by triage **Status** (`Pending`, `Confirmed Fix`, `Approved FP`, `Deferred`, `Signed Off Fixed`), **Severity**, or **PPSSPP Only**.
+- **Inspect & Compare**: switch between **Side-by-Side**, interactive **Wipe Slider** (PPSSPP vs OpenGuyzware), **Engine (Clean)**, **Annotated Bounds**, and **PPSSPP Ref**; attach a reference PNG from disk or capture the live PPSSPP frame directly into an existing report.
+- **Edit & Delete**: edit **Title**, **Category**, **Severity**, **Status**, and **Note** in place (saving back to `flag.json` and synchronizing `diagnostics/review/triage-decisions.json`), jump straight back into the exact scene (`Jump to Script` teleports both OpenGuyzware and PPSSPP when paired states exist), export `diagnostics/review/review.html`, or delete obsolete reports with confirmation.
+- **Raise Clean-Room GitHub Issues**: preview the sanitized Markdown issue body, copy it to the clipboard, run a non-blocking **Dry-Run Preview (`gh`)**, or **Raise GitHub Issue (`gh`)** with automatic `<!-- ogw-bug-key: ... -->` deduplication and optional `audit-screenshots` upload (recording the created issue URL back into `flag.json`).
 
 > `F10` continues to toggle the VM/scene live debug inspector and `F11` continues to dump a full diagnostic JSON + PNG snapshot.
 

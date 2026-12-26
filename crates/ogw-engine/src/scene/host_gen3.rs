@@ -1,5 +1,6 @@
 use super::decode_fade_rgb;
 use super::find_gen3_anim_clip;
+use super::gen3::Gen3IdleClipCache;
 use super::gen3_face_expr_alias;
 use super::gen3_motion_name_alias;
 use super::gen3_stage_bundle_for_name;
@@ -20,6 +21,7 @@ use ogw_script::Gen3Event;
 use ogw_script::LayerImageCmd;
 use ogw_script::LayerSlot;
 use ogw_script::ModelCsv;
+use ogw_script::MotionChangeListCsv;
 use ogw_script::VarScope;
 use ogw_script::VmHost;
 
@@ -302,26 +304,38 @@ impl SceneHost {
         }
     }
 
-    fn resolve_gen3_motion_bundle_stem(
+    fn lookup_gen3_motion_change_list(mcl: &MotionChangeListCsv, label: &str) -> Option<String> {
+        if let Some(stem) = mcl.find_bundle(label) {
+            return Some(stem.to_ascii_lowercase());
+        }
+        let norm = label.trim().replace('＿', "_");
+        mcl.entries
+            .iter()
+            .find(|e| e.costume_name.trim().replace('＿', "_") == norm)
+            .map(|e| e.motion_bundle_stem.to_ascii_lowercase())
+    }
+
+    pub(super) fn resolve_gen3_motion_bundle_stem(
         &self,
         actor_bundle: Option<&str>,
         costume_labels: &[String],
+        costume_idx: Option<usize>,
     ) -> Option<String> {
-        if let Some(ref mcl) = self.tables.gen3_motion_change_list {
-            for label in costume_labels {
-                if let Some(stem) = mcl.find_bundle(label) {
-                    return Some(stem.to_ascii_lowercase());
-                }
-                let norm = label.trim().replace('＿', "_");
-                if let Some(e) = mcl
-                    .entries
-                    .iter()
-                    .find(|e| e.costume_name.trim().replace('＿', "_") == norm)
-                {
-                    return Some(e.motion_bundle_stem.to_ascii_lowercase());
-                }
+        // 1. If `costume_idx` is known and maps via `motion_change_list.csv` to a valid
+        //    motion bundle in `motion_lists`, pick that costume's exact motion bundle.
+        let idx_mcl_stem = costume_idx
+            .and_then(|idx| costume_labels.get(idx))
+            .zip(self.tables.gen3_motion_change_list.as_ref())
+            .and_then(|(label, mcl)| Self::lookup_gen3_motion_change_list(mcl, label));
+        if let Some(ref stem) = idx_mcl_stem {
+            if self.tables.gen3_motion_lists.contains_key(stem) {
+                return Some(stem.clone());
             }
         }
+
+        // 2. Otherwise match the active `actor_bundle` suffix (e.g. `ayase_san` -> `adv_h_ayas_san`)
+        //    BEFORE blindly scanning `costume_labels[0..]`.
+        let mut first_hero_candidate: Option<String> = None;
         if let Some(bn) = actor_bundle {
             let bn_low = bn.to_ascii_lowercase();
             let prefix_char = if bn_low.starts_with("kirino") {
@@ -347,31 +361,157 @@ impl SceneHost {
                 candidates.sort();
                 let suffix = bn_low.split_once('_').map(|(_, s)| s).unwrap_or("");
                 if !suffix.is_empty() {
-                    if let Some(found) = candidates.iter().find(|k| k.ends_with(suffix)) {
+                    let exact_suffix = format!("_{suffix}");
+                    if let Some(found) = candidates
+                        .iter()
+                        .find(|k| k.ends_with(&exact_suffix))
+                        .or_else(|| candidates.iter().find(|k| k.ends_with(suffix)))
+                    {
                         return Some((*found).clone());
                     }
                 }
-                if let Some(first) = candidates.first() {
-                    return Some((*first).clone());
-                }
+                first_hero_candidate = candidates.first().map(|s| (*s).clone());
             }
         }
-        None
+
+        // 3. Fall back to `costume_idx`'s `motion_change_list.csv` entry (if any), then scan
+        //    `costume_labels` from index 0 (preferring stems present in `motion_lists`), and
+        //    finally fall back to the first sorted bundle matching the actor's heroine prefix.
+        if let Some(stem) = idx_mcl_stem {
+            return Some(stem);
+        }
+        if let Some(ref mcl) = self.tables.gen3_motion_change_list {
+            let mut first_mcl_stem: Option<String> = None;
+            for label in costume_labels {
+                if let Some(stem) = Self::lookup_gen3_motion_change_list(mcl, label) {
+                    if self.tables.gen3_motion_lists.contains_key(&stem) {
+                        return Some(stem);
+                    }
+                    if first_mcl_stem.is_none() {
+                        first_mcl_stem = Some(stem);
+                    }
+                }
+            }
+            if first_mcl_stem.is_some() {
+                return first_mcl_stem;
+            }
+        }
+        first_hero_candidate
+    }
+
+    fn resolve_gen3_motion_clip_stem(
+        &self,
+        motion_bundle_name: Option<&str>,
+        motion_name: &str,
+    ) -> String {
+        motion_bundle_name
+            .and_then(|bn| self.tables.gen3_motion_lists.get(bn))
+            .and_then(|ml| {
+                ml.entries
+                    .iter()
+                    .find(|e| e.motion_name.eq_ignore_ascii_case(motion_name))
+                    .map(|e| e.clip_stem.clone())
+            })
+            .unwrap_or_else(|| motion_name.to_string())
+    }
+
+    pub(super) fn refresh_gen3_actor_anim_clips(&mut self, actor_key: &str) {
+        let (mb_name, motion_name, idle_motion_name, has_mb) =
+            match self.state.gen3.actors.get(actor_key) {
+                Some(a) => (
+                    a.motion_bundle_name.clone(),
+                    a.motion_name.clone(),
+                    a.idle_motion_name.clone(),
+                    a.motion_bundle.is_some(),
+                ),
+                None => return,
+            };
+        if !has_mb {
+            return;
+        }
+        let idle_stem = idle_motion_name
+            .as_deref()
+            .map(|m| self.resolve_gen3_motion_clip_stem(mb_name.as_deref(), m));
+        let active_stem = motion_name
+            .as_deref()
+            .map(|m| self.resolve_gen3_motion_clip_stem(mb_name.as_deref(), m));
+
+        let new_idle_cache = {
+            let Some(st) = self.state.gen3.actors.get_mut(actor_key) else {
+                return;
+            };
+            let Some(ref mb) = st.motion_bundle else {
+                return;
+            };
+
+            let (idle_body, idle_hair, cache) = if let Some(ref stem) = idle_stem {
+                let ib = mb
+                    .body_anim
+                    .as_ref()
+                    .and_then(|s| find_gen3_anim_clip(s, stem, "body"))
+                    .map(|c| c.name.clone());
+                let ih = mb
+                    .hair_anim
+                    .as_ref()
+                    .and_then(|s| find_gen3_anim_clip(s, stem, "hair"))
+                    .map(|c| c.name.clone());
+                (
+                    ib.clone(),
+                    ih.clone(),
+                    Some(Gen3IdleClipCache {
+                        clip_stem: Some(stem.clone()),
+                        body_clip: ib,
+                        hair_clip: ih,
+                    }),
+                )
+            } else {
+                (None, None, None)
+            };
+
+            let active_body = active_stem.as_deref().and_then(|stem| {
+                mb.body_anim
+                    .as_ref()
+                    .and_then(|s| find_gen3_anim_clip(s, stem, "body"))
+                    .map(|c| c.name.clone())
+            });
+            let active_hair = active_stem.as_deref().and_then(|stem| {
+                mb.hair_anim
+                    .as_ref()
+                    .and_then(|s| find_gen3_anim_clip(s, stem, "hair"))
+                    .map(|c| c.name.clone())
+            });
+
+            st.active_body_clip = active_body.or(idle_body);
+            st.active_hair_clip = active_hair.or(idle_hair);
+            cache
+        };
+
+        if let Some(cache) = new_idle_cache {
+            self.state
+                .gen3
+                .idle_clips
+                .insert(actor_key.to_string(), cache);
+        }
     }
 
     fn ensure_gen3_actor_motion_bundle(&mut self, actor_key: &str) {
-        let (bundle_name, costume_labels, existing_mb_name, has_mb) =
+        let (bundle_name, costume_labels, costume_var, existing_mb_name, has_mb) =
             match self.state.gen3.actors.get(actor_key) {
                 Some(a) => (
                     a.bundle_name.clone(),
                     a.costume_labels.clone(),
+                    a.costume_var.clone(),
                     a.motion_bundle_name.clone(),
                     a.motion_bundle.is_some(),
                 ),
                 None => return,
             };
+        let costume_idx = costume_var
+            .as_deref()
+            .and_then(Self::gen3_parse_i32_expr)
+            .and_then(|i| usize::try_from(i).ok());
         let target_stem = self
-            .resolve_gen3_motion_bundle_stem(bundle_name.as_deref(), &costume_labels)
+            .resolve_gen3_motion_bundle_stem(bundle_name.as_deref(), &costume_labels, costume_idx)
             .or(existing_mb_name.clone());
         let Some(stem) = target_stem else {
             return;
@@ -384,6 +524,7 @@ impl SceneHost {
                 st.motion_bundle_name = Some(stem);
                 st.motion_bundle = Some(mb);
             }
+            self.refresh_gen3_actor_anim_clips(actor_key);
         }
     }
 
@@ -1012,14 +1153,6 @@ impl SceneHost {
                         }
                         1007 => {
                             st.motion_id = ints.first().copied().or(*mode);
-                            if let Some((_, raw_motion, is_behave)) = event.motion_cmd() {
-                                let aliased = gen3_motion_name_alias(raw_motion).to_string();
-                                st.motion_name = Some(aliased.clone());
-                                st.motion_is_behave = is_behave;
-                                if !is_behave {
-                                    st.idle_motion_name = Some(aliased);
-                                }
-                            }
                         }
                         1023 => {
                             if let Some((_, expr)) = event.face_expr_cmd() {
@@ -1056,7 +1189,14 @@ impl SceneHost {
                         st.bundle_name = bname.clone();
                         if bundle_changed {
                             st.bundle = None;
+                            st.motion_bundle_name = None;
+                            st.motion_bundle = None;
+                            st.active_body_clip = None;
+                            st.active_hair_clip = None;
                         }
+                    }
+                    if bundle_changed {
+                        self.state.gen3.idle_clips.remove(&key);
                     }
                     // Avoid eager 3D Phyre bundle decoding on `OP 1022` costume registration
                     // when the actor is not yet visible; decode lazily on `OP 1025`
@@ -1097,16 +1237,8 @@ impl SceneHost {
                             .actors
                             .get(&key)
                             .and_then(|a| a.motion_bundle_name.clone());
-                        let clip_stem = mb_name
-                            .as_deref()
-                            .and_then(|bn| self.tables.gen3_motion_lists.get(bn))
-                            .and_then(|ml| {
-                                ml.entries
-                                    .iter()
-                                    .find(|e| e.motion_name.eq_ignore_ascii_case(&motion_key))
-                                    .map(|e| e.clip_stem.clone())
-                            })
-                            .unwrap_or_else(|| motion_key.clone());
+                        let clip_stem =
+                            self.resolve_gen3_motion_clip_stem(mb_name.as_deref(), &motion_key);
                         // Resolve cross-fade duration & easing from `motion_complement.dat`.
                         let (mut blend_secs, mut blend_ease) = if is_behave {
                             (0.15f32, PhyreAnimEase::EaseInOut)
@@ -1134,7 +1266,8 @@ impl SceneHost {
                                 }
                             }
                         }
-                        if let Some(st) = self.state.gen3.actors.get_mut(&key) {
+                        let new_idle_cache = if let Some(st) = self.state.gen3.actors.get_mut(&key)
+                        {
                             let prev_body = st.sample_current_body_pose();
                             let prev_hair = st.sample_current_hair_pose();
                             st.prev_body_pose = prev_body;
@@ -1148,18 +1281,44 @@ impl SceneHost {
                             if !is_behave {
                                 st.idle_motion_name = Some(motion_key);
                             }
-                            if let Some(ref mb) = st.motion_bundle {
-                                st.active_body_clip = mb
-                                    .body_anim
-                                    .as_ref()
-                                    .and_then(|s| find_gen3_anim_clip(s, &clip_stem, "body"))
-                                    .map(|c| c.name.clone());
-                                st.active_hair_clip = mb
-                                    .hair_anim
-                                    .as_ref()
-                                    .and_then(|s| find_gen3_anim_clip(s, &clip_stem, "hair"))
-                                    .map(|c| c.name.clone());
+                            let (resolved_body, resolved_hair) =
+                                if let Some(ref mb) = st.motion_bundle {
+                                    let b = mb
+                                        .body_anim
+                                        .as_ref()
+                                        .and_then(|s| find_gen3_anim_clip(s, &clip_stem, "body"))
+                                        .map(|c| c.name.clone());
+                                    let h = mb
+                                        .hair_anim
+                                        .as_ref()
+                                        .and_then(|s| find_gen3_anim_clip(s, &clip_stem, "hair"))
+                                        .map(|c| c.name.clone());
+                                    if b.is_some() || h.is_some() {
+                                        if let Some(ref bn) = b {
+                                            st.active_body_clip = Some(bn.clone());
+                                        }
+                                        if let Some(ref hn) = h {
+                                            st.active_hair_clip = Some(hn.clone());
+                                        }
+                                    }
+                                    (b, h)
+                                } else {
+                                    (None, None)
+                                };
+                            if !is_behave {
+                                Some(Gen3IdleClipCache {
+                                    clip_stem: Some(clip_stem),
+                                    body_clip: resolved_body,
+                                    hair_clip: resolved_hair,
+                                })
+                            } else {
+                                None
                             }
+                        } else {
+                            None
+                        };
+                        if let Some(cache) = new_idle_cache {
+                            self.state.gen3.idle_clips.insert(key.clone(), cache);
                         }
                     }
                 }

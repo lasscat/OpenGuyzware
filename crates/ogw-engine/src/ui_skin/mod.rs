@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use ogw_gfx::{
     compute_opaque_content_bounds, slice_from_pixels, DecodedGim, PassthroughUiUpscaler,
-    UiPaletteTokens, UiSkinSet, UiSpriteSlice, UiTextureMeta, UiTextureUpscaler, UiUpscaleConfig,
+    RecompUiUpscaler, UiPaletteTokens, UiSkinSet, UiSpriteSlice, UiTextureMeta, UiTextureUpscaler,
+    UiUpscaleConfig, UiUpscaleMethod,
 };
 use ogw_vfs::EngineGeneration;
 
@@ -40,6 +41,18 @@ impl UiSkinResolver {
     /// Loads the native UI skin for `host` using the default [`PassthroughUiUpscaler`].
     pub fn load_for_host(host: &mut SceneHost) -> ResolvedUiSkin {
         Self::load_for_host_with_upscaler(host, &PassthroughUiUpscaler, &UiUpscaleConfig::default())
+    }
+
+    /// Loads the native UI skin for `host` using [`RecompUiUpscaler`] with 2× `LanczosSharpen`
+    /// when `upscale_enabled` is `true` (automatically skipping already-HD `>= 1024px` textures).
+    pub fn load_for_host_recomp(host: &mut SceneHost, upscale_enabled: bool) -> ResolvedUiSkin {
+        let cfg = UiUpscaleConfig {
+            enabled: upscale_enabled,
+            target_scale: 2,
+            method: UiUpscaleMethod::LanczosSharpen,
+            allow_loose_hd_packs: false,
+        };
+        Self::load_for_host_with_upscaler(host, &RecompUiUpscaler, &cfg)
     }
 
     /// Loads the native UI skin for `host`, routing every decoded texture through `upscaler`

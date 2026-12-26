@@ -738,9 +738,7 @@ impl SceneRuntime {
         // Update Gen 3.0 PhyreEngine 3D camera tweens, shake, and `.ags.phyre` skeletal animation.
         if self.host.generation == EngineGeneration::Gen3_0 {
             self.host.state.gen3.update_camera(dt);
-            for actor in self.host.state.gen3.actors.values_mut() {
-                actor.advance_animation(dt, mouth_open);
-            }
+            self.host.state.gen3.advance_animations(dt, mouth_open);
         }
 
         // 3. Advance blocking timers / presentation state.

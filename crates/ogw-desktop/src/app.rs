@@ -29,9 +29,44 @@ use crate::patch_ui::{
     render_patch_overlays, PatchModalAction, PatchNoticeModal, PatchUiState,
     PendingPatchTargetPicker,
 };
+use crate::ppsspp::PpssppUiState;
 use crate::renderer::GpuState;
+use crate::reports_ui::{render_reports_window, ReportImageView, ReportsUiAction, ReportsUiState};
 use crate::vn_player::VnSession;
 use crate::Args;
+
+fn parse_ppsspp_addr(raw: &str, default_port: u16) -> (String, u16) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ("127.0.0.1".to_string(), default_port);
+    }
+    if let Ok(port) = trimmed.parse::<u16>() {
+        if port > 0 {
+            return ("127.0.0.1".to_string(), port);
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once("]:") {
+            if let Ok(port) = after.trim().parse::<u16>() {
+                if port > 0 && !host.trim().is_empty() {
+                    return (host.trim().to_string(), port);
+                }
+            }
+        }
+    } else if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if let Ok(port) = port_str.trim().parse::<u16>() {
+            if port > 0 {
+                let clean_host = if host.trim().is_empty() {
+                    "127.0.0.1"
+                } else {
+                    host.trim()
+                };
+                return (clean_host.to_string(), port);
+            }
+        }
+    }
+    (trimmed.to_string(), default_port)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AppMode {
@@ -57,6 +92,8 @@ pub(crate) struct DesktopApp {
     pub(crate) patches_root_dir: PathBuf,
     pub(crate) playing_series_id: Option<String>,
     pub(crate) patch_ui: PatchUiState,
+    pub(crate) ppsspp: PpssppUiState,
+    pub(crate) reports_ui: ReportsUiState,
     pub(crate) library_selected: Option<String>,
     pub(crate) library_filter: String,
     pub(crate) library_platform_filter: LibraryPlatformFilter,
@@ -136,6 +173,23 @@ impl DesktopApp {
             (AppMode::Explorer, status)
         };
 
+        let mut ppsspp = PpssppUiState::new();
+        if let Some(ref bin) = args.ppsspp_bin {
+            ppsspp.binary_path = bin.display().to_string();
+        }
+        if let Some(ref addr) = args.ppsspp_addr {
+            let (host, port) = parse_ppsspp_addr(addr, ppsspp.parsed_port());
+            ppsspp.host = host.clone();
+            ppsspp.port_text = port.to_string();
+            ppsspp.config.sync_enabled = true;
+            ppsspp.panel_open = true;
+            ppsspp.client.connect(host, port);
+        } else if args.launch_ppsspp && args.play {
+            ppsspp.config.sync_enabled = true;
+            ppsspp.panel_open = true;
+            ppsspp.launch_and_connect(args.path.as_deref());
+        }
+
         let mut app = Self {
             umd_path: args.path,
             disc2_path: args.disc2,
@@ -152,6 +206,8 @@ impl DesktopApp {
             patches_root_dir,
             playing_series_id,
             patch_ui: PatchUiState::default(),
+            ppsspp,
+            reports_ui: ReportsUiState::default(),
             library_selected,
             library_filter: String::new(),
             library_platform_filter: LibraryPlatformFilter::All,
@@ -785,8 +841,39 @@ impl DesktopApp {
         }
     }
 
+    pub(crate) fn capture_ppsspp_into_report(&mut self, bundle_dir: &std::path::Path) {
+        let Some(png) = self.ppsspp.latest_frame_png().map(|b| b.to_vec()) else {
+            self.reports_ui.status_message = "No PPSSPP frame available to capture.".to_string();
+            return;
+        };
+        let Some(mut flag) = self
+            .reports_ui
+            .records
+            .iter()
+            .find(|r| r.bundle_dir == bundle_dir)
+            .map(|r| r.flag.clone())
+        else {
+            self.reports_ui.status_message = "Report bundle not found.".to_string();
+            return;
+        };
+        match ogw_engine::attach_ppsspp_reference_to_bundle(bundle_dir, &mut flag, &png) {
+            Ok(()) => {
+                self.reports_ui.invalidate_bundle_textures(bundle_dir);
+                self.reports_ui.reload();
+                self.reports_ui.image_view = ReportImageView::SideBySide;
+                self.reports_ui.status_message =
+                    "Captured live PPSSPP frame and refreshed compare.png.".to_string();
+            }
+            Err(err) => {
+                self.reports_ui.status_message = format!("Failed to attach PPSSPP frame: {err}");
+            }
+        }
+    }
+
     fn render_frame(&mut self) {
         self.poll_patch_worker();
+        self.ppsspp.poll_and_update();
+        self.reports_ui.poll_background_jobs();
         match self.mode {
             AppMode::Library => self.render_library_frame(),
             AppMode::Explorer => self.render_explorer_frame(),
@@ -803,6 +890,8 @@ impl DesktopApp {
         let ctx = gpu.egui_ctx.clone();
         let mut pending_action: Option<LibraryAction> = None;
         let mut patch_modal_action: Option<PatchModalAction> = None;
+        let mut reports_action: Option<ReportsUiAction> = None;
+        let ppsspp_has_frame = self.ppsspp.latest_frame_png().is_some();
 
         let full_output = ctx.run(raw_input, |ctx| {
             let gpu_ref = &mut *gpu;
@@ -817,6 +906,15 @@ impl DesktopApp {
                 &self.saved_series_ids,
                 &self.status_message,
                 &mut self.cover_textures,
+                |w, h, rgba| {
+                    gpu_ref.upload_rgba_texture(w, h, rgba, wgpu::FilterMode::Linear, None)
+                },
+            );
+            reports_action = render_reports_window(
+                ctx,
+                &mut self.reports_ui,
+                None,
+                ppsspp_has_frame,
                 |w, h, rgba| {
                     gpu_ref.upload_rgba_texture(w, h, rgba, wgpu::FilterMode::Linear, None)
                 },
@@ -894,6 +992,9 @@ impl DesktopApp {
 
         if let Some(act) = pending_action {
             self.handle_library_action(act);
+        }
+        if let Some(ReportsUiAction::CapturePpssppIntoReport { bundle_dir }) = reports_action {
+            self.capture_ppsspp_into_report(&bundle_dir);
         }
         if let Some(pact) = patch_modal_action {
             self.handle_patch_modal_action(pact);
@@ -999,6 +1100,9 @@ impl DesktopApp {
                     self.refresh_saved_series_ids();
                     self.save_library();
                 }
+            }
+            LibraryAction::OpenReports => {
+                self.reports_ui.open_and_reload();
             }
             LibraryAction::AttachDisc2Iso(sid) => {
                 if let Some(path) = rfd::FileDialog::new()
@@ -1306,11 +1410,16 @@ impl ApplicationHandler for DesktopApp {
                                         self.gallery_drag_start_px = self.cursor_physical;
                                         self.gallery_drag_last_px = self.cursor_physical;
                                     } else {
+                                        let was_in_game =
+                                            vn.core.overlay_mode == PlayerOverlayMode::InGame;
                                         vn.handle_left_click(
                                             self.cursor_physical.0,
                                             self.cursor_physical.1,
                                             &mut self.audio,
                                         );
+                                        if was_in_game {
+                                            self.ppsspp.mirror_advance();
+                                        }
                                     }
                                 }
                             }
@@ -1321,7 +1430,24 @@ impl ApplicationHandler for DesktopApp {
                                 .end(self.cursor_physical.0, self.cursor_physical.1)
                             {
                                 if let Some(ref mut vn) = self.vn {
+                                    let prev_mode = vn.core.overlay_mode;
                                     vn.handle_left_click(px, py, &mut self.audio);
+                                    if prev_mode == PlayerOverlayMode::Flowchart
+                                        && vn.core.overlay_mode == PlayerOverlayMode::InGame
+                                    {
+                                        let disc_id = vn.core.runtime.host().disc_id().to_string();
+                                        let sid = vn.core.runtime.vm().state().script_id;
+                                        let script_stem = vn
+                                            .core
+                                            .runtime
+                                            .host()
+                                            .resolved_scripts()
+                                            .get(sid)
+                                            .map(|r| r.stem.clone())
+                                            .unwrap_or_default();
+                                        self.ppsspp
+                                            .teleport_ppsspp_for_script(&disc_id, &script_stem);
+                                    }
                                 }
                             } else if self.gallery_drag_active && !self.gallery_drag_is_pan {
                                 let was_moved = self.gallery_drag_moved;
@@ -1375,6 +1501,8 @@ impl ApplicationHandler for DesktopApp {
                                 self.gallery_drag_last_px = self.cursor_physical;
                             } else if let Some(ref mut vn) = self.vn {
                                 vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
+                                self.ppsspp
+                                    .mirror_player_action(PlayerAction::CancelOrHideUi);
                             }
                         }
                         (MouseButton::Right, ElementState::Released)
@@ -1386,6 +1514,8 @@ impl ApplicationHandler for DesktopApp {
                             if !was_moved {
                                 if let Some(ref mut vn) = self.vn {
                                     vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
+                                    self.ppsspp
+                                        .mirror_player_action(PlayerAction::CancelOrHideUi);
                                 }
                             }
                         }
@@ -1428,9 +1558,12 @@ impl ApplicationHandler for DesktopApp {
                     {
                         self.switch_mode(AppMode::Playable);
                     } else if self.mode == AppMode::Playable {
-                        let diagnostic_key = matches!(code, KeyCode::F10 | KeyCode::F11);
-                        let modal_open =
-                            self.vn.as_ref().is_some_and(|vn| vn.human_flag_modal.open);
+                        let panel_toggle_key =
+                            self.modifiers.shift_key() && matches!(code, KeyCode::F8 | KeyCode::F9);
+                        let diagnostic_key =
+                            matches!(code, KeyCode::F10 | KeyCode::F11) || panel_toggle_key;
+                        let modal_open = self.reports_ui.open
+                            || self.vn.as_ref().is_some_and(|vn| vn.human_flag_modal.open);
                         let free_photo_snap = code == KeyCode::KeyP
                             && !key_ev.repeat
                             && !egui_wants_kb
@@ -1462,6 +1595,8 @@ impl ApplicationHandler for DesktopApp {
                     || live2d_animating
                     || mp_animating
                     || self.patch_ui.active_job.is_some()
+                    || self.ppsspp.client.is_connected()
+                    || self.reports_ui.has_active_job()
                 {
                     if let Some(gpu) = self.gpu.as_ref() {
                         gpu.window.request_redraw();

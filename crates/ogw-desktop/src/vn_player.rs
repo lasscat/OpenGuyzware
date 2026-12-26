@@ -15,9 +15,12 @@ use crate::pmf_player::{PmfPollState, PmfVideoPlayer, PMF_VIDEO_TEXTURE_KEY};
 /// Non-blocking state for the in-play Human Bug Flagger modal (`Shift+F11`).
 pub struct HumanFlagModalState {
     pub open: bool,
+    pub title: String,
     pub category: HumanFlagCategory,
     pub severity: HumanFlagSeverity,
     pub note: String,
+    pub attach_ppsspp: bool,
+    pub open_reports_after_submit: bool,
     pub submit_requested: bool,
     pub focus_note: bool,
 }
@@ -26,9 +29,12 @@ impl Default for HumanFlagModalState {
     fn default() -> Self {
         Self {
             open: false,
+            title: String::new(),
             category: HumanFlagCategory::PortraitAlignment,
             severity: HumanFlagSeverity::Medium,
             note: String::new(),
+            attach_ppsspp: true,
+            open_reports_after_submit: false,
             submit_requested: false,
             focus_note: false,
         }
@@ -141,8 +147,10 @@ impl VnSession {
 
     pub fn open_human_flag_modal(&mut self) {
         if !self.human_flag_modal.open {
+            self.human_flag_modal.title.clear();
             self.human_flag_modal.note.clear();
             self.human_flag_modal.submit_requested = false;
+            self.human_flag_modal.open_reports_after_submit = false;
         }
         self.human_flag_modal.open = true;
         self.human_flag_modal.focus_note = true;

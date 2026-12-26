@@ -74,8 +74,12 @@ pub use gen3_catalog::{
     Gen3SnsRouteCatalog, Gen3StageCatalogEntry,
 };
 pub use player::{
-    compute_human_flag_bug_key, dispatch_audio_cues, write_human_flag_bundle, AudioOutputBackend,
-    GalleryTab, HumanBugFlag, HumanFlagCategory, HumanFlagSeverity, NullAudioBackend,
+    attach_ppsspp_reference_to_bundle, compose_side_by_side_comparison_png,
+    compute_human_flag_bug_key, default_human_flags_dir, delete_human_flag_bundle,
+    dispatch_audio_cues, format_human_flag_issue_body, format_human_flag_issue_title,
+    list_human_flag_bundles, update_human_flag_bundle, write_human_flag_bundle,
+    write_human_flag_bundle_with_reference, AudioOutputBackend, GalleryTab, HumanBugFlag,
+    HumanFlagBundleRecord, HumanFlagCategory, HumanFlagSeverity, NullAudioBackend,
     PendingConfirmAction, PlayerAction, PlayerOverlayMode, TitleMenuItem, ToradoraExtraTab,
     VnPlayerCore, SAVE_SLOT_COUNT, SAVE_TOTAL_ROWS,
 };

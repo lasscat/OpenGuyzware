@@ -230,6 +230,7 @@ pub enum LibraryAction {
     AddIso,
     AddUmdFolder,
     ScanFolder,
+    OpenReports,
     AttachDisc2Iso(String),
     AttachDisc2Folder(String),
     InstallLanguagePatch(String),
@@ -317,6 +318,13 @@ where
                 .clicked()
             {
                 action = Some(LibraryAction::ScanFolder);
+            }
+            if ui
+                .button("Reports")
+                .on_hover_text("View, edit, and raise GitHub issues for saved bug reports")
+                .clicked()
+            {
+                action = Some(LibraryAction::OpenReports);
             }
             ui.separator();
 

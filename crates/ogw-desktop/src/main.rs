@@ -9,7 +9,9 @@ mod library_ui;
 mod model;
 mod patch_ui;
 mod pmf_player;
+mod ppsspp;
 mod renderer;
+mod reports_ui;
 mod vn_mode;
 mod vn_player;
 
@@ -59,6 +61,18 @@ pub(crate) struct Args {
     /// Enable seekmap CRC-32/MPEG-2 verification on archive reads
     #[arg(long)]
     pub(crate) verify_crc: bool,
+
+    /// Connect to PPSSPP WebSocket debugger (HOST:PORT or PORT, e.g. 127.0.0.1:10256) and enable co-advance sync
+    #[arg(long = "ppsspp")]
+    pub(crate) ppsspp_addr: Option<String>,
+
+    /// Optional path to PPSSPP executable
+    #[arg(long = "ppsspp-bin")]
+    pub(crate) ppsspp_bin: Option<PathBuf>,
+
+    /// Launch PPSSPP alongside the game with --debugger=<port> and auto-connect
+    #[arg(long = "launch-ppsspp")]
+    pub(crate) launch_ppsspp: bool,
 
     #[command(flatten)]
     pub(crate) diagnostics: diagnostics::DiagnosticArgs,

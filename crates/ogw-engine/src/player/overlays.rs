@@ -587,13 +587,12 @@ impl VnPlayerCore {
             6 => self.settings.skip_unread = !self.settings.skip_unread,
             7 => self.settings.unlock_all_gallery = !self.settings.unlock_all_gallery,
             8 => {
-                // Reset custom font back to system default if set
+                // Reset custom font back to system default if set; otherwise cycle font style.
                 if self.settings.custom_font_path.is_some() {
                     let _ = self.set_custom_font(None, true);
                 } else {
-                    self.notify(
-                        "Pass --font <path.ttf> or edit settings.json to set a custom font",
-                    );
+                    let next = self.settings.font_style.cycle(dir);
+                    self.set_font_style(next);
                 }
             }
             9 => self.settings.show_ruby = !self.settings.show_ruby,
@@ -1110,12 +1109,13 @@ impl VnPlayerCore {
                     format!("Custom ({name}) [Click: Reset]")
                 })
                 .unwrap_or_else(|| {
+                    let style = s.font_style.label();
                     let raw = self.glyph_atlas.font().source_label.as_str();
                     let name = Path::new(raw)
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "default".to_string());
-                    format!("System ({name})")
+                    format!("{style} ({name})")
                 }),
             if s.show_ruby {
                 "ON".to_string()
