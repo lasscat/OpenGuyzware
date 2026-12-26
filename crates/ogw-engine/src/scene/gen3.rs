@@ -490,6 +490,19 @@ impl Gen3ActorState {
     }
 }
 
+/// Serializable in-game Gen 3.0 Calendar / SNS progression hub state preserved across scripts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Gen3ProgressionState {
+    pub hub_active: bool,
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub completed_scripts: BTreeSet<String>,
+    /// Maps SNS thread ID -> chosen reply (`0` = Good/Like, `1` = Stick/Tsukkomi, `2` = Pass).
+    pub replied_sns_threads: BTreeMap<String, u8>,
+    pub tutorial_seen: bool,
+}
+
 /// Complete Gen 3.0 PS3 (*Oreimo Happy End*) scene subsystem state.
 #[derive(Debug, Clone)]
 pub struct Gen3SubsystemState {
@@ -518,6 +531,7 @@ pub struct Gen3SubsystemState {
     pub active_route_id: Option<i32>,
     pub last_fade_rule: Option<(i32, i32, u32, i32)>,
     pub bg_offset: [f32; 3],
+    pub progression: Gen3ProgressionState,
 }
 
 impl Default for Gen3SubsystemState {
@@ -554,6 +568,7 @@ impl Default for Gen3SubsystemState {
             active_route_id: None,
             last_fade_rule: None,
             bg_offset: [0.0; 3],
+            progression: Gen3ProgressionState::default(),
         }
     }
 }
@@ -619,12 +634,15 @@ impl Gen3SubsystemState {
         }
     }
 
-    /// Clears transient per-script Gen 3.0 scene state while preserving unlocked scenes/route flags.
+    /// Clears transient per-script Gen 3.0 scene state while preserving unlocked scenes,
+    /// active route ID, and in-game Calendar / SNS progression state.
     pub fn reset_transient_for_script(&mut self) {
         let unlocked = std::mem::take(&mut self.unlocked_scenes);
         let route_id = self.active_route_id;
+        let progression = std::mem::take(&mut self.progression);
         *self = Self::default();
         self.unlocked_scenes = unlocked;
         self.active_route_id = route_id;
+        self.progression = progression;
     }
 }

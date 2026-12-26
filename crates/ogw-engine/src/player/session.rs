@@ -418,7 +418,11 @@ impl VnPlayerCore {
                 if *self.runtime.block() == RuntimeBlock::Halted {
                     let state = self.runtime.state();
                     if !state.screen_overlay.is_fading() && state.banner_remaining_secs <= 0.0 {
-                        self.enter_title_screen(audio);
+                        if self.should_enter_gen3_hub_on_halt() {
+                            self.enter_gen3_hub(audio);
+                        } else {
+                            self.enter_title_screen(audio);
+                        }
                     }
                 }
             }
@@ -449,7 +453,8 @@ impl VnPlayerCore {
                 }
                 _ => {}
             },
-            PlayerOverlayMode::TitleMenu
+            PlayerOverlayMode::Gen3Hub
+            | PlayerOverlayMode::TitleMenu
             | PlayerOverlayMode::SaveSlot
             | PlayerOverlayMode::LoadSlot
             | PlayerOverlayMode::Flowchart
@@ -626,6 +631,10 @@ impl VnPlayerCore {
             Ok(()) => {
                 self.runtime.apply_system_save(&self.system_save);
                 self.runtime.apply_settings(&self.settings);
+                if self.runtime.state().gen3.progression.hub_active {
+                    self.ensure_gen3_catalogs_loaded();
+                    self.overlay_mode = PlayerOverlayMode::Gen3Hub;
+                }
                 self.dispatch_audio(audio);
                 self.notify(ok_msg);
             }

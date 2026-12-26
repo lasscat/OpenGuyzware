@@ -279,7 +279,12 @@ impl DesktopApp {
                             vn.refresh_gpu_thumbnail(&gpu.device, &gpu.queue, &gpu.compositor);
                         }
                     }
-                    vn.core.open_save_slot_overlay(PlayerOverlayMode::InGame);
+                    let return_mode = if vn.core.overlay_mode == PlayerOverlayMode::Gen3Hub {
+                        PlayerOverlayMode::Gen3Hub
+                    } else {
+                        PlayerOverlayMode::InGame
+                    };
+                    vn.core.open_save_slot_overlay(return_mode);
                 }
             }
             KeyCode::F7 => {

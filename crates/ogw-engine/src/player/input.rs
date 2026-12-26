@@ -39,7 +39,9 @@ impl VnPlayerCore {
             PlayerAction::OpenTitleMenu => {
                 self.play_ui_sfx(UiSfxKind::Confirm, audio);
                 if self.overlay_mode == PlayerOverlayMode::TitleMenu {
-                    if *self.runtime.block() != RuntimeBlock::Halted {
+                    if self.runtime.state().gen3.progression.hub_active {
+                        self.overlay_mode = PlayerOverlayMode::Gen3Hub;
+                    } else if *self.runtime.block() != RuntimeBlock::Halted {
                         self.overlay_mode = PlayerOverlayMode::InGame;
                     }
                 } else {
@@ -49,30 +51,30 @@ impl VnPlayerCore {
             }
             PlayerAction::OpenFlowchart => {
                 self.play_ui_sfx(UiSfxKind::Confirm, audio);
-                let ret = if self.overlay_mode == PlayerOverlayMode::InGame {
-                    PlayerOverlayMode::InGame
-                } else {
-                    PlayerOverlayMode::TitleMenu
+                let ret = match self.overlay_mode {
+                    PlayerOverlayMode::InGame => PlayerOverlayMode::InGame,
+                    PlayerOverlayMode::Gen3Hub => PlayerOverlayMode::Gen3Hub,
+                    _ => PlayerOverlayMode::TitleMenu,
                 };
                 self.open_flowchart(ret);
                 return;
             }
             PlayerAction::OpenGallery => {
                 self.play_ui_sfx(UiSfxKind::Confirm, audio);
-                let ret = if self.overlay_mode == PlayerOverlayMode::InGame {
-                    PlayerOverlayMode::InGame
-                } else {
-                    PlayerOverlayMode::TitleMenu
+                let ret = match self.overlay_mode {
+                    PlayerOverlayMode::InGame => PlayerOverlayMode::InGame,
+                    PlayerOverlayMode::Gen3Hub => PlayerOverlayMode::Gen3Hub,
+                    _ => PlayerOverlayMode::TitleMenu,
                 };
                 self.open_gallery(ret);
                 return;
             }
             PlayerAction::OpenSettings => {
                 self.play_ui_sfx(UiSfxKind::Confirm, audio);
-                let ret = if self.overlay_mode == PlayerOverlayMode::InGame {
-                    PlayerOverlayMode::InGame
-                } else {
-                    PlayerOverlayMode::TitleMenu
+                let ret = match self.overlay_mode {
+                    PlayerOverlayMode::InGame => PlayerOverlayMode::InGame,
+                    PlayerOverlayMode::Gen3Hub => PlayerOverlayMode::Gen3Hub,
+                    _ => PlayerOverlayMode::TitleMenu,
                 };
                 self.open_settings(ret);
                 return;
@@ -88,6 +90,7 @@ impl VnPlayerCore {
             PlayerOverlayMode::Flowchart => self.handle_flowchart_action(action, audio),
             PlayerOverlayMode::Gallery => self.handle_gallery_action(action, audio),
             PlayerOverlayMode::Settings => self.handle_settings_action(action, audio),
+            PlayerOverlayMode::Gen3Hub => self.handle_gen3_hub_action(action, audio),
             PlayerOverlayMode::InGame => self.handle_ingame_action(action, audio),
         }
     }
@@ -102,16 +105,27 @@ impl VnPlayerCore {
                 if self.gallery_ui.return_to_movie_theater
                     && *self.runtime.block() == RuntimeBlock::Movie
                 {
+                    if self.movie_loading {
+                        return;
+                    }
                     let _ = self.runtime.skip_movie();
                     self.active_video_frame_key = None;
+                    self.movie_loading = false;
                     self.gallery_ui.return_to_movie_theater = false;
                     self.overlay_mode = PlayerOverlayMode::Gallery;
                     self.gallery_ui.tab = GalleryTab::Movies;
                     return;
                 }
+                if *self.runtime.block() == RuntimeBlock::Movie && self.movie_loading {
+                    return;
+                }
                 if *self.runtime.block() == RuntimeBlock::Halted {
                     self.play_ui_sfx(UiSfxKind::Confirm, audio);
-                    self.enter_title_screen(audio);
+                    if self.should_enter_gen3_hub_on_halt() {
+                        self.enter_gen3_hub(audio);
+                    } else {
+                        self.enter_title_screen(audio);
+                    }
                     return;
                 }
                 let _ = self.runtime.advance();
@@ -123,6 +137,7 @@ impl VnPlayerCore {
                 {
                     let _ = self.runtime.skip_movie();
                     self.active_video_frame_key = None;
+                    self.movie_loading = false;
                     self.gallery_ui.return_to_movie_theater = false;
                     self.overlay_mode = PlayerOverlayMode::Gallery;
                     self.gallery_ui.tab = GalleryTab::Movies;
@@ -264,6 +279,11 @@ impl VnPlayerCore {
                 self.settings_selected = (self.settings_selected + step) % SETTINGS_ROW_COUNT;
                 self.play_ui_sfx(UiSfxKind::Cursor, audio);
             }
+            PlayerOverlayMode::Gen3Hub => {
+                let delta = if delta_lines > 0 { -1 } else { 1 };
+                self.step_gen3_hub_scroll(delta);
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+            }
             PlayerOverlayMode::TitleMenu => {}
         }
     }
@@ -305,7 +325,9 @@ impl VnPlayerCore {
                     }
                 }
             }
-            PlayerOverlayMode::Flowchart | PlayerOverlayMode::Gallery => {}
+            PlayerOverlayMode::Flowchart
+            | PlayerOverlayMode::Gallery
+            | PlayerOverlayMode::Gen3Hub => {}
             PlayerOverlayMode::InGame => {
                 if self.runtime.backlog_open || self.runtime.ui_hidden || self.inventory_open {
                     return;
@@ -440,6 +462,10 @@ impl VnPlayerCore {
             }
             PlayerOverlayMode::Gallery => {
                 self.handle_gallery_tap(vx, vy, audio);
+                return None;
+            }
+            PlayerOverlayMode::Gen3Hub => {
+                self.handle_gen3_hub_tap(vx, vy, audio);
                 return None;
             }
             PlayerOverlayMode::Settings => {

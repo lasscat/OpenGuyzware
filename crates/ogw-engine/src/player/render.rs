@@ -4,16 +4,17 @@ use ogw_gfx::{
     compose_phyre_scene_commands, lint_ui_layout, mat4_from_offset_yaw_scale, mat4_mul,
     push_backlog_overlay_interactive_styled, push_banner_ui_at_styled, push_choice_menu_ui_styled,
     push_confirm_dialog_ui_styled, push_dialogue_box_ui_styled,
-    push_mobile_touch_hud_ui_with_inset, push_movie_handoff_ui, push_mp_topic_menu_ui_styled,
-    push_ois_choice_ui_styled, push_ois_hit_indicator_ui, push_oreimo_document_ui_styled,
-    push_panel_box, push_toradora_hud_ui_styled, push_toradora_map_select_ui_styled,
-    push_tsukkomi_hud_styled, push_visual_debug_bounds_ui, BacklogEntryView, BlendMode,
-    CameraTransform, ChoiceButtonView, ConfirmDialogView, DialogueBoxView, DrawCommand,
-    InventoryItemView, MeshCommand, MobileTouchHudView, MpTopicItemView, MpTopicMenuView,
-    MpTopicOptionView, OisChoiceButtonView, OreimoDocumentView, PhyreRenderOptions, PhyreScenePart,
-    PhyreSubmesh, QuadCommand, SceneCompositor, TextRenderOptions, TextureRef, ToradoraHudView,
-    ToradoraMapEventView, ToradoraMapSelectView, TownMapPinView, TsukkomiHudView, ViewportRect,
-    VisualDebugBoundsView, VisualDebugBox, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
+    push_mobile_touch_hud_ui_with_inset, push_movie_handoff_ui, push_movie_loading_ui,
+    push_mp_topic_menu_ui_styled, push_ois_choice_ui_styled, push_ois_hit_indicator_ui,
+    push_oreimo_document_ui_styled, push_panel_box, push_toradora_hud_ui_styled,
+    push_toradora_map_select_ui_styled, push_tsukkomi_hud_styled, push_visual_debug_bounds_ui,
+    BacklogEntryView, BlendMode, CameraTransform, ChoiceButtonView, ConfirmDialogView,
+    DialogueBoxView, DrawCommand, InventoryItemView, MeshCommand, MobileTouchHudView,
+    MpTopicItemView, MpTopicMenuView, MpTopicOptionView, OisChoiceButtonView, OreimoDocumentView,
+    PhyreRenderOptions, PhyreScenePart, PhyreSubmesh, QuadCommand, SceneCompositor,
+    TextRenderOptions, TextureRef, ToradoraHudView, ToradoraMapEventView, ToradoraMapSelectView,
+    TownMapPinView, TsukkomiHudView, ViewportRect, VisualDebugBoundsView, VisualDebugBox,
+    VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
 };
 use ogw_live2d::BlendMode as Live2dBlendMode;
 use ogw_motionportrait::FGEO2_SOLID_TEXTURE_KEY;
@@ -130,6 +131,9 @@ impl VnPlayerCore {
             }
             PlayerOverlayMode::Settings => {
                 self.render_settings_overlay(&mut ui_quads, vp.scale);
+            }
+            PlayerOverlayMode::Gen3Hub => {
+                self.render_gen3_hub_overlay(&mut ui_quads, vp.scale);
             }
             PlayerOverlayMode::InGame => {
                 self.render_ingame_scene(
@@ -1710,13 +1714,22 @@ impl VnPlayerCore {
 
             if self.active_video_frame_key.is_none() {
                 if let Some(ref movie) = state.movie {
-                    push_movie_handoff_ui(
-                        ui_quads,
-                        &mut self.glyph_atlas,
-                        &movie.filename,
-                        movie.skippable,
-                        vp_scale,
-                    );
+                    if self.movie_loading {
+                        push_movie_loading_ui(
+                            ui_quads,
+                            &mut self.glyph_atlas,
+                            &movie.filename,
+                            vp_scale,
+                        );
+                    } else {
+                        push_movie_handoff_ui(
+                            ui_quads,
+                            &mut self.glyph_atlas,
+                            &movie.filename,
+                            movie.skippable,
+                            vp_scale,
+                        );
+                    }
                 }
             }
 

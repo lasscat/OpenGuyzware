@@ -882,6 +882,35 @@ impl SceneHost {
                 if key.is_empty() {
                     return;
                 }
+                // `OP 1004` dismisses/hides an actor (paired with clearing slot bitmasks);
+                // `OP 1027` is a conditional hide cue. Handle both before `entry().or_insert_with`
+                // so dismissing an unseen actor is a clean no-op and never exits Chat-ADV mode
+                // or triggers Phyre bundle resolution.
+                if matches!(*opcode, 1004 | 1027) {
+                    if let Some(st) = self.state.gen3.actors.get_mut(&key) {
+                        st.visible = false;
+                        st.x_offset = 0.0;
+                        st.prev_body_pose = None;
+                        st.prev_hair_pose = None;
+                        st.blend_elapsed_secs = 0.0;
+                        st.blend_duration_secs = 0.0;
+                    }
+                    return;
+                }
+                // `OP 1005` with large offscreen sentinel coordinates (e.g. `mode=Some(1),
+                // f=[-500.0, -500.0]`) parks an actor offscreen: hide without corrupting
+                // `x_offset` with `-500.0`.
+                if *opcode == 1005 {
+                    let is_offscreen_sentinel = floats
+                        .first()
+                        .is_some_and(|&fx| fx.is_finite() && fx.abs() >= 100.0);
+                    if is_offscreen_sentinel {
+                        if let Some(st) = self.state.gen3.actors.get_mut(&key) {
+                            st.visible = false;
+                        }
+                    }
+                    return;
+                }
                 let (
                     existing_labels,
                     existing_costume_var,
@@ -952,29 +981,31 @@ impl SceneHost {
                             if let Some(ref var) = secondary {
                                 st.costume_var = Some(var.clone());
                             }
+                            let labels_changed = !labels.is_empty() && st.costume_labels != *labels;
                             if !labels.is_empty() {
                                 st.costume_labels = labels.clone();
                             }
-                            // Re-resolve when `secondary` supplies a numeric costume index.
-                            if new_costume_idx.is_none() {
+                            // Re-resolve when `secondary` supplies a numeric costume index
+                            // or when `labels` changed; otherwise preserve the resolved bundle name.
+                            if new_costume_idx.is_none() && !labels_changed {
                                 resolve_bundle_name = st.bundle_name.clone();
                             }
                         }
-                        1004 | 1025 => {
+                        1025 => {
                             st.visible = true;
                             actor_visible = true;
                             if let Some(&fx) = floats.first() {
-                                st.x_offset = fx;
+                                if fx.is_finite() {
+                                    st.x_offset = fx;
+                                }
                             }
                             resolve_bundle_name = st.bundle_name.clone();
                         }
-                        1027 => {
-                            st.visible = false;
-                            actor_visible = false;
-                        }
                         1003 => {
                             if let Some(&fx) = floats.first() {
-                                st.x_offset = fx;
+                                if fx.is_finite() {
+                                    st.x_offset = fx;
+                                }
                             } else if let Some(&ix) = ints.first() {
                                 st.x_offset = ix as f32 * 0.01;
                             }
@@ -1002,11 +1033,11 @@ impl SceneHost {
                     }
                 }
 
-                if matches!(*opcode, 1004 | 1025) {
+                if *opcode == 1025 {
                     self.clear_gen3_chat_mode();
                 }
 
-                if matches!(*opcode, 1004 | 1022 | 1025) {
+                if matches!(*opcode, 1022 | 1025) {
                     let labels_for_lookup = if !labels.is_empty() {
                         labels.as_slice()
                     } else {
@@ -1028,7 +1059,7 @@ impl SceneHost {
                         }
                     }
                     // Avoid eager 3D Phyre bundle decoding on `OP 1022` costume registration
-                    // when the actor is not yet visible; decode lazily on `OP 1004`/`OP 1025`
+                    // when the actor is not yet visible; decode lazily on `OP 1025`
                     // (or on `OP 1022` if the actor is already visible and changed costume).
                     if actor_visible && (bundle_changed || !has_bundle) {
                         if let Some(ref bn) = bname {
@@ -1277,6 +1308,16 @@ impl SceneHost {
                                 .insert(slot, speaker.to_string());
                         }
                     }
+                }
+                303 => {
+                    // Gen 3.0 `OP 303` (`BST_*0000` replay prompt): sets `L[5]` (`VL_TUTORIAL`) to
+                    // `0` to skip the SNS/Calendar tutorial and jump straight into `DSCH_*0001`,
+                    // or `1` to enter the interactive Calendar/SNS hub.
+                    self.pending_gen3_route_ui = Some((
+                        "Skip the SNS & Calendar Tutorial?".to_string(),
+                        "Skip Tutorial".to_string(),
+                        "?L5".to_string(),
+                    ));
                 }
                 1010 | 1014 | 1015 | 1017 | 1018..=1021 | 1026 | 1031..=1033 | 1600 => {}
                 _ => {}

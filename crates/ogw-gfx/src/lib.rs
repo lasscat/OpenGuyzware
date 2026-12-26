@@ -112,7 +112,7 @@ pub use vn_ui::{
     push_border_frame, push_choice_menu_ui, push_choice_menu_ui_styled, push_debug_inspector_ui,
     push_dialogue_box_ui, push_dialogue_box_ui_styled, push_dialogue_box_ui_with_options,
     push_mobile_touch_hud_ui, push_mobile_touch_hud_ui_with_inset, push_movie_handoff_ui,
-    push_mp_topic_menu_ui, push_mp_topic_menu_ui_styled, push_ois_choice_ui,
+    push_movie_loading_ui, push_mp_topic_menu_ui, push_mp_topic_menu_ui_styled, push_ois_choice_ui,
     push_ois_choice_ui_styled, push_ois_hit_indicator_ui, push_oreimo_document_ui,
     push_oreimo_document_ui_styled, push_panel_box, push_toradora_hud_ui,
     push_toradora_hud_ui_styled, push_toradora_map_select_ui, push_toradora_map_select_ui_styled,

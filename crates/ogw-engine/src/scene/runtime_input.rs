@@ -111,7 +111,13 @@ impl SceneRuntime {
                 }
             }
             RuntimeBlock::Tsukkomi => self.resolve_tsukkomi(true),
-            RuntimeBlock::Movie => self.skip_movie(),
+            RuntimeBlock::Movie => {
+                if self.movie_elapsed_secs >= self.movie_skip_grace_secs {
+                    self.skip_movie()
+                } else {
+                    Ok(())
+                }
+            }
             RuntimeBlock::Ready => self.step_until_blocked(256),
             RuntimeBlock::Halted => Ok(()),
         }
@@ -452,6 +458,7 @@ impl SceneRuntime {
     pub fn skip_movie(&mut self) -> Result<()> {
         if self.block == RuntimeBlock::Movie {
             self.host.state.movie = None;
+            self.movie_elapsed_secs = 0.0;
             self.block = RuntimeBlock::Ready;
             self.step_until_blocked(256)?;
         }

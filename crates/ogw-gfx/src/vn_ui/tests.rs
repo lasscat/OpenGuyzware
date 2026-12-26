@@ -141,6 +141,7 @@ fn builds_dialogue_choice_tsukkomi_and_backlog_quads() {
         1.0,
     );
     push_banner_ui(&mut quads, &mut atlas, "プロローグ", 1.0, 2.0);
+    push_movie_loading_ui(&mut quads, &mut atlas, "op.usm", 2.0);
     push_movie_handoff_ui(&mut quads, &mut atlas, "OIP_OP.pmf", true, 2.0);
     push_backlog_overlay_ui(
         &mut quads,

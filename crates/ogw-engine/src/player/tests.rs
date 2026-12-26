@@ -1707,3 +1707,228 @@ fn halted_eof_wait_script_returns_to_title_and_resets_gen3_chat_state() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn gen3_progression_hub_sns_replies_mini_events_save_load_and_ending_to_title() {
+    use crate::gen3_catalog::{Gen3SnsCatalog, Gen3SnsRouteCatalog};
+    use ogw_script::{SnsEventTriggerEntry, SnsPostEntry, SnsRecordKind, VarScope};
+    use ogw_vfs::{build_synthetic_gpda64, GpdaArchive};
+
+    let base = std::env::temp_dir().join(format!(
+        "ogw_gen3_hub_progression_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let disc = base.join("disc");
+    let save_dir = base.join("saves");
+    let usrdir = disc.join("PS3_GAME/USRDIR");
+    std::fs::create_dir_all(&usrdir).unwrap();
+    std::fs::write(disc.join("PS3_DISC.SFB"), b"BLJS-10238\0").unwrap();
+
+    // Scripts:
+    // 0: BST_KIRI0000 -> OP 704 WAIT 1 -> EOF (enters Gen3Hub)
+    // 1: DSCH_KIRI0001 -> OP 703 JMP_SCRIPT 2 (BST_KIRI0001)
+    // 2: BST_KIRI0001 -> OP 704 WAIT 1 -> EOF (returns to Gen3Hub)
+    // 3: HMINIA_KIRI0001 -> OP 704 WAIT 1 -> EOF (mini-event returns to Gen3Hub with stat boost)
+    // 4: EDG_KIRI0001 -> OP 705 RETURN (ending returns to TitleMenu, not Gen3Hub)
+    let wait_1ms = 1u32.to_le_bytes();
+    let jmp_2 = 2u32.to_le_bytes();
+    let ret_0 = 0u32.to_le_bytes();
+    let obj_wait = build_synthetic_obj("2013/08/01 00:00:00", &[(704, &wait_1ms)]);
+    let obj_jmp2 = build_synthetic_obj("2013/08/01 00:00:00", &[(703, &jmp_2)]);
+    let obj_ret = build_synthetic_obj("2013/08/01 00:00:00", &[(705, &ret_0)]);
+    let dummy_vp = build_synthetic_gpda(&[]);
+
+    let make_script_bundle = |stem: &str, obj: &[u8]| {
+        let obj_name = format!("{stem}.obj.gz");
+        let vp_name = format!("{stem}.dat.gz");
+        build_synthetic_gpda64(&[(&obj_name, obj, 0), (&vp_name, &dummy_vp, 0)])
+    };
+    let b0 = make_script_bundle("BST_KIRI0000", &obj_wait);
+    let b1 = make_script_bundle("DSCH_KIRI0001", &obj_jmp2);
+    let b2 = make_script_bundle("BST_KIRI0001", &obj_wait);
+    let b3 = make_script_bundle("HMINIA_KIRI0001", &obj_wait);
+    let b4 = make_script_bundle("EDG_KIRI0001", &obj_ret);
+
+    let script_dat = build_synthetic_gpda64(&[
+        ("BST_KIRI0000.dat", &b0, 0),
+        ("DSCH_KIRI0001.dat", &b1, 0),
+        ("BST_KIRI0001.dat", &b2, 0),
+        ("HMINIA_KIRI0001.dat", &b3, 0),
+        ("EDG_KIRI0001.dat", &b4, 0),
+    ]);
+    let resource_dat = build_synthetic_gpda64(&[("script.dat", &script_dat, 0)]);
+    std::fs::write(usrdir.join("RESOURCE.DAT"), &resource_dat).unwrap();
+
+    let res_gpda = GpdaArchive::parse(&resource_dat).unwrap();
+    let mut sm_lines = vec![format!("RESOURCE.DAT 0 {} 0 0 1", resource_dat.len())];
+    for (i, e) in res_gpda.entries().iter().enumerate() {
+        let child_bytes = res_gpda.entry_bytes(i).unwrap();
+        let child_gpda = GpdaArchive::parse(child_bytes).unwrap();
+        sm_lines.push(format!(
+            "\t{} {} {} 0 0 {}",
+            e.name,
+            e.offset,
+            e.size,
+            child_gpda.entries().len()
+        ));
+        for ce in child_gpda.entries() {
+            sm_lines.push(format!(
+                "\t\t{} {} {} 0",
+                ce.name,
+                e.offset + ce.offset,
+                ce.size
+            ));
+        }
+    }
+    let sm_str = sm_lines.join("\r\n") + "\r\n";
+
+    let first_script = build_synthetic_gpda64(&[
+        ("zz1.tmp", &[0u8; 4], 0),
+        ("zz2.tmp", &[0u8; 4], 0),
+        ("zz3.tmp", &[0u8; 4], 0),
+    ]);
+    let script_names =
+        b"BST_KIRI0000\r\nDSCH_KIRI0001\r\nBST_KIRI0001\r\nHMINIA_KIRI0001\r\nEDG_KIRI0001\r\n";
+    let event_list_kir = b"ON,2013,5,1,BST_KIRI0001,NORMAL\r\n";
+    let first_text = build_synthetic_gpda64(&[
+        ("scriptname.txt", script_names, 0),
+        ("EventList_01_KIR.csv", event_list_kir, 0),
+    ]);
+    let seekmap_gpda = build_synthetic_gpda64(&[("res.map", sm_str.as_bytes(), 0)]);
+    let first_dat = build_synthetic_gpda64(&[
+        ("seekmap", &seekmap_gpda, 0),
+        ("script.dat", &first_script, 0),
+        ("text.dat", &first_text, 0),
+    ]);
+    std::fs::write(usrdir.join("FIRST.DAT"), &first_dat).unwrap();
+
+    let mount = MultiDiscMount::open_discs(&[disc], &[], false).unwrap();
+    let mut core = VnPlayerCore::open(mount, None, Some(&save_dir), false).unwrap();
+    let mut audio = NullAudioBackend::default();
+
+    // Populate a synthetic SNS route catalog with one interactive thread and one May mini-event.
+    core.gen3_sns_catalog = Some(Gen3SnsCatalog {
+        env: None,
+        routes: vec![Gen3SnsRouteCatalog {
+            route_index: 0,
+            route_name: "csv01_kirino".into(),
+            posts: vec![
+                SnsPostEntry {
+                    kind: SnsRecordKind::Select,
+                    thread_id: "TH_SYNTH_01".into(),
+                    speaker_code: "KIR".into(),
+                    icon_expr_id: 1,
+                    body_text: "Synthetic SNS prompt".into(),
+                    extra_tags: Vec::new(),
+                },
+                SnsPostEntry {
+                    kind: SnsRecordKind::Good,
+                    thread_id: "TH_SYNTH_01".into(),
+                    speaker_code: "KYO".into(),
+                    icon_expr_id: 1,
+                    body_text: "Synthetic good reply".into(),
+                    extra_tags: Vec::new(),
+                },
+            ],
+            schedule: Vec::new(),
+            b_event_triggers: vec![SnsEventTriggerEntry {
+                event_script_stem: "HMINIA_KIRI0001".into(),
+                param: 0,
+                start_month: 5,
+                start_day: 1,
+                end_month: 5,
+                end_day: 31,
+                reserved: 0,
+                condition_expr: None,
+                unlock_hint: None,
+            }],
+            sa_event_triggers: Vec::new(),
+        }],
+        avatar_names: Vec::new(),
+    });
+
+    // 1. BST_KIRI0000 halts -> enters Gen3Hub (not TitleMenu) and marks BST_KIRI0000 complete.
+    core.runtime.vm_mut().set_var(VarScope::Local, 400, 0);
+    core.tick(0.016, &mut audio).unwrap();
+    core.tick(0.016, &mut audio).unwrap();
+    assert_eq!(*core.runtime.block(), RuntimeBlock::Halted);
+    assert_eq!(core.overlay_mode, PlayerOverlayMode::Gen3Hub);
+    assert!(core.runtime.state().gen3.progression.hub_active);
+    assert!(core
+        .runtime
+        .state()
+        .gen3
+        .progression
+        .completed_scripts
+        .contains("BST_KIRI0000"));
+
+    // 2. Navigate to SNS pane and submit GOOD reply -> boosts L[500], L[501], L[503], L[504].
+    core.handle_action(PlayerAction::NavigateRight, &mut audio);
+    core.handle_action(PlayerAction::Advance, &mut audio);
+    assert_eq!(core.runtime.vm().get_var(VarScope::Local, 500), 25);
+    assert_eq!(core.runtime.vm().get_var(VarScope::Local, 501), 5);
+    assert_eq!(core.runtime.vm().get_var(VarScope::Local, 503), 10);
+    assert_eq!(core.runtime.vm().get_var(VarScope::Local, 504), 2);
+    assert!(core
+        .runtime
+        .state()
+        .gen3
+        .progression
+        .replied_sns_threads
+        .contains_key("TH_SYNTH_01"));
+
+    // 3. Quick Save + Quick Load round-trip restores Gen3Hub and progression state.
+    core.quick_save();
+    core.overlay_mode = PlayerOverlayMode::TitleMenu;
+    core.quick_load(&mut audio);
+    assert_eq!(core.overlay_mode, PlayerOverlayMode::Gen3Hub);
+    assert!(core.runtime.state().gen3.progression.hub_active);
+    assert!(core
+        .runtime
+        .state()
+        .gen3
+        .progression
+        .replied_sns_threads
+        .contains_key("TH_SYNTH_01"));
+    assert_eq!(core.runtime.vm().get_var(VarScope::Local, 503), 10);
+
+    // 4. Switch back to Events pane, select mini-event (index 1: HMINIA_KIRI0001), launch & complete.
+    core.handle_action(PlayerAction::NavigateLeft, &mut audio);
+    core.handle_action(PlayerAction::NavigateDown, &mut audio);
+    core.handle_action(PlayerAction::Advance, &mut audio);
+    assert_eq!(core.overlay_mode, PlayerOverlayMode::InGame);
+    assert_eq!(core.runtime.vm().state().script_id, 3);
+    core.tick(0.016, &mut audio).unwrap();
+    core.tick(0.016, &mut audio).unwrap();
+    assert_eq!(core.overlay_mode, PlayerOverlayMode::Gen3Hub);
+    assert!(core
+        .runtime
+        .state()
+        .gen3
+        .progression
+        .completed_scripts
+        .contains("HMINIA_KIRI0001"));
+    // Mini-event completion boosts heroine affection/params while preserving earlier SNS gains.
+    assert!(core.runtime.vm().get_var(VarScope::Local, 503) >= 15);
+
+    // 5. Launch next main story event (index 0: DSCH_KIRI0001 -> jumps to BST_KIRI0001) preserving L[503].
+    let fav_before = core.runtime.vm().get_var(VarScope::Local, 503);
+    core.handle_action(PlayerAction::Advance, &mut audio);
+    assert_eq!(core.overlay_mode, PlayerOverlayMode::InGame);
+    // DSCH_KIRI0001 immediately jumps to script 2 (BST_KIRI0001) and waits 1ms.
+    assert_eq!(core.runtime.vm().state().script_id, 2);
+    assert_eq!(core.runtime.vm().get_var(VarScope::Local, 503), fav_before);
+
+    // 6. Ending script (EDG_KIRI0001) halts -> returns to TitleMenu (not Gen3Hub).
+    core.runtime.start_script_id(4).unwrap();
+    core.overlay_mode = PlayerOverlayMode::InGame;
+    core.tick(0.016, &mut audio).unwrap();
+    assert_eq!(*core.runtime.block(), RuntimeBlock::Halted);
+    assert_eq!(core.overlay_mode, PlayerOverlayMode::TitleMenu);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

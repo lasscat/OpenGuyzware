@@ -191,7 +191,12 @@ impl VnSession {
                     .ensure_started(self.core.runtime.host().vfs(), &movie_file);
                 if live {
                     match self.pmf_player.poll(dt, audio) {
+                        PmfPollState::Loading => {
+                            self.core.active_video_frame_key = None;
+                            self.core.movie_loading = true;
+                        }
                         PmfPollState::NewFrame(frame) => {
+                            self.core.movie_loading = false;
                             compositor.upsert_texture(
                                 device,
                                 queue,
@@ -203,26 +208,33 @@ impl VnSession {
                             self.core.active_video_frame_key =
                                 Some(PMF_VIDEO_TEXTURE_KEY.to_string());
                         }
-                        PmfPollState::KeepCurrentFrame => {}
+                        PmfPollState::KeepCurrentFrame => {
+                            self.core.movie_loading = false;
+                        }
                         PmfPollState::Finished => {
                             self.core.active_video_frame_key = None;
+                            self.core.movie_loading = false;
                             let _ = self.core.runtime.skip_movie();
                             self.core.dispatch_audio(audio);
                         }
                         PmfPollState::FallbackCard => {
                             self.core.active_video_frame_key = None;
+                            self.core.movie_loading = false;
                         }
                     }
                 } else {
                     self.core.active_video_frame_key = None;
+                    self.core.movie_loading = false;
                 }
             }
         } else if self.pmf_player.is_decoding_live()
             || self.pmf_player.has_ending_overlay()
             || self.core.active_video_frame_key.is_some()
+            || self.core.movie_loading
         {
             self.pmf_player.stop(audio);
             self.core.active_video_frame_key = None;
+            self.core.movie_loading = false;
         }
 
         Ok(())
@@ -231,6 +243,7 @@ impl VnSession {
     pub fn stop_movie(&mut self, audio: &mut AudioPlayer) {
         self.pmf_player.stop(audio);
         self.core.active_video_frame_key = None;
+        self.core.movie_loading = false;
     }
 
     pub fn toggle_movie_pause(&mut self, audio: &AudioPlayer) {
@@ -301,7 +314,12 @@ impl VnSession {
                     self.core
                         .handle_action(PlayerAction::ToggleSaveModal, audio);
                 } else {
-                    self.core.open_save_slot_overlay(PlayerOverlayMode::InGame);
+                    let ret = if self.core.overlay_mode == PlayerOverlayMode::Gen3Hub {
+                        PlayerOverlayMode::Gen3Hub
+                    } else {
+                        PlayerOverlayMode::InGame
+                    };
+                    self.core.open_save_slot_overlay(ret);
                 }
             }
             PlayerAction::SwitchDisc => {

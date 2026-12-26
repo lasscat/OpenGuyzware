@@ -648,9 +648,15 @@ pub fn load_disc_text_tables(vfs: &mut MountedVfs) -> Result<DiscTextTables> {
             read_opt(&["scene_list.csv"]).and_then(|b| SceneListCsv::parse(&b).ok());
         let gen3_model_csv = read_opt(&["model.csv"]).and_then(|b| ModelCsv::parse(&b).ok());
         let mut gen3_event_lists = Vec::new();
-        for i in 1..=5 {
-            let name = format!("EventList_{i:02}.csv");
-            if let Some(raw) = read_opt(&[&name]) {
+        const GEN3_EVENT_LIST_FILES: &[(&str, &str)] = &[
+            ("EventList_01_KIR.csv", "EventList_01.csv"),
+            ("EventList_02_KUR.csv", "EventList_02.csv"),
+            ("EventList_03_AYA.csv", "EventList_03.csv"),
+            ("EventList_04_KAN.csv", "EventList_04.csv"),
+            ("EventList_05_MAN.csv", "EventList_05.csv"),
+        ];
+        for &(primary, fallback) in GEN3_EVENT_LIST_FILES {
+            if let Some(raw) = read_opt(&[primary, fallback]) {
                 if let Ok(parsed) = EventListCsv::parse(&raw) {
                     gen3_event_lists.push(parsed);
                 }

@@ -163,6 +163,13 @@ impl SceneRuntime {
                 bg_offset: g3.bg_offset,
                 active_route_id: g3.active_route_id,
                 unlocked_scenes: g3.unlocked_scenes.clone(),
+                hub_active: g3.progression.hub_active,
+                hub_year: g3.progression.year,
+                hub_month: g3.progression.month,
+                hub_day: g3.progression.day,
+                completed_scripts: g3.progression.completed_scripts.clone(),
+                replied_sns_threads: g3.progression.replied_sns_threads.clone(),
+                hub_tutorial_seen: g3.progression.tutorial_seen,
             })
         } else {
             None
@@ -294,6 +301,14 @@ impl SceneRuntime {
             self.host.state.gen3.bg_offset = g3_saved.bg_offset;
             self.host.state.gen3.active_route_id = g3_saved.active_route_id;
             self.host.state.gen3.unlocked_scenes = g3_saved.unlocked_scenes.clone();
+            self.host.state.gen3.progression.hub_active = g3_saved.hub_active;
+            self.host.state.gen3.progression.year = g3_saved.hub_year;
+            self.host.state.gen3.progression.month = g3_saved.hub_month;
+            self.host.state.gen3.progression.day = g3_saved.hub_day;
+            self.host.state.gen3.progression.completed_scripts = g3_saved.completed_scripts.clone();
+            self.host.state.gen3.progression.replied_sns_threads =
+                g3_saved.replied_sns_threads.clone();
+            self.host.state.gen3.progression.tutorial_seen = g3_saved.hub_tutorial_seen;
             self.host.state.gen3.camera.eye = g3_saved.camera_eye;
             self.host.state.gen3.camera.target = g3_saved.camera_target;
             self.host.state.gen3.camera.fov_y_deg = if g3_saved.camera_fov_y_deg > 0.1 {

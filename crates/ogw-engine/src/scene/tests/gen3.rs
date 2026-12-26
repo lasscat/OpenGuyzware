@@ -337,15 +337,24 @@ fn gen3_ps3_integrates_events_phyre_assets_and_flowchart() {
         labels: vec!["uniform".into()],
     });
     host.on_gen3_event(&Gen3Event::ActorCmd {
-        opcode: 1004,
+        opcode: 1003,
         actor: "kirino".into(),
         secondary: None,
-        mode: Some(1),
+        mode: None,
         floats: vec![0.25],
         ints: vec![],
         labels: vec![],
     });
-    // Japanese actor name with no prior OP 1004 still resolves + marks visible on OP 1025
+    host.on_gen3_event(&Gen3Event::ActorCmd {
+        opcode: 1025,
+        actor: "kirino".into(),
+        secondary: None,
+        mode: None,
+        floats: vec![],
+        ints: vec![],
+        labels: vec![],
+    });
+    // Japanese actor name with no prior OP 1022 still resolves + marks visible on OP 1025
     host.on_gen3_event(&Gen3Event::ActorCmd {
         opcode: 1025,
         actor: "あやせ".into(),
@@ -899,6 +908,365 @@ fn gen3_chat_mode_routing_and_script_jump_cleanup() {
         z: 0.0,
     });
     assert!(!host.state.gen3.chat_mode);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gen3_op1004_hides_actors_and_op1025_lazily_shows_without_scene_overlap() {
+    use ogw_gfx::build_synthetic_phyre_mesh;
+    use ogw_vfs::build_synthetic_gpda64;
+
+    let dir = std::env::temp_dir().join(format!(
+        "ogw_gen3_op1004_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let usrdir = dir.join("PS3_GAME/USRDIR");
+    std::fs::create_dir_all(&usrdir).unwrap();
+    std::fs::write(dir.join("PS3_DISC.SFB"), b"BLJS-10238\0").unwrap();
+
+    // Minimal valid synthetic Phyre3D mesh (1 triangle) for each synthetic actor bundle.
+    let syn_mesh = build_synthetic_phyre_mesh(
+        &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        &[[0.0, 0.0, 1.0]; 3],
+        &[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        &[0, 1, 2],
+        &[],
+    );
+    let make_bundle = |stem: &str| {
+        let entry_name = format!("{stem}_body.dae.phyre");
+        build_synthetic_gpda64(&[(&entry_name, &syn_mesh, 0)])
+    };
+
+    let bundle_a = make_bundle("actor_a_v1");
+    let bundle_a_alt = make_bundle("actor_a_v2");
+    let bundle_b = make_bundle("actor_b_v1");
+    let bundle_c = make_bundle("actor_c_v1");
+    let bundle_d = make_bundle("actor_d_v1");
+    let model_dat = build_synthetic_gpda64(&[
+        ("actor_a_v1.dat", &bundle_a, 0),
+        ("actor_a_v2.dat", &bundle_a_alt, 0),
+        ("actor_b_v1.dat", &bundle_b, 0),
+        ("actor_c_v1.dat", &bundle_c, 0),
+        ("actor_d_v1.dat", &bundle_d, 0),
+    ]);
+    let dummy_obj = build_synthetic_obj("2013/08/01 00:00:00", &[]);
+    let dummy_vp = ogw_vfs::build_synthetic_gpda(&[]);
+    let scene_bundle = build_synthetic_gpda64(&[
+        ("TEST_SCENE.obj.gz", &dummy_obj, 0),
+        ("TEST_SCENE.dat.gz", &dummy_vp, 0),
+    ]);
+    let script_dat = build_synthetic_gpda64(&[("TEST_SCENE.dat", &scene_bundle, 0)]);
+    let resource_dat =
+        build_synthetic_gpda64(&[("model.dat", &model_dat, 0), ("script.dat", &script_dat, 0)]);
+    std::fs::write(usrdir.join("RESOURCE.DAT"), &resource_dat).unwrap();
+
+    let res_gpda = GpdaArchive::parse(&resource_dat).unwrap();
+    let mut sm_lines = vec![format!("RESOURCE.DAT 0 {} 0 0 2", resource_dat.len())];
+    for (i, e) in res_gpda.entries().iter().enumerate() {
+        let child_bytes = res_gpda.entry_bytes(i).unwrap();
+        let child_gpda = GpdaArchive::parse(child_bytes).unwrap();
+        sm_lines.push(format!(
+            "\t{} {} {} 0 0 {}",
+            e.name,
+            e.offset,
+            e.size,
+            child_gpda.entries().len()
+        ));
+        for ce in child_gpda.entries() {
+            sm_lines.push(format!(
+                "\t\t{} {} {} 0",
+                ce.name,
+                e.offset + ce.offset,
+                ce.size
+            ));
+        }
+    }
+    let sm_str = sm_lines.join("\r\n") + "\r\n";
+
+    let model_csv = concat!(
+        "costume_a1,actor_a_v1\r\n",
+        "costume_a2,actor_a_v2\r\n",
+        "costume_b1,actor_b_v1\r\n",
+        "costume_c1,actor_c_v1\r\n",
+        "costume_d1,actor_d_v1\r\n",
+    );
+    let first_script = build_synthetic_gpda64(&[
+        ("zz1.tmp", &[0u8; 4], 0),
+        ("zz2.tmp", &[0u8; 4], 0),
+        ("zz3.tmp", &[0u8; 4], 0),
+    ]);
+    let first_text = build_synthetic_gpda64(&[
+        ("scriptname.txt", b"TEST_SCENE\r\n", 0),
+        ("model.csv", model_csv.as_bytes(), 0),
+    ]);
+    let seekmap_gpda = build_synthetic_gpda64(&[("res.map", sm_str.as_bytes(), 0)]);
+    let first_dat = build_synthetic_gpda64(&[
+        ("seekmap", &seekmap_gpda, 0),
+        ("script.dat", &first_script, 0),
+        ("text.dat", &first_text, 0),
+    ]);
+    std::fs::write(usrdir.join("FIRST.DAT"), &first_dat).unwrap();
+
+    let mut host = SceneHost::open(MountedVfs::open(&dir).unwrap()).unwrap();
+
+    let actor_cmd = |opcode: u16,
+                     actor: &str,
+                     secondary: Option<&str>,
+                     mode: Option<i32>,
+                     floats: Vec<f32>,
+                     labels: Vec<&str>| Gen3Event::ActorCmd {
+        opcode,
+        actor: actor.into(),
+        secondary: secondary.map(str::to_string),
+        mode,
+        floats,
+        ints: vec![],
+        labels: labels.into_iter().map(str::to_string).collect(),
+    };
+
+    // 1. OP 1004 on an unseen actor must be a clean no-op (does not insert or show).
+    host.on_gen3_event(&actor_cmd(1004, "actor_a", None, None, vec![], vec![]));
+    assert!(!host.state.gen3.actors.contains_key("actor_a"));
+
+    // 2. OP 1022 registers costume lazily (still hidden, bundle not decoded yet).
+    //    A follow-up OP 1004 during a black-screen monologue keeps actor_a hidden.
+    host.on_gen3_event(&actor_cmd(
+        1022,
+        "actor_a",
+        Some("?L255"),
+        None,
+        vec![],
+        vec!["costume_a1"],
+    ));
+    host.on_gen3_event(&actor_cmd(1004, "actor_a", None, None, vec![], vec![]));
+    {
+        let a = host.state.gen3.actors.get("actor_a").unwrap();
+        assert!(!a.visible);
+        assert_eq!(a.bundle_name.as_deref(), Some("actor_a_v1"));
+        assert!(a.bundle.is_none());
+    }
+
+    // 3. OP 1003 + OP 1025 places & shows actor_a and actor_b, lazily loading their Phyre bundles.
+    host.on_gen3_event(&actor_cmd(1003, "actor_a", None, None, vec![-0.33], vec![]));
+    host.on_gen3_event(&actor_cmd(1025, "actor_a", None, None, vec![], vec![]));
+    host.on_gen3_event(&actor_cmd(
+        1022,
+        "actor_b",
+        Some("?L256"),
+        None,
+        vec![],
+        vec!["costume_b1"],
+    ));
+    host.on_gen3_event(&actor_cmd(1003, "actor_b", None, None, vec![0.33], vec![]));
+    host.on_gen3_event(&actor_cmd(1025, "actor_b", None, None, vec![], vec![]));
+    {
+        let a = host.state.gen3.actors.get("actor_a").unwrap();
+        let b = host.state.gen3.actors.get("actor_b").unwrap();
+        assert!(a.visible && a.bundle.is_some());
+        assert!(b.visible && b.bundle.is_some());
+        assert!((a.x_offset - (-0.33)).abs() < 1e-4);
+        assert!((b.x_offset - 0.33).abs() < 1e-4);
+    }
+
+    // 4. Scene transition: dismiss A + B with OP 1004, then place & show C + D with OP 1003 + OP 1025.
+    //    Only C + D remain visible; A + B are hidden with no overlap.
+    host.on_gen3_event(&actor_cmd(1004, "actor_a", None, None, vec![], vec![]));
+    host.on_gen3_event(&actor_cmd(1004, "actor_b", None, None, vec![], vec![]));
+    host.on_gen3_event(&actor_cmd(
+        1022,
+        "actor_c",
+        Some("?L257"),
+        None,
+        vec![],
+        vec!["costume_c1"],
+    ));
+    host.on_gen3_event(&actor_cmd(1003, "actor_c", None, None, vec![-0.33], vec![]));
+    host.on_gen3_event(&actor_cmd(1025, "actor_c", None, None, vec![], vec![]));
+    host.on_gen3_event(&actor_cmd(
+        1022,
+        "actor_d",
+        Some("?L258"),
+        None,
+        vec![],
+        vec!["costume_d1"],
+    ));
+    host.on_gen3_event(&actor_cmd(1003, "actor_d", None, None, vec![0.33], vec![]));
+    host.on_gen3_event(&actor_cmd(1025, "actor_d", None, None, vec![], vec![]));
+
+    let visible_keys: Vec<&str> = host
+        .state
+        .gen3
+        .actors
+        .iter()
+        .filter(|(_, st)| st.visible)
+        .map(|(k, _)| k.as_str())
+        .collect();
+    assert_eq!(visible_keys, vec!["actor_c", "actor_d"]);
+    assert!(host.state.gen3.actors["actor_c"].bundle.is_some());
+    assert!(host.state.gen3.actors["actor_d"].bundle.is_some());
+
+    // 5. Re-showing actor_a after a costume change while hidden loads the new bundle cleanly
+    //    at the new OP 1003 slot, and OP 1005 offscreen sentinel hides without corrupting x_offset.
+    host.on_gen3_event(&actor_cmd(
+        1022,
+        "actor_a",
+        Some("?L255"),
+        None,
+        vec![],
+        vec!["costume_a2"],
+    ));
+    assert!(!host.state.gen3.actors["actor_a"].visible);
+    assert!(host.state.gen3.actors["actor_a"].bundle.is_none());
+
+    host.on_gen3_event(&actor_cmd(1003, "actor_a", None, None, vec![0.0], vec![]));
+    host.on_gen3_event(&actor_cmd(1025, "actor_a", None, None, vec![], vec![]));
+    {
+        let a = &host.state.gen3.actors["actor_a"];
+        assert!(a.visible);
+        assert_eq!(a.bundle_name.as_deref(), Some("actor_a_v2"));
+        assert!(a.bundle.is_some());
+        assert!((a.x_offset - 0.0).abs() < 1e-4);
+    }
+
+    host.on_gen3_event(&actor_cmd(
+        1005,
+        "actor_a",
+        None,
+        Some(1),
+        vec![-500.0, -500.0],
+        vec![],
+    ));
+    assert!(!host.state.gen3.actors["actor_a"].visible);
+    assert!((host.state.gen3.actors["actor_a"].x_offset - 0.0).abs() < 1e-4);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gen3_event_list_per_heroine_csvs_and_op303_tutorial_prompt() {
+    use ogw_script::{build_synthetic_obj, VarScope};
+    use ogw_vfs::build_synthetic_gpda64;
+
+    let dir = std::env::temp_dir().join(format!(
+        "ogw_gen3_eventlist_op303_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let usrdir = dir.join("PS3_GAME/USRDIR");
+    std::fs::create_dir_all(&usrdir).unwrap();
+    std::fs::write(dir.join("PS3_DISC.SFB"), b"BLJS-10238\0").unwrap();
+
+    // Synthetic script emitting OP 303 (tutorial skip prompt writing ?L5) then OP 705 (return).
+    let op303_payload = 0i32.to_le_bytes();
+    let op705_payload = 0u32.to_le_bytes();
+    let obj_bytes = build_synthetic_obj(
+        "2013/08/01 00:00:00",
+        &[(303, &op303_payload), (705, &op705_payload)],
+    );
+    let dummy_vp = ogw_vfs::build_synthetic_gpda(&[]);
+    let s0_bundle = build_synthetic_gpda64(&[
+        ("BST_KIRI0000.obj.gz", &obj_bytes, 0),
+        ("BST_KIRI0000.dat.gz", &dummy_vp, 0),
+    ]);
+    let script_dat = build_synthetic_gpda64(&[("BST_KIRI0000.dat", &s0_bundle, 0)]);
+    let resource_dat = build_synthetic_gpda64(&[("script.dat", &script_dat, 0)]);
+    std::fs::write(usrdir.join("RESOURCE.DAT"), &resource_dat).unwrap();
+
+    let res_gpda = GpdaArchive::parse(&resource_dat).unwrap();
+    let mut sm_lines = vec![format!("RESOURCE.DAT 0 {} 0 0 1", resource_dat.len())];
+    for (i, e) in res_gpda.entries().iter().enumerate() {
+        let child_bytes = res_gpda.entry_bytes(i).unwrap();
+        let child_gpda = GpdaArchive::parse(child_bytes).unwrap();
+        sm_lines.push(format!(
+            "\t{} {} {} 0 0 {}",
+            e.name,
+            e.offset,
+            e.size,
+            child_gpda.entries().len()
+        ));
+        for ce in child_gpda.entries() {
+            sm_lines.push(format!(
+                "\t\t{} {} {} 0",
+                ce.name,
+                e.offset + ce.offset,
+                ce.size
+            ));
+        }
+    }
+    let sm_str = sm_lines.join("\r\n") + "\r\n";
+
+    let first_script = build_synthetic_gpda64(&[
+        ("zz1.tmp", &[0u8; 4], 0),
+        ("zz2.tmp", &[0u8; 4], 0),
+        ("zz3.tmp", &[0u8; 4], 0),
+    ]);
+    let first_text = build_synthetic_gpda64(&[
+        ("scriptname.txt", b"BST_KIRI0000\r\n", 0),
+        (
+            "EventList_01_KIR.csv",
+            b"ON,2013,5,1,BST_KIRI0001,NORMAL\r\n",
+            0,
+        ),
+        (
+            "EventList_02_KUR.csv",
+            b"ON,2013,5,2,BST_KURO0001,NORMAL\r\n",
+            0,
+        ),
+        (
+            "EventList_03_AYA.csv",
+            b"ON,2013,5,3,BST_AYAS0001,NORMAL\r\n",
+            0,
+        ),
+        (
+            "EventList_04_KAN.csv",
+            b"ON,2013,5,4,BST_KANA0001,NORMAL\r\n",
+            0,
+        ),
+        (
+            "EventList_05_MAN.csv",
+            b"ON,2013,5,5,BST_MANA0001,NORMAL\r\n",
+            0,
+        ),
+    ]);
+    let seekmap_gpda = build_synthetic_gpda64(&[("res.map", sm_str.as_bytes(), 0)]);
+    let first_dat = build_synthetic_gpda64(&[
+        ("seekmap", &seekmap_gpda, 0),
+        ("script.dat", &first_script, 0),
+        ("text.dat", &first_text, 0),
+    ]);
+    std::fs::write(usrdir.join("FIRST.DAT"), &first_dat).unwrap();
+
+    // 1. All 5 per-heroine EventList CSVs load cleanly into tables.gen3_event_lists.
+    let mut rt = SceneRuntime::open(MountedVfs::open(&dir).unwrap(), None).unwrap();
+    let lists = &rt.host().tables().gen3_event_lists;
+    assert_eq!(lists.len(), 5);
+    assert_eq!(lists[0].entries[0].script_stem, "BST_KIRI0001");
+    assert_eq!(lists[4].entries[0].script_stem, "BST_MANA0001");
+
+    // 2. OP 303 yields a Choice prompt where option 0 writes L[5]=0 (skip tutorial)
+    //    and option 1 writes L[5]=1 (keep tutorial / enter hub).
+    rt.start_script_id(0).unwrap();
+    rt.update(0.016).unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Choice);
+    assert_eq!(rt.state().choice.as_ref().unwrap().options.len(), 2);
+    rt.choose(0).unwrap();
+    assert_eq!(rt.vm().get_var(VarScope::Local, 5), 0);
+    assert_eq!(*rt.block(), RuntimeBlock::Halted);
+
+    rt.start_script_id(0).unwrap();
+    rt.update(0.016).unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Choice);
+    rt.choose(1).unwrap();
+    assert_eq!(rt.vm().get_var(VarScope::Local, 5), 1);
+    assert_eq!(*rt.block(), RuntimeBlock::Halted);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

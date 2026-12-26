@@ -363,4 +363,6 @@ pub struct SceneRuntime {
     pub backlog_scroll: usize,
     external_voice_rms: f32,
     play_time_secs: f64,
+    pub movie_elapsed_secs: f32,
+    pub movie_skip_grace_secs: f32,
 }

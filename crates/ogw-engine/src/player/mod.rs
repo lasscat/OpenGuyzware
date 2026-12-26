@@ -22,6 +22,7 @@ use crate::settings::UserSettings;
 
 mod gallery_ui;
 mod gen3_extras;
+mod gen3_hub;
 mod human_flag;
 mod input;
 mod overlays;
@@ -139,6 +140,7 @@ impl PendingConfirmAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayerOverlayMode {
     InGame,
+    Gen3Hub,
     TitleMenu,
     SaveSlot,
     LoadSlot,
@@ -305,6 +307,7 @@ pub struct VnPlayerCore {
     pub gen3_free_photo_catalog: Option<Gen3FreePhotoCatalog>,
     pub gen3_sns_catalog: Option<Gen3SnsCatalog>,
     gallery_ui: GalleryUiState,
+    gen3_hub_ui: gen3_hub::Gen3HubUiState,
     title_backdrop: Option<ResolvedGimAsset>,
     title_logo: Option<ResolvedGimAsset>,
     pub(crate) resolved_ui_skin: Option<crate::ui_skin::ResolvedUiSkin>,
@@ -324,6 +327,8 @@ pub struct VnPlayerCore {
     /// Optional GPU texture key rendered full-bleed inside `480×272` when an external
     /// PMF video bridge is actively presenting decoded cutscene frames.
     pub active_video_frame_key: Option<String>,
+    /// True while an active external cutscene decoder is buffering before frame 0 arrives.
+    pub movie_loading: bool,
     compositor_cache_dirty: bool,
     /// Set `true` across hard scene resets (`NewGame`, `Load`, `FlowchartJump`, disc swap, title)
     /// so `ogw-gfx` invalidates any cached previous-scene transition snapshot.
@@ -420,6 +425,7 @@ impl VnPlayerCore {
             gen3_free_photo_catalog: None,
             gen3_sns_catalog: None,
             gallery_ui: GalleryUiState::default(),
+            gen3_hub_ui: gen3_hub::Gen3HubUiState::default(),
             title_backdrop: None,
             title_logo: None,
             resolved_ui_skin: None,
@@ -436,6 +442,7 @@ impl VnPlayerCore {
             touch_hud_top_inset_px: 0.0,
             inventory_open: false,
             active_video_frame_key: None,
+            movie_loading: false,
             compositor_cache_dirty: false,
             transition_snapshot_dirty: false,
             pending_confirm: None,
@@ -499,6 +506,7 @@ impl VnPlayerCore {
 
     fn reset_player_transient_visual_state(&mut self) {
         self.active_video_frame_key = None;
+        self.movie_loading = false;
         self.gallery_ui.return_to_movie_theater = false;
         self.gallery_bgm_override_active = false;
         self.backlog_playing_entry = None;

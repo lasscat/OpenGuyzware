@@ -164,6 +164,8 @@ impl SceneRuntime {
             backlog_scroll: 0,
             external_voice_rms: 0.0,
             play_time_secs: 0.0,
+            movie_elapsed_secs: 0.0,
+            movie_skip_grace_secs: 0.85,
         })
     }
 
@@ -497,6 +499,7 @@ impl SceneRuntime {
             filename,
             skippable: true,
         });
+        self.movie_elapsed_secs = 0.0;
         self.block = RuntimeBlock::Movie;
     }
 
@@ -533,6 +536,7 @@ impl SceneRuntime {
         self.backlog_open = false;
         self.backlog_scroll = 0;
         self.external_voice_rms = 0.0;
+        self.movie_elapsed_secs = 0.0;
         self.host.state.audio_cues.push(AudioCue::StopVoice);
         self.vm.start_script(&mut self.host, script_id)?;
         self.block = RuntimeBlock::Ready;
@@ -820,12 +824,14 @@ impl SceneRuntime {
                     }
                 }
             }
+            RuntimeBlock::Movie => {
+                self.movie_elapsed_secs += dt;
+            }
             RuntimeBlock::Ready
             | RuntimeBlock::Choice
             | RuntimeBlock::OisChoice
             | RuntimeBlock::MpTopicMenu
             | RuntimeBlock::DocumentPopup
-            | RuntimeBlock::Movie
             | RuntimeBlock::Halted => {}
         }
 
@@ -1314,6 +1320,7 @@ impl SceneRuntime {
                         filename,
                         skippable,
                     });
+                    self.movie_elapsed_secs = 0.0;
                     self.block = RuntimeBlock::Movie;
                     return Ok(());
                 }

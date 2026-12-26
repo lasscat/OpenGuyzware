@@ -269,10 +269,33 @@ fn drives_synthetic_scene_with_layers_portraits_lipsync_audio_choices_and_saves(
     rt.restore_snapshot(loaded).unwrap();
     assert_eq!(*rt.block(), RuntimeBlock::Choice);
 
-    // Choose option 0 -> Movie "OP.pmf" -> skip -> Halted
+    // Choose option 0 -> Movie "OP.pmf"
     rt.choose(0).unwrap();
     assert_eq!(*rt.block(), RuntimeBlock::Movie);
     assert_eq!(rt.state().movie.as_ref().unwrap().filename, "OP.pmf");
+
+    // Advance during the startup grace window must not skip the movie accidentally.
+    rt.advance().unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Movie);
+    for _ in 0..5 {
+        rt.update(0.1).unwrap();
+    }
+    rt.advance().unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Movie);
+
+    // Once past movie_skip_grace_secs (0.85s), manual advance skips cleanly -> Halted.
+    for _ in 0..5 {
+        rt.update(0.1).unwrap();
+    }
+    rt.advance().unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Halted);
+
+    // Standalone launch resets movie_elapsed_secs and programmatic skip_movie() remains immediate.
+    rt.launch_standalone_movie("OP.pmf".to_string());
+    assert_eq!(*rt.block(), RuntimeBlock::Movie);
+    assert_eq!(rt.movie_elapsed_secs, 0.0);
+    rt.advance().unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Movie);
     rt.skip_movie().unwrap();
     assert_eq!(*rt.block(), RuntimeBlock::Halted);
 

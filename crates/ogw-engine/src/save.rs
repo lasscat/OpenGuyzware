@@ -189,6 +189,20 @@ pub struct SavedGen3State {
     pub active_route_id: Option<i32>,
     #[serde(default)]
     pub unlocked_scenes: BTreeSet<String>,
+    #[serde(default)]
+    pub hub_active: bool,
+    #[serde(default)]
+    pub hub_year: u16,
+    #[serde(default)]
+    pub hub_month: u8,
+    #[serde(default)]
+    pub hub_day: u8,
+    #[serde(default)]
+    pub completed_scripts: BTreeSet<String>,
+    #[serde(default)]
+    pub replied_sns_threads: BTreeMap<String, u8>,
+    #[serde(default)]
+    pub hub_tutorial_seen: bool,
 }
 
 /// Toradora town map pin recorded by `OP 1102` (`MAP_PIN`).

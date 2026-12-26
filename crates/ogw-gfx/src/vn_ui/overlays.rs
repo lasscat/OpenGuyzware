@@ -357,6 +357,60 @@ pub fn push_movie_handoff_ui(
     );
 }
 
+/// Emits a clean buffering indicator while an active external cutscene decoder is decoding frame 0.
+pub fn push_movie_loading_ui(
+    out: &mut Vec<QuadCommand>,
+    atlas: &mut GlyphAtlas,
+    filename: &str,
+    viewport_scale: f32,
+) {
+    out.push(QuadCommand::solid_hud(
+        [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
+        [0.01, 0.015, 0.03, 0.96],
+    ));
+    let card = [96.0, 100.0, 288.0, 72.0];
+    push_panel_box(
+        out,
+        card,
+        [0.05, 0.08, 0.15, 0.94],
+        [0.45, 0.72, 0.98, 0.78],
+        1.0,
+        0.34,
+        true,
+    );
+    atlas.push_plain_text(
+        out,
+        "Loading Cutscene...",
+        card[0] + 16.0,
+        card[1] + 14.0,
+        11.0,
+        viewport_scale,
+        [0.72, 0.90, 1.0, 1.0],
+        true,
+    );
+    let fitted_name = atlas.truncate_plain_text(filename, card[2] - 32.0, 9.6, viewport_scale);
+    atlas.push_plain_text(
+        out,
+        &fitted_name,
+        card[0] + 16.0,
+        card[1] + 36.0,
+        9.6,
+        viewport_scale,
+        [0.95, 0.97, 1.0, 0.96],
+        true,
+    );
+    atlas.push_plain_text(
+        out,
+        "Buffering video & audio...",
+        card[0] + 16.0,
+        card[1] + 54.0,
+        8.0,
+        viewport_scale,
+        [0.70, 0.78, 0.88, 0.86],
+        true,
+    );
+}
+
 /// Emits the full-viewport scrollable dialogue backlog overlay (non-interactive wrapper).
 pub fn push_backlog_overlay_ui(
     out: &mut Vec<QuadCommand>,
