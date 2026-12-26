@@ -11,7 +11,7 @@ use crate::diagnostics;
 use crate::library_ui::truncate_with_ellipsis;
 use crate::patch_ui::{render_patch_overlays, PatchModalAction};
 use crate::pmf_player::{ENDING_OVERLAY_REF_HEIGHT, ENDING_OVERLAY_REF_WIDTH};
-use crate::ppsspp::{render_ppsspp_panel, PpssppUiAction};
+use crate::ppsspp::{render_ppsspp_panel, sync_dialogue_snapshot, PpssppUiAction};
 use crate::reports_ui::{render_reports_window, ReportsUiAction};
 
 /// Fits a 16:9 movie viewport rectangle inside the usable screen area below `top_inset`.
@@ -61,8 +61,15 @@ impl DesktopApp {
         if !gp_input.actions.is_empty() || gp_input.scroll_lines != 0 {
             if let Some(ref mut vn) = self.vn {
                 for act in gp_input.actions {
-                    vn.handle_action(act, &mut self.audio);
-                    self.ppsspp.mirror_player_action(act);
+                    if act == PlayerAction::Advance {
+                        let before = sync_dialogue_snapshot(vn);
+                        vn.handle_action(act, &mut self.audio);
+                        let after = sync_dialogue_snapshot(vn);
+                        self.ppsspp.on_synced_advance(before, after, false);
+                    } else {
+                        vn.handle_action(act, &mut self.audio);
+                        self.ppsspp.mirror_player_action(act);
+                    }
                 }
                 if gp_input.scroll_lines != 0 {
                     vn.handle_mouse_wheel(gp_input.scroll_lines, &mut self.audio);
@@ -76,6 +83,7 @@ impl DesktopApp {
         };
 
         if let Some(ref mut vn) = self.vn {
+            let prev_snap = sync_dialogue_snapshot(vn);
             if let Err(err) = vn.tick(
                 &mut self.audio,
                 &gpu.device,
@@ -83,6 +91,19 @@ impl DesktopApp {
                 &mut gpu.compositor,
             ) {
                 self.status_message = format!("VN runtime error: {err}");
+            }
+            let curr_snap = sync_dialogue_snapshot(vn);
+            self.ppsspp.on_engine_tick(prev_snap, curr_snap);
+            if let Some(target_key) = self.ppsspp.take_pending_engine_reveal() {
+                if vn.core.overlay_mode == PlayerOverlayMode::InGame
+                    && *vn.core.runtime.block() == RuntimeBlock::Dialogue
+                {
+                    if let Some(ref mut dlg) = vn.core.runtime.host_mut().state.dialogue {
+                        if (dlg.script_id, dlg.insn_index) == target_key {
+                            dlg.reveal_all();
+                        }
+                    }
+                }
             }
         }
 
@@ -1103,6 +1124,7 @@ impl DesktopApp {
                         })
                         .map(|r| r.bundle_dir.clone());
                     if let Some(ref mut vn) = self.vn {
+                        self.ppsspp.clear_pending_text_sync();
                         vn.stop_movie(&mut self.audio);
                         self.audio.stop_vn_all();
                         let mut restored_exact = false;
@@ -1160,11 +1182,13 @@ impl DesktopApp {
             if let Some(p_act) = ppsspp_action {
                 match p_act {
                     PpssppUiAction::StepBoth => {
+                        let before = sync_dialogue_snapshot(vn);
                         vn.handle_action(PlayerAction::Advance, &mut self.audio);
-                        let confirm = self.ppsspp.config.confirm_button.confirm_button();
-                        self.ppsspp.mirror_button(confirm);
+                        let after = sync_dialogue_snapshot(vn);
+                        self.ppsspp.on_synced_advance(before, after, true);
                     }
                     PpssppUiAction::NudgeEngineAdvance => {
+                        self.ppsspp.clear_pending_text_sync();
                         vn.handle_action(PlayerAction::Advance, &mut self.audio);
                     }
                     PpssppUiAction::OpenFlagBugWithComparison => {
@@ -1214,6 +1238,7 @@ impl DesktopApp {
                         engine_save_path,
                         ppsspp_state_path,
                     } => {
+                        self.ppsspp.clear_pending_text_sync();
                         vn.stop_movie(&mut self.audio);
                         self.audio.stop_vn_all();
                         let restored_exact = std::fs::read(&engine_save_path)
@@ -1264,6 +1289,7 @@ impl DesktopApp {
                 self.ppsspp.sync_quick_save(&disc_id);
             }
             if req_quick_load {
+                self.ppsspp.clear_pending_text_sync();
                 vn.quick_load(&mut self.audio);
                 let disc_id = vn.core.runtime.host().disc_id().to_string();
                 self.ppsspp.sync_quick_load(&disc_id);
@@ -1291,6 +1317,7 @@ impl DesktopApp {
                 vn.toggle_movie_pause(&self.audio);
             }
             if let Some(sid) = req_jump_script {
+                self.ppsspp.clear_pending_text_sync();
                 vn.stop_movie(&mut self.audio);
                 self.audio.stop_vn_all();
                 match vn.core.runtime.start_script_id(sid) {

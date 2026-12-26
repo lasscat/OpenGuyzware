@@ -182,7 +182,7 @@ cargo run --release -p ogw-desktop -- "roms/<game>.iso" --play --ppsspp 127.0.0.
 ```
 
 Press **`Shift+F8`** (or click **`PPSSPP`** in the top HUD) to open the **PPSSPP Side-by-Side Sync** panel:
-- **Co-Advance Input Mirroring**: toggle **Sync Inputs** so advancing (`Space`/`Enter`/Left-click/Gamepad), D-pad navigation, and Cancel automatically mirror to PPSSPP (`○ Circle` default for Japanese PSP VNs, switchable to `× Cross`, with configurable hold duration in frames).
+- **Co-Advance Input Mirroring & Auto-Fill Text**: toggle **Sync Inputs** so advancing (`Space`/`Enter`/Left-click/Gamepad), D-pad navigation, and Cancel automatically mirror to PPSSPP (`○ Circle` default for Japanese PSP VNs, switchable to `× Cross`, with configurable hold duration in frames). **Auto-Fill PPSSPP Text** (enabled by default, with configurable release delay) automatically sends a paced follow-up confirm press when advancing into a new scrollable dialogue line so PPSSPP's slower typewriter finishes scrolling in lockstep with OpenGuyzware instead of falling one press behind.
 - **Re-Alignment Controls**: use **Step Both (Advance)**, **Nudge Engine**, or the compact **Nudge PPSSPP** virtual PSP pad (`↑↓←→`, `○×△□`, `L R Start Select`) whenever one side has an extra splash or screen.
 - **Live Preview & Comparison Capture**: grab live PPSSPP framebuffers (`gpu.buffer.screenshot`) right inside the panel (with optional auto-refresh after advances) and launch **Flag Comparison Bug (`Shift+F11`)** in one click.
 - **Paired Teleports & Save-State Sync**:

@@ -4,6 +4,7 @@ use winit::window::{Fullscreen, Window};
 
 use crate::app::{AppMode, DesktopApp};
 use crate::library_ui::{filter_and_sort_games, move_library_selection};
+use crate::ppsspp::sync_dialogue_snapshot;
 
 const FLOWCHART_DRAG_THRESHOLD_PX: f32 = 6.0;
 
@@ -170,10 +171,12 @@ impl DesktopApp {
         match code {
             KeyCode::Space | KeyCode::Enter => {
                 let prev_mode = vn.core.overlay_mode;
+                let before = sync_dialogue_snapshot(vn);
                 vn.handle_action(PlayerAction::Advance, &mut self.audio);
                 if prev_mode == PlayerOverlayMode::Flowchart
                     && vn.core.overlay_mode == PlayerOverlayMode::InGame
                 {
+                    self.ppsspp.clear_pending_text_sync();
                     let disc_id = vn.core.runtime.host().disc_id().to_string();
                     let sid = vn.core.runtime.vm().state().script_id;
                     let script_stem = vn
@@ -187,7 +190,8 @@ impl DesktopApp {
                     self.ppsspp
                         .teleport_ppsspp_for_script(&disc_id, &script_stem);
                 } else {
-                    self.ppsspp.mirror_player_action(PlayerAction::Advance);
+                    let after = sync_dialogue_snapshot(vn);
+                    self.ppsspp.on_synced_advance(before, after, false);
                 }
             }
             KeyCode::KeyP => {
@@ -278,6 +282,7 @@ impl DesktopApp {
                 }
             }
             KeyCode::F2 => {
+                self.ppsspp.clear_pending_text_sync();
                 vn.stop_movie(&mut self.audio);
                 self.audio.stop_vn_all();
                 if vn.core.runtime.host().resolved_scripts().len() > 1 {
@@ -346,6 +351,7 @@ impl DesktopApp {
                 }
             }
             KeyCode::F9 => {
+                self.ppsspp.clear_pending_text_sync();
                 vn.quick_load(&mut self.audio);
                 let disc_id = vn.core.runtime.host().disc_id().to_string();
                 self.ppsspp.sync_quick_load(&disc_id);

@@ -29,7 +29,7 @@ use crate::patch_ui::{
     render_patch_overlays, PatchModalAction, PatchNoticeModal, PatchUiState,
     PendingPatchTargetPicker,
 };
-use crate::ppsspp::PpssppUiState;
+use crate::ppsspp::{sync_dialogue_snapshot, PpssppUiState};
 use crate::renderer::GpuState;
 use crate::reports_ui::{render_reports_window, ReportImageView, ReportsUiAction, ReportsUiState};
 use crate::vn_player::VnSession;
@@ -806,6 +806,7 @@ impl DesktopApp {
         }
         match target {
             AppMode::Library => {
+                self.ppsspp.clear_pending_text_sync();
                 if let Some(ref mut vn) = self.vn {
                     vn.stop_movie(&mut self.audio);
                     vn.core.persist_system_save();
@@ -828,6 +829,7 @@ impl DesktopApp {
                 }
             }
             AppMode::Explorer => {
+                self.ppsspp.clear_pending_text_sync();
                 if let Some(ref mut vn) = self.vn {
                     vn.stop_movie(&mut self.audio);
                     vn.core.persist_system_save();
@@ -1412,13 +1414,15 @@ impl ApplicationHandler for DesktopApp {
                                     } else {
                                         let was_in_game =
                                             vn.core.overlay_mode == PlayerOverlayMode::InGame;
+                                        let before = sync_dialogue_snapshot(vn);
                                         vn.handle_left_click(
                                             self.cursor_physical.0,
                                             self.cursor_physical.1,
                                             &mut self.audio,
                                         );
                                         if was_in_game {
-                                            self.ppsspp.mirror_advance();
+                                            let after = sync_dialogue_snapshot(vn);
+                                            self.ppsspp.on_synced_advance(before, after, false);
                                         }
                                     }
                                 }
@@ -1435,6 +1439,7 @@ impl ApplicationHandler for DesktopApp {
                                     if prev_mode == PlayerOverlayMode::Flowchart
                                         && vn.core.overlay_mode == PlayerOverlayMode::InGame
                                     {
+                                        self.ppsspp.clear_pending_text_sync();
                                         let disc_id = vn.core.runtime.host().disc_id().to_string();
                                         let sid = vn.core.runtime.vm().state().script_id;
                                         let script_stem = vn

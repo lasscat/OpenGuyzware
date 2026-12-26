@@ -4,7 +4,7 @@
 //! targeting PPSSPP's built-in remote debugger (`ws://<host>:<port>/debugger`, subprotocol
 //! `debugger.ppsspp.org`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -27,9 +27,14 @@ const WS_SUBPROTOCOL: &str = "debugger.ppsspp.org";
 const DEFAULT_PORT: u16 = 10256;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_WS_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
-const READ_TIMEOUT: Duration = Duration::from_millis(50);
+const READ_TIMEOUT: Duration = Duration::from_millis(16);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const AUTO_REFRESH_DELAY: Duration = Duration::from_millis(220);
+const DEFAULT_AUTO_COMPLETE_DELAY_MS: u32 = 90;
+const MIN_AUTO_COMPLETE_DELAY_MS: u32 = 40;
+const MAX_AUTO_COMPLETE_DELAY_MS: u32 = 500;
+const MIN_BUTTON_RELEASE_GAP_MS: u64 = 50;
+const PSP_FRAME_MS: u64 = 17;
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -430,7 +435,7 @@ impl WsClient {
                         return Ok(false);
                     }
                     timeout_retries += 1;
-                    if timeout_retries > 200 {
+                    if timeout_retries > 625 {
                         return Err("timed out waiting for WebSocket frame body".into());
                     }
                 }
@@ -1728,6 +1733,13 @@ pub struct PpssppSyncConfig {
     pub sync_cancel: bool,
     pub sync_backlog: bool,
     pub auto_refresh_frame: bool,
+    /// When enabled, automatically sends a follow-up confirm press to PPSSPP shortly after
+    /// advancing into a new dialogue line so PPSSPP's slower typewriter finishes scrolling
+    /// immediately instead of falling one press behind OpenGuyzware.
+    pub auto_complete_text: bool,
+    /// Release gap (ms) after the advance press hold finishes before sending the follow-up
+    /// confirm press that stops PPSSPP text scrolling.
+    pub auto_complete_delay_ms: u32,
 }
 
 impl Default for PpssppSyncConfig {
@@ -1740,8 +1752,95 @@ impl Default for PpssppSyncConfig {
             sync_cancel: true,
             sync_backlog: false,
             auto_refresh_frame: true,
+            auto_complete_text: true,
+            auto_complete_delay_ms: DEFAULT_AUTO_COMPLETE_DELAY_MS,
         }
     }
+}
+
+/// Snapshot of OpenGuyzware's dialogue/block state used to keep PPSSPP text scrolling in sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SyncDialogueSnapshot {
+    pub in_game: bool,
+    pub is_dialogue: bool,
+    pub is_wait: bool,
+    pub dialogue_key: Option<(usize, usize)>,
+    pub typewriter_complete: bool,
+    pub total_chars: usize,
+    pub pause_ms: u32,
+    pub auto_wait: bool,
+}
+
+/// Captures the current OpenGuyzware dialogue/wait state from a [`crate::vn_player::VnSession`].
+pub fn sync_dialogue_snapshot(vn: &crate::vn_player::VnSession) -> SyncDialogueSnapshot {
+    let in_game = vn.core.overlay_mode == ogw_engine::PlayerOverlayMode::InGame
+        && !vn.core.inventory_open
+        && !vn.core.runtime.backlog_open
+        && !vn.core.runtime.ui_hidden;
+    let block = vn.core.runtime.block();
+    let is_dialogue = in_game && *block == ogw_engine::RuntimeBlock::Dialogue;
+    let is_wait = in_game && matches!(block, ogw_engine::RuntimeBlock::Wait { .. });
+    if is_dialogue {
+        if let Some(ref dlg) = vn.core.runtime.state().dialogue {
+            let pause_ms = dlg
+                .line
+                .segments
+                .iter()
+                .filter_map(|seg| match seg {
+                    ogw_script::TextSegment::Pause { ms } => Some(*ms),
+                    _ => None,
+                })
+                .fold(0u32, u32::saturating_add);
+            return SyncDialogueSnapshot {
+                in_game: true,
+                is_dialogue: true,
+                is_wait: false,
+                dialogue_key: Some((dlg.script_id, dlg.insn_index)),
+                typewriter_complete: dlg.is_typewriter_complete(),
+                total_chars: dlg.total_chars,
+                pause_ms,
+                auto_wait: dlg.auto_wait_ms.is_some(),
+            };
+        }
+    }
+    SyncDialogueSnapshot {
+        in_game,
+        is_dialogue: false,
+        is_wait,
+        dialogue_key: None,
+        typewriter_complete: false,
+        total_chars: 0,
+        pause_ms: 0,
+        auto_wait: false,
+    }
+}
+
+fn press_hold_duration_ms(press_duration_frames: u32) -> u64 {
+    u64::from(press_duration_frames.clamp(1, 20)) * PSP_FRAME_MS
+}
+
+/// Returns `true` when `snap` represents a dialogue line long enough to still be scrolling on
+/// PPSSPP after `elapsed_ms` (so a follow-up confirm press stops scrolling instead of skipping).
+pub fn should_auto_complete_dialogue(snap: SyncDialogueSnapshot, elapsed_ms: u64) -> bool {
+    if !snap.in_game || !snap.is_dialogue || snap.dialogue_key.is_none() || snap.auto_wait {
+        return false;
+    }
+    let effective_ms = elapsed_ms.saturating_sub(u64::from(snap.pause_ms));
+    let min_chars = ((effective_ms / 33) as usize + 2).max(5);
+    snap.total_chars >= min_chars
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingAutoComplete {
+    dialogue_key: (usize, usize),
+    button: PpssppButton,
+    due_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QueuedButtonPress {
+    button: PpssppButton,
+    due_at: Instant,
 }
 
 /// Maps an OpenGuyzware `PlayerAction` to its corresponding PSP button according to `cfg`.
@@ -1986,6 +2085,11 @@ pub struct PpssppUiState {
     pub pending_flag_capture: bool,
     preview_dirty: bool,
     child: Option<Child>,
+    last_button_sent_at: Option<Instant>,
+    queued_presses: VecDeque<QueuedButtonPress>,
+    pending_auto_complete: Option<PendingAutoComplete>,
+    awaiting_post_wait_dialogue: bool,
+    pending_engine_reveal_for: Option<(usize, usize)>,
 }
 
 impl Default for PpssppUiState {
@@ -2014,6 +2118,11 @@ impl PpssppUiState {
             pending_flag_capture: false,
             preview_dirty: false,
             child: None,
+            last_button_sent_at: None,
+            queued_presses: VecDeque::new(),
+            pending_auto_complete: None,
+            awaiting_post_wait_dialogue: false,
+            pending_engine_reveal_for: None,
         }
     }
 
@@ -2086,6 +2195,7 @@ impl PpssppUiState {
         if !self.client.is_connected() || !path.is_file() {
             return false;
         }
+        self.clear_pending_text_sync();
         self.client.load_state_from_path(path.to_path_buf());
         if self.panel_open && self.config.auto_refresh_frame {
             self.pending_auto_refresh_at = Some(Instant::now() + AUTO_REFRESH_DELAY);
@@ -2120,6 +2230,7 @@ impl PpssppUiState {
             self.last_status = format!("No PPSSPP quick state found for {disc_id}");
             return;
         }
+        self.clear_pending_text_sync();
         self.client.load_state_from_path(path);
         if self.panel_open && self.config.auto_refresh_frame {
             self.pending_auto_refresh_at = Some(Instant::now() + AUTO_REFRESH_DELAY);
@@ -2134,6 +2245,255 @@ impl PpssppUiState {
             .ok()
             .filter(|&p| p > 0)
             .unwrap_or(DEFAULT_PORT)
+    }
+
+    pub fn clear_pending_text_sync(&mut self) {
+        self.queued_presses.clear();
+        self.pending_auto_complete = None;
+        self.awaiting_post_wait_dialogue = false;
+        self.pending_engine_reveal_for = None;
+    }
+
+    pub fn has_pending_text_sync(&self) -> bool {
+        !self.queued_presses.is_empty()
+            || self.pending_auto_complete.is_some()
+            || self.awaiting_post_wait_dialogue
+    }
+
+    pub fn take_pending_engine_reveal(&mut self) -> Option<(usize, usize)> {
+        self.pending_engine_reveal_for.take()
+    }
+
+    fn auto_complete_wait_duration(&self) -> Duration {
+        let hold = press_hold_duration_ms(self.config.press_duration_frames);
+        let gap = u64::from(
+            self.config
+                .auto_complete_delay_ms
+                .clamp(MIN_AUTO_COMPLETE_DELAY_MS, MAX_AUTO_COMPLETE_DELAY_MS),
+        );
+        Duration::from_millis(hold + gap)
+    }
+
+    fn min_button_spacing(&self) -> Duration {
+        let hold = press_hold_duration_ms(self.config.press_duration_frames);
+        Duration::from_millis(hold + MIN_BUTTON_RELEASE_GAP_MS)
+    }
+
+    fn next_button_slot_at(&self, now: Instant, min_gap: Duration) -> Instant {
+        let latest_anchor = self
+            .queued_presses
+            .back()
+            .map(|q| q.due_at)
+            .or(self.last_button_sent_at);
+        match latest_anchor {
+            Some(t) => now.max(t + min_gap),
+            None => now,
+        }
+    }
+
+    fn send_button_now(&mut self, button: PpssppButton, now: Instant) {
+        let frames = self.config.press_duration_frames.clamp(1, 20);
+        self.client.send_button_press(button, frames);
+        self.last_button_sent_at = Some(now);
+        if self.panel_open && self.config.auto_refresh_frame {
+            let refresh_at = now + AUTO_REFRESH_DELAY;
+            self.pending_auto_refresh_at = Some(match self.pending_auto_refresh_at {
+                Some(existing) if existing > refresh_at => existing,
+                _ => refresh_at,
+            });
+        }
+    }
+
+    fn enqueue_or_send_button_at(&mut self, button: PpssppButton, now: Instant) {
+        let spacing = self.min_button_spacing();
+        let due = self.next_button_slot_at(now, spacing);
+        if due <= now && self.queued_presses.is_empty() {
+            self.send_button_now(button, now);
+        } else {
+            self.queued_presses.push_back(QueuedButtonPress {
+                button,
+                due_at: due,
+            });
+        }
+    }
+
+    fn schedule_auto_complete_for_at(
+        &mut self,
+        snap: SyncDialogueSnapshot,
+        button: PpssppButton,
+        base_time: Instant,
+    ) {
+        let Some(dialogue_key) = snap.dialogue_key else {
+            return;
+        };
+        let wait = self.auto_complete_wait_duration();
+        let due_at = base_time + wait;
+        let elapsed_ms = wait.as_millis() as u64;
+        if !should_auto_complete_dialogue(snap, elapsed_ms) {
+            return;
+        }
+        self.pending_auto_complete = Some(PendingAutoComplete {
+            dialogue_key,
+            button,
+            due_at,
+        });
+        if self.panel_open && self.config.auto_refresh_frame {
+            let refresh_at = due_at + AUTO_REFRESH_DELAY;
+            self.pending_auto_refresh_at = Some(match self.pending_auto_refresh_at {
+                Some(existing) if existing > refresh_at => existing,
+                _ => refresh_at,
+            });
+        }
+    }
+
+    fn flush_due_presses_at(&mut self, now: Instant) {
+        if !self.client.is_connected() {
+            self.clear_pending_text_sync();
+            return;
+        }
+        if let Some(&front) = self.queued_presses.front() {
+            if now >= front.due_at {
+                self.queued_presses.pop_front();
+                self.send_button_now(front.button, now);
+                return;
+            }
+        }
+        if self.queued_presses.is_empty() {
+            if let Some(pending) = self.pending_auto_complete {
+                if now >= pending.due_at {
+                    self.pending_auto_complete = None;
+                    self.send_button_now(pending.button, now);
+                    self.pending_engine_reveal_for = Some(pending.dialogue_key);
+                }
+            }
+        }
+    }
+
+    /// Mirrors an Advance action (Space/Enter/Click/Gamepad/Step Both) to PPSSPP and keeps
+    /// PPSSPP's slower dialogue typewriter aligned with OpenGuyzware via automatic text fill.
+    pub fn on_synced_advance(
+        &mut self,
+        before: SyncDialogueSnapshot,
+        after: SyncDialogueSnapshot,
+        force_send: bool,
+    ) {
+        self.on_synced_advance_at(before, after, force_send, Instant::now());
+    }
+
+    fn on_synced_advance_at(
+        &mut self,
+        before: SyncDialogueSnapshot,
+        after: SyncDialogueSnapshot,
+        force_send: bool,
+        now: Instant,
+    ) {
+        if !self.client.is_connected() || (!force_send && !self.config.sync_enabled) {
+            self.clear_pending_text_sync();
+            return;
+        }
+
+        let confirm = self.config.confirm_button.confirm_button();
+        let pending_ac = self.pending_auto_complete.take();
+        self.pending_engine_reveal_for = None;
+
+        let same_dialogue = before.is_dialogue
+            && after.is_dialogue
+            && before.dialogue_key.is_some()
+            && before.dialogue_key == after.dialogue_key;
+
+        if let Some(pending) = pending_ac {
+            let was_for_before = before.dialogue_key == Some(pending.dialogue_key);
+            if same_dialogue && was_for_before {
+                // OpenGuyzware was still revealing this exact line and this Advance finished it.
+                // The user's confirm press below replaces the pending auto-fill press so PPSSPP
+                // receives only ONE stop-scroll press and never skips ahead.
+            } else if was_for_before && before.typewriter_complete && !same_dialogue {
+                // OpenGuyzware was already complete (e.g. instant text speed) and advanced past
+                // `before` before the pending PPSSPP stop-scroll press fired. Flush the stop-scroll
+                // press first so PPSSPP finishes `before` before advancing to `after`.
+                let spacing = self.min_button_spacing();
+                let desired = now.max(pending.due_at);
+                let due = self.next_button_slot_at(desired, spacing);
+                if due <= now && self.queued_presses.is_empty() {
+                    self.send_button_now(pending.button, now);
+                } else {
+                    self.queued_presses.push_back(QueuedButtonPress {
+                        button: pending.button,
+                        due_at: due,
+                    });
+                }
+            }
+        }
+
+        // Send (or cleanly pace-queue) the user's primary confirm press.
+        self.enqueue_or_send_button_at(confirm, now);
+
+        if self.config.auto_complete_text {
+            let entered_new_dialogue = after.in_game
+                && after.is_dialogue
+                && after.dialogue_key.is_some()
+                && after.dialogue_key != before.dialogue_key;
+            if entered_new_dialogue {
+                self.awaiting_post_wait_dialogue = false;
+                let base_time = self
+                    .queued_presses
+                    .back()
+                    .map(|q| q.due_at)
+                    .or(self.last_button_sent_at)
+                    .unwrap_or(now);
+                self.schedule_auto_complete_for_at(after, confirm, base_time);
+            } else {
+                self.awaiting_post_wait_dialogue = after.in_game && after.is_wait;
+            }
+        } else {
+            self.awaiting_post_wait_dialogue = false;
+        }
+    }
+
+    /// Observes OpenGuyzware frame ticks so post-Wait dialogue transitions also auto-fill PPSSPP
+    /// text and stale pending auto-fill presses are cancelled if the scene changed externally.
+    pub fn on_engine_tick(&mut self, prev: SyncDialogueSnapshot, curr: SyncDialogueSnapshot) {
+        self.on_engine_tick_at(prev, curr, Instant::now());
+    }
+
+    fn on_engine_tick_at(
+        &mut self,
+        prev: SyncDialogueSnapshot,
+        curr: SyncDialogueSnapshot,
+        now: Instant,
+    ) {
+        if !self.client.is_connected() {
+            self.clear_pending_text_sync();
+            return;
+        }
+        if let Some(pending) = self.pending_auto_complete {
+            if !curr.in_game || !curr.is_dialogue || curr.dialogue_key != Some(pending.dialogue_key)
+            {
+                self.pending_auto_complete = None;
+                self.pending_engine_reveal_for = None;
+            }
+        }
+        if !self.awaiting_post_wait_dialogue {
+            return;
+        }
+        if curr.in_game && curr.is_wait {
+            return;
+        }
+        self.awaiting_post_wait_dialogue = false;
+        if self.config.auto_complete_text
+            && curr.in_game
+            && curr.is_dialogue
+            && curr.dialogue_key.is_some()
+            && curr.dialogue_key != prev.dialogue_key
+        {
+            let confirm = self.config.confirm_button.confirm_button();
+            let base_time = self
+                .queued_presses
+                .back()
+                .map(|q| q.due_at)
+                .map_or(now, |t| now.max(t));
+            self.schedule_auto_complete_for_at(curr, confirm, base_time);
+        }
     }
 
     pub fn poll_and_update(&mut self) {
@@ -2170,6 +2530,7 @@ impl PpssppUiState {
                 PpssppEvent::Disconnected => {
                     self.last_status = "Disconnected".into();
                     self.pending_auto_refresh_at = None;
+                    self.clear_pending_text_sync();
                 }
                 PpssppEvent::Error(msg) => {
                     self.last_status = format!("Error: {msg}");
@@ -2185,12 +2546,14 @@ impl PpssppUiState {
                 }
                 PpssppEvent::StateLoaded { message, .. } => {
                     self.last_status = message;
+                    self.clear_pending_text_sync();
                     if self.panel_open && self.config.auto_refresh_frame {
                         self.pending_auto_refresh_at = Some(Instant::now() + AUTO_REFRESH_DELAY);
                     }
                 }
                 PpssppEvent::GameReset => {
                     self.last_status = "PPSSPP game reset".into();
+                    self.clear_pending_text_sync();
                     if self.panel_open && self.config.auto_refresh_frame {
                         self.pending_auto_refresh_at = Some(Instant::now() + AUTO_REFRESH_DELAY);
                     }
@@ -2198,8 +2561,11 @@ impl PpssppUiState {
             }
         }
 
+        let now = Instant::now();
+        self.flush_due_presses_at(now);
+
         if let Some(due) = self.pending_auto_refresh_at {
-            if Instant::now() >= due {
+            if now >= due {
                 self.pending_auto_refresh_at = None;
                 if self.client.is_connected() && self.panel_open && self.config.auto_refresh_frame {
                     self.client.request_screenshot();
@@ -2213,10 +2579,14 @@ impl PpssppUiState {
             return;
         }
         if let Some(button) = map_player_action_to_ppsspp(action, &self.config) {
-            self.mirror_button(button);
+            self.pending_auto_complete = None;
+            self.awaiting_post_wait_dialogue = false;
+            self.pending_engine_reveal_for = None;
+            self.enqueue_or_send_button_at(button, Instant::now());
         }
     }
 
+    #[allow(dead_code)]
     pub fn mirror_advance(&mut self) {
         if !self.config.sync_enabled || !self.client.is_connected() {
             return;
@@ -2225,11 +2595,8 @@ impl PpssppUiState {
     }
 
     pub fn mirror_button(&mut self, button: PpssppButton) {
-        let frames = self.config.press_duration_frames.clamp(1, 20);
-        self.client.send_button_press(button, frames);
-        if self.panel_open && self.config.auto_refresh_frame {
-            self.pending_auto_refresh_at = Some(Instant::now() + AUTO_REFRESH_DELAY);
-        }
+        self.clear_pending_text_sync();
+        self.send_button_now(button, Instant::now());
     }
 
     pub fn latest_frame_png(&self) -> Option<&[u8]> {
@@ -2283,7 +2650,11 @@ where
 
     let is_connected = state.client.is_connected();
     let is_connecting = matches!(state.client.state(), PpssppConnectionState::Connecting);
-    if is_connected || is_connecting || state.pending_auto_refresh_at.is_some() {
+    if is_connected
+        || is_connecting
+        || state.pending_auto_refresh_at.is_some()
+        || state.has_pending_text_sync()
+    {
         ctx.request_repaint_after(Duration::from_millis(120));
     }
 
@@ -2362,6 +2733,7 @@ where
                         );
                         if is_connected || is_connecting {
                             if ui.button("Disconnect").on_hover_text(tooltip).clicked() {
+                                state.clear_pending_text_sync();
                                 state.client.disconnect();
                                 state.last_status = "Disconnected".into();
                             }
@@ -2432,6 +2804,34 @@ where
                             &mut state.config.auto_refresh_frame,
                             "Auto-Refresh Preview",
                         );
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let fill_tip = "Automatically sends a follow-up confirm press to PPSSPP after advancing into a new dialogue line so PPSSPP's slower text scroll finishes immediately instead of falling out of sync.";
+                        if ui
+                            .checkbox(
+                                &mut state.config.auto_complete_text,
+                                "Auto-Fill PPSSPP Text",
+                            )
+                            .on_hover_text(fill_tip)
+                            .changed()
+                            && !state.config.auto_complete_text
+                        {
+                            state.clear_pending_text_sync();
+                        }
+                        ui.add_enabled_ui(state.config.auto_complete_text, |ui| {
+                            ui.label("Fill Delay:");
+                            ui.add(
+                                egui::DragValue::new(&mut state.config.auto_complete_delay_ms)
+                                    .range(
+                                        MIN_AUTO_COMPLETE_DELAY_MS..=MAX_AUTO_COMPLETE_DELAY_MS,
+                                    )
+                                    .speed(5.0)
+                                    .suffix(" ms"),
+                            )
+                            .on_hover_text(
+                                "Release gap (ms) after the advance button hold before sending the follow-up press to finish PPSSPP text scrolling.",
+                            );
+                        });
                     });
 
                     ui.separator();
@@ -2505,6 +2905,7 @@ where
                                     .add_enabled(is_connected, egui::Button::new("Reset PPSSPP"))
                                     .clicked()
                                 {
+                                    state.clear_pending_text_sync();
                                     state.client.reset_game();
                                     state.last_status = "Resetting PPSSPP...".into();
                                 }
@@ -2526,6 +2927,7 @@ where
                                             .on_hover_text(format!("Load PPSSPP slot {slot}"))
                                             .clicked()
                                         {
+                                            state.clear_pending_text_sync();
                                             state.client.load_state_slot(slot);
                                             if state.panel_open && state.config.auto_refresh_frame {
                                                 state.pending_auto_refresh_at =
@@ -3198,5 +3600,243 @@ mod tests {
         assert!(after_delete.bookmarks().is_empty());
 
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    fn make_mock_ui_state(
+        confirm: PpssppConfirmButton,
+        sync_enabled: bool,
+    ) -> (PpssppUiState, Receiver<WorkerCmd>) {
+        let mut ui = PpssppUiState::new();
+        let (tx, rx) = mpsc::channel();
+        ui.client.connected_flag.store(true, Ordering::Release);
+        ui.client.cmd_tx = Some(tx);
+        ui.config.sync_enabled = sync_enabled;
+        ui.config.confirm_button = confirm;
+        ui.panel_open = true;
+        (ui, rx)
+    }
+
+    fn drain_button_presses(rx: &Receiver<WorkerCmd>) -> Vec<PpssppButton> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let WorkerCmd::PressButton { button, .. } = cmd {
+                out.push(button);
+            }
+        }
+        out
+    }
+
+    fn dlg_snap(
+        script_id: usize,
+        insn_index: usize,
+        total_chars: usize,
+        typewriter_complete: bool,
+    ) -> SyncDialogueSnapshot {
+        SyncDialogueSnapshot {
+            in_game: true,
+            is_dialogue: true,
+            is_wait: false,
+            dialogue_key: Some((script_id, insn_index)),
+            typewriter_complete,
+            total_chars,
+            pause_ms: 0,
+            auto_wait: false,
+        }
+    }
+
+    #[test]
+    fn auto_complete_dialogue_sends_followup_press_and_reveals_engine() {
+        let (mut ui, rx) = make_mock_ui_state(PpssppConfirmButton::Cross, true);
+        let t0 = Instant::now();
+        let before = dlg_snap(0, 10, 24, true);
+        let after = dlg_snap(0, 12, 32, false);
+
+        ui.on_synced_advance_at(before, after, false, t0);
+        assert_eq!(drain_button_presses(&rx), vec![PpssppButton::Cross]);
+        assert!(ui.has_pending_text_sync());
+        assert_eq!(ui.take_pending_engine_reveal(), None);
+
+        // Before hold + delay expires, nothing extra is sent yet.
+        let before_due = t0 + Duration::from_millis(120);
+        ui.flush_due_presses_at(before_due);
+        assert!(drain_button_presses(&rx).is_empty());
+
+        // Once hold (4 * 17 = 68ms) + delay (90ms) = 158ms elapses, follow-up press fires
+        // and requests simultaneous OpenGuyzware typewriter completion on the same line.
+        let at_due = t0 + Duration::from_millis(158);
+        ui.flush_due_presses_at(at_due);
+        assert_eq!(drain_button_presses(&rx), vec![PpssppButton::Cross]);
+        assert_eq!(ui.take_pending_engine_reveal(), Some((0, 12)));
+        assert!(!ui.has_pending_text_sync());
+
+        // Auto-refresh is scheduled AFTER the follow-up press completes.
+        assert!(
+            ui.pending_auto_refresh_at
+                .is_some_and(|r| r >= at_due + AUTO_REFRESH_DELAY),
+            "preview refresh should wait until after the auto-fill press"
+        );
+    }
+
+    #[test]
+    fn early_manual_advance_revealing_same_line_cancels_pending_auto_fill() {
+        let (mut ui, rx) = make_mock_ui_state(PpssppConfirmButton::Circle, true);
+        let t0 = Instant::now();
+        let line1 = dlg_snap(0, 10, 20, true);
+        let line2_typing = dlg_snap(0, 12, 35, false);
+        let line2_done = dlg_snap(0, 12, 35, true);
+
+        ui.on_synced_advance_at(line1, line2_typing, false, t0);
+        assert_eq!(drain_button_presses(&rx), vec![PpssppButton::Circle]);
+
+        // User presses Advance again at t=60ms while OpenGuyzware is still scrolling line 2.
+        // OGW finishes revealing line 2 without advancing to line 3.
+        let t1 = t0 + Duration::from_millis(60);
+        ui.on_synced_advance_at(line2_typing, line2_done, false, t1);
+
+        // The second press is paced cleanly after hold+release gap (118ms) and no 3rd press fires.
+        ui.flush_due_presses_at(t0 + Duration::from_millis(117));
+        assert!(drain_button_presses(&rx).is_empty());
+        ui.flush_due_presses_at(t0 + Duration::from_millis(118));
+        assert_eq!(drain_button_presses(&rx), vec![PpssppButton::Circle]);
+
+        // Advance well past original auto-fill deadline — must NOT send a 3rd press!
+        ui.flush_due_presses_at(t0 + Duration::from_millis(500));
+        assert!(drain_button_presses(&rx).is_empty());
+        assert!(!ui.has_pending_text_sync());
+    }
+
+    #[test]
+    fn rapid_advance_with_instant_engine_text_flushes_stop_scroll_before_next_advance() {
+        let (mut ui, rx) = make_mock_ui_state(PpssppConfirmButton::Cross, true);
+        let t0 = Instant::now();
+        let line1 = dlg_snap(0, 10, 20, true);
+        let line2 = dlg_snap(0, 12, 30, true);
+        let line3 = dlg_snap(0, 14, 28, true);
+
+        // Advance line 1 -> line 2 (press #1 sent immediately).
+        ui.on_synced_advance_at(line1, line2, false, t0);
+        assert_eq!(drain_button_presses(&rx), vec![PpssppButton::Cross]);
+
+        // User rapidly presses Advance again at t=50ms (before line 2's auto-fill press fired).
+        // Because OGW already finished line 2 and moved to line 3, PPSSPP must receive:
+        //   press #2 (stop scrolling line 2),
+        //   press #3 (advance to line 3),
+        //   press #4 (stop scrolling line 3).
+        ui.on_synced_advance_at(line2, line3, false, t0 + Duration::from_millis(50));
+
+        let mut total = 1usize;
+        let mut t = t0 + Duration::from_millis(50);
+        for _ in 0..20 {
+            t += Duration::from_millis(40);
+            ui.flush_due_presses_at(t);
+            total += drain_button_presses(&rx).len();
+        }
+        assert_eq!(total, 4);
+        assert_eq!(ui.take_pending_engine_reveal(), Some((0, 14)));
+        assert!(!ui.has_pending_text_sync());
+    }
+
+    #[test]
+    fn auto_complete_skips_short_lines_auto_wait_and_non_dialogue_blocks() {
+        let (mut ui, rx) = make_mock_ui_state(PpssppConfirmButton::Circle, true);
+        let t0 = Instant::now();
+        let prev = dlg_snap(0, 10, 24, true);
+
+        // 1. Ultra-short 3-char interjection ("「…」") must NOT trigger a follow-up press.
+        let short_line = dlg_snap(0, 12, 3, false);
+        ui.on_synced_advance_at(prev, short_line, false, t0);
+        assert_eq!(drain_button_presses(&rx), vec![PpssppButton::Circle]);
+        ui.flush_due_presses_at(t0 + Duration::from_secs(1));
+        assert!(drain_button_presses(&rx).is_empty());
+
+        // 2. Choice / Movie / non-dialogue block must NOT trigger a follow-up press.
+        let choice = SyncDialogueSnapshot {
+            in_game: true,
+            is_dialogue: false,
+            is_wait: false,
+            dialogue_key: None,
+            ..Default::default()
+        };
+        let t1 = t0 + Duration::from_secs(2);
+        ui.on_synced_advance_at(prev, choice, false, t1);
+        assert_eq!(drain_button_presses(&rx), vec![PpssppButton::Circle]);
+        ui.flush_due_presses_at(t1 + Duration::from_secs(1));
+        assert!(drain_button_presses(&rx).is_empty());
+
+        // 3. Auto-wait dialogue (`mode == 2`) must NOT trigger a follow-up press.
+        let mut auto_dlg = dlg_snap(0, 14, 30, false);
+        auto_dlg.auto_wait = true;
+        let t2 = t1 + Duration::from_secs(2);
+        ui.on_synced_advance_at(prev, auto_dlg, false, t2);
+        assert_eq!(drain_button_presses(&rx), vec![PpssppButton::Circle]);
+        ui.flush_due_presses_at(t2 + Duration::from_secs(1));
+        assert!(drain_button_presses(&rx).is_empty());
+    }
+
+    #[test]
+    fn post_wait_dialogue_entry_arms_and_fires_auto_fill_while_wait_to_choice_disarms() {
+        let (mut ui, rx) = make_mock_ui_state(PpssppConfirmButton::Cross, true);
+        let t0 = Instant::now();
+        let line1 = dlg_snap(0, 10, 24, true);
+        let wait_snap = SyncDialogueSnapshot {
+            in_game: true,
+            is_dialogue: false,
+            is_wait: true,
+            dialogue_key: None,
+            ..Default::default()
+        };
+        let line2 = dlg_snap(0, 15, 28, false);
+
+        // Advance lands on a script Wait -> sends Press #1, arms post-wait auto-fill.
+        ui.on_synced_advance_at(line1, wait_snap, false, t0);
+        assert_eq!(drain_button_presses(&rx), vec![PpssppButton::Cross]);
+        ui.flush_due_presses_at(t0 + Duration::from_millis(400));
+        assert!(drain_button_presses(&rx).is_empty());
+
+        // Wait finishes at t=500ms and enters Dialogue line 2.
+        let t_enter = t0 + Duration::from_millis(500);
+        ui.on_engine_tick_at(wait_snap, line2, t_enter);
+        ui.flush_due_presses_at(t_enter + Duration::from_millis(100));
+        assert!(drain_button_presses(&rx).is_empty());
+        ui.flush_due_presses_at(t_enter + Duration::from_millis(160));
+        assert_eq!(drain_button_presses(&rx), vec![PpssppButton::Cross]);
+        assert_eq!(ui.take_pending_engine_reveal(), Some((0, 15)));
+
+        // If a Wait finishes into Choice instead of Dialogue, it disarms cleanly with no press.
+        let t2 = t_enter + Duration::from_secs(1);
+        ui.on_synced_advance_at(line2, wait_snap, false, t2);
+        assert_eq!(drain_button_presses(&rx), vec![PpssppButton::Cross]);
+        let choice = SyncDialogueSnapshot {
+            in_game: true,
+            is_dialogue: false,
+            is_wait: false,
+            dialogue_key: None,
+            ..Default::default()
+        };
+        ui.on_engine_tick_at(wait_snap, choice, t2 + Duration::from_millis(300));
+        ui.flush_due_presses_at(t2 + Duration::from_secs(1));
+        assert!(drain_button_presses(&rx).is_empty());
+    }
+
+    #[test]
+    fn step_both_works_with_sync_disabled_and_toggle_off_disables_auto_fill() {
+        // Step Both (`force_send = true`) auto-fills even when `sync_enabled = false`.
+        let (mut ui, rx) = make_mock_ui_state(PpssppConfirmButton::Cross, false);
+        let t0 = Instant::now();
+        let line1 = dlg_snap(0, 10, 20, true);
+        let line2 = dlg_snap(0, 12, 30, false);
+        ui.on_synced_advance_at(line1, line2, true, t0);
+        assert_eq!(drain_button_presses(&rx), vec![PpssppButton::Cross]);
+        ui.flush_due_presses_at(t0 + Duration::from_millis(200));
+        assert_eq!(drain_button_presses(&rx), vec![PpssppButton::Cross]);
+
+        // Turning `auto_complete_text` off suppresses follow-up presses cleanly.
+        ui.config.auto_complete_text = false;
+        let t1 = t0 + Duration::from_secs(1);
+        let line3 = dlg_snap(0, 14, 30, false);
+        ui.on_synced_advance_at(line2, line3, true, t1);
+        assert_eq!(drain_button_presses(&rx), vec![PpssppButton::Cross]);
+        ui.flush_due_presses_at(t1 + Duration::from_secs(1));
+        assert!(drain_button_presses(&rx).is_empty());
     }
 }
