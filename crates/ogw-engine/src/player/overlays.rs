@@ -551,6 +551,7 @@ impl VnPlayerCore {
             5 => self.settings.auto_advance_delay_secs = 0.2 + t * 5.8,
             10 => self.settings.font_scale = 0.8 + t * 0.6,
             11 => self.settings.dialogue_box_opacity = 0.35 + t * 0.65,
+            19 => self.settings.scene_upscale_strength = t,
             _ => return false,
         }
         self.persist_settings();
@@ -643,6 +644,20 @@ impl VnPlayerCore {
             17 => {
                 let next = !self.settings.allow_loose_hd_packs;
                 self.set_allow_loose_hd_packs(next);
+                self.sync_audio_settings(audio);
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                return;
+            }
+            18 => {
+                let next = self.settings.scene_upscale_filter.cycle(dir as i32);
+                self.set_scene_upscale_filter(next);
+                self.sync_audio_settings(audio);
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                return;
+            }
+            19 => {
+                let next = (self.settings.scene_upscale_strength + d * 0.05).clamp(0.0, 1.0);
+                self.set_scene_upscale_strength(next);
                 self.sync_audio_settings(audio);
                 self.play_ui_sfx(UiSfxKind::Cursor, audio);
                 return;
@@ -1188,6 +1203,8 @@ impl VnPlayerCore {
             } else {
                 "OFF".to_string()
             },
+            s.scene_upscale_filter.label().to_string(),
+            format!("{}%", (s.scene_upscale_strength * 100.0).round() as u32),
         ];
 
         let rows = [
@@ -1316,6 +1333,20 @@ impl VnPlayerCore {
                 value_text: &vals[17],
                 bar_fill: None,
                 selected: self.settings_selected == 17,
+            },
+            SettingsRowView {
+                index: 18,
+                label: "Scene GPU Sharpen",
+                value_text: &vals[18],
+                bar_fill: None,
+                selected: self.settings_selected == 18,
+            },
+            SettingsRowView {
+                index: 19,
+                label: "Scene Sharpen Strength",
+                value_text: &vals[19],
+                bar_fill: Some(s.scene_upscale_strength),
+                selected: self.settings_selected == 19,
             },
         ];
 

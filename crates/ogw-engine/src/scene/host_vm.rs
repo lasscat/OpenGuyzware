@@ -1161,6 +1161,7 @@ impl VmHost for SceneHost {
                         .entry(slot)
                         .or_insert_with(|| StaticSpritePortrait::new(slot));
                     p.set_asset_with_layout(asset.path, asset.layers, asset.layout);
+                    p.logical_size = asset.logical_size;
                     // `(0x00, 0xFE)` preloads the sprite slot; `(0x00, 0xE7 sub=5)` displays it.
                 }
             }

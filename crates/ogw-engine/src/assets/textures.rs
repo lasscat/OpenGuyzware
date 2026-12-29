@@ -78,6 +78,13 @@ impl SceneAssetResolver {
         entry: &SeekmapEntry,
     ) -> Result<Option<ResolvedGimAsset>> {
         let raw = vfs.read_seekmap_entry(entry)?;
+        if is_png(&raw) {
+            let gim = decode_gim_or_png(&raw)?;
+            return Ok(Some(ResolvedGimAsset {
+                path: entry.path.clone(),
+                layers: Arc::new(vec![gim]),
+            }));
+        }
         let funi = FuniArchive::parse(&raw)
             .map_err(|e| EngineError::Runtime(format!(".funi {}: {e}", entry.path)))?;
         if funi
@@ -90,7 +97,7 @@ impl SceneAssetResolver {
         for (idx, sub) in funi.entries.iter().enumerate() {
             if sub.size > 0 && sub.kind == FuniEntryKind::Gim {
                 if let Some(sub_bytes) = funi.entry_bytes(idx) {
-                    let mut gim = decode_gim(sub_bytes)?;
+                    let mut gim = decode_gim_or_png(sub_bytes)?;
                     if let Some(cropped) = crop_padded_512_right_black_bar(&gim) {
                         gim = cropped;
                     }
@@ -127,7 +134,7 @@ impl SceneAssetResolver {
             return Ok(None);
         };
         let raw = vfs.read_seekmap_entry(&entry)?;
-        let gim = decode_gim(&raw)?;
+        let gim = decode_gim_or_png(&raw)?;
         let asset = ResolvedGimAsset {
             path: entry.path,
             layers: Arc::new(vec![gim]),
@@ -425,7 +432,10 @@ impl SceneAssetResolver {
             return Ok(cached.clone());
         }
         let raw = vfs.read_seekmap_entry(entry)?;
-        let layers = decode_gim_or_bundle(&entry.path, &raw)?;
+        let mut layers = decode_gim_or_bundle(&entry.path, &raw)?;
+        if !is_png(&raw) {
+            apply_layer_png_overrides(vfs, &entry.path, &mut layers);
+        }
         let asset = ResolvedGimAsset {
             path: entry.path.clone(),
             layers: Arc::new(layers),
@@ -566,6 +576,14 @@ impl SceneAssetResolver {
         if let Some(cached) = self.loose_gim_cache.get(&cache_key) {
             return Ok(Some(cached.clone()));
         }
+        if let Some((leaf, gim)) = try_read_cpk_override_png(vfs, "graph", clean) {
+            let asset = ResolvedGimAsset {
+                path: format!("GRAPH.CPK/{leaf}"),
+                layers: Arc::new(vec![gim]),
+            };
+            self.loose_gim_cache.insert(cache_key, asset.clone());
+            return Ok(Some(asset));
+        }
         if !vfs.umd().exists("PSP_GAME/USRDIR/GRAPH.CPK") {
             return Ok(None);
         }
@@ -580,7 +598,7 @@ impl SceneAssetResolver {
             let psp = maybe_crop_ano_fullscreen(&entry.file_name, psp)?;
             psp_tex_to_gim(psp, Some(entry.file_name.clone()))
         } else {
-            decode_gim(&raw)?
+            decode_gim_or_png(&raw)?
         };
         let asset = ResolvedGimAsset {
             path: format!("GRAPH.CPK/{}", entry.file_name),
@@ -604,6 +622,14 @@ impl SceneAssetResolver {
         if let Some(cached) = self.loose_gim_cache.get(&cache_key) {
             return Ok(Some(cached.clone()));
         }
+        if let Some((leaf, gim)) = try_read_cpk_override_png(vfs, "data_cpk", clean) {
+            let asset = ResolvedGimAsset {
+                path: format!("DATA.cpk/{leaf}"),
+                layers: Arc::new(vec![gim]),
+            };
+            self.loose_gim_cache.insert(cache_key, asset.clone());
+            return Ok(Some(asset));
+        }
         if !vfs.umd().exists("PSP_GAME/USRDIR/DATA.cpk") {
             return Ok(None);
         }
@@ -621,7 +647,7 @@ impl SceneAssetResolver {
             let sbd = SbdStrip::parse(&raw)?;
             sbd.decode_rgba()?
         } else {
-            decode_gim(&raw)?
+            decode_gim_or_png(&raw)?
         };
         let asset = ResolvedGimAsset {
             path: format!("DATA.cpk/{}", entry.file_name),
@@ -751,7 +777,7 @@ impl SceneAssetResolver {
                             if let Ok(tar_bytes) = cpk.read_entry_decompressed(&cpk_bytes, te) {
                                 if let Ok(tar) = TarArchive::parse(&tar_bytes) {
                                     if let Ok(gim_bytes) = tar.read_entry("title_bg.gim") {
-                                        if let Ok(gim) = decode_gim(gim_bytes) {
+                                        if let Ok(gim) = decode_gim_or_png(gim_bytes) {
                                             return Ok(Some(ResolvedGimAsset {
                                                 path: "DATA.cpk/TITLE_RESOURCE.TAR/title_bg.gim"
                                                     .to_string(),
@@ -1028,8 +1054,84 @@ pub(super) fn maybe_crop_ano_fullscreen(name: &str, tex: DecodedPspTex) -> Resul
     }
 }
 
-/// Decodes either a standalone GIM (raw or gzipped), a 13/22-slot nameless-GPDA bust-up bundle,
-/// or a GPDA-wrapped multi-layer GIM sprite bundle.
+/// Returns `true` if `bytes` begins with the 8-byte PNG signature.
+pub fn is_png(bytes: &[u8]) -> bool {
+    bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n"
+}
+
+/// Decodes either a PNG image (when `raw` starts with the PNG signature) or a Sony PSP GIM texture.
+pub fn decode_gim_or_png(raw: &[u8]) -> Result<DecodedGim> {
+    if is_png(raw) {
+        let img = ogw_gfx::decode_png_rgba(raw)?;
+        Ok(DecodedGim {
+            width: img.width,
+            height: img.height,
+            rgba: img.rgba,
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        })
+    } else {
+        Ok(decode_gim(raw)?)
+    }
+}
+
+/// Applies stacked loose `<stem>/layer_{idx:02}.png` or `<stem>_layer{idx}.png` overrides onto
+/// decoded bundle layers while preserving bundle metadata such as [`SpriteSheetLayout`].
+pub(super) fn apply_layer_png_overrides(
+    vfs: &MountedVfs,
+    virtual_path: &str,
+    layers: &mut [DecodedGim],
+) {
+    if !vfs.allow_png_overrides() {
+        return;
+    }
+    for (idx, layer) in layers.iter_mut().enumerate() {
+        if let Some(ov_path) = vfs.resolve_override_layer_png(virtual_path, idx) {
+            if let Ok(bytes) = std::fs::read(&ov_path) {
+                if let Ok(decoded) = decode_gim_or_png(&bytes) {
+                    *layer = decoded;
+                }
+            }
+        }
+    }
+}
+
+/// Checks for a loose `.png` override targeting an embedded CPK texture entry (`<prefix>/<stem>.png`
+/// or bare `<stem>.png`) when `allow_png_overrides` is enabled.
+pub(super) fn try_read_cpk_override_png(
+    vfs: &MountedVfs,
+    prefix: &str,
+    name: &str,
+) -> Option<(String, DecodedGim)> {
+    if !vfs.allow_png_overrides() {
+        return None;
+    }
+    let clean = name.trim().replace('\\', "/");
+    let leaf = clean.rsplit('/').next().unwrap_or(&clean);
+    let stem = ogw_vfs::strip_texture_extension(leaf)
+        .or_else(|| {
+            let low = leaf.to_ascii_lowercase();
+            if low.ends_with(".sup") || low.ends_with(".sbd") {
+                Some(&leaf[..leaf.len() - 4])
+            } else {
+                None
+            }
+        })
+        .unwrap_or(leaf);
+    if stem.is_empty() {
+        return None;
+    }
+    let ov_path = vfs
+        .resolve_override_png(&format!("{prefix}/{stem}"))
+        .or_else(|| vfs.resolve_override_png(stem))?;
+    let bytes = std::fs::read(&ov_path).ok()?;
+    let gim = decode_gim_or_png(&bytes).ok()?;
+    Some((leaf.to_string(), gim))
+}
+
+/// Decodes either a standalone GIM (raw or gzipped), a PNG override, a 13/22-slot nameless-GPDA
+/// bust-up bundle, or a GPDA-wrapped multi-layer GIM sprite bundle.
 pub fn decode_gim_or_bundle(label: &str, raw: &[u8]) -> Result<Vec<DecodedGim>> {
     Ok(decode_gim_bundle_with_layout(label, raw)?.0)
 }
@@ -1060,16 +1162,25 @@ fn parse_rect_list(text: &str) -> Vec<[f32; 4]> {
         .collect()
 }
 
-/// Crops a `512×512` background `.gim` (e.g. Gen 2.0b `MG_BG*.funi` textures) whose right
-/// margin (`482..512`, allowing 1–2 px bilinear edge bleed past `480`) and/or bottom margin
-/// (`274..512`) are solid near-black padding down to `480×512` or `480×272`.
+/// Crops a `512×512` (or proportional square multiple such as `1024×1024`) background texture
+/// (e.g. Gen 2.0b `MG_BG*.funi` textures) whose right margin (`482*k..512*k`, allowing 1–2 px
+/// bilinear edge bleed past `480*k`) and/or bottom margin (`274*k..512*k`) are solid near-black
+/// padding down to `480*k × 512*k` or `480*k × 272*k`.
 pub(crate) fn crop_padded_512_right_black_bar(src: &DecodedGim) -> Option<DecodedGim> {
-    if src.width != 512 || src.height != 512 || src.rgba.len() != 512 * 512 * 4 {
+    let w = src.width as usize;
+    if src.width != src.height || src.width < 512 || !src.width.is_multiple_of(512) {
         return None;
     }
-    let has_content_in_right_pad = (0..512usize).any(|y| {
-        let row_start = (y * 512 + 482) * 4;
-        let row_end = (y * 512 + 512) * 4;
+    if src.rgba.len() != w * w * 4 {
+        return None;
+    }
+    let k = w / 512;
+    let right_pad_x = 482 * k;
+    let content_w = 480 * k;
+    let bottom_pad_y = 274 * k;
+    let has_content_in_right_pad = (0..w).any(|y| {
+        let row_start = (y * w + right_pad_x) * 4;
+        let row_end = (y * w + w) * 4;
         src.rgba[row_start..row_end]
             .as_chunks::<4>()
             .0
@@ -1079,30 +1190,39 @@ pub(crate) fn crop_padded_512_right_black_bar(src: &DecodedGim) -> Option<Decode
     if has_content_in_right_pad {
         return None;
     }
-    let has_content_in_bottom_pad = (274..512usize).any(|y| {
-        let row_start = y * 512 * 4;
-        let row_end = (y * 512 + 480) * 4;
+    let has_content_in_bottom_pad = (bottom_pad_y..w).any(|y| {
+        let row_start = y * w * 4;
+        let row_end = (y * w + content_w) * 4;
         src.rgba[row_start..row_end]
             .as_chunks::<4>()
             .0
             .iter()
             .any(|px| px[0] > 4 || px[1] > 4 || px[2] > 4)
     });
-    let h = if has_content_in_bottom_pad { 512 } else { 272 };
-    Some(crop_gim(src, 0, 0, 480, h))
+    let h = if has_content_in_bottom_pad {
+        w
+    } else {
+        272 * k
+    };
+    Some(crop_gim(src, 0, 0, content_w as u32, h as u32))
 }
 
-/// Crops a `512×512` top-aligned Gen 1.0 background/CG texture whose bottom rows are 100%
-/// transparent padding (e.g. `cg001_0.gim` = `512×300`, `bg001_0.gim` = `512×405`).
-/// Returns `None` when the texture is not a padded `512×512` layer.
+/// Crops a `512×512` (or proportional square multiple such as `1024×1024`) top-aligned Gen 1.0
+/// background/CG texture whose bottom rows are 100% transparent padding (e.g. `cg001_0.gim` =
+/// `512×300`, `bg001_0.gim` = `512×405`). Returns `None` when the texture is not a padded square layer.
 pub(crate) fn crop_padded_512_top_layer(src: &DecodedGim) -> Option<DecodedGim> {
-    if src.width != 512 || src.height != 512 || src.rgba.len() != 512 * 512 * 4 {
+    let w = src.width as usize;
+    if src.width != src.height || src.width < 512 || !src.width.is_multiple_of(512) {
         return None;
     }
+    if src.rgba.len() != w * w * 4 {
+        return None;
+    }
+    let k = src.width / 512;
     let mut last_opaque_row: Option<u32> = None;
     for y in (0..src.height).rev() {
-        let row_start = (y as usize) * 512 * 4;
-        let row_end = row_start + 512 * 4;
+        let row_start = (y as usize) * w * 4;
+        let row_end = row_start + w * 4;
         if src.rgba[row_start..row_end]
             .as_chunks::<4>()
             .0
@@ -1114,8 +1234,8 @@ pub(crate) fn crop_padded_512_top_layer(src: &DecodedGim) -> Option<DecodedGim> 
         }
     }
     let h = last_opaque_row? + 1;
-    if (200..508).contains(&h) {
-        Some(crop_gim(src, 0, 0, 512, h))
+    if (200 * k..508 * k).contains(&h) {
+        Some(crop_gim(src, 0, 0, src.width, h))
     } else {
         None
     }
@@ -1189,10 +1309,12 @@ fn try_decode_layered_character_sprite(
         return Ok(None);
     }
     let base_dec = maybe_gunzip(base_raw)?;
-    if base_dec.len() < GIM_MAGIC.len() || &base_dec[0..GIM_MAGIC.len()] != GIM_MAGIC {
+    if !is_png(&base_dec)
+        && (base_dec.len() < GIM_MAGIC.len() || &base_dec[0..GIM_MAGIC.len()] != GIM_MAGIC)
+    {
         return Ok(None);
     }
-    let base_gim = decode_gim(&base_dec)?;
+    let base_gim = decode_gim_or_png(&base_dec)?;
     if base_gim.width < base_w || base_gim.height < base_h {
         return Ok(None);
     }
@@ -1213,10 +1335,12 @@ fn try_decode_layered_character_sprite(
             continue;
         }
         let sub_dec = maybe_gunzip(raw)?;
-        if sub_dec.len() < GIM_MAGIC.len() || &sub_dec[0..GIM_MAGIC.len()] != GIM_MAGIC {
+        if !is_png(&sub_dec)
+            && (sub_dec.len() < GIM_MAGIC.len() || &sub_dec[0..GIM_MAGIC.len()] != GIM_MAGIC)
+        {
             continue;
         }
-        let Ok(sheet) = decode_gim(&sub_dec) else {
+        let Ok(sheet) = decode_gim_or_png(&sub_dec) else {
             continue;
         };
         if sheet.width < min_sheet_w || sheet.height < min_sheet_h {
@@ -1270,7 +1394,13 @@ pub fn decode_gim_bundle_with_layout(
     label: &str,
     raw: &[u8],
 ) -> Result<(Vec<DecodedGim>, Option<Arc<SpriteSheetLayout>>)> {
+    if is_png(raw) {
+        return Ok((vec![decode_gim_or_png(raw)?], None));
+    }
     let dec = maybe_gunzip(raw)?;
+    if is_png(&dec) {
+        return Ok((vec![decode_gim_or_png(&dec)?], None));
+    }
     if GpdaArchive::is_gpda(&dec) {
         let bundle = GpdaArchive::parse(&dec)?;
         if let Some((layers, layout)) = try_decode_layered_character_sprite(&bundle)? {
@@ -1299,8 +1429,10 @@ pub fn decode_gim_bundle_with_layout(
                 continue;
             }
             let sub_dec = maybe_gunzip(sub_raw)?;
-            if sub_dec.len() >= GIM_MAGIC.len() && &sub_dec[0..GIM_MAGIC.len()] == GIM_MAGIC {
-                layers.push(decode_gim(&sub_dec)?);
+            if is_png(&sub_dec)
+                || (sub_dec.len() >= GIM_MAGIC.len() && &sub_dec[0..GIM_MAGIC.len()] == GIM_MAGIC)
+            {
+                layers.push(decode_gim_or_png(&sub_dec)?);
             } else if is_phyre(&sub_dec) {
                 layers.push(decode_phyre_texture_as_gim(&sub_dec)?);
             }
@@ -1311,10 +1443,8 @@ pub fn decode_gim_bundle_with_layout(
             )));
         }
         Ok((layers, None))
-    } else if is_phyre(&dec) {
-        Ok((vec![decode_phyre_texture_as_gim(&dec)?], None))
     } else {
-        Ok((vec![decode_gim(&dec)?], None))
+        Ok((vec![decode_gim_or_png(&dec)?], None))
     }
 }
 

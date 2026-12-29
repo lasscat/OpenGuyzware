@@ -29,6 +29,7 @@ impl SceneHost {
                         .entry(slot)
                         .or_insert_with(|| StaticSpritePortrait::new(slot));
                     entry.set_asset_with_layout(asset.path, asset.layers, asset.layout);
+                    entry.logical_size = asset.logical_size;
                 }
                 Ok(None) => {
                     self.missing(

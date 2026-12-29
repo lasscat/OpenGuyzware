@@ -324,7 +324,9 @@ impl VnPlayerCore {
         };
 
         if self.overlay_mode == PlayerOverlayMode::InGame {
-            let post_effect = self.runtime.state().build_post_effect_state();
+            let mut post_fx = self.runtime.state().build_post_effect_state();
+            post_fx.scene_upscale_filter = self.settings.scene_upscale_filter;
+            post_fx.scene_upscale_strength = self.settings.scene_upscale_strength;
             let capture_prev = self
                 .runtime
                 .host_mut()
@@ -348,7 +350,7 @@ impl VnPlayerCore {
                 camera,
                 &commands,
                 &ui_cmds,
-                post_effect,
+                post_fx,
                 capture_prev,
                 clear_color,
             );
@@ -557,7 +559,7 @@ impl VnPlayerCore {
                                     );
                                     let mut rect = bg_panel.rect_virtual();
                                     let uv = layer_source_uv(img);
-                                    if img.width == 512 && img.height == 272 {
+                                    if uv[2] < 0.999 {
                                         let cx = rect[0] + rect[2] * 0.5;
                                         rect[2] *= uv[2];
                                         rect[0] = cx - rect[2] * 0.5;

@@ -59,6 +59,12 @@ pub struct UserSettings {
     /// When `true` (default), allows loading loose HD UI replacement packs from override dirs.
     #[serde(default = "default_true")]
     pub allow_loose_hd_packs: bool,
+    /// Real-time GPU scene sharpening / upscaling filter (`Off`, `Cas`, `AnimeCrisp`).
+    #[serde(default)]
+    pub scene_upscale_filter: ogw_gfx::SceneUpscaleFilter,
+    /// Real-time GPU scene sharpening strength (`0.0..=1.0`, default `0.5`).
+    #[serde(default = "default_scene_upscale_strength")]
+    pub scene_upscale_strength: f32,
 }
 
 fn default_true() -> bool {
@@ -67,6 +73,10 @@ fn default_true() -> bool {
 
 fn default_ui_upscale_scale() -> u8 {
     2
+}
+
+fn default_scene_upscale_strength() -> f32 {
+    0.5
 }
 
 impl Default for UserSettings {
@@ -93,6 +103,8 @@ impl Default for UserSettings {
             ui_upscale_method: None,
             ui_upscale_scale: 2,
             allow_loose_hd_packs: true,
+            scene_upscale_filter: ogw_gfx::SceneUpscaleFilter::Off,
+            scene_upscale_strength: 0.5,
         }
     }
 }
@@ -111,6 +123,7 @@ impl UserSettings {
         self.font_scale = clamp_finite(self.font_scale, 0.8, 1.4, 1.0);
         self.dialogue_box_opacity = clamp_finite(self.dialogue_box_opacity, 0.35, 1.0, 1.0);
         self.ui_upscale_scale = self.ui_upscale_scale.clamp(1, 4);
+        self.scene_upscale_strength = clamp_finite(self.scene_upscale_strength, 0.0, 1.0, 0.5);
         if let Some(ref p) = self.custom_font_path {
             if p.trim().is_empty() {
                 self.custom_font_path = None;
@@ -327,5 +340,44 @@ mod tests {
             let decoded: UiUpscaleMethod = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded, method);
         }
+    }
+
+    #[test]
+    fn scene_upscale_settings_roundtrip_defaults_and_sanitization() {
+        use ogw_gfx::SceneUpscaleFilter;
+
+        // Older partial JSON falls back to Off / 0.5.
+        let partial = UserSettings::from_json(r#"{"master_volume": 0.5}"#).unwrap();
+        assert_eq!(partial.scene_upscale_filter, SceneUpscaleFilter::Off);
+        assert!((partial.scene_upscale_strength - 0.5).abs() < 1e-5);
+
+        // Full round-trip preserves filter and clamps strength.
+        let high = UserSettings {
+            scene_upscale_filter: SceneUpscaleFilter::AnimeCrisp,
+            scene_upscale_strength: 1.8,
+            ..Default::default()
+        };
+        let loaded_high = UserSettings::from_json(&high.to_json().unwrap()).unwrap();
+        assert_eq!(
+            loaded_high.scene_upscale_filter,
+            SceneUpscaleFilter::AnimeCrisp
+        );
+        assert!((loaded_high.scene_upscale_strength - 1.0).abs() < 1e-5);
+
+        let low = UserSettings {
+            scene_upscale_filter: SceneUpscaleFilter::Cas,
+            scene_upscale_strength: -0.4,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(low.scene_upscale_filter, SceneUpscaleFilter::Cas);
+        assert_eq!(low.scene_upscale_strength, 0.0);
+
+        let nan = UserSettings {
+            scene_upscale_strength: f32::NAN,
+            ..Default::default()
+        }
+        .sanitized();
+        assert!((nan.scene_upscale_strength - 0.5).abs() < 1e-5);
     }
 }

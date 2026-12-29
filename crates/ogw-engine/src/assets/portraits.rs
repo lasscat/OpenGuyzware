@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use ogw_gfx::{decode_gim, decode_psp_tex, BustUpBundle, DecodedGim, DecodedPspTex};
+use ogw_gfx::{decode_psp_tex, BustUpBundle, DecodedGim, DecodedPspTex};
 use ogw_live2d::{HitMask, LbdBundle, MocModel, MotionClip};
 use ogw_motionportrait::{
     AimScene, Fgeo2Geometry, FmdlModel, FmotClip, FsklSkeleton, FuniArchive, FuniEntryKind,
@@ -14,7 +14,10 @@ use ogw_vfs::{maybe_gunzip, CpkArchive, MountedVfs, SeekmapEntry};
 use crate::fingerprint::{EngineError, Result};
 use crate::portrait::{ExpressionFrameLayers, SpriteSheetLayout};
 
-use super::textures::{decode_gim_bundle_with_layout, maybe_crop_ano_fullscreen, psp_tex_to_gim};
+use super::textures::{
+    apply_layer_png_overrides, decode_gim_bundle_with_layout, decode_gim_or_png, is_png,
+    maybe_crop_ano_fullscreen, psp_tex_to_gim, try_read_cpk_override_png,
+};
 use super::{
     mp_bundle_name_for_model_id, DecodedTextureMap, MpBundleIndex, MpV1RigIndex, Resolved3dRig,
     ResolvedPortraitAsset, SceneAssetResolver,
@@ -90,7 +93,7 @@ impl SceneAssetResolver {
         let mut decoded_textures = HashMap::new();
         let mut load_tex = |fname: &str, usrdir_path: &str| -> Result<()> {
             let raw = vfs.read_virtual(usrdir_path)?;
-            let gim = Arc::new(decode_gim(&raw)?);
+            let gim = Arc::new(decode_gim_or_png(&raw)?);
             let gpu_key = format!("mp_v1/{}/{fname}", rig.variant);
             texture_keys.insert(fname.to_ascii_lowercase(), gpu_key.clone());
             if let Some(stem) = fname.to_ascii_lowercase().strip_suffix(".gim") {
@@ -327,7 +330,7 @@ impl SceneAssetResolver {
                     }
                 }
                 FuniEntryKind::Gim => {
-                    if let Ok(gim) = decode_gim(sub_bytes) {
+                    if let Ok(gim) = decode_gim_or_png(sub_bytes) {
                         let low = sub.name.to_ascii_lowercase();
                         let tstem = low.strip_suffix(".gim").unwrap_or(&low).to_string();
                         let gpu_key = format!("funi/{stem_prefix}/{tstem}");
@@ -582,7 +585,7 @@ impl SceneAssetResolver {
         for (fname, entry) in &bundle.texture_entries {
             let raw = vfs.read_seekmap_entry(entry)?;
             let dec = maybe_gunzip(&raw)?;
-            let gim = Arc::new(decode_gim(&dec)?);
+            let gim = Arc::new(decode_gim_or_png(&dec)?);
             let gpu_key = format!("mp/{}/{}", bundle.bundle_name, fname);
             texture_keys.insert(fname.clone(), gpu_key.clone());
             if let Some(stem) = fname.strip_suffix(".gim") {
@@ -730,7 +733,7 @@ impl SceneAssetResolver {
         };
         let raw = vfs.read_seekmap_entry(&entry)?;
         let dec = maybe_gunzip(&raw)?;
-        let gim = Arc::new(decode_gim(&dec)?);
+        let gim = Arc::new(decode_gim_or_png(&dec)?);
         self.rig_gim_cache.insert(key, Arc::clone(&gim));
         Ok(Some(gim))
     }
@@ -909,7 +912,7 @@ impl SceneAssetResolver {
         };
         let raw = vfs.read_seekmap_entry(&entry)?;
         let dec = maybe_gunzip(&raw)?;
-        let gim = Arc::new(decode_gim(&dec)?);
+        let gim = Arc::new(decode_gim_or_png(&dec)?);
         let pair = (entry.path, gim);
         self.live2d_texture_cache.insert(texture_id, pair.clone());
         Ok(Some(pair))
@@ -935,11 +938,24 @@ impl SceneAssetResolver {
             return Ok(None);
         };
         let raw = vfs.read_seekmap_entry(&entry)?;
-        let (layers, layout) = decode_gim_bundle_with_layout(&entry.path, &raw)?;
+        let overridden_with_png = is_png(&raw);
+        let (mut layers, layout) = decode_gim_bundle_with_layout(&entry.path, &raw)?;
+        if !overridden_with_png {
+            apply_layer_png_overrides(vfs, &entry.path, &mut layers);
+        }
+        let logical_size = if overridden_with_png && layout.is_none() {
+            vfs.read_seekmap_entry_from_archive(&entry)
+                .ok()
+                .and_then(|orig_raw| decode_gim_bundle_with_layout(&entry.path, &orig_raw).ok())
+                .and_then(|(orig_layers, _)| orig_layers.first().map(|l| [l.width, l.height]))
+        } else {
+            None
+        };
         let asset = ResolvedPortraitAsset {
             path: entry.path,
             layers: Arc::new(layers),
             layout,
+            logical_size,
         };
         self.portrait_bundle_cache.insert(idx, asset.clone());
         Ok(Some(asset))
@@ -982,6 +998,14 @@ impl SceneAssetResolver {
         if clean.is_empty() {
             return Ok(None);
         }
+        if let Some((leaf, gim)) = try_read_cpk_override_png(vfs, "graph", clean) {
+            return Ok(Some(ResolvedPortraitAsset {
+                path: format!("GRAPH.CPK/{leaf}"),
+                layers: Arc::new(vec![gim]),
+                layout: None,
+                logical_size: None,
+            }));
+        }
         if !vfs.umd().exists("PSP_GAME/USRDIR/GRAPH.CPK") {
             return Ok(None);
         }
@@ -1003,13 +1027,15 @@ impl SceneAssetResolver {
                 path: asset_path,
                 layers: Arc::new(vec![gim]),
                 layout: None,
+                logical_size: None,
             }));
         }
-        let gim = decode_gim(&raw)?;
+        let gim = decode_gim_or_png(&raw)?;
         Ok(Some(ResolvedPortraitAsset {
             path: asset_path,
             layers: Arc::new(vec![gim]),
             layout: None,
+            logical_size: None,
         }))
     }
 
@@ -1167,6 +1193,7 @@ pub fn build_ano_portrait_asset(
         path: asset_path,
         layers: Arc::new(layers),
         layout: Some(Arc::new(layout)),
+        logical_size: None,
     })
 }
 

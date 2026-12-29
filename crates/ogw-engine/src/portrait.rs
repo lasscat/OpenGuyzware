@@ -79,7 +79,7 @@ struct ComposedSpriteCache {
     image: Arc<DecodedGim>,
 }
 
-type CompositePlan = (Vec<(usize, i32, i32)>, u32, u32, [f32; 4]);
+type CompositePlan = (Vec<(usize, i32, i32, u32, u32)>, u32, u32, [f32; 4]);
 
 /// Static-sprite `PortraitActor` implementation backed by `image_charactor/*.gim` GPDA bundles
 /// (Toradora layered expression sheets, Gen 1.0 loose bust sprites, and fallback 2D sprites).
@@ -91,6 +91,8 @@ pub struct StaticSpritePortrait {
     pub layers: Option<Arc<Vec<DecodedGim>>>,
     /// Optional layered-sheet placement metadata (Toradora GPDA character bundles).
     pub layout: Option<Arc<SpriteSheetLayout>>,
+    /// Original native PSP pixel size `[width, height]` when a standalone HD PNG overrides a portrait.
+    pub logical_size: Option<[u32; 2]>,
     /// Virtual PSP X position (anchor center X in `480×272` space).
     pub x: f32,
     /// Virtual PSP Y position (top/anchor Y in `480×272` space).
@@ -153,6 +155,7 @@ impl StaticSpritePortrait {
             asset_path: None,
             layers: None,
             layout: None,
+            logical_size: None,
             x: PSP_VIRTUAL_WIDTH as f32 * 0.5,
             y: 0.0,
             scale: 1.0,
@@ -186,6 +189,7 @@ impl StaticSpritePortrait {
         self.asset_path = Some(path);
         self.layers = Some(layers);
         self.layout = None;
+        self.logical_size = None;
         self.composed_cache = None;
     }
 
@@ -199,6 +203,7 @@ impl StaticSpritePortrait {
         self.asset_path = Some(path);
         self.layers = Some(layers);
         self.layout = layout;
+        self.logical_size = None;
         self.composed_cache = None;
     }
 
@@ -314,11 +319,13 @@ impl StaticSpritePortrait {
     }
 
     /// Computes the destination rectangle `[x, y, w, h]` in virtual `480×272` PSP coordinates
-    /// for a sprite layer of `(img_w, img_h)` pixels.
+    /// for a sprite layer of `(img_w, img_h)` pixels, honoring [`Self::logical_size`] when a
+    /// standalone HD PNG replaces a native-resolution portrait.
     pub fn dest_rect_virtual(&self, img_w: u32, img_h: u32) -> [f32; 4] {
+        let (logical_w, logical_h) = self.logical_size.map_or((img_w, img_h), |[w, h]| (w, h));
         // Fit portraits cleanly inside the 480x272 virtual canvas while respecting `x`, `y`, and `scale`.
-        let w = img_w as f32 * self.scale;
-        let h = img_h as f32 * self.scale;
+        let w = logical_w as f32 * self.scale;
+        let h = logical_h as f32 * self.scale;
         let left = self.x - w * 0.5;
         // Anchor near bottom/y offset so large character bust sprites align cleanly above the bottom edge.
         let top = if h > PSP_VIRTUAL_HEIGHT as f32 {
@@ -466,32 +473,45 @@ impl StaticSpritePortrait {
             if !(cw > 1.0 && ch > 1.0 && self.scale > 0.0) {
                 return None;
             }
-            let canvas_w = cw.round().max(1.0) as u32;
-            let canvas_h = ch.round().max(1.0) as u32;
-            let mut placements = Vec::with_capacity(3);
-            placements.push((
-                0,
-                layout.base_rect[0].round() as i32,
-                layout.base_rect[1].round() as i32,
-            ));
+            let mut raw_placements = Vec::with_capacity(3);
+            raw_placements.push((0, layout.base_rect));
             let (face_layer, mouth_layer) = self.active_layout_overlay_layers(layout, layers.len());
             if let Some(face_layer) = face_layer {
-                placements.push((
-                    face_layer,
-                    layout.face_rect[0].round() as i32,
-                    layout.face_rect[1].round() as i32,
-                ));
+                raw_placements.push((face_layer, layout.face_rect));
             }
             if let Some(mouth_layer) = mouth_layer {
-                placements.push((
-                    mouth_layer,
-                    layout.mouth_rect[0].round() as i32,
-                    layout.mouth_rect[1].round() as i32,
-                ));
+                raw_placements.push((mouth_layer, layout.mouth_rect));
             }
-            if placements.len() < 2 {
+            if raw_placements.len() < 2 {
                 return None;
             }
+            let mut max_ratio = 1.0f32;
+            for &(idx, rect) in &raw_placements {
+                if let Some(layer) = layers.get(idx) {
+                    if rect[2] > 0.0 {
+                        max_ratio = max_ratio.max(layer.width as f32 / rect[2]);
+                    }
+                    if rect[3] > 0.0 {
+                        max_ratio = max_ratio.max(layer.height as f32 / rect[3]);
+                    }
+                }
+            }
+            let max_dim = cw.max(ch).max(1.0);
+            let scale_factor = max_ratio.min((4096.0 / max_dim).max(1.0));
+            let canvas_w = (cw * scale_factor).round().clamp(1.0, 4096.0) as u32;
+            let canvas_h = (ch * scale_factor).round().clamp(1.0, 4096.0) as u32;
+            let placements = raw_placements
+                .into_iter()
+                .map(|(idx, r)| {
+                    (
+                        idx,
+                        (r[0] * scale_factor).round() as i32,
+                        (r[1] * scale_factor).round() as i32,
+                        (r[2] * scale_factor).round().max(1.0) as u32,
+                        (r[3] * scale_factor).round().max(1.0) as u32,
+                    )
+                })
+                .collect();
             let w = cw * self.scale;
             let h = ch * self.scale;
             let dest_rect = [self.x - w * 0.5, self.y, w, h];
@@ -513,7 +533,10 @@ impl StaticSpritePortrait {
         }) {
             return None;
         }
-        let placements = active.into_iter().map(|idx| (idx, 0, 0)).collect();
+        let placements = active
+            .into_iter()
+            .map(|idx| (idx, 0, 0, base.width, base.height))
+            .collect();
         let dest_rect = self.dest_rect_virtual(base.width, base.height);
         Some((placements, base.width, base.height, dest_rect))
     }
@@ -522,7 +545,7 @@ impl StaticSpritePortrait {
     /// layers at full opacity, or `None` when this portrait has only a single active layer.
     pub fn composed_sprite_mut(&mut self) -> Option<ComposedPortraitSprite> {
         let (placements, canvas_w, canvas_h, dest_rect) = self.active_composite_plan()?;
-        let layer_indices: Vec<usize> = placements.iter().map(|&(idx, _, _)| idx).collect();
+        let layer_indices: Vec<usize> = placements.iter().map(|&(idx, _, _, _, _)| idx).collect();
         let image = if let Some(ref cached) = self.composed_cache {
             if cached.layer_indices == layer_indices {
                 Arc::clone(&cached.image)
@@ -566,7 +589,7 @@ impl StaticSpritePortrait {
     /// when fresh, or flattens on demand (used by software thumbnail capture).
     pub fn composed_sprite(&self) -> Option<ComposedPortraitSprite> {
         let (placements, canvas_w, canvas_h, dest_rect) = self.active_composite_plan()?;
-        let layer_indices: Vec<usize> = placements.iter().map(|&(idx, _, _)| idx).collect();
+        let layer_indices: Vec<usize> = placements.iter().map(|&(idx, _, _, _, _)| idx).collect();
         let image = if let Some(ref cached) = self.composed_cache {
             if cached.layer_indices == layer_indices {
                 Arc::clone(&cached.image)
@@ -635,7 +658,7 @@ fn format_composite_key_suffix(indices: &[usize]) -> String {
 
 fn compose_portrait_layers(
     layers: &[DecodedGim],
-    placements: &[(usize, i32, i32)],
+    placements: &[(usize, i32, i32, u32, u32)],
     canvas_w: u32,
     canvas_h: u32,
 ) -> DecodedGim {
@@ -643,23 +666,32 @@ fn compose_portrait_layers(
     let ch = canvas_h.max(1);
     let base_meta = placements
         .first()
-        .and_then(|&(idx, _, _)| layers.get(idx))
+        .and_then(|&(idx, _, _, _, _)| layers.get(idx))
         .unwrap_or(&layers[0]);
 
     let (mut rgba, start_idx) = match placements.first() {
-        Some(&(idx, 0, 0))
-            if layers.get(idx).is_some_and(|l| {
-                l.width == cw && l.height == ch && l.rgba.len() == (cw as usize) * (ch as usize) * 4
-            }) =>
+        Some(&(idx, 0, 0, dst_w, dst_h))
+            if dst_w == cw
+                && dst_h == ch
+                && layers.get(idx).is_some_and(|l| {
+                    l.width == cw
+                        && l.height == ch
+                        && l.rgba.len() == (cw as usize) * (ch as usize) * 4
+                }) =>
         {
             (layers[idx].rgba.clone(), 1)
         }
         _ => (vec![0u8; (cw as usize) * (ch as usize) * 4], 0),
     };
 
-    for &(idx, off_x, off_y) in &placements[start_idx..] {
+    for &(idx, off_x, off_y, dst_w, dst_h) in &placements[start_idx..] {
         if let Some(src) = layers.get(idx) {
-            alpha_blend_over(&mut rgba, cw, ch, src, off_x, off_y);
+            if src.width == dst_w && src.height == dst_h {
+                alpha_blend_over(&mut rgba, cw, ch, src, off_x, off_y);
+            } else {
+                let scaled = resize_gim_bilinear(src, dst_w, dst_h);
+                alpha_blend_over(&mut rgba, cw, ch, &scaled, off_x, off_y);
+            }
         }
     }
 
@@ -670,6 +702,71 @@ fn compose_portrait_layers(
         pixel_format: base_meta.pixel_format,
         swizzled: false,
         file_info: base_meta.file_info.clone(),
+    }
+}
+
+fn resize_gim_bilinear(src: &DecodedGim, dst_w: u32, dst_h: u32) -> DecodedGim {
+    let sw = src.width.max(1);
+    let sh = src.height.max(1);
+    let dw = dst_w.max(1);
+    let dh = dst_h.max(1);
+    if sw == dw && sh == dh {
+        return src.clone();
+    }
+    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    let sample = |x: u32, y: u32| -> [f32; 4] {
+        let cx = x.min(sw - 1) as usize;
+        let cy = y.min(sh - 1) as usize;
+        let i = (cy * (sw as usize) + cx) * 4;
+        if i + 3 >= src.rgba.len() {
+            return [0.0; 4];
+        }
+        let a = f32::from(src.rgba[i + 3]) / 255.0;
+        [
+            f32::from(src.rgba[i]) / 255.0 * a,
+            f32::from(src.rgba[i + 1]) / 255.0 * a,
+            f32::from(src.rgba[i + 2]) / 255.0 * a,
+            a,
+        ]
+    };
+    let scale_x = sw as f32 / dw as f32;
+    let scale_y = sh as f32 / dh as f32;
+    for dy in 0..dh {
+        let sy = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = sy.floor() as u32;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = sy - y0 as f32;
+        for dx in 0..dw {
+            let sx = ((dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = sx.floor() as u32;
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = sx - x0 as f32;
+            let p00 = sample(x0, y0);
+            let p10 = sample(x1, y0);
+            let p01 = sample(x0, y1);
+            let p11 = sample(x1, y1);
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+            let a = p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11;
+            let di = ((dy as usize) * (dw as usize) + (dx as usize)) * 4;
+            if a > f32::EPSILON {
+                for c in 0..3 {
+                    let pm = p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11;
+                    out[di + c] = ((pm / a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+                out[di + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    DecodedGim {
+        width: dw,
+        height: dh,
+        rgba: out,
+        pixel_format: src.pixel_format,
+        swizzled: false,
+        file_info: src.file_info.clone(),
     }
 }
 
@@ -1713,6 +1810,77 @@ mod tests {
         assert_eq!(c3.key_suffix, "c_0_1_3");
         assert!(!Arc::ptr_eq(&c1.image, &c3.image));
         assert_eq!(px(&c3.image, 3, 4), [240, 240, 0, 255]);
+    }
+
+    #[test]
+    fn scales_hd_layered_portrait_canvas_and_honors_logical_size() {
+        let solid = |w: u32, h: u32, px: [u8; 4]| DecodedGim {
+            width: w,
+            height: h,
+            rgba: px
+                .iter()
+                .copied()
+                .cycle()
+                .take((w * h * 4) as usize)
+                .collect(),
+            pixel_format: ogw_gfx::GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        // 2x HD base (16x16) + 2x HD face (8x8) + 1x SD mouth (2x2) against logical 8x8 layout.
+        let base_2x = solid(16, 16, [0, 0, 200, 255]);
+        let face_2x = solid(8, 8, [0, 200, 0, 255]);
+        let mouth_1x = solid(2, 2, [220, 40, 40, 255]);
+        let layers = Arc::new(vec![base_2x, face_2x, mouth_1x]);
+        let mut expression_layers = BTreeMap::new();
+        expression_layers.insert(
+            0,
+            ExpressionFrameLayers {
+                face: [1, 1, 1],
+                mouth: [2, 2, 2],
+            },
+        );
+        let layout = Arc::new(SpriteSheetLayout {
+            canvas_size: [8.0, 8.0],
+            base_rect: [0.0, 0.0, 8.0, 8.0],
+            face_rect: [2.0, 2.0, 4.0, 4.0],
+            mouth_rect: [3.0, 4.0, 2.0, 2.0],
+            expression_layers,
+            default_expression: 0,
+        });
+        let mut p = StaticSpritePortrait::new(1);
+        p.set_asset_with_layout("CH01".into(), layers, Some(layout));
+        p.set_position(240.0, 10.0);
+        p.set_scale_pct(100);
+        let composed = p.composed_sprite_mut().expect("HD layered compositing");
+        assert_eq!((composed.image.width, composed.image.height), (16, 16));
+        // Logical dest rect stays 8x8 in virtual coordinates despite 16x16 composite texture.
+        assert_eq!(composed.dest_rect, [236.0, 10.0, 8.0, 8.0]);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 16 + x) * 4;
+            [
+                composed.image.rgba[i],
+                composed.image.rgba[i + 1],
+                composed.image.rgba[i + 2],
+                composed.image.rgba[i + 3],
+            ]
+        };
+        assert_eq!(px(0, 0), [0, 0, 200, 255]);
+        assert_eq!(px(4, 4), [0, 200, 0, 255]);
+        // 1x SD mouth scaled to 4x4 at (6,8)..(10,12).
+        assert_eq!(px(6, 8), [220, 40, 40, 255]);
+        assert_eq!(px(9, 11), [220, 40, 40, 255]);
+
+        // Standalone HD portrait preserves logical_size in dest_rect_virtual.
+        let mut solo = StaticSpritePortrait::new(2);
+        solo.set_asset("CH00".into(), Arc::new(vec![solid(400, 600, [255; 4])]));
+        solo.logical_size = Some([200, 300]);
+        solo.set_position(240.0, 12.0);
+        solo.set_scale_pct(100);
+        assert_eq!(
+            solo.dest_rect_virtual(400, 600),
+            [140.0, -16.0, 200.0, 300.0]
+        );
     }
 
     #[test]

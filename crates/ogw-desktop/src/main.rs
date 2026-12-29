@@ -19,7 +19,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
 use ogw_engine::VnPlayerCore;
-use ogw_gfx::{UiUpscaleConfig, UiUpscaleMethod};
+use ogw_gfx::{SceneUpscaleFilter, UiUpscaleConfig, UiUpscaleMethod};
 use winit::event_loop::{ControlFlow, EventLoop};
 
 use crate::app::DesktopApp;
@@ -59,12 +59,41 @@ impl DesktopUiUpscaleMethod {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum DesktopSceneSharpenFilter {
+    Off,
+    Cas,
+    AnimeCrisp,
+}
+
+impl DesktopSceneSharpenFilter {
+    pub(crate) fn to_gfx(self) -> SceneUpscaleFilter {
+        match self {
+            Self::Off => SceneUpscaleFilter::Off,
+            Self::Cas => SceneUpscaleFilter::Cas,
+            Self::AnimeCrisp => SceneUpscaleFilter::AnimeCrisp,
+        }
+    }
+}
+
+fn parse_finite_f32(raw: &str) -> Result<f32, String> {
+    let value: f32 = raw
+        .parse()
+        .map_err(|_| format!("invalid floating-point value `{raw}`"))?;
+    if !value.is_finite() {
+        return Err(format!("value must be finite, got `{raw}`"));
+    }
+    Ok(value)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct UiLaunchOverrides {
     pub(crate) ui_mode: Option<DesktopUiMode>,
     pub(crate) ui_upscale: Option<DesktopUiUpscaleMethod>,
     pub(crate) ui_upscale_scale: Option<u8>,
     pub(crate) no_loose_hd_packs: bool,
+    pub(crate) scene_sharpen: Option<SceneUpscaleFilter>,
+    pub(crate) scene_sharpen_strength: Option<f32>,
 }
 
 impl UiLaunchOverrides {
@@ -74,6 +103,8 @@ impl UiLaunchOverrides {
             ui_upscale: args.ui_upscale,
             ui_upscale_scale: args.ui_upscale_scale,
             no_loose_hd_packs: args.no_loose_hd_packs,
+            scene_sharpen: args.scene_sharpen.map(DesktopSceneSharpenFilter::to_gfx),
+            scene_sharpen_strength: args.scene_sharpen_strength,
         }
     }
 
@@ -99,12 +130,35 @@ impl UiLaunchOverrides {
         Some(cfg.sanitized())
     }
 
+    pub(crate) fn resolve_scene_upscale(
+        self,
+        base_filter: SceneUpscaleFilter,
+        base_strength: f32,
+    ) -> Option<(SceneUpscaleFilter, f32)> {
+        if self.scene_sharpen.is_none() && self.scene_sharpen_strength.is_none() {
+            return None;
+        }
+        let filter = self.scene_sharpen.unwrap_or(base_filter);
+        let raw_strength = self.scene_sharpen_strength.unwrap_or(base_strength);
+        let strength = if raw_strength.is_finite() {
+            raw_strength.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        Some((filter, strength))
+    }
+
     pub(crate) fn apply_to(self, core: &mut VnPlayerCore) {
         if let Some(mode) = self.ui_mode {
             core.settings.modern_ui = mode.is_modern();
         }
         if let Some(cfg) = self.resolve_upscale_config(core.ui_upscale_config()) {
             core.apply_ui_upscale_config(cfg, false);
+        }
+        if let Some((filter, strength)) =
+            self.resolve_scene_upscale(core.scene_upscale_filter(), core.scene_upscale_strength())
+        {
+            core.apply_scene_upscale_settings(filter, strength, false);
         }
     }
 }
@@ -158,6 +212,14 @@ pub(crate) struct Args {
     /// Disable loading loose HD UI replacement packs (ui_hd/) for this launch
     #[arg(long = "no-loose-hd-packs")]
     pub(crate) no_loose_hd_packs: bool,
+
+    /// Launch override for GPU scene sharpening filter (does not overwrite settings.json)
+    #[arg(long = "scene-sharpen", value_enum)]
+    pub(crate) scene_sharpen: Option<DesktopSceneSharpenFilter>,
+
+    /// Launch override for GPU scene sharpening strength (0.0..=1.0; does not overwrite settings.json)
+    #[arg(long = "scene-sharpen-strength", value_parser = parse_finite_f32)]
+    pub(crate) scene_sharpen_strength: Option<f32>,
 
     /// Enable seekmap CRC-32/MPEG-2 verification on archive reads
     #[arg(long)]
@@ -313,6 +375,76 @@ mod tests {
                 method: UiUpscaleMethod::CrispAnime,
                 allow_loose_hd_packs: false,
             }
+        );
+    }
+
+    #[test]
+    fn parses_scene_sharpen_flags_and_resolves_overrides() {
+        let defaults = Args::try_parse_from(["ogw-desktop"]).unwrap();
+        let default_ov = UiLaunchOverrides::from_args(&defaults);
+        assert_eq!(default_ov.scene_sharpen, None);
+        assert_eq!(default_ov.scene_sharpen_strength, None);
+        assert_eq!(
+            default_ov.resolve_scene_upscale(SceneUpscaleFilter::Cas, 0.4),
+            None
+        );
+
+        for (flag_val, expected) in [
+            ("off", SceneUpscaleFilter::Off),
+            ("cas", SceneUpscaleFilter::Cas),
+            ("anime-crisp", SceneUpscaleFilter::AnimeCrisp),
+        ] {
+            let parsed = Args::try_parse_from([
+                "ogw-desktop",
+                "--scene-sharpen",
+                flag_val,
+                "--scene-sharpen-strength",
+                "0.75",
+            ])
+            .unwrap();
+            let ov = UiLaunchOverrides::from_args(&parsed);
+            assert_eq!(ov.scene_sharpen, Some(expected));
+            assert_eq!(ov.scene_sharpen_strength, Some(0.75));
+        }
+
+        assert!(Args::try_parse_from(["ogw-desktop", "--scene-sharpen-strength", "NaN"]).is_err());
+        assert!(Args::try_parse_from(["ogw-desktop", "--scene-sharpen-strength", "inf"]).is_err());
+
+        let filter_only = Args::try_parse_from(["ogw-desktop", "--scene-sharpen", "cas"]).unwrap();
+        assert_eq!(
+            UiLaunchOverrides::from_args(&filter_only)
+                .resolve_scene_upscale(SceneUpscaleFilter::Off, 0.35),
+            Some((SceneUpscaleFilter::Cas, 0.35))
+        );
+
+        let strength_only =
+            Args::try_parse_from(["ogw-desktop", "--scene-sharpen-strength", "1.4"]).unwrap();
+        assert_eq!(
+            UiLaunchOverrides::from_args(&strength_only)
+                .resolve_scene_upscale(SceneUpscaleFilter::AnimeCrisp, 0.5),
+            Some((SceneUpscaleFilter::AnimeCrisp, 1.0))
+        );
+
+        let non_finite_ov = UiLaunchOverrides {
+            scene_sharpen_strength: Some(f32::NAN),
+            ..Default::default()
+        };
+        assert_eq!(
+            non_finite_ov.resolve_scene_upscale(SceneUpscaleFilter::Cas, 0.8),
+            Some((SceneUpscaleFilter::Cas, 0.5))
+        );
+
+        let both = Args::try_parse_from([
+            "ogw-desktop",
+            "--scene-sharpen",
+            "anime-crisp",
+            "--scene-sharpen-strength",
+            "0.65",
+        ])
+        .unwrap();
+        assert_eq!(
+            UiLaunchOverrides::from_args(&both).resolve_scene_upscale(SceneUpscaleFilter::Off, 0.2),
+            Some((SceneUpscaleFilter::AnimeCrisp, 0.65))
         );
     }
 }

@@ -103,6 +103,7 @@ pub struct MultiDiscMount {
     logical_series_id: String,
     override_dirs: Vec<PathBuf>,
     verify_crc: bool,
+    allow_png_overrides: bool,
 }
 
 impl MultiDiscMount {
@@ -135,7 +136,7 @@ impl MultiDiscMount {
         let mut first_vfs: Option<MountedVfs> = None;
 
         for (idx, path) in paths.iter().enumerate() {
-            let mut vfs = open_configured_vfs(path, override_dirs, verify_crc)?;
+            let mut vfs = open_configured_vfs(path, override_dirs, verify_crc, true)?;
             let slot = inspect_disc_slot(&mut vfs, path, (idx + 1) as u8);
             slots.push(slot);
             if idx == 0 {
@@ -153,13 +154,19 @@ impl MultiDiscMount {
             logical_series_id,
             override_dirs: override_dirs.to_vec(),
             verify_crc,
+            allow_png_overrides: true,
         })
     }
 
     /// Dynamically attaches an additional disc (e.g. Disc 2 selected via Android SAF picker or UI).
     pub fn add_disc(&mut self, path: impl AsRef<Path>) -> Result<usize> {
         let path_buf = path.as_ref().to_path_buf();
-        let mut vfs = open_configured_vfs(&path_buf, &self.override_dirs, self.verify_crc)?;
+        let mut vfs = open_configured_vfs(
+            &path_buf,
+            &self.override_dirs,
+            self.verify_crc,
+            self.allow_png_overrides,
+        )?;
         let default_num = (self.slots.len() + 1) as u8;
         let slot = inspect_disc_slot(&mut vfs, &path_buf, default_num);
         self.slots.push(slot);
@@ -209,6 +216,17 @@ impl MultiDiscMount {
         self.verify_crc
     }
 
+    /// Enables or disables loose `.png` override aliasing on the active VFS and preserves
+    /// the setting across disc swaps.
+    pub fn set_allow_png_overrides(&mut self, enabled: bool) {
+        self.allow_png_overrides = enabled;
+        self.active_vfs.set_allow_png_overrides(enabled);
+    }
+
+    pub fn allow_png_overrides(&self) -> bool {
+        self.allow_png_overrides
+    }
+
     /// Hot-swaps the active `MountedVfs` to disc `index` (`0..disc_count()`).
     pub fn switch_disc(&mut self, index: usize) -> Result<&DiscSlot> {
         if index >= self.slots.len() {
@@ -221,7 +239,12 @@ impl MultiDiscMount {
             return Ok(&self.slots[self.active_index]);
         }
         let next_path = self.slots[index].path.clone();
-        let next_vfs = open_configured_vfs(&next_path, &self.override_dirs, self.verify_crc)?;
+        let next_vfs = open_configured_vfs(
+            &next_path,
+            &self.override_dirs,
+            self.verify_crc,
+            self.allow_png_overrides,
+        )?;
         self.active_vfs = next_vfs;
         self.active_index = index;
         Ok(&self.slots[self.active_index])
@@ -257,9 +280,11 @@ fn open_configured_vfs(
     path: &Path,
     override_dirs: &[PathBuf],
     verify_crc: bool,
+    allow_png_overrides: bool,
 ) -> Result<MountedVfs> {
     let mut vfs = MountedVfs::open_with_overrides(path, override_dirs)?;
     vfs.set_verify_crc(verify_crc);
+    vfs.set_allow_png_overrides(allow_png_overrides);
     Ok(vfs)
 }
 
@@ -519,6 +544,62 @@ mod tests {
         let solo_d2 = MultiDiscMount::open_single(&d2, &[], false).unwrap();
         assert_eq!(solo_d2.logical_series_id(), "NPJH-50568");
         assert_eq!(solo_d2.active_slot().disc_number, 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn allow_png_overrides_persists_across_disc_swaps() {
+        let base = std::env::temp_dir().join(format!(
+            "ogw_multidisc_png_ov_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let d1 = base.join("disc1");
+        let d2 = base.join("disc2");
+        let ov = base.join("overrides");
+        build_synthetic_disc(&d1, 1, b"DISC_ONE_PAYLOAD");
+        build_synthetic_disc(&d2, 2, b"DISC_TWO_PAYLOAD");
+        std::fs::create_dir_all(ov.join("image_bg")).unwrap();
+        std::fs::write(ov.join("image_bg/BG00A.png"), b"PNG_OVERRIDE").unwrap();
+
+        let mut mount = MultiDiscMount::open_discs(&[d1, d2], &[ov], false).unwrap();
+        assert!(mount.allow_png_overrides());
+        assert!(mount.active_vfs().allow_png_overrides());
+        assert!(mount
+            .active_vfs()
+            .resolve_override("image_bg/BG00A.gim")
+            .is_some());
+
+        mount.set_allow_png_overrides(false);
+        assert!(!mount.allow_png_overrides());
+        assert!(!mount.active_vfs().allow_png_overrides());
+        assert!(mount
+            .active_vfs()
+            .resolve_override("image_bg/BG00A.gim")
+            .is_none());
+
+        // Swap to Disc 2 and verify toggle persisted
+        mount.switch_next_disc().unwrap();
+        assert!(!mount.allow_png_overrides());
+        assert!(!mount.active_vfs().allow_png_overrides());
+        assert!(mount
+            .active_vfs()
+            .resolve_override("image_bg/BG00A.gim")
+            .is_none());
+
+        // Re-enable and swap back to Disc 1
+        mount.set_allow_png_overrides(true);
+        mount.switch_next_disc().unwrap();
+        assert!(mount.allow_png_overrides());
+        assert!(mount.active_vfs().allow_png_overrides());
+        assert!(mount
+            .active_vfs()
+            .resolve_override("image_bg/BG00A.gim")
+            .is_some());
 
         let _ = std::fs::remove_dir_all(&base);
     }

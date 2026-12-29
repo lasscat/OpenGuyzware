@@ -24,7 +24,10 @@ use ogw_gfx::{
 use ogw_vfs::MultiDiscMount;
 use serde::Deserialize;
 
-use crate::capture_cmd::{apply_cli_ui_upscale_args, CliUiMode, CliUiUpscaleMethod};
+use crate::capture_cmd::{
+    apply_cli_scene_sharpen_args, apply_cli_ui_upscale_args, CliSceneSharpenFilter, CliUiMode,
+    CliUiUpscaleMethod,
+};
 
 const SCREENSHOT_WIDTH: u32 = 960;
 const SCREENSHOT_HEIGHT: u32 = 544;
@@ -84,6 +87,12 @@ pub struct AuditArgs {
     /// Disable loading loose HD UI replacement packs from override directories
     #[arg(long = "no-loose-hd-packs")]
     pub no_loose_hd_packs: bool,
+    /// Real-time GPU scene sharpening filter (off, cas, anime-crisp)
+    #[arg(long = "scene-sharpen", value_enum)]
+    pub scene_sharpen: Option<CliSceneSharpenFilter>,
+    /// Real-time GPU scene sharpening strength (0.0..=1.0)
+    #[arg(long = "scene-sharpen-strength")]
+    pub scene_sharpen_strength: Option<f32>,
     /// Write an offline single-file review.html dashboard and fix-queue.md into --out-dir
     #[arg(long)]
     pub review_html: bool,
@@ -584,6 +593,7 @@ pub fn cmd_audit(args: AuditArgs) -> Result<(), Box<dyn std::error::Error>> {
             args.ui_upscale_scale,
             args.no_loose_hd_packs,
         );
+        apply_cli_scene_sharpen_args(&mut player, args.scene_sharpen, args.scene_sharpen_strength);
 
         // Reset compositor texture cache between distinct discs so texture keys don't collide.
         if let Some(ref mut cap) = capturer {
@@ -1397,6 +1407,62 @@ mod tests {
             "audit",
             "roms",
             "--ui-upscale",
+            "invalid",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parses_audit_scene_sharpen_flags() {
+        use crate::capture_cmd::CliSceneSharpenFilter;
+
+        assert_eq!(
+            CliSceneSharpenFilter::Off.to_gfx(),
+            ogw_gfx::SceneUpscaleFilter::Off
+        );
+        assert_eq!(
+            CliSceneSharpenFilter::Cas.to_gfx(),
+            ogw_gfx::SceneUpscaleFilter::Cas
+        );
+        assert_eq!(
+            CliSceneSharpenFilter::AnimeCrisp.to_gfx(),
+            ogw_gfx::SceneUpscaleFilter::AnimeCrisp
+        );
+
+        let default_cli = crate::Cli::try_parse_from(["ogw-cli", "audit", "roms"]).unwrap();
+        let crate::Commands::Audit(default_args) = default_cli.command else {
+            panic!("expected Audit subcommand");
+        };
+        assert_eq!(default_args.scene_sharpen, None);
+        assert_eq!(default_args.scene_sharpen_strength, None);
+
+        for (raw, expected) in [
+            ("off", CliSceneSharpenFilter::Off),
+            ("cas", CliSceneSharpenFilter::Cas),
+            ("anime-crisp", CliSceneSharpenFilter::AnimeCrisp),
+        ] {
+            let cli = crate::Cli::try_parse_from([
+                "ogw-cli",
+                "audit",
+                "roms",
+                "--scene-sharpen",
+                raw,
+                "--scene-sharpen-strength",
+                "0.6",
+            ])
+            .unwrap();
+            let crate::Commands::Audit(args) = cli.command else {
+                panic!("expected Audit subcommand");
+            };
+            assert_eq!(args.scene_sharpen, Some(expected));
+            assert_eq!(args.scene_sharpen_strength, Some(0.6));
+        }
+
+        assert!(crate::Cli::try_parse_from([
+            "ogw-cli",
+            "audit",
+            "roms",
+            "--scene-sharpen",
             "invalid",
         ])
         .is_err());

@@ -9,6 +9,7 @@ use ogw_vfs::{maybe_gunzip, GpdaArchive, MountedVfs};
 
 use crate::fingerprint::Result;
 
+use super::textures::decode_gim_or_png;
 use super::SceneAssetResolver;
 
 /// Attachment role inferred for one `.dae.phyre` mesh inside a Gen 3.0 model/stage bundle.
@@ -121,7 +122,7 @@ impl SceneAssetResolver {
         if !GpdaArchive::is_gpda(&dec_bundle) {
             return Ok(None);
         }
-        let bundle = decode_gen3_phyre_gpda_bundle(&norm, &dec_bundle, false)?;
+        let bundle = decode_gen3_phyre_gpda_bundle(vfs, &norm, &dec_bundle, false)?;
         let Some(bundle) = bundle else {
             return Ok(None);
         };
@@ -164,7 +165,7 @@ impl SceneAssetResolver {
         if !GpdaArchive::is_gpda(&dec_bundle) {
             return Ok(None);
         }
-        let bundle = decode_gen3_phyre_gpda_bundle(&norm, &dec_bundle, true)?;
+        let bundle = decode_gen3_phyre_gpda_bundle(vfs, &norm, &dec_bundle, true)?;
         let Some(bundle) = bundle else {
             return Ok(None);
         };
@@ -368,12 +369,35 @@ pub(super) fn match_gen3_texture_key(
         .map(|t| t.key.clone())
 }
 
+fn decode_phyre_tex_with_override(
+    vfs: &MountedVfs,
+    folder: &str,
+    bundle_norm: &str,
+    entry_name: &str,
+    dec: &[u8],
+) -> Option<DecodedGim> {
+    if let Some(tex_stem) = ogw_vfs::strip_texture_extension(entry_name) {
+        if let Some(ov_path) =
+            vfs.resolve_override_png(&format!("{folder}/{bundle_norm}/{tex_stem}"))
+        {
+            if let Ok(bytes) = std::fs::read(&ov_path) {
+                if let Ok(gim) = decode_gim_or_png(&bytes) {
+                    return Some(gim);
+                }
+            }
+        }
+    }
+    decode_phyre_texture_as_gim(dec).ok()
+}
+
 fn decode_gen3_phyre_gpda_bundle(
+    vfs: &MountedVfs,
     norm: &str,
     dec_bundle: &[u8],
     is_stage: bool,
 ) -> Result<Option<Gen3PhyreModelBundle>> {
     let gpda = GpdaArchive::parse(dec_bundle)?;
+    let folder = if is_stage { "stage" } else { "model" };
     let mut tex_entries: Vec<DecodedBundleTex> = Vec::new();
     let mut all_meshes: Vec<(String, Arc<PhyreMesh>)> = Vec::new();
 
@@ -385,7 +409,7 @@ fn decode_gen3_phyre_gpda_bundle(
         let dec = maybe_gunzip(payload)?;
         let name_low = e.name.to_ascii_lowercase();
         if name_low.ends_with(".dds.phyre") || name_low.ends_with(".tga.phyre") {
-            if let Ok(gim) = decode_phyre_texture_as_gim(&dec) {
+            if let Some(gim) = decode_phyre_tex_with_override(vfs, folder, norm, &e.name, &dec) {
                 let meta_len = dec.len().min(8192);
                 let header_low = String::from_utf8_lossy(&dec[..meta_len])
                     .replace('\\', "/")
@@ -406,7 +430,7 @@ fn decode_gen3_phyre_gpda_bundle(
                 }
             }
         } else if is_phyre(&dec) {
-            if let Ok(gim) = decode_phyre_texture_as_gim(&dec) {
+            if let Some(gim) = decode_phyre_tex_with_override(vfs, folder, norm, &e.name, &dec) {
                 let meta_len = dec.len().min(8192);
                 let header_low = String::from_utf8_lossy(&dec[..meta_len])
                     .replace('\\', "/")

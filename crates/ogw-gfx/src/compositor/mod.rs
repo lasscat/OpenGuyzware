@@ -7,8 +7,11 @@ mod tests;
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
+
 #[cfg(test)]
 use draw::{build_indexed_batches, build_render_steps, RenderStep};
+pub use pipelines::calculate_mip_levels;
 use pipelines::create_gpu_texture;
 pub use shaders::PostEffectUniforms;
 
@@ -187,6 +190,52 @@ pub enum ColorFilterKind {
     Flashback = 4,
 }
 
+/// Real-time GPU scene sharpening / upscaling post-filter applied during the post-effect pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneUpscaleFilter {
+    #[default]
+    Off,
+    /// Contrast-Adaptive Sharpening (CAS) tuned for upscaled 2D/3D VN scenes.
+    Cas,
+    /// Edge-guided anime linework & color-boundary crispness enhancement.
+    AnimeCrisp,
+}
+
+impl SceneUpscaleFilter {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Cas, Self::AnimeCrisp];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Cas => "CAS Sharpen",
+            Self::AnimeCrisp => "Anime Crisp",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Cas => "CAS",
+            Self::AnimeCrisp => "Crisp",
+        }
+    }
+
+    pub fn cycle(self, dir: i32) -> Self {
+        let idx = Self::ALL.iter().position(|&f| f == self).unwrap_or(0) as i32;
+        let next = (idx + dir).rem_euclid(Self::ALL.len() as i32) as usize;
+        Self::ALL[next]
+    }
+
+    pub fn as_uniform_id(self) -> f32 {
+        match self {
+            Self::Off => 0.0,
+            Self::Cas => 1.0,
+            Self::AnimeCrisp => 2.0,
+        }
+    }
+}
+
 /// Complete GPU transition & post-effect state passed to [`SceneCompositor`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PostEffectState {
@@ -206,6 +255,10 @@ pub struct PostEffectState {
     pub vignette_strength: f32,
     /// Screen-space camera shake offset in normalized viewport UV coordinates (`[-0.1, 0.1]`).
     pub shake_offset_uv: [f32; 2],
+    /// Real-time GPU scene sharpening / upscaling mode.
+    pub scene_upscale_filter: SceneUpscaleFilter,
+    /// Sharpening strength (`0.0..=1.0`).
+    pub scene_upscale_strength: f32,
 }
 
 impl Default for PostEffectState {
@@ -223,26 +276,31 @@ impl Default for PostEffectState {
             filter_tint: [1.0, 1.0, 1.0],
             vignette_strength: 0.0,
             shake_offset_uv: [0.0, 0.0],
+            scene_upscale_filter: SceneUpscaleFilter::Off,
+            scene_upscale_strength: 0.5,
         }
     }
 }
 
 impl PostEffectState {
-    /// Returns `true` when no transition, flash, shake, vignette, or color filter is active.
+    /// Returns `true` when no transition, flash, shake, vignette, color filter, or upscaler is active.
     pub fn is_identity(&self) -> bool {
         let transition_idle =
             self.transition_kind == TransitionKind::None || self.transition_progress >= 0.999;
         let filter_idle =
             self.filter_kind == ColorFilterKind::None || self.filter_strength <= 0.001;
+        let upscale_idle = self.scene_upscale_filter == SceneUpscaleFilter::Off
+            || self.scene_upscale_strength <= 0.001;
         transition_idle
             && filter_idle
+            && upscale_idle
             && self.flash_alpha <= 0.001
             && self.vignette_strength <= 0.001
             && self.shake_offset_uv[0].abs() <= 1e-5
             && self.shake_offset_uv[1].abs() <= 1e-5
     }
 
-    /// Packs the high-level effect state into the 80-byte WGSL uniform struct.
+    /// Packs the high-level effect state into the 96-byte WGSL uniform struct.
     pub fn to_uniforms(&self) -> PostEffectUniforms {
         let trans_kind = if self.transition_progress >= 0.999 {
             0.0
@@ -285,7 +343,12 @@ impl PostEffectState {
                 self.filter_tint[2].clamp(0.0, 2.0),
                 self.shake_offset_uv[0].clamp(-0.15, 0.15),
             ],
-            extra: [self.shake_offset_uv[1].clamp(-0.15, 0.15), 0.0, 0.0, 0.0],
+            extra: [
+                self.shake_offset_uv[1].clamp(-0.15, 0.15),
+                self.scene_upscale_filter.as_uniform_id(),
+                self.scene_upscale_strength.clamp(0.0, 1.0),
+                0.0,
+            ],
         }
     }
 }
@@ -632,6 +695,7 @@ pub struct SceneCompositor {
     pipeline_alphatest_3d: wgpu::RenderPipeline,
     pipeline_alphatest_3d_culled: wgpu::RenderPipeline,
     pipeline_post: wgpu::RenderPipeline,
+    mip_blit_pipeline: wgpu::RenderPipeline,
     post_bgl: wgpu::BindGroupLayout,
     post_uniform_buf: wgpu::Buffer,
     post_bind_group: Option<wgpu::BindGroup>,
@@ -678,6 +742,7 @@ impl SceneCompositor {
             height,
             rgba,
             wgpu::TextureFormat::Rgba8UnormSrgb,
+            Some(&self.mip_blit_pipeline),
         );
         self.cached_textures.insert(key.to_string(), entry);
     }
@@ -729,6 +794,7 @@ impl SceneCompositor {
             h,
             rgba,
             wgpu::TextureFormat::Rgba8UnormSrgb,
+            None,
         );
         self.cached_textures.insert(key.to_string(), entry);
     }
@@ -786,6 +852,7 @@ impl SceneCompositor {
                 height,
                 rgba,
                 wgpu::TextureFormat::Rgba8Unorm,
+                None,
             );
         }
     }

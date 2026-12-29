@@ -25,7 +25,9 @@ pub use phyre3d::{Gen3PhyreModelBundle, Gen3PhyreMotionBundle, Gen3PhyrePart, Ge
 pub use portraits::{build_ano_portrait_asset, infer_live2d_textures_for_model};
 #[allow(unused_imports)]
 pub(crate) use textures::{crop_padded_512_right_black_bar, crop_padded_512_top_layer};
-pub use textures::{decode_gim_bundle_with_layout, decode_gim_or_bundle};
+pub use textures::{
+    decode_gim_bundle_with_layout, decode_gim_or_bundle, decode_gim_or_png, is_png,
+};
 
 /// Indexed Gen 1.0 (*Suzumiya Haruhi no Yakusoku*) MotionPortrait v1 rig under
 /// `data/mp_<char>/<variant>/` paired with its `Common_*/` grayscale TGA depth maps and eye layers.
@@ -120,6 +122,8 @@ pub struct ResolvedPortraitAsset {
     pub path: String,
     pub layers: Arc<Vec<DecodedGim>>,
     pub layout: Option<Arc<SpriteSheetLayout>>,
+    /// Original native PSP pixel size `[width, height]` when a standalone loose PNG overrides a portrait.
+    pub logical_size: Option<[u32; 2]>,
 }
 
 /// Decoded audio track metadata (header-only, without decoding full PCM).
@@ -883,6 +887,18 @@ impl SceneAssetResolver {
     /// Lists available resident UI atlas names inside `first.dat/image_sharing`.
     pub fn ui_atlas_names(&self) -> &[String] {
         &self.first_dat_sharing_names
+    }
+
+    /// Clears all decoded texture caches so toggled loose `.png` overrides take effect immediately.
+    pub fn clear_texture_caches(&mut self) {
+        self.gim_cache.clear();
+        self.portrait_bundle_cache.clear();
+        self.loose_gim_cache.clear();
+        self.ui_cache.clear();
+        self.live2d_texture_cache.clear();
+        self.rig_gim_cache.clear();
+        self.gen3_model_cache.clear();
+        self.gen3_stage_cache.clear();
     }
 
     pub fn generation(&self) -> EngineGeneration {

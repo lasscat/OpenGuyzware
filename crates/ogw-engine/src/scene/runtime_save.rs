@@ -539,6 +539,7 @@ impl SceneRuntime {
                                 result,
                             ) {
                                 p.set_asset_with_layout(asset.path, asset.layers, asset.layout);
+                                p.logical_size = asset.logical_size;
                             }
                         }
                     }
@@ -613,6 +614,7 @@ impl SceneRuntime {
                         result,
                     ) {
                         p.set_asset_with_layout(asset.path, asset.layers, asset.layout);
+                        p.logical_size = asset.logical_size;
                     }
                     self.host.state.portraits.insert(saved_p.slot, p);
                 }

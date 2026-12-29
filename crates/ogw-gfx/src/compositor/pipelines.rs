@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
 use super::shaders::{
-    CompositorVertex, PostEffectUniforms, COMPOSITOR_SHADER_WGSL, POST_EFFECT_SHADER_WGSL,
+    CompositorVertex, PostEffectUniforms, COMPOSITOR_SHADER_WGSL, MIP_BLIT_SHADER_WGSL,
+    POST_EFFECT_SHADER_WGSL,
 };
 use super::{DepthAttachment, GpuTextureEntry, OffscreenSceneTarget, SceneCompositor};
 
@@ -212,6 +213,39 @@ impl SceneCompositor {
             Some(wgpu::Face::Back),
         );
 
+        let mip_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ogw-gfx-mip-blit-shader"),
+            source: wgpu::ShaderSource::Wgsl(MIP_BLIT_SHADER_WGSL.into()),
+        });
+        let mip_blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ogw-gfx-pipeline-mip-blit"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &mip_shader,
+                entry_point: Some("vs_mip"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &mip_shader,
+                entry_point: Some("fs_mip"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let sampler_linear = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ogw-gfx-linear-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -219,7 +253,7 @@ impl SceneCompositor {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
         let sampler_repeat = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -229,7 +263,7 @@ impl SceneCompositor {
             address_mode_w: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
 
@@ -244,6 +278,7 @@ impl SceneCompositor {
             1,
             &[255, 255, 255, 255],
             wgpu::TextureFormat::Rgba8UnormSrgb,
+            None,
         );
         let glyph_tex = create_gpu_texture(
             device,
@@ -256,6 +291,7 @@ impl SceneCompositor {
             1,
             &[0, 0, 0, 0],
             wgpu::TextureFormat::Rgba8Unorm,
+            None,
         );
 
         let initial_vcap = 4096usize;
@@ -375,6 +411,7 @@ impl SceneCompositor {
             pipeline_alphatest_3d,
             pipeline_alphatest_3d_culled,
             pipeline_post,
+            mip_blit_pipeline,
             post_bgl,
             post_uniform_buf,
             post_bind_group: None,
@@ -639,6 +676,15 @@ fn create_blend_pipeline(
     })
 }
 
+/// Returns the full mipmap chain length for a 2D texture of `(width, height)`.
+pub fn calculate_mip_levels(width: u32, height: u32) -> u32 {
+    if width <= 1 && height <= 1 {
+        1
+    } else {
+        32 - width.max(height).leading_zeros()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn create_gpu_texture(
     device: &wgpu::Device,
@@ -651,6 +697,7 @@ pub(super) fn create_gpu_texture(
     height: u32,
     rgba: &[u8],
     format: wgpu::TextureFormat,
+    mip_blit_pipeline: Option<&wgpu::RenderPipeline>,
 ) -> GpuTextureEntry {
     let w = width.max(1);
     let h = height.max(1);
@@ -659,14 +706,30 @@ pub(super) fn create_gpu_texture(
         height: h,
         depth_or_array_layers: 1,
     };
+    let mip_level_count =
+        if mip_blit_pipeline.is_some() && format == wgpu::TextureFormat::Rgba8UnormSrgb {
+            calculate_mip_levels(w, h)
+        } else {
+            1
+        };
+    let generate_mips = mip_blit_pipeline.is_some()
+        && format == wgpu::TextureFormat::Rgba8UnormSrgb
+        && mip_level_count > 1;
+    let usage = if generate_mips {
+        wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::RENDER_ATTACHMENT
+    } else {
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
+    };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: extent,
-        mip_level_count: 1,
+        mip_level_count,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage,
         view_formats: &[],
     });
     queue.write_texture(
@@ -684,6 +747,67 @@ pub(super) fn create_gpu_texture(
         },
         extent,
     );
+    if let (true, Some(mip_pipeline)) = (generate_mips, mip_blit_pipeline) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ogw-gfx-mipgen-encoder"),
+        });
+        for mip in 1..mip_level_count {
+            let src_view = texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("ogw-gfx-mipgen-src"),
+                format: Some(format),
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                aspect: wgpu::TextureAspect::All,
+                base_mip_level: mip - 1,
+                mip_level_count: Some(1),
+                base_array_layer: 0,
+                array_layer_count: None,
+                ..Default::default()
+            });
+            let dst_view = texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("ogw-gfx-mipgen-dst"),
+                format: Some(format),
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                aspect: wgpu::TextureAspect::All,
+                base_mip_level: mip,
+                mip_level_count: Some(1),
+                base_array_layer: 0,
+                array_layer_count: None,
+                ..Default::default()
+            });
+            let mip_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ogw-gfx-mipgen-bg"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&src_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(sampler_clamp),
+                    },
+                ],
+            });
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ogw-gfx-mipgen-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &dst_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+            rpass.set_pipeline(mip_pipeline);
+            rpass.set_bind_group(0, &mip_bg, &[]);
+            rpass.draw(0..3, 0..1);
+        }
+        queue.submit(Some(encoder.finish()));
+    }
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some(label),

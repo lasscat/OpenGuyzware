@@ -300,6 +300,7 @@ impl SceneState {
             filter_tint: self.color_grading.tint_rgb,
             vignette_strength: vignette,
             shake_offset_uv: shake_uv,
+            ..Default::default()
         }
     }
 }

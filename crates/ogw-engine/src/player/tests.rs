@@ -1592,7 +1592,7 @@ fn legacy_vs_modern_ui_mode_defaults_settings_row_14_and_persists() {
     let mut audio = NullAudioBackend::default();
 
     // 1. Default mode is Legacy (Native Game UI) with a resolved UI skin.
-    assert_eq!(SETTINGS_ROW_COUNT, 18);
+    assert_eq!(SETTINGS_ROW_COUNT, 20);
     assert!(!core.is_modern_ui());
     assert!(!core.settings.modern_ui);
     assert!(core.resolved_ui_skin.is_some());
@@ -1686,11 +1686,17 @@ fn settings_rows_15_16_17_update_ui_upscale_persist_and_mark_skin_dirty() {
     core.ui_skin_textures_uploaded = true;
     core.compositor_cache_dirty = false;
 
-    // Row 17 (wrap up once from row 0): Loose HD UI Packs ON -> OFF
+    // Row 17 (wrap up 3 times from row 0: 0 -> 19 -> 18 -> 17): Loose HD UI Packs ON -> OFF
+    core.handle_action(PlayerAction::NavigateUp, &mut audio);
+    assert_eq!(core.settings_selected, 19);
+    core.handle_action(PlayerAction::NavigateUp, &mut audio);
+    assert_eq!(core.settings_selected, 18);
     core.handle_action(PlayerAction::NavigateUp, &mut audio);
     assert_eq!(core.settings_selected, 17);
+    assert!(core.runtime.host().vfs().allow_png_overrides());
     core.handle_action(PlayerAction::Advance, &mut audio);
     assert!(!core.settings.allow_loose_hd_packs);
+    assert!(!core.runtime.host().vfs().allow_png_overrides());
     assert!(core.compositor_cache_dirty);
     assert!(!core.ui_skin_textures_uploaded);
     assert!(
@@ -1773,6 +1779,77 @@ fn settings_rows_15_16_17_update_ui_upscale_persist_and_mark_skin_dirty() {
     );
     assert_eq!(core2.settings.ui_upscale_scale, 3);
     assert!(core2.settings.allow_loose_hd_packs);
+    assert!(core2.runtime.host().vfs().allow_png_overrides());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn settings_rows_18_19_update_scene_upscale_persist_and_propagate_post_fx() {
+    use ogw_gfx::SceneUpscaleFilter;
+
+    let base = std::env::temp_dir().join(format!(
+        "ogw_scene_upscale_settings_test_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let disc = base.join("disc");
+    let save_dir = base.join("saves");
+    build_m7_synthetic_disc(&disc);
+
+    let mount = MultiDiscMount::open_discs(std::slice::from_ref(&disc), &[], false).unwrap();
+    let mut core = VnPlayerCore::open(mount, None, Some(&save_dir), false).unwrap();
+    let mut audio = NullAudioBackend::default();
+
+    assert_eq!(core.scene_upscale_filter(), SceneUpscaleFilter::Off);
+    assert!((core.scene_upscale_strength() - 0.5).abs() < 1e-5);
+
+    core.open_settings(PlayerOverlayMode::InGame);
+    // Wrap up once -> row 19 (Scene Sharpen Strength)
+    core.handle_action(PlayerAction::NavigateUp, &mut audio);
+    assert_eq!(core.settings_selected, 19);
+    core.handle_action(PlayerAction::NavigateRight, &mut audio);
+    assert!((core.scene_upscale_strength() - 0.55).abs() < 1e-4);
+    assert!(core.set_settings_slider_from_virtual_x(19, 224.0 + 136.0 * 0.8, &mut audio));
+    assert!((core.scene_upscale_strength() - 0.8).abs() < 1e-3);
+
+    // Row 18: Scene GPU Sharpen Off -> Cas -> AnimeCrisp -> Off
+    core.handle_action(PlayerAction::NavigateUp, &mut audio);
+    assert_eq!(core.settings_selected, 18);
+    assert!(!core.set_settings_slider_from_virtual_x(18, 280.0, &mut audio));
+    core.handle_action(PlayerAction::NavigateRight, &mut audio);
+    assert_eq!(core.scene_upscale_filter(), SceneUpscaleFilter::Cas);
+    core.handle_action(PlayerAction::Advance, &mut audio);
+    assert_eq!(core.scene_upscale_filter(), SceneUpscaleFilter::AnimeCrisp);
+
+    let persisted = core.save_manager.load_or_default_settings();
+    assert_eq!(
+        persisted.scene_upscale_filter,
+        SceneUpscaleFilter::AnimeCrisp
+    );
+    assert!((persisted.scene_upscale_strength - 0.8).abs() < 1e-3);
+
+    // Verify PostEffectState wiring preserves defaults and receives settings values.
+    let mut post_fx = core.runtime.state().build_post_effect_state();
+    assert_eq!(post_fx.scene_upscale_filter, SceneUpscaleFilter::Off);
+    post_fx.scene_upscale_filter = core.settings.scene_upscale_filter;
+    post_fx.scene_upscale_strength = core.settings.scene_upscale_strength;
+    assert_eq!(post_fx.scene_upscale_filter, SceneUpscaleFilter::AnimeCrisp);
+    assert!((post_fx.scene_upscale_strength - 0.8).abs() < 1e-3);
+
+    // Non-persisting CLI launch override updates active settings without overwriting settings.json.
+    core.apply_scene_upscale_settings(SceneUpscaleFilter::Cas, 0.35, false);
+    assert_eq!(core.scene_upscale_filter(), SceneUpscaleFilter::Cas);
+    assert!((core.scene_upscale_strength() - 0.35).abs() < 1e-5);
+    assert_eq!(
+        core.save_manager
+            .load_or_default_settings()
+            .scene_upscale_filter,
+        SceneUpscaleFilter::AnimeCrisp
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }

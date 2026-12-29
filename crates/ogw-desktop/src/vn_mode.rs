@@ -5,7 +5,7 @@ use ogw_engine::{
     compose_side_by_side_comparison_png, write_human_flag_bundle_with_reference, HumanFlagCategory,
     HumanFlagSeverity, PlayerAction, PlayerOverlayMode, RuntimeBlock, SaveSnapshot,
 };
-use ogw_gfx::{UiUpscaleConfig, UiUpscaleMethod};
+use ogw_gfx::{SceneUpscaleFilter, UiUpscaleConfig, UiUpscaleMethod};
 
 use crate::app::{AppMode, DesktopApp};
 use crate::diagnostics;
@@ -15,11 +15,16 @@ use crate::pmf_player::{ENDING_OVERLAY_REF_HEIGHT, ENDING_OVERLAY_REF_WIDTH};
 use crate::ppsspp::{render_ppsspp_panel, sync_dialogue_snapshot, PpssppUiAction};
 use crate::reports_ui::{render_reports_window, ReportsUiAction};
 
-fn ui_tex_badge_label(cfg: &UiUpscaleConfig) -> String {
-    match cfg.method {
-        UiUpscaleMethod::None => "Tex: 1x ▾".to_string(),
-        UiUpscaleMethod::ExternalHdPack => "Tex: HDPack ▾".to_string(),
-        other => format!("Tex: {} {}x ▾", other.short_label(), cfg.target_scale),
+fn ui_tex_badge_label(cfg: &UiUpscaleConfig, scene_filter: SceneUpscaleFilter) -> String {
+    let base = match cfg.method {
+        UiUpscaleMethod::None => "Tex: 1x".to_string(),
+        UiUpscaleMethod::ExternalHdPack => "Tex: HDPack".to_string(),
+        other => format!("Tex: {} {}x", other.short_label(), cfg.target_scale),
+    };
+    if scene_filter == SceneUpscaleFilter::Off {
+        format!("{base} ▾")
+    } else {
+        format!("{base}+{} ▾", scene_filter.short_label())
     }
 }
 
@@ -286,11 +291,13 @@ impl DesktopApp {
                         vn.core.set_modern_ui(!modern_ui);
                     }
                     let upscale_cfg = vn.core.ui_upscale_config();
-                    let tex_label = ui_tex_badge_label(&upscale_cfg);
+                    let scene_filter = vn.core.scene_upscale_filter();
+                    let scene_strength = vn.core.scene_upscale_strength();
+                    let tex_label = ui_tex_badge_label(&upscale_cfg, scene_filter);
                     let tex_hover = if modern_ui {
-                        "Legacy UI texture upscaling & loose HD pack options (applies to Legacy / Native UI mode)"
+                        "UI texture upscaling (Legacy mode), GPU scene sharpening & loose HD pack options"
                     } else {
-                        "Legacy UI texture upscaling & loose HD pack options"
+                        "UI texture upscaling, GPU scene sharpening & loose HD pack options"
                     };
                     ui.menu_button(tex_label, |ui| {
                         ui.label(RichText::new("Legacy UI Texture Upscaling").strong());
@@ -327,10 +334,31 @@ impl DesktopApp {
                         ui.separator();
                         let mut allow_loose = upscale_cfg.allow_loose_hd_packs;
                         if ui
-                            .checkbox(&mut allow_loose, "Allow Loose HD Packs (ui_hd/)")
+                            .checkbox(&mut allow_loose, "Allow Loose HD Packs (ui_hd/ & scene)")
                             .changed()
                         {
                             vn.core.set_allow_loose_hd_packs(allow_loose);
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Scene GPU Sharpen").strong());
+                        for filter in SceneUpscaleFilter::ALL {
+                            if ui
+                                .selectable_label(scene_filter == filter, filter.label())
+                                .clicked()
+                            {
+                                vn.core.set_scene_upscale_filter(filter);
+                            }
+                        }
+                        let mut strength = scene_strength;
+                        let strength_resp = ui.add(
+                            egui::Slider::new(&mut strength, 0.0..=1.0)
+                                .text("Strength")
+                                .custom_formatter(|v, _| {
+                                    format!("{}%", (v * 100.0).round() as u32)
+                                }),
+                        );
+                        if strength_resp.changed() {
+                            vn.core.set_scene_upscale_strength(strength);
                         }
                     })
                     .response
@@ -1423,5 +1451,49 @@ impl DesktopApp {
                 self.switch_mode(AppMode::Library);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_tex_badge_label_with_optional_scene_sharpen_suffix() {
+        let base_auto = UiUpscaleConfig {
+            enabled: true,
+            target_scale: 2,
+            method: UiUpscaleMethod::Auto,
+            allow_loose_hd_packs: true,
+        };
+        let base_off = UiUpscaleConfig {
+            enabled: false,
+            target_scale: 2,
+            method: UiUpscaleMethod::None,
+            allow_loose_hd_packs: true,
+        };
+        let base_pack = UiUpscaleConfig {
+            enabled: true,
+            target_scale: 3,
+            method: UiUpscaleMethod::ExternalHdPack,
+            allow_loose_hd_packs: true,
+        };
+
+        assert_eq!(
+            ui_tex_badge_label(&base_auto, SceneUpscaleFilter::Off),
+            "Tex: Auto 2x ▾"
+        );
+        assert_eq!(
+            ui_tex_badge_label(&base_auto, SceneUpscaleFilter::Cas),
+            "Tex: Auto 2x+CAS ▾"
+        );
+        assert_eq!(
+            ui_tex_badge_label(&base_off, SceneUpscaleFilter::AnimeCrisp),
+            "Tex: 1x+Crisp ▾"
+        );
+        assert_eq!(
+            ui_tex_badge_label(&base_pack, SceneUpscaleFilter::Cas),
+            "Tex: HDPack+CAS ▾"
+        );
     }
 }

@@ -76,7 +76,7 @@ pub const SAVE_SLOT_COUNT: usize = 11;
 /// Total Save/Load overlay rows (`0` = Quick Save, `1..=11` = numbered slots `1..=11`).
 pub const SAVE_TOTAL_ROWS: usize = SAVE_SLOT_COUNT + 1;
 
-const SETTINGS_ROW_COUNT: usize = 18;
+const SETTINGS_ROW_COUNT: usize = 20;
 
 /// Destructive or session-switching action awaiting user confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,6 +399,7 @@ impl VnPlayerCore {
         let settings = save_manager.load_or_default_settings();
         runtime.apply_system_save(&system_save);
         runtime.apply_settings(&settings);
+        runtime.set_allow_png_overrides(settings.allow_loose_hd_packs);
 
         let font = JapaneseFont::load_preferred_with_style(
             settings.custom_font_path.as_deref().map(Path::new),
@@ -631,11 +632,13 @@ impl VnPlayerCore {
         });
     }
 
-    /// Enables or disables loading loose HD UI replacement packs from override dirs,
-    /// reloads the UI skin, and persists settings.
+    /// Enables or disables loading loose HD UI and scene PNG replacement packs from override dirs,
+    /// reloads the UI skin, clears texture caches when toggled, and persists settings.
     pub fn set_allow_loose_hd_packs(&mut self, allow: bool) {
         self.settings.allow_loose_hd_packs = allow;
+        self.runtime.set_allow_png_overrides(allow);
         self.reload_ui_skin();
+        self.compositor_cache_dirty = true;
         self.persist_settings();
         self.notify(if allow {
             "Loose HD UI Packs: ON"
@@ -644,8 +647,8 @@ impl VnPlayerCore {
         });
     }
 
-    /// Applies a full [`ogw_gfx::UiUpscaleConfig`] snapshot, reloading the UI skin and
-    /// optionally persisting to `settings.json`.
+    /// Applies a full [`ogw_gfx::UiUpscaleConfig`] snapshot, syncing loose PNG overrides,
+    /// reloading the UI skin, and optionally persisting to `settings.json`.
     pub fn apply_ui_upscale_config(&mut self, cfg: ogw_gfx::UiUpscaleConfig, persist: bool) {
         let sanitized = cfg.sanitized();
         let method = if sanitized.enabled {
@@ -656,7 +659,61 @@ impl VnPlayerCore {
         self.settings.set_ui_upscale_method(method);
         self.settings.ui_upscale_scale = sanitized.target_scale;
         self.settings.allow_loose_hd_packs = sanitized.allow_loose_hd_packs;
+        self.runtime
+            .set_allow_png_overrides(sanitized.allow_loose_hd_packs);
         self.reload_ui_skin();
+        self.compositor_cache_dirty = true;
+        if persist {
+            self.persist_settings();
+        }
+    }
+
+    /// Returns the active GPU scene sharpening / upscaling filter.
+    pub fn scene_upscale_filter(&self) -> ogw_gfx::SceneUpscaleFilter {
+        self.settings.scene_upscale_filter
+    }
+
+    /// Returns the active GPU scene sharpening strength (`0.0..=1.0`).
+    pub fn scene_upscale_strength(&self) -> f32 {
+        self.settings.scene_upscale_strength
+    }
+
+    /// Sets the GPU scene sharpening / upscaling filter, persists settings, and shows a toast.
+    pub fn set_scene_upscale_filter(&mut self, filter: ogw_gfx::SceneUpscaleFilter) {
+        self.settings.scene_upscale_filter = filter;
+        self.persist_settings();
+        self.notify(format!("Scene GPU Sharpen: {}", filter.label()));
+    }
+
+    /// Sets the GPU scene sharpening strength (clamped to `0.0..=1.0`), persists settings, and shows a toast.
+    pub fn set_scene_upscale_strength(&mut self, strength: f32) {
+        let clamped = if strength.is_finite() {
+            strength.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        self.settings.scene_upscale_strength = clamped;
+        self.persist_settings();
+        self.notify(format!(
+            "Scene Sharpen Strength: {}%",
+            (clamped * 100.0).round() as u32
+        ));
+    }
+
+    /// Applies GPU scene sharpening filter & strength (e.g. from CLI launch overrides),
+    /// optionally persisting to `settings.json`.
+    pub fn apply_scene_upscale_settings(
+        &mut self,
+        filter: ogw_gfx::SceneUpscaleFilter,
+        strength: f32,
+        persist: bool,
+    ) {
+        self.settings.scene_upscale_filter = filter;
+        self.settings.scene_upscale_strength = if strength.is_finite() {
+            strength.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
         if persist {
             self.persist_settings();
         }

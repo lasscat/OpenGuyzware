@@ -81,6 +81,7 @@ pub struct MountedVfs {
     cpk_archives: BTreeMap<String, (String, CpkArchive)>,
     override_dirs: Vec<PathBuf>,
     verify_crc: bool,
+    allow_png_overrides: bool,
 }
 
 impl MountedVfs {
@@ -174,6 +175,7 @@ impl MountedVfs {
             cpk_archives,
             override_dirs: override_dirs.to_vec(),
             verify_crc: false,
+            allow_png_overrides: true,
         })
     }
 
@@ -278,6 +280,16 @@ impl MountedVfs {
         self.verify_crc
     }
 
+    /// Enables or disables loose `.png` override aliasing for recognized texture extensions
+    /// as well as [`Self::resolve_override_layer_png`] and [`Self::resolve_override_png`].
+    pub fn set_allow_png_overrides(&mut self, enabled: bool) {
+        self.allow_png_overrides = enabled;
+    }
+
+    pub fn allow_png_overrides(&self) -> bool {
+        self.allow_png_overrides
+    }
+
     pub fn features(&self) -> &DiscFeatures {
         &self.features
     }
@@ -343,34 +355,134 @@ impl MountedVfs {
     /// Resolves a loose-file override on the host filesystem, checking stacked override directories
     /// from highest priority (most recently pushed) to lowest.
     ///
-    /// Supports both `<override_dir>/<DISC_ID>/<rel_path>` and `<override_dir>/<rel_path>`,
-    /// stripping optional seekmap root prefixes (`res.dat/`, `resource.dat/`) and refusing `..`.
+    /// Supports both `<override_dir>/<DISC_ID>/<rel_path>` (hyphenated and compact serial IDs)
+    /// and `<override_dir>/<rel_path>`, stripping optional seekmap root prefixes (`res.dat/`,
+    /// `resource.dat/`) and refusing `..`.
+    ///
+    /// Within each `(override_dir, scope)` root, checks the exact path first; when
+    /// `allow_png_overrides` is enabled and the path has a recognized texture extension
+    /// (see [`strip_texture_extension`]), falls back to `<stem>.png`.
     pub fn resolve_override(&self, virtual_path: &str) -> Option<PathBuf> {
+        if self.override_dirs.is_empty() {
+            return None;
+        }
         let candidates = override_candidate_rel_paths(virtual_path, self.seekmap.as_ref());
         if candidates.is_empty() {
             return None;
         }
 
-        for dir in self.override_dirs.iter().rev() {
-            if let Some(ref disc_id) = self.disc_id {
-                let disc_no_dash = disc_id.replace('-', "");
-                for id_dir in [disc_id.as_str(), disc_no_dash.as_str()] {
-                    for rel in &candidates {
-                        let p = dir.join(id_dir).join(rel);
-                        if p.is_file() {
-                            return Some(p);
+        for root in self.override_scope_roots() {
+            for rel in &candidates {
+                let exact = root.join(rel);
+                if exact.is_file() {
+                    return Some(exact);
+                }
+                if self.allow_png_overrides {
+                    if let Some(stem) = rel.to_str().and_then(strip_texture_extension) {
+                        let png = root.join(format!("{stem}.png"));
+                        if png.is_file() {
+                            return Some(png);
                         }
                     }
                 }
             }
-            for rel in &candidates {
-                let p = dir.join(rel);
-                if p.is_file() {
-                    return Some(p);
+        }
+        None
+    }
+
+    /// Returns `true` if `virtual_path` resolves to a loose-file override (exact or `.png` alias).
+    pub fn is_overridden(&self, virtual_path: &str) -> bool {
+        self.resolve_override(virtual_path).is_some()
+    }
+
+    /// Resolves a multi-layer texture bundle override PNG for `virtual_path` and `layer_index`.
+    ///
+    /// Probes `<stem>/layer_{layer_index:02}.png` (matching `ogw-cli dump-textures` output) and
+    /// `<stem>_layer{layer_index}.png` across stacked override directories (`<DISC_ID>`, compact
+    /// `<DISC_ID_NO_DASH>`, then global). Only matches paths with a recognized texture extension.
+    pub fn resolve_override_layer_png(
+        &self,
+        virtual_path: &str,
+        layer_index: usize,
+    ) -> Option<PathBuf> {
+        if !self.allow_png_overrides || self.override_dirs.is_empty() {
+            return None;
+        }
+        let candidates = override_candidate_rel_paths(virtual_path, self.seekmap.as_ref());
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let stems: Vec<&str> = candidates
+            .iter()
+            .filter_map(|rel| rel.to_str().and_then(strip_texture_extension))
+            .collect();
+        if stems.is_empty() {
+            return None;
+        }
+
+        for root in self.override_scope_roots() {
+            for stem in &stems {
+                let nested = root.join(format!("{stem}/layer_{layer_index:02}.png"));
+                if nested.is_file() {
+                    return Some(nested);
+                }
+                let flat = root.join(format!("{stem}_layer{layer_index}.png"));
+                if flat.is_file() {
+                    return Some(flat);
                 }
             }
         }
         None
+    }
+
+    /// Resolves an embedded container texture override at `<rel_stem>.png` across stacked
+    /// override directories (`<DISC_ID>`, compact `<DISC_ID_NO_DASH>`, then global), rejecting
+    /// path traversal (`..`).
+    pub fn resolve_override_png(&self, rel_stem: &str) -> Option<PathBuf> {
+        if !self.allow_png_overrides || self.override_dirs.is_empty() {
+            return None;
+        }
+        let sanitized = sanitize_rel_path(rel_stem)?;
+        let stem_str = sanitized.to_str()?;
+
+        for root in self.override_scope_roots() {
+            let png = root.join(format!("{stem_str}.png"));
+            if png.is_file() {
+                return Some(png);
+            }
+        }
+        None
+    }
+
+    fn override_scope_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::with_capacity(self.override_dirs.len() * 3);
+        for dir in self.override_dirs.iter().rev() {
+            if let Some(ref disc_id) = self.disc_id {
+                roots.push(dir.join(disc_id));
+                let disc_no_dash = disc_id.replace('-', "");
+                if disc_no_dash != *disc_id {
+                    roots.push(dir.join(disc_no_dash));
+                }
+            }
+            roots.push(dir.clone());
+        }
+        roots
+    }
+
+    /// Reads a seekmap entry's raw payload directly from the main resource archive,
+    /// bypassing any stacked loose-file override.
+    pub fn read_seekmap_entry_from_archive(&mut self, entry: &SeekmapEntry) -> Result<Vec<u8>> {
+        let archive = self.features.resource_archive_path.clone().ok_or_else(|| {
+            VfsError::NotFound("resource archive (resource.dat / RES.DAT)".into())
+        })?;
+        let len = usize::try_from(entry.size).map_err(|_| {
+            VfsError::OutOfBounds(format!(
+                "{}: entry size {} exceeds addressable memory",
+                entry.path, entry.size
+            ))
+        })?;
+        self.umd.read_range(&archive, entry.offset, len)
     }
 
     /// Reads a seekmap entry's raw payload directly from the main archive via random-access range
@@ -387,16 +499,7 @@ impl MountedVfs {
             return Ok(std::fs::read(override_path)?);
         }
 
-        let archive = self.features.resource_archive_path.clone().ok_or_else(|| {
-            VfsError::NotFound("resource archive (resource.dat / RES.DAT)".into())
-        })?;
-        let len = usize::try_from(entry.size).map_err(|_| {
-            VfsError::OutOfBounds(format!(
-                "{}: entry size {} exceeds addressable memory",
-                entry.path, entry.size
-            ))
-        })?;
-        let bytes = self.umd.read_range(&archive, entry.offset, len)?;
+        let bytes = self.read_seekmap_entry_from_archive(entry)?;
         if verify_crc {
             let actual = crc32_mpeg2(&bytes);
             if actual != entry.crc32 {
@@ -668,6 +771,38 @@ fn find_in_first_dat(first: &GpdaArchive<'_>, virtual_path: &str) -> Option<(Str
         }
     } else if let Some((_, entry)) = first.find(first_seg) {
         return Some((String::new(), entry.name.clone()));
+    }
+    None
+}
+
+/// Strips a recognized texture extension (case-insensitive, ignoring trailing spaces)
+/// from a virtual or relative asset path, returning the stem without that suffix.
+///
+/// Recognized compound and single suffixes:
+/// `.gim.gz`, `.dds.phyre`, `.tga.phyre`, `.gim`, `.tga`, `.psp`, `.dds`.
+///
+/// Non-texture formats (`.obj`, `.obj.gz`, `.adx`, `.ahx`, `.hca`, `.csv`, `.dat`, `.funi`,
+/// `.moc`, `.mtn`, `.pmf`, `.usm`, `.png`) return `None`.
+pub fn strip_texture_extension(path: &str) -> Option<&str> {
+    const SUFFIXES: &[&str] = &[
+        ".gim.gz",
+        ".dds.phyre",
+        ".tga.phyre",
+        ".gim",
+        ".tga",
+        ".psp",
+        ".dds",
+    ];
+    let trimmed = path.trim_end_matches(' ');
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in SUFFIXES {
+        if lower.ends_with(suffix) {
+            let stem = &trimmed[..trimmed.len() - suffix.len()];
+            if !stem.is_empty() && !stem.ends_with('/') && !stem.ends_with('\\') {
+                return Some(stem);
+            }
+            return None;
+        }
     }
     None
 }
@@ -1038,5 +1173,262 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base_dir);
         let _ = std::fs::remove_dir_all(&patch_ov);
+    }
+
+    #[test]
+    fn strip_texture_extension_matches_only_texture_suffixes() {
+        assert_eq!(
+            strip_texture_extension("image_bg/BG00A.gim"),
+            Some("image_bg/BG00A")
+        );
+        assert_eq!(
+            strip_texture_extension("image_bg/BG00A.GIM.GZ  "),
+            Some("image_bg/BG00A")
+        );
+        assert_eq!(
+            strip_texture_extension("model/HERO.dds.phyre"),
+            Some("model/HERO")
+        );
+        assert_eq!(
+            strip_texture_extension("stage/ROOM.TGA.PHYRE "),
+            Some("stage/ROOM")
+        );
+        assert_eq!(
+            strip_texture_extension("image_event/EV01.tga"),
+            Some("image_event/EV01")
+        );
+        assert_eq!(
+            strip_texture_extension("graph/BG01.PSP"),
+            Some("graph/BG01")
+        );
+        assert_eq!(strip_texture_extension("tex/WALL.dds"), Some("tex/WALL"));
+        assert_eq!(
+            strip_texture_extension("image_bg/BG00.v2.gim"),
+            Some("image_bg/BG00.v2")
+        );
+
+        for non_tex in [
+            "script/SCENE01.obj",
+            "script/SCENE01.obj.gz",
+            "sound/BGM.adx",
+            "sound/VO.ahx",
+            "sound/SE.hca",
+            "table/TEXT.csv",
+            "archive/MP_01.dat",
+            "anim/CHAR.funi",
+            "live2d/CHAR.moc",
+            "live2d/IDLE.mtn",
+            "movie/OP.pmf",
+            "movie/OP.usm",
+            "image_bg/BG00A.png",
+            ".gim",
+            "image_bg/.gim",
+        ] {
+            assert_eq!(
+                strip_texture_extension(non_tex),
+                None,
+                "expected None for {non_tex}"
+            );
+        }
+    }
+
+    #[test]
+    fn png_overrides_shadow_textures_with_scope_priority_and_respect_toggle() {
+        let umd_dir = make_temp_dir("png_ov_umd");
+        let ov_low = make_temp_dir("png_ov_low");
+        let ov_high = make_temp_dir("png_ov_high");
+        build_synthetic_umd_dir(&umd_dir, true);
+
+        let mut vfs =
+            MountedVfs::open_with_overrides(&umd_dir, &[ov_low.clone(), ov_high.clone()]).unwrap();
+        assert!(vfs.allow_png_overrides());
+
+        // Global PNG shadows .gim, .gim.gz, .dds.phyre, .tga.phyre
+        std::fs::create_dir_all(ov_low.join("image_bg")).unwrap();
+        std::fs::write(ov_low.join("image_bg/BG00A.png"), b"PNG_GLOBAL_LOW").unwrap();
+        std::fs::write(ov_low.join("image_bg/BG00B.png"), b"PNG_GZ_ALIAS").unwrap();
+        std::fs::create_dir_all(ov_low.join("models")).unwrap();
+        std::fs::write(ov_low.join("models/HERO.png"), b"PNG_DDS_PHYRE").unwrap();
+        std::fs::write(ov_low.join("models/CAPE.png"), b"PNG_TGA_PHYRE").unwrap();
+
+        assert_eq!(
+            vfs.resolve_override("image_bg/BG00A.gim"),
+            Some(ov_low.join("image_bg/BG00A.png"))
+        );
+        assert!(vfs.is_overridden("res.dat/image_bg/BG00A.gim"));
+        assert_eq!(
+            vfs.resolve_override("image_bg/BG00B.gim.gz"),
+            Some(ov_low.join("image_bg/BG00B.png"))
+        );
+        assert_eq!(
+            vfs.resolve_override("models/HERO.dds.phyre"),
+            Some(ov_low.join("models/HERO.png"))
+        );
+        assert_eq!(
+            vfs.resolve_override("models/CAPE.tga.phyre"),
+            Some(ov_low.join("models/CAPE.png"))
+        );
+        assert_eq!(
+            vfs.read_virtual("image_bg/BG00A.gim").unwrap(),
+            b"PNG_GLOBAL_LOW"
+        );
+
+        // Compact disc ID beats global in same override dir
+        std::fs::create_dir_all(ov_low.join("NPJH50568/image_bg")).unwrap();
+        std::fs::write(
+            ov_low.join("NPJH50568/image_bg/BG00A.png"),
+            b"PNG_COMPACT_ID",
+        )
+        .unwrap();
+        assert_eq!(
+            vfs.resolve_override("image_bg/BG00A.gim"),
+            Some(ov_low.join("NPJH50568/image_bg/BG00A.png"))
+        );
+
+        // Hyphenated disc ID beats compact disc ID in same override dir
+        std::fs::create_dir_all(ov_low.join("NPJH-50568/image_bg")).unwrap();
+        std::fs::write(
+            ov_low.join("NPJH-50568/image_bg/BG00A.png"),
+            b"PNG_DASHED_ID",
+        )
+        .unwrap();
+        assert_eq!(
+            vfs.resolve_override("image_bg/BG00A.gim"),
+            Some(ov_low.join("NPJH-50568/image_bg/BG00A.png"))
+        );
+
+        // Exact .gim in the same scope root beats .png
+        std::fs::write(
+            ov_low.join("NPJH-50568/image_bg/BG00A.gim"),
+            b"EXACT_GIM_LOW",
+        )
+        .unwrap();
+        assert_eq!(
+            vfs.resolve_override("image_bg/BG00A.gim"),
+            Some(ov_low.join("NPJH-50568/image_bg/BG00A.gim"))
+        );
+
+        // Higher-priority override dir .png beats lower-priority override dir exact .gim
+        std::fs::create_dir_all(ov_high.join("image_bg")).unwrap();
+        std::fs::write(ov_high.join("image_bg/BG00A.png"), b"PNG_HIGH_DIR").unwrap();
+        assert_eq!(
+            vfs.resolve_override("image_bg/BG00A.gim"),
+            Some(ov_high.join("image_bg/BG00A.png"))
+        );
+
+        // Non-texture extensions NEVER alias to .png
+        std::fs::create_dir_all(ov_high.join("non_tex")).unwrap();
+        for stem in ["A", "B", "C", "D"] {
+            std::fs::write(ov_high.join(format!("non_tex/{stem}.png")), b"TRAP").unwrap();
+        }
+        assert!(vfs.resolve_override("non_tex/A.obj").is_none());
+        assert!(vfs.resolve_override("non_tex/A.obj.gz").is_none());
+        assert!(vfs.resolve_override("non_tex/B.adx").is_none());
+        assert!(vfs.resolve_override("non_tex/C.dat").is_none());
+        assert!(vfs.resolve_override("non_tex/D.funi").is_none());
+        assert!(!vfs.is_overridden("non_tex/A.obj"));
+
+        // Toggling allow_png_overrides off disables .png aliasing while keeping exact .gim
+        vfs.set_allow_png_overrides(false);
+        assert!(!vfs.allow_png_overrides());
+        assert_eq!(
+            vfs.resolve_override("image_bg/BG00A.gim"),
+            Some(ov_low.join("NPJH-50568/image_bg/BG00A.gim"))
+        );
+        assert!(vfs.resolve_override("image_bg/BG00B.gim.gz").is_none());
+        assert!(vfs.resolve_override("models/HERO.dds.phyre").is_none());
+
+        let _ = std::fs::remove_dir_all(&umd_dir);
+        let _ = std::fs::remove_dir_all(&ov_low);
+        let _ = std::fs::remove_dir_all(&ov_high);
+    }
+
+    #[test]
+    fn resolves_layer_png_and_embedded_png_with_priority_toggle_and_traversal_guard() {
+        let umd_dir = make_temp_dir("layer_png_umd");
+        let ov_low = make_temp_dir("layer_png_low");
+        let ov_high = make_temp_dir("layer_png_high");
+        build_synthetic_umd_dir(&umd_dir, true);
+
+        let mut vfs =
+            MountedVfs::open_with_overrides(&umd_dir, &[ov_low.clone(), ov_high.clone()]).unwrap();
+
+        // Low global flat alias + nested alias
+        std::fs::create_dir_all(ov_low.join("image_charactor/CH01")).unwrap();
+        std::fs::write(
+            ov_low.join("image_charactor/CH01/layer_00.png"),
+            b"NESTED_LOW_0",
+        )
+        .unwrap();
+        std::fs::write(
+            ov_low.join("image_charactor/CH01_layer1.png"),
+            b"FLAT_LOW_1",
+        )
+        .unwrap();
+
+        assert_eq!(
+            vfs.resolve_override_layer_png("res.dat/image_charactor/CH01.gim", 0),
+            Some(ov_low.join("image_charactor/CH01/layer_00.png"))
+        );
+        assert_eq!(
+            vfs.resolve_override_layer_png("image_charactor/CH01.gim", 1),
+            Some(ov_low.join("image_charactor/CH01_layer1.png"))
+        );
+        assert!(vfs
+            .resolve_override_layer_png("image_charactor/CH01.gim", 2)
+            .is_none());
+        assert!(vfs
+            .resolve_override_layer_png("script/SCENE01.obj", 0)
+            .is_none());
+
+        // High disc-scoped flat alias beats low nested alias
+        std::fs::create_dir_all(ov_high.join("NPJH50568/image_charactor")).unwrap();
+        std::fs::write(
+            ov_high.join("NPJH50568/image_charactor/CH01_layer0.png"),
+            b"FLAT_HIGH_0",
+        )
+        .unwrap();
+        assert_eq!(
+            vfs.resolve_override_layer_png("image_charactor/CH01.gim", 0),
+            Some(ov_high.join("NPJH50568/image_charactor/CH01_layer0.png"))
+        );
+
+        // Nested wins over flat in the same scope root
+        std::fs::create_dir_all(ov_high.join("NPJH50568/image_charactor/CH01")).unwrap();
+        std::fs::write(
+            ov_high.join("NPJH50568/image_charactor/CH01/layer_00.png"),
+            b"NESTED_HIGH_0",
+        )
+        .unwrap();
+        assert_eq!(
+            vfs.resolve_override_layer_png("image_charactor/CH01.gim", 0),
+            Some(ov_high.join("NPJH50568/image_charactor/CH01/layer_00.png"))
+        );
+
+        // Embedded texture PNG resolver + traversal rejection
+        std::fs::create_dir_all(ov_low.join("model/hero")).unwrap();
+        std::fs::write(ov_low.join("model/hero/tex0.png"), b"TEX_LOW").unwrap();
+        std::fs::create_dir_all(ov_high.join("NPJH-50568/model/hero")).unwrap();
+        std::fs::write(ov_high.join("NPJH-50568/model/hero/tex0.png"), b"TEX_HIGH").unwrap();
+        assert_eq!(
+            vfs.resolve_override_png("model/hero/tex0"),
+            Some(ov_high.join("NPJH-50568/model/hero/tex0.png"))
+        );
+        assert!(vfs.resolve_override_png("../secret").is_none());
+        assert!(vfs
+            .resolve_override_png("model/hero/../../secret")
+            .is_none());
+        assert!(vfs.resolve_override_png("").is_none());
+
+        // Toggle off disables both resolvers
+        vfs.set_allow_png_overrides(false);
+        assert!(vfs
+            .resolve_override_layer_png("image_charactor/CH01.gim", 0)
+            .is_none());
+        assert!(vfs.resolve_override_png("model/hero/tex0").is_none());
+
+        let _ = std::fs::remove_dir_all(&umd_dir);
+        let _ = std::fs::remove_dir_all(&ov_low);
+        let _ = std::fs::remove_dir_all(&ov_high);
     }
 }

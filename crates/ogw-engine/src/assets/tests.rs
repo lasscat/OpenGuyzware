@@ -102,6 +102,66 @@ fn crops_padded_512x512_right_black_bar() {
     assert!(crop_padded_512_right_black_bar(&non_black).is_none());
 }
 
+#[test]
+fn crops_padded_1024x1024_right_black_bar_and_top_layer() {
+    // 1024x1024 with 960x544 content (2px bleed at 960..=961 allowed; right pad 964..1024 black).
+    let mut rgba_544 = vec![0u8; 1024 * 1024 * 4];
+    for y in 0..544usize {
+        for x in 0..962usize {
+            let i = (y * 1024 + x) * 4;
+            rgba_544[i..i + 4].copy_from_slice(&[90, 130, 170, 255]);
+        }
+    }
+    let padded_544 = DecodedGim {
+        width: 1024,
+        height: 1024,
+        rgba: rgba_544,
+        pixel_format: GimPixelFormat::Rgba8888,
+        swizzled: false,
+        file_info: None,
+    };
+    let cropped_544 = crop_padded_512_right_black_bar(&padded_544).expect("crops 960x544");
+    assert_eq!((cropped_544.width, cropped_544.height), (960, 544));
+
+    // Content below row 548 keeps full 1024 height while cropping right black bar to 960.
+    let mut rgba_tall = vec![0u8; 1024 * 1024 * 4];
+    for y in 0..700usize {
+        for x in 0..960usize {
+            let i = (y * 1024 + x) * 4;
+            rgba_tall[i..i + 4].copy_from_slice(&[120, 80, 40, 255]);
+        }
+    }
+    let padded_tall = DecodedGim {
+        width: 1024,
+        height: 1024,
+        rgba: rgba_tall,
+        pixel_format: GimPixelFormat::Rgba8888,
+        swizzled: false,
+        file_info: None,
+    };
+    let cropped_tall = crop_padded_512_right_black_bar(&padded_tall).expect("crops 960x1024");
+    assert_eq!((cropped_tall.width, cropped_tall.height), (960, 1024));
+
+    // Top-aligned 1024x1024 transparent-bottom layer crops proportionally (600px opaque).
+    let mut rgba_top = vec![0u8; 1024 * 1024 * 4];
+    for y in 0..600usize {
+        for x in 0..1024usize {
+            let i = (y * 1024 + x) * 4;
+            rgba_top[i..i + 4].copy_from_slice(&[200, 150, 100, 255]);
+        }
+    }
+    let padded_top = DecodedGim {
+        width: 1024,
+        height: 1024,
+        rgba: rgba_top,
+        pixel_format: GimPixelFormat::Rgba8888,
+        swizzled: false,
+        file_info: None,
+    };
+    let cropped_top = crop_padded_512_top_layer(&padded_top).expect("crops 1024x600");
+    assert_eq!((cropped_top.width, cropped_top.height), (1024, 600));
+}
+
 #[cfg(test)]
 mod ano_tests {
     use super::*;

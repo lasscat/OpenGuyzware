@@ -133,6 +133,8 @@ fn packs_gpu_transition_and_post_filter_uniforms_cleanly() {
         filter_tint: [1.1, 0.9, 0.75],
         vignette_strength: 0.4,
         shake_offset_uv: [0.015, -0.01],
+        scene_upscale_filter: SceneUpscaleFilter::Cas,
+        scene_upscale_strength: 0.75,
     };
     assert!(!active.is_identity());
     let u = active.to_uniforms();
@@ -144,6 +146,9 @@ fn packs_gpu_transition_and_post_filter_uniforms_cleanly() {
     assert!((u.flash_rgba[3] - 0.35).abs() < 1e-5);
     assert!((u.tint_and_shake[3] - 0.015).abs() < 1e-5);
     assert!((u.extra[0] - (-0.01)).abs() < 1e-5);
+    assert_eq!(u.extra[1], 1.0);
+    assert!((u.extra[2] - 0.75).abs() < 1e-5);
+    assert_eq!(u.extra[3], 0.0);
     assert_eq!(std::mem::size_of::<PostEffectUniforms>(), 96);
 }
 
@@ -340,4 +345,136 @@ fn converts_srgb_ui_colors_to_linear_without_shifting_cached_textures() {
     assert!((verts[4].color[0] - srgb_to_linear(0.5)).abs() < 1e-5);
     assert_eq!(verts[4].color[3], 0.9);
     assert_eq!(verts[8].color, [0.5, 0.6, 0.7, 1.0]);
+}
+
+#[test]
+fn calculates_full_mip_level_counts_accurately() {
+    assert_eq!(calculate_mip_levels(0, 0), 1);
+    assert_eq!(calculate_mip_levels(1, 1), 1);
+    assert_eq!(calculate_mip_levels(2, 2), 2);
+    assert_eq!(calculate_mip_levels(480, 272), 9);
+    assert_eq!(calculate_mip_levels(512, 512), 10);
+    assert_eq!(calculate_mip_levels(1024, 544), 11);
+    assert_eq!(calculate_mip_levels(2048, 1088), 12);
+}
+
+#[test]
+fn scene_upscale_filter_metadata_cycling_and_post_effect_identity() {
+    assert_eq!(
+        SceneUpscaleFilter::ALL,
+        [
+            SceneUpscaleFilter::Off,
+            SceneUpscaleFilter::Cas,
+            SceneUpscaleFilter::AnimeCrisp,
+        ]
+    );
+    assert_eq!(SceneUpscaleFilter::Off.label(), "Off");
+    assert_eq!(SceneUpscaleFilter::Cas.label(), "CAS Sharpen");
+    assert_eq!(SceneUpscaleFilter::AnimeCrisp.label(), "Anime Crisp");
+
+    assert_eq!(SceneUpscaleFilter::Off.short_label(), "Off");
+    assert_eq!(SceneUpscaleFilter::Cas.short_label(), "CAS");
+    assert_eq!(SceneUpscaleFilter::AnimeCrisp.short_label(), "Crisp");
+
+    assert_eq!(SceneUpscaleFilter::Off.as_uniform_id(), 0.0);
+    assert_eq!(SceneUpscaleFilter::Cas.as_uniform_id(), 1.0);
+    assert_eq!(SceneUpscaleFilter::AnimeCrisp.as_uniform_id(), 2.0);
+
+    assert_eq!(SceneUpscaleFilter::Off.cycle(1), SceneUpscaleFilter::Cas);
+    assert_eq!(
+        SceneUpscaleFilter::Cas.cycle(1),
+        SceneUpscaleFilter::AnimeCrisp
+    );
+    assert_eq!(
+        SceneUpscaleFilter::AnimeCrisp.cycle(1),
+        SceneUpscaleFilter::Off
+    );
+    assert_eq!(
+        SceneUpscaleFilter::Off.cycle(-1),
+        SceneUpscaleFilter::AnimeCrisp
+    );
+    assert_eq!(
+        SceneUpscaleFilter::AnimeCrisp.cycle(-1),
+        SceneUpscaleFilter::Cas
+    );
+
+    let default_state = PostEffectState::default();
+    assert_eq!(default_state.scene_upscale_filter, SceneUpscaleFilter::Off);
+    assert!((default_state.scene_upscale_strength - 0.5).abs() < 1e-6);
+    assert!(default_state.is_identity());
+
+    let zero_strength = PostEffectState {
+        scene_upscale_filter: SceneUpscaleFilter::AnimeCrisp,
+        scene_upscale_strength: 0.0,
+        ..Default::default()
+    };
+    assert!(zero_strength.is_identity());
+
+    let active_crisp = PostEffectState {
+        scene_upscale_filter: SceneUpscaleFilter::AnimeCrisp,
+        scene_upscale_strength: 1.5,
+        ..Default::default()
+    };
+    assert!(!active_crisp.is_identity());
+    let u = active_crisp.to_uniforms();
+    assert_eq!(u.extra[1], 2.0);
+    assert_eq!(u.extra[2], 1.0);
+    assert_eq!(u.extra[3], 0.0);
+    assert_eq!(std::mem::size_of::<PostEffectUniforms>(), 96);
+}
+
+#[test]
+fn mip_and_post_effect_wgsl_shaders_compile_and_generate_mips() {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let adapter = pollster_block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }));
+    if let Some(adapter) = adapter {
+        if let Ok((device, queue)) = pollster_block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("ogw-gfx-shader-test"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_webgl2_defaults(),
+                memory_hints: wgpu::MemoryHints::default(),
+            },
+            None,
+        )) {
+            device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut compositor =
+                SceneCompositor::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+            let pixels = [200u8, 120, 80, 255].repeat(16); // 4×4 RGBA -> 3 mip levels
+            compositor.ensure_texture(&device, &queue, "mip-test", 4, 4, &pixels);
+            device.poll(wgpu::Maintain::Wait);
+            let validation_err = pollster_block_on(device.pop_error_scope());
+            assert!(
+                validation_err.is_none(),
+                "wgpu validation error: {validation_err:?}"
+            );
+            return;
+        }
+    }
+    // Headless fallback without a GPU adapter: assert entry points remain intact.
+    assert!(shaders::MIP_BLIT_SHADER_WGSL.contains("fn vs_mip"));
+    assert!(shaders::MIP_BLIT_SHADER_WGSL.contains("fn fs_mip"));
+    assert!(shaders::POST_EFFECT_SHADER_WGSL.contains("fn fs_post"));
+}
+
+fn pollster_block_on<F: std::future::Future>(future: F) -> F::Output {
+    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+    fn clone(p: *const ()) -> RawWaker {
+        RawWaker::new(p, &VTABLE)
+    }
+    fn noop(_: *const ()) {}
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = std::pin::pin!(future);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(val) => return val,
+            Poll::Pending => std::thread::yield_now(),
+        }
+    }
 }

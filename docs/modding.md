@@ -65,13 +65,20 @@ OpenGuyzware resolves loose overrides per Game ID before falling back to the mou
     │   ├── dialogue_window.png
     │   ├── choice_selected.png
     │   └── title_select.png
-    ├── image_bg/                       # Loose HD background / CG texture overrides (.gim / .gim.gz)
-    │   └── BG00A.gim
-    ├── image_event/
-    │   └── CG001A.gim
-    └── first.dat/                      # Resident first.dat overrides (UI, text tables, systemse)
-        └── image_sharing/
-            └── sg_megwin.gim
+    ├── image_bg/                       # Loose HD background overrides (.png / .gim / .gim.gz)
+    │   └── BG00A.png
+    ├── image_event/                    # Loose HD event CG overrides (.png / .gim / .gim.gz)
+    │   └── CG001A.png
+    ├── image_charactor/                # Multi-layer GPDA / BustUp sprite bundles
+    │   └── <stem>/
+    │       ├── layer_00.png
+    │       └── layer_01.png
+    ├── first.dat/                      # Resident first.dat overrides (UI, text tables, systemse)
+    │   └── image_sharing/
+    │       └── sg_megwin.png
+    └── model/                          # Gen 3.0 Phyre bundle overrides (stage/<bundle>/<tex>.png too)
+        └── <bundle>/
+            └── <tex>.png
 ```
 
 > **Note:** Both hyphenated (`NPJH-50568`) and compact (`NPJH50568`) Game ID directory names are recognized, as well as global `<override_dir>/translations/<script_stem>.json` when targeting a single title.
@@ -127,6 +134,51 @@ Name replacement files after the engine's resolved slot ID (for example `dialogu
     --ui-upscale crisp-anime \
     --ui-upscale-scale 3 \
     --no-loose-hd-packs
+  ```
+
+### `ogw-cli dump-textures` Workflow (Drop-In HD Texture Packs)
+
+Export native Legacy UI skin slots and game scene textures as ready-to-edit PNG files with a matching `_textures_manifest.json`, upscale them with any external tool, and drop them right back in via `--override-dir`:
+
+1. **Dump textures** from your legally dumped `.iso` or extracted game directory:
+   ```bash
+   # Export UI skin slots + all scene textures (with optional filter / limit / skip-bundles)
+   cargo run --release -p ogw-cli -- dump-textures /path/to/game.iso ./my-hd-pack
+
+   # Export only Legacy UI skin slots (<out_dir>/<DISC_ID>/ui_hd/<slot_id>.png)
+   cargo run --release -p ogw-cli -- dump-textures /path/to/game.iso ./my-hd-pack --ui-only
+
+   # Export a targeted subset (e.g. backgrounds only, capped at 50 entries)
+   cargo run --release -p ogw-cli -- dump-textures /path/to/game.iso ./my-hd-pack \
+     --filter image_bg --limit 50 --skip-bundles
+   ```
+   This writes `<out_dir>/<DISC_ID>/` with the exact directory layout OpenGuyzware probes at runtime (`ui_hd/<slot_id>.png`, `image_bg/<stem>.png`, multi-layer `image_charactor/<stem>/layer_00.png`, `first.dat/<container>/<stem>.png`, Gen 3.0 `model/<bundle>/<tex>.png` / `stage/<bundle>/<tex>.png`, Gen 2.0b `funi/<bundle>/layer_00.png`, `graph/<stem>.png`, `data_cpk/<stem>.png`) plus `_textures_manifest.json`.
+2. **Upscale externally** using tools like Real-ESRGAN, Waifu2x, or your own image editor while preserving filenames, alpha channels, and aspect ratios (2×–4× recommended; keep under `4096×4096`).
+3. **Attach the pack** via `--override-dir ./my-hd-pack` or **"+ Add Mod / Translation Folder"** in the Desktop Game Library launcher (or Android SAF picker). OpenGuyzware automatically applies proportional crop, UV, and portrait layer scaling so HD replacements align pixel-for-pixel with native scene geometry, and generates linear GPU mipmaps to avoid shimmer when downsampling.
+
+### Real-Time GPU Scene Sharpening
+
+Even without an external HD texture pack, OpenGuyzware provides a real-time GPU post-filter with automatic linear GPU mipmaps for crisp 2D/3D backgrounds, CGs, and character portraits at high window resolutions:
+
+| Filter (UI Label) | CLI (`--scene-sharpen`) | `settings.json` | Behavior |
+| --- | --- | --- | --- |
+| **Off** | `off` | `"off"` | Native bilinear filtering with automatic linear GPU mipmaps. |
+| **CAS Sharpen** | `cas` | `"cas"` | Contrast-Adaptive Sharpening tuned for upscaled 2D/3D VN scenes. |
+| **Anime Crisp** | `anime-crisp` | `"anime_crisp"` | Edge-guided anime linework and color-boundary crispness enhancement. |
+
+- **Strength**: `0%–100%` (`0.0..=1.0`, default `0.5`).
+- **In-Game Settings**: Toggle the Scene GPU Sharpen filter and adjust Strength live (persists immediately to `settings.json`).
+- **Desktop HUD**: Cycle the active GPU scene filter and strength directly from the `Tex:` HUD menu.
+- **CLI (`ogw-cli capture-frames` & `ogw-cli audit`)**:
+  ```bash
+  cargo run --release -p ogw-cli -- capture-frames /path/to/game.iso \
+    --ui-screens \
+    --scene-sharpen anime-crisp \
+    --scene-sharpen-strength 0.65
+
+  cargo run --release -p ogw-cli -- audit /path/to/game.iso \
+    --scene-sharpen cas \
+    --scene-sharpen-strength 0.5
   ```
 
 ---
@@ -272,7 +324,9 @@ Library entries, cached PSP cover art, save slots + `160×90` PNG thumbnails, se
   "recomp_ui_upscale": true,
   "ui_upscale_method": "auto",
   "ui_upscale_scale": 2,
-  "allow_loose_hd_packs": true
+  "allow_loose_hd_packs": true,
+  "scene_upscale_filter": "off",
+  "scene_upscale_strength": 0.5
 }
 ```
 > **Compatibility:** `ui_upscale_method` is optional; when omitted in older `settings.json` files, OpenGuyzware derives `"auto"` when `recomp_ui_upscale` is `true` and `"none"` when `false`.

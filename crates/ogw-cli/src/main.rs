@@ -5,6 +5,7 @@ mod inspect_cmd;
 mod library_cmd;
 mod patch_cmd;
 mod review_cmd;
+mod texture_cmd;
 mod translation_cmd;
 mod verify_assets_cmd;
 mod verify_cmd;
@@ -178,6 +179,25 @@ enum Commands {
         /// Translation directory (<dir>, <dir>/translations, or <dir>/<GAME_ID>/translations)
         trans_dir: PathBuf,
     },
+    /// Export UI skin slots and game textures to drop-in PNG files + _textures_manifest.json for HD texture packs
+    DumpTextures {
+        /// Path to a .iso file or extracted PSP/PS3 game directory
+        path: PathBuf,
+        /// Output directory (writes <out_dir>/<DISC_ID>/ui_hd/*.png, scene PNGs, and _textures_manifest.json)
+        out_dir: PathBuf,
+        /// Export only Legacy UI skin textures (<out_dir>/<DISC_ID>/ui_hd/<slot_id>.png)
+        #[arg(long)]
+        ui_only: bool,
+        /// Optional case-insensitive substring filter for scene texture paths (e.g. image_bg, live2d)
+        #[arg(long)]
+        filter: Option<String>,
+        /// Optional maximum number of scene texture entries to export
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Skip extra container passes (Gen 3.0 model/stage Phyre bundles, Gen 2.0b .funi, CPK sub-archives)
+        #[arg(long)]
+        skip_bundles: bool,
+    },
     /// Inspect any downloaded community language patch (.zip, .xdelta, .patch, .ppf, .bps, .ups, .ips, .tar.gz, JSON, or folder)
     InspectPatch {
         /// Path to the community patch file, archive, or folder
@@ -335,6 +355,15 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         Commands::VerifyTranslations { path, trans_dir } => {
             cmd_verify_translations(path, trans_dir).map(|()| ExitCode::SUCCESS)
         }
+        Commands::DumpTextures {
+            path,
+            out_dir,
+            ui_only,
+            filter,
+            limit,
+            skip_bundles,
+        } => texture_cmd::cmd_dump_textures(path, out_dir, ui_only, filter, limit, skip_bundles)
+            .map(|()| ExitCode::SUCCESS),
         Commands::InspectPatch { path } => cmd_inspect_patch(path).map(|()| ExitCode::SUCCESS),
         Commands::InstallPatch {
             patch,

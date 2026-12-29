@@ -10,11 +10,13 @@ use ogw_vfs::EngineGeneration;
 use std::sync::Arc;
 
 /// Source UV rect for a full-screen image layer texture. Toradora/Ookami 512×272 GIMs
-/// store left-aligned 480×272 artwork followed by 32 px of padding (white/black); sampling
-/// the left `480/512` of the texture avoids squishing the art and showing a white edge strip.
+/// (and proportional padded multiples such as 1024×544 or 2048×1088) store left-aligned
+/// 480×272 artwork followed by right-edge padding; sampling the left `480/512` of the
+/// texture avoids squishing the art and showing an edge strip.
 pub(crate) fn layer_source_uv(img: &DecodedGim) -> [f32; 4] {
-    if img.width == 512 && img.height == 272 {
-        [0.0, 0.0, PSP_VIRTUAL_WIDTH as f32 / img.width as f32, 1.0]
+    if img.width >= 512 && img.height >= 272 && (img.width as u64) * 17 == (img.height as u64) * 32
+    {
+        [0.0, 0.0, PSP_VIRTUAL_WIDTH as f32 / 512.0, 1.0]
     } else {
         [0.0, 0.0, 1.0, 1.0]
     }

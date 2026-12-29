@@ -205,6 +205,12 @@ impl SceneRuntime {
         self.host.push_override_dir(dir);
     }
 
+    /// Enables or disables loose `.png` override aliasing on the active VFS and clears
+    /// decoded texture caches when changed.
+    pub fn set_allow_png_overrides(&mut self, allow: bool) {
+        self.host.set_allow_png_overrides(allow);
+    }
+
     /// Dynamically attaches another disc image/folder (e.g. Disc 2 chosen at runtime on Android).
     pub fn attach_disc(&mut self, path: PathBuf) -> Result<usize> {
         let mut mount = MultiDiscMount::open_single(&path, &self.override_dirs, self.verify_crc)?;
@@ -340,6 +346,7 @@ impl SceneRuntime {
 
         let mut vfs = MountedVfs::open(&slot.path)?;
         vfs.set_verify_crc(self.verify_crc);
+        vfs.set_allow_png_overrides(self.host.vfs().allow_png_overrides());
         for dir in &self.override_dirs {
             vfs.push_override_dir(dir);
         }

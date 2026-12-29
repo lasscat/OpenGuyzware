@@ -271,6 +271,15 @@ impl AndroidPlayerState {
         }
         if let Some(ref mut player) = self.player {
             player.runtime.push_override_dir(dir.clone());
+            player
+                .runtime
+                .host_mut()
+                .set_allow_png_overrides(player.settings.allow_loose_hd_packs);
+            player
+                .runtime
+                .host_mut()
+                .assets_mut()
+                .clear_texture_caches();
             player.reload_ui_skin();
             let name = dir
                 .file_name()
@@ -299,6 +308,20 @@ impl AndroidPlayerState {
     pub fn set_allow_loose_hd_packs(&mut self, allow: bool) {
         if let Some(ref mut player) = self.player {
             player.set_allow_loose_hd_packs(allow);
+        }
+    }
+
+    /// Sets the GPU scene sharpening / upscaling filter on the active session and persists settings.
+    pub fn set_scene_upscale_filter(&mut self, filter: ogw_gfx::SceneUpscaleFilter) {
+        if let Some(ref mut player) = self.player {
+            player.set_scene_upscale_filter(filter);
+        }
+    }
+
+    /// Sets the GPU scene sharpening strength (`0.0..=1.0`) on the active session and persists settings.
+    pub fn set_scene_upscale_strength(&mut self, strength: f32) {
+        if let Some(ref mut player) = self.player {
+            player.set_scene_upscale_strength(strength);
         }
     }
 
@@ -1058,6 +1081,22 @@ mod tests {
         assert_eq!(cfg.method, ogw_gfx::UiUpscaleMethod::CrispAnime);
         assert_eq!(cfg.target_scale, 3);
         assert!(cfg.allow_loose_hd_packs);
+
+        // GPU scene sharpening pass-through helpers update and clamp on the active player
+        state.set_scene_upscale_filter(ogw_gfx::SceneUpscaleFilter::Cas);
+        state.set_scene_upscale_strength(0.75);
+        assert_eq!(
+            state.player.as_ref().unwrap().scene_upscale_filter(),
+            ogw_gfx::SceneUpscaleFilter::Cas
+        );
+        assert!((state.player.as_ref().unwrap().scene_upscale_strength() - 0.75).abs() < 1e-5);
+        state.set_scene_upscale_filter(ogw_gfx::SceneUpscaleFilter::AnimeCrisp);
+        state.set_scene_upscale_strength(1.5);
+        assert_eq!(
+            state.player.as_ref().unwrap().scene_upscale_filter(),
+            ogw_gfx::SceneUpscaleFilter::AnimeCrisp
+        );
+        assert_eq!(state.player.as_ref().unwrap().scene_upscale_strength(), 1.0);
 
         // Library picker request works via JNI request AND Title Screen Game Library button
         state.request_library_picker();

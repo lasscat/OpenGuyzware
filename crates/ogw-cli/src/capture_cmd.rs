@@ -169,6 +169,44 @@ pub(crate) fn apply_cli_ui_upscale_args(
     player.apply_ui_upscale_config(cfg, false);
 }
 
+/// Real-time GPU scene sharpening / upscaling filter selectable on the CLI (`--scene-sharpen`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliSceneSharpenFilter {
+    /// Disable real-time GPU scene sharpening (native bilinear / mipmaps)
+    Off,
+    /// FidelityFX-style Contrast Adaptive Sharpening
+    Cas,
+    /// Anime-tuned line-preserving sharpening
+    AnimeCrisp,
+}
+
+impl CliSceneSharpenFilter {
+    pub fn to_gfx(self) -> ogw_gfx::SceneUpscaleFilter {
+        match self {
+            Self::Off => ogw_gfx::SceneUpscaleFilter::Off,
+            Self::Cas => ogw_gfx::SceneUpscaleFilter::Cas,
+            Self::AnimeCrisp => ogw_gfx::SceneUpscaleFilter::AnimeCrisp,
+        }
+    }
+}
+
+/// Applies optional CLI GPU scene sharpening overrides without persisting `settings.json`.
+pub(crate) fn apply_cli_scene_sharpen_args(
+    player: &mut VnPlayerCore,
+    filter: Option<CliSceneSharpenFilter>,
+    strength: Option<f32>,
+) {
+    if filter.is_none() && strength.is_none() {
+        return;
+    }
+    let f = filter.map_or_else(
+        || player.scene_upscale_filter(),
+        CliSceneSharpenFilter::to_gfx,
+    );
+    let s = strength.unwrap_or_else(|| player.scene_upscale_strength());
+    player.apply_scene_upscale_settings(f, s, false);
+}
+
 #[derive(Args, Debug, Clone)]
 pub struct CaptureFramesArgs {
     /// Path to a .iso file or extracted PSP/PS3 game directory
@@ -209,6 +247,12 @@ pub struct CaptureFramesArgs {
     /// Disable loading loose HD UI replacement packs from override directories
     #[arg(long = "no-loose-hd-packs")]
     pub no_loose_hd_packs: bool,
+    /// Real-time GPU scene sharpening filter (off, cas, anime-crisp)
+    #[arg(long = "scene-sharpen", value_enum)]
+    pub scene_sharpen: Option<CliSceneSharpenFilter>,
+    /// Real-time GPU scene sharpening strength (0.0..=1.0)
+    #[arg(long = "scene-sharpen-strength")]
+    pub scene_sharpen_strength: Option<f32>,
     /// Optional custom .ttf/.otf/.ttc font override used during capture
     #[arg(long)]
     pub font: Option<PathBuf>,
@@ -1291,6 +1335,7 @@ pub fn cmd_capture_frames(args: CaptureFramesArgs) -> Result<(), Box<dyn std::er
         args.ui_upscale_scale,
         args.no_loose_hd_packs,
     );
+    apply_cli_scene_sharpen_args(&mut player, args.scene_sharpen, args.scene_sharpen_strength);
     if args.touch_hud {
         player.show_touch_hud = true;
     }
@@ -1792,6 +1837,61 @@ mod tests {
             "game.iso",
             "--ui-upscale",
             "bilinear",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parses_capture_frames_scene_sharpen_flags() {
+        assert_eq!(
+            CliSceneSharpenFilter::Off.to_gfx(),
+            ogw_gfx::SceneUpscaleFilter::Off
+        );
+        assert_eq!(
+            CliSceneSharpenFilter::Cas.to_gfx(),
+            ogw_gfx::SceneUpscaleFilter::Cas
+        );
+        assert_eq!(
+            CliSceneSharpenFilter::AnimeCrisp.to_gfx(),
+            ogw_gfx::SceneUpscaleFilter::AnimeCrisp
+        );
+
+        let default_cli =
+            crate::Cli::try_parse_from(["ogw-cli", "capture-frames", "game.iso"]).unwrap();
+        let crate::Commands::CaptureFrames(default_args) = default_cli.command else {
+            panic!("expected CaptureFrames subcommand");
+        };
+        assert_eq!(default_args.scene_sharpen, None);
+        assert_eq!(default_args.scene_sharpen_strength, None);
+
+        for (raw, expected) in [
+            ("off", CliSceneSharpenFilter::Off),
+            ("cas", CliSceneSharpenFilter::Cas),
+            ("anime-crisp", CliSceneSharpenFilter::AnimeCrisp),
+        ] {
+            let parsed = crate::Cli::try_parse_from([
+                "ogw-cli",
+                "capture-frames",
+                "game.iso",
+                "--scene-sharpen",
+                raw,
+                "--scene-sharpen-strength",
+                "0.75",
+            ])
+            .unwrap();
+            let crate::Commands::CaptureFrames(args) = parsed.command else {
+                panic!("expected CaptureFrames subcommand");
+            };
+            assert_eq!(args.scene_sharpen, Some(expected));
+            assert_eq!(args.scene_sharpen_strength, Some(0.75));
+        }
+
+        assert!(crate::Cli::try_parse_from([
+            "ogw-cli",
+            "capture-frames",
+            "game.iso",
+            "--scene-sharpen",
+            "bicubic",
         ])
         .is_err());
     }

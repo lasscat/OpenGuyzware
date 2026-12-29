@@ -26,8 +26,8 @@ pub use bustup::{build_synthetic_bustup_bundle, BustUpBundle, BustUpRect};
 pub use compositor::{
     srgb_to_linear, srgb_to_linear_rgba, AlphaMode, BlendMode, CameraTransform, ColorFilterKind,
     DrawCommand, Mesh3dCommand, MeshCommand, MeshTransform, PostEffectState, PostEffectUniforms,
-    QuadCommand, SceneCompositor, TextureRef, TransitionKind, ViewportRect, VIRTUAL_HEIGHT,
-    VIRTUAL_WIDTH,
+    QuadCommand, SceneCompositor, SceneUpscaleFilter, TextureRef, TransitionKind, ViewportRect,
+    VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
 };
 pub use frame_qa::{
     analyze_rendered_frame, compose_before_after_strip_rgba, compose_contact_sheet_rgba,

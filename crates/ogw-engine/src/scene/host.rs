@@ -162,6 +162,15 @@ impl SceneHost {
         self.ir_cache.clear();
     }
 
+    /// Enables or disables loose `.png` override aliasing on the mounted VFS.
+    /// Clears decoded texture caches when the setting changes.
+    pub fn set_allow_png_overrides(&mut self, allow: bool) {
+        if self.vfs.allow_png_overrides() != allow {
+            self.vfs.set_allow_png_overrides(allow);
+            self.assets.clear_texture_caches();
+        }
+    }
+
     pub fn vfs_mut(&mut self) -> &mut MountedVfs {
         &mut self.vfs
     }

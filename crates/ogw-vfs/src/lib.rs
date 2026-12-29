@@ -45,5 +45,5 @@ pub use seekmap::{effective_extension, Seekmap, SeekmapEntry};
 pub use sfo::{ParamSfo, SfoValue, UmdData};
 pub use tar::{build_synthetic_tar, TarArchive, TarEntry};
 pub use tkm::{build_synthetic_tkm, TkmArchive, TkmEntry};
-pub use vfs::{crc32_mpeg2, AssetLocation, MountedVfs};
+pub use vfs::{crc32_mpeg2, strip_texture_extension, AssetLocation, MountedVfs};
 pub use zip_reader::{build_synthetic_zip, is_zip, sanitize_zip_entry_path, ZipArchive, ZipEntry};

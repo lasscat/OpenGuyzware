@@ -1635,3 +1635,214 @@ fn drives_gpu_transitions_flash_shake_and_color_grading_filters() {
         ColorFilterKind::None
     );
 }
+
+#[test]
+fn layer_source_uv_handles_padded_and_clean_hd_dimensions() {
+    let gim = |w: u32, h: u32| DecodedGim {
+        width: w,
+        height: h,
+        rgba: Vec::new(),
+        pixel_format: ogw_gfx::GimPixelFormat::Rgba8888,
+        swizzled: false,
+        file_info: None,
+    };
+    let padded_uv = [0.0, 0.0, 480.0 / 512.0, 1.0];
+    assert_eq!(layer_source_uv(&gim(512, 272)), padded_uv);
+    assert_eq!(layer_source_uv(&gim(1024, 544)), padded_uv);
+    assert_eq!(layer_source_uv(&gim(2048, 1088)), padded_uv);
+    assert_eq!(layer_source_uv(&gim(960, 544)), [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(layer_source_uv(&gim(1920, 1088)), [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(layer_source_uv(&gim(1280, 720)), [0.0, 0.0, 1.0, 1.0]);
+}
+
+#[test]
+fn loose_png_overrides_shadow_bg_standalone_portrait_and_multilayer_bundle() {
+    let unique = format!(
+        "ogw_loose_png_scene_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let disc = std::env::temp_dir().join(format!("{unique}_disc"));
+    let ov_dir = std::env::temp_dir().join(format!("{unique}_mods"));
+    std::fs::create_dir_all(disc.join("PSP_GAME/USRDIR")).unwrap();
+    std::fs::create_dir_all(disc.join("PSP_GAME/INSDIR")).unwrap();
+    std::fs::write(
+        disc.join("UMD_DATA.BIN"),
+        b"NPJH-50568|0000000000000000|0001|G             |",
+    )
+    .unwrap();
+
+    // Synthetic BG + standalone portrait + layered character GPDA bundle.
+    let bg_gim = build_synthetic_gim(16, 16);
+    let ch00_gim = build_synthetic_gim(12, 18);
+    let ch01_base = build_synthetic_gim(8, 8);
+    let ch01_sheet = build_synthetic_gim(4, 18);
+    let ch01_bundle = build_synthetic_gpda(&[
+        ("base.txt", b"0,0,8,8\n"),
+        ("frame.txt", b"2,2,4,4\n3,4,2,2\n"),
+        ("base.gim", &ch01_base),
+        ("expr0.gim", &ch01_sheet),
+    ]);
+    let obj0 = build_synthetic_obj("2012/01/01 00:00:00", &[(705, &[0u8; 4])]);
+
+    let mut archive = vec![0u8; 32768];
+    let bg_off = 0usize;
+    let ch00_off = 4096usize;
+    let ch01_off = 8192usize;
+    let obj_off = 16384usize;
+    archive[bg_off..bg_off + bg_gim.len()].copy_from_slice(&bg_gim);
+    archive[ch00_off..ch00_off + ch00_gim.len()].copy_from_slice(&ch00_gim);
+    archive[ch01_off..ch01_off + ch01_bundle.len()].copy_from_slice(&ch01_bundle);
+    archive[obj_off..obj_off + obj0.len()].copy_from_slice(&obj0);
+    std::fs::write(disc.join("PSP_GAME/INSDIR/RES.DAT"), &archive).unwrap();
+
+    let sm = format!(
+        "res.dat 0 32768 0 0 3 \r\n\
+         \timage_bg 0 4096 0 0 1 \r\n\
+         \t\tBG00A.gim {bg_off} {} {} \r\n\
+         \timage_charactor 4096 12288 0 0 2 \r\n\
+         \t\tCH00.gim {ch00_off} {} {} \r\n\
+         \t\tCH01.gim {ch01_off} {} {} \r\n\
+         \tscript 16384 4096 0 0 1 \r\n\
+         \t\tAASTARTPOINT 16384 4096 0 0 1 \r\n\
+         \t\t\t000 16384 4096 0 0 1 \r\n\
+         \t\t\t\tAASTARTPOINT.obj.gz {obj_off} {} {} \r\n",
+        bg_gim.len(),
+        crc32_mpeg2(&bg_gim),
+        ch00_gim.len(),
+        crc32_mpeg2(&ch00_gim),
+        ch01_bundle.len(),
+        crc32_mpeg2(&ch01_bundle),
+        obj0.len(),
+        crc32_mpeg2(&obj0),
+    );
+    let sm_gpda = build_synthetic_gpda(&[("res.map.gz", sm.as_bytes())]);
+    let text_gpda = build_synthetic_gpda(&[("scriptname.txt", b"AASTARTPOINT.txt\r\n")]);
+    let script_gpda = build_synthetic_gpda(&[
+        ("zz1.tmp", &0u32.to_le_bytes()),
+        ("zz2.tmp", &0u32.to_le_bytes()),
+        ("zz3.tmp", &0u32.to_le_bytes()),
+    ]);
+    let first_dat = build_synthetic_gpda(&[
+        ("seekmap", &sm_gpda),
+        ("text", &text_gpda),
+        ("script", &script_gpda),
+    ]);
+    std::fs::write(disc.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+
+    // Write loose HD PNG overrides under <override>/<DISC_ID>/.
+    let solid_png = |w: u32, h: u32, px: [u8; 4]| {
+        let rgba: Vec<u8> = px
+            .iter()
+            .copied()
+            .cycle()
+            .take((w * h * 4) as usize)
+            .collect();
+        ogw_gfx::encode_png_rgba(w, h, &rgba).unwrap()
+    };
+    let scoped = ov_dir.join("NPJH-50568");
+    std::fs::create_dir_all(scoped.join("image_bg")).unwrap();
+    std::fs::create_dir_all(scoped.join("image_charactor/CH01")).unwrap();
+    std::fs::write(
+        scoped.join("image_bg/BG00A.png"),
+        solid_png(32, 18, [255, 10, 20, 255]),
+    )
+    .unwrap();
+    std::fs::write(
+        scoped.join("image_charactor/CH00.png"),
+        solid_png(24, 36, [10, 240, 20, 255]),
+    )
+    .unwrap();
+    std::fs::write(
+        scoped.join("image_charactor/CH01/layer_00.png"),
+        solid_png(16, 16, [20, 30, 250, 255]),
+    )
+    .unwrap();
+
+    let mount = MultiDiscMount::open_discs(&[disc], &[ov_dir], false).unwrap();
+    let mut rt = SceneRuntime::open_multi_disc(mount, None).unwrap();
+
+    // 1. Seekmap BG shadowed by 32x18 PNG.
+    let bg = rt
+        .host
+        .assets
+        .resolve_layer_gim(&mut rt.host.vfs, LayerSlot::Background, 0)
+        .unwrap()
+        .expect("BG resolved");
+    assert_eq!((bg.layers[0].width, bg.layers[0].height), (32, 18));
+    assert_eq!(&bg.layers[0].rgba[0..4], &[255, 10, 20, 255]);
+
+    // 2. Standalone portrait PNG preserves original disc dimensions via logical_size.
+    let ch00 = rt
+        .host
+        .assets
+        .resolve_portrait_bundle(&mut rt.host.vfs, 0)
+        .unwrap()
+        .expect("CH00 resolved");
+    assert_eq!((ch00.layers[0].width, ch00.layers[0].height), (24, 36));
+    assert_eq!(ch00.logical_size, Some([12, 18]));
+    assert!(ch00.layout.is_none());
+    let mut p0 = StaticSpritePortrait::new(0);
+    p0.set_asset_with_layout(ch00.path, ch00.layers, ch00.layout);
+    p0.logical_size = ch00.logical_size;
+    p0.set_position(240.0, 20.0);
+    assert_eq!(p0.dest_rect_virtual(24, 36), [234.0, 20.0, 12.0, 18.0]);
+
+    // 3. Multi-layer override replaces layer_00 at 2x while preserving SpriteSheetLayout.
+    let ch01 = rt
+        .host
+        .assets
+        .resolve_portrait_bundle(&mut rt.host.vfs, 1)
+        .unwrap()
+        .expect("CH01 resolved");
+    assert!(ch01.layout.is_some());
+    assert_eq!((ch01.layers[0].width, ch01.layers[0].height), (16, 16));
+    assert_eq!(&ch01.layers[0].rgba[0..4], &[20, 30, 250, 255]);
+    assert_eq!(ch01.logical_size, None);
+    let mut p1 = StaticSpritePortrait::new(1);
+    p1.set_asset_with_layout(ch01.path, ch01.layers, ch01.layout);
+    p1.set_position(240.0, 10.0);
+    p1.set_scale_pct(100);
+    let composed = p1
+        .composed_sprite_mut()
+        .expect("layered HD override composes");
+    assert_eq!((composed.image.width, composed.image.height), (16, 16));
+    assert_eq!(composed.dest_rect, [236.0, 10.0, 8.0, 8.0]);
+    // Outer corner shows 2x blue base PNG; inner face patch scaled from 1x disc sheet keeps GIM color.
+    assert_eq!(&composed.image.rgba[0..4], &[20, 30, 250, 255]);
+    let face_idx = (4 * 16 + 4) * 4;
+    assert_eq!(
+        &composed.image.rgba[face_idx..face_idx + 4],
+        &[64, 128, 220, 255]
+    );
+
+    // 4. Toggling allow_png_overrides(false) clears caches and reverts to disc GIMs.
+    rt.set_allow_png_overrides(false);
+    let bg_disc = rt
+        .host
+        .assets
+        .resolve_layer_gim(&mut rt.host.vfs, LayerSlot::Background, 0)
+        .unwrap()
+        .expect("disc BG resolved");
+    assert_eq!(
+        (bg_disc.layers[0].width, bg_disc.layers[0].height),
+        (16, 16)
+    );
+    let ch00_disc = rt
+        .host
+        .assets
+        .resolve_portrait_bundle(&mut rt.host.vfs, 0)
+        .unwrap()
+        .expect("disc CH00 resolved");
+    assert_eq!(
+        (ch00_disc.layers[0].width, ch00_disc.layers[0].height),
+        (12, 18)
+    );
+    assert_eq!(ch00_disc.logical_size, None);
+
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("{unique}_disc")));
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("{unique}_mods")));
+}

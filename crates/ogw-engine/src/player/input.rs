@@ -478,7 +478,7 @@ impl VnPlayerCore {
                     } else if idx < SETTINGS_ROW_COUNT {
                         self.settings_selected = idx;
                         if !self.set_settings_slider_from_virtual_x(idx, vx, audio) {
-                            let is_slider = idx <= 5 || idx == 10 || idx == 11;
+                            let is_slider = idx <= 5 || idx == 10 || idx == 11 || idx == 19;
                             let dir = if is_slider && vx < SETTINGS_SLIDER_X {
                                 -1
                             } else {
