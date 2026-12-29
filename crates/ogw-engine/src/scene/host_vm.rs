@@ -314,7 +314,7 @@ impl VmHost for SceneHost {
     fn on_layer_image(&mut self, cmd: &LayerImageCmd) {
         if cmd.image_id < 0 {
             self.state.layers.remove(&cmd.layer);
-            self.sync_gen21_flashback_filter(0);
+            self.sync_oreimo_flashback_filter(0);
             return;
         }
         match self
@@ -350,7 +350,10 @@ impl VmHost for SceneHost {
                                 self.state.stats.effect_resolved += 1
                             }
                         }
-                    } else if self.generation == EngineGeneration::Gen2_1 {
+                    } else if matches!(
+                        self.generation,
+                        EngineGeneration::Gen2_0 | EngineGeneration::Gen2_1
+                    ) {
                         match cmd.layer {
                             LayerSlot::Background
                             | LayerSlot::BackgroundOverlay
@@ -416,7 +419,7 @@ impl VmHost for SceneHost {
                 }
                 let layer_state = VisualLayerState::from_cmd(cmd, asset);
                 self.state.layers.insert(cmd.layer, layer_state);
-                self.sync_gen21_flashback_filter(cmd.duration_ms);
+                self.sync_oreimo_flashback_filter(cmd.duration_ms);
             }
             Err(err) => {
                 self.resolution_error(

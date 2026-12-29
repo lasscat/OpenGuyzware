@@ -345,13 +345,17 @@ impl SceneAssetResolver {
                 LayerSlot::EffectOverlay => &["script_fade", "logo", "extra"],
                 LayerSlot::Auxiliary(_) => &["script_window_face", "script_chat_bg", "title"],
             }
-        } else if self.generation == EngineGeneration::Gen2_1 {
-            // Verified empirically on NPJH-50568/50569 (*Oreimo Tsuzuku*, all 569 scripts):
+        } else if matches!(
+            self.generation,
+            EngineGeneration::Gen2_0 | EngineGeneration::Gen2_1
+        ) {
+            // Verified empirically on ULJS-00358 (*Oreimo Portable*, all 300 scripts) and
+            // NPJH-50568/50569 (*Oreimo Tsuzuku*, all 569 scripts):
             // OP 204/205/206/208/209 (`BG_SET`/`BG_OVERLAY_SET`/`BG_SUB_SET`/`EVENT_CG_SET`/
             // `EVENT_CG_DIFF`) index `image_bg` (75 entries) — `EVENT_CG_*` carries the sepia
             // flashback/memory backgrounds used by the prologue and memoir scenes.
-            // OP 212/213 (`CUTIN_SET`/`CUTIN_ALT_SET`) index `image_event` (211 full-screen CGs),
-            // not `image_cutin` (69 cut-in ornaments unused by story scripts).
+            // OP 212/213 (`CUTIN_SET`/`CUTIN_ALT_SET`) index `image_event` (210–211 full-screen CGs),
+            // not `image_cutin` (cut-in ornaments unused by story scripts).
             match layer {
                 LayerSlot::Background
                 | LayerSlot::BackgroundOverlay

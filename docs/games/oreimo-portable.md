@@ -15,6 +15,9 @@
 - **Environment Config**: `PSP_GAME/USRDIR/envpsp.dat` (85,887 bytes, length-prefixed UTF-16LE).
 - **Seekmap**: `first.dat/seekmap.dat ` (direct gzip → 338,955 bytes ASCII tree).
 - **Scripts**: 300 `.obj.gz` + 300 `.dat.gz` (entry: `AASTARTPOINT`); `zz1.tmp` = 300, `zz2.tmp` = 126, `zz3.tmp` = 18,458.
+- **Gen 2.0 Visual Layer Indexing Quirk**:
+  - `OP 204/205/206` (`BG_SET`/`BG_OVERLAY_SET`/`BG_SUB_SET`) and `OP 208/209` (`EVENT_CG_SET`/`EVENT_CG_DIFF`) index `image_bg.dat` (75 entries; all 42 `OP 208`/`209` calls across 14 scripts fall in `2..=70`). `EVENT_CG_*` carries the sepia/greyed flashback backgrounds used by prologue and memoir scenes, applying a desaturated warm-tone post-filter to the scene (UI stays unfiltered).
+  - `OP 212/213` (`CUTIN_SET`/`CUTIN_ALT_SET`) index `image_event.dat` (210 full-screen event CGs; all 436 calls fall in `0..=209`) directly rather than `image_cutin.dat`.
 - **Character Animation**: Cybernoids **Live2D 1.x** (`11` `.moc` models, `201` `.mtn` motions, `22` `hit*.txt` files, `.gim` texture atlases).
 - **Audio**: CRI ADX2 / AWB (`bgm.awb`, `comment.awb`, `music.awb`, `se.awb`, `voice.awb`) + `.hca` (`HCA\0`).
 - **Video**: 4 `.pmf` files (`OIP_OP.pmf`, `OIP_ED.pmf`, `OIP_GEB01.pmf`, `OIP_GEB02.pmf`).

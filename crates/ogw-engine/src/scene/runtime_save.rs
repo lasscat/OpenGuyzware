@@ -650,7 +650,7 @@ impl SceneRuntime {
         self.host.state.screen_overlay = ScreenOverlayState::default();
         self.host.state.scene_transition = SceneTransitionState::default();
         self.host.state.color_grading = ColorGradingState::default();
-        self.host.sync_gen21_flashback_filter(0);
+        self.host.sync_oreimo_flashback_filter(0);
         self.host.state.camera = CameraState::default();
         self.host.state.chapter_title = snap.chapter_title;
         self.host.state.location_name = snap.location_name;

@@ -1185,6 +1185,253 @@ fn oreimo_tsuzuku_maps_flashback_bg_cutin_cg_and_flashback_filter() {
 }
 
 #[test]
+fn oreimo_portable_maps_flashback_bg_cutin_cg_and_gallery_event_cg() {
+    let unique = format!(
+        "ogw_oreimo_gen20_layers_{}_{}",
+        std::process::id(),
+        SaveSnapshot::now_unix()
+    );
+    let root = std::env::temp_dir().join(&unique);
+    std::fs::create_dir_all(root.join("PSP_GAME/USRDIR")).unwrap();
+    std::fs::create_dir_all(root.join("PSP_GAME/INSDIR")).unwrap();
+    std::fs::write(
+        root.join("UMD_DATA.BIN"),
+        b"ULJS-00358|0000000000000000|0001|G             |",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("PSP_GAME/USRDIR/bgm.awb"),
+        build_synthetic_afs2(&[(0, b"HCA\0")], 32),
+    )
+    .unwrap();
+
+    let mut env = Vec::new();
+    env.extend_from_slice(&1u16.to_le_bytes());
+    env.extend_from_slice(&[1u8, 0u8]);
+    for s in ["ULJS00358", "Oreimo Portable", "Save", "Detail"] {
+        env.extend_from_slice(&utf16_prefixed(s));
+    }
+    env.extend_from_slice(&0u32.to_le_bytes());
+    for s in [
+        "ULJS00358",
+        "",
+        "ULJS00358",
+        "Oreimo Portable",
+        "Save",
+        "Detail",
+    ] {
+        env.extend_from_slice(&utf16_prefixed(s));
+    }
+    env.extend_from_slice(&0u32.to_le_bytes());
+    std::fs::write(root.join("PSP_GAME/USRDIR/envpsp.dat"), &env).unwrap();
+
+    let layer = |img: i32| -> Vec<u8> {
+        [img, 255, 255, 0, 0, 100]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect()
+    };
+    let msg = |text: &str| -> Vec<u8> {
+        let mut m = vec![0u8];
+        m.extend_from_slice(&(-1i16).to_le_bytes());
+        m.extend_from_slice(&(-1i16).to_le_bytes());
+        m.extend_from_slice(&utf16_prefixed(text));
+        m
+    };
+    let msg1 = msg("line1");
+    let msg2 = msg("line2");
+    let msg3 = msg("line3");
+    let msg4 = msg("line4");
+    let obj_bytes = build_synthetic_obj(
+        "2011/01/27 00:00:00",
+        &[
+            (204, &layer(0)), // BG_SET img=0 -> image_bg.dat[0]
+            (208, &layer(6)), // EVENT_CG_SET img=6 -> image_bg.dat[6] + flashback filter
+            (209, &layer(6)), // EVENT_CG_DIFF img=6 -> image_bg.dat[6] + flashback filter
+            (100, &msg1),
+            (212, &layer(0)), // CUTIN_SET img=0 -> image_event.dat[0] + unlock CG 0
+            (100, &msg2),
+            (213, &layer(1)), // CUTIN_ALT_SET img=1 -> image_event.dat[1] + unlock CG 1
+            (100, &msg3),
+            (208, &layer(-1)), // clear EventCg (EventCgDiff still active)
+            (209, &layer(-1)), // clear EventCgDiff -> removes flashback filter
+            (100, &msg4),
+            (705, &[0; 4]),
+        ],
+    );
+    let vp_bytes = build_synthetic_gpda(&[]);
+
+    let gim = build_synthetic_gim(16, 16);
+    let mut archive = vec![0u8; 131072];
+    let mut cursor = 2048usize;
+    let mut put = |bytes: &[u8]| -> (usize, usize, u32) {
+        let off = cursor;
+        archive[off..off + bytes.len()].copy_from_slice(bytes);
+        cursor = (off + bytes.len() + 2047) & !2047;
+        (off, bytes.len(), crc32_mpeg2(bytes))
+    };
+    let mut bg_meta = Vec::new();
+    for _ in 0..7 {
+        bg_meta.push(put(&gim));
+    }
+    let event0_meta = put(&gim);
+    let event1_meta = put(&gim);
+    let (obj_off, obj_len, obj_crc) = put(&obj_bytes);
+    let (vp_off, vp_len, vp_crc) = put(&vp_bytes);
+    std::fs::write(root.join("PSP_GAME/INSDIR/RES.DAT"), &archive).unwrap();
+
+    let bg_names = [
+        "BG00A.gim",
+        "BG00B.gim",
+        "BG00C.gim",
+        "BG00D.gim",
+        "BG01A.gim",
+        "BG01B.gim",
+        "BG01C.gim",
+    ];
+    let mut sm = String::from("resource.dat 0 131072 0 0 3 \r\n");
+    sm.push_str("\timage_bg.dat 2048 32768 0 0 7 \r\n");
+    for (name, (off, len, crc)) in bg_names.iter().zip(bg_meta.iter()) {
+        sm.push_str(&format!("\t\t{name} {off} {len} {crc} \r\n"));
+    }
+    sm.push_str("\timage_event.dat 49152 16384 0 0 2 \r\n");
+    sm.push_str(&format!(
+        "\t\tCG001A.gim {} {} {} \r\n",
+        event0_meta.0, event0_meta.1, event0_meta.2
+    ));
+    sm.push_str(&format!(
+        "\t\tCG002A.gim {} {} {} \r\n",
+        event1_meta.0, event1_meta.1, event1_meta.2
+    ));
+    sm.push_str("\tscript.dat 65536 32768 0 0 1 \r\n");
+    sm.push_str("\t\tAASTARTPOINT.dat 65536 32768 0 0 1 \r\n");
+    sm.push_str("\t\t\t000.dat 65536 32768 0 0 2 \r\n");
+    sm.push_str(&format!(
+        "\t\t\t\t000scriptAASTARTPOINT.obj.gz {obj_off} {obj_len} {obj_crc} \r\n"
+    ));
+    sm.push_str(&format!(
+        "\t\t\t\t001voicepack.gz {vp_off} {vp_len} {vp_crc} \r\n"
+    ));
+    let text_gpda = build_synthetic_gpda(&[("scriptname.txt ", b"AASTARTPOINT.txt\r\n")]);
+    let mut z1 = Vec::new();
+    z1.extend_from_slice(&1u32.to_le_bytes());
+    z1.extend_from_slice(&3u32.to_le_bytes());
+    let z2 = 0u32.to_le_bytes().to_vec();
+    let mut z3 = Vec::new();
+    z3.extend_from_slice(&1u32.to_le_bytes());
+    z3.extend_from_slice(&0u32.to_le_bytes());
+    z3.extend_from_slice(&1u32.to_le_bytes());
+    let script_gpda = build_synthetic_gpda(&[("zz1.tmp", &z1), ("zz2.tmp", &z2), ("zz3.tmp", &z3)]);
+    let first_dat = build_synthetic_gpda(&[
+        ("seekmap.dat ", sm.as_bytes()),
+        ("text.dat ", &text_gpda),
+        ("script.dat ", &script_gpda),
+    ]);
+    std::fs::write(root.join("PSP_GAME/USRDIR/first.dat"), &first_dat).unwrap();
+
+    let vfs = MountedVfs::open(&root).unwrap();
+    assert_eq!(vfs.features().generation, EngineGeneration::Gen2_0);
+    let mut rt = SceneRuntime::open(vfs, None).unwrap();
+    for _ in 0..5 {
+        rt.update(0.1).unwrap();
+    }
+
+    // EVENT_CG_SET / EVENT_CG_DIFF img=6 resolve image_bg.dat/BG01C.gim (not image_event!),
+    // count as backgrounds, do not unlock bogus CGs, and enable the flashback filter.
+    assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+    let layers = &rt.state().layers;
+    assert_eq!(
+        layers[&LayerSlot::Background].asset_path.as_deref(),
+        Some("resource.dat/image_bg.dat/BG00A.gim")
+    );
+    assert_eq!(
+        layers[&LayerSlot::EventCg].asset_path.as_deref(),
+        Some("resource.dat/image_bg.dat/BG01C.gim")
+    );
+    assert_eq!(
+        layers[&LayerSlot::EventCgDiff].asset_path.as_deref(),
+        Some("resource.dat/image_bg.dat/BG01C.gim")
+    );
+    assert_eq!(
+        rt.state().build_post_effect_state().filter_kind,
+        ColorFilterKind::Flashback
+    );
+    assert_eq!(rt.state().stats.bg_resolved, 3);
+    assert_eq!(rt.state().stats.cg_resolved, 0);
+    assert!(rt.state().unlocked_cgs.is_empty());
+    let flashback_snap = rt.save_snapshot();
+
+    // CUTIN_SET img=0 resolves image_event.dat/CG001A.gim and unlocks CG 0.
+    rt.advance().unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+    assert_eq!(
+        rt.state().layers[&LayerSlot::CutIn].asset_path.as_deref(),
+        Some("resource.dat/image_event.dat/CG001A.gim")
+    );
+    assert_eq!(rt.state().stats.cg_resolved, 1);
+    assert!(rt.state().unlocked_cgs.contains("ULJS-00358:0"));
+    assert_eq!(
+        rt.state().build_post_effect_state().filter_kind,
+        ColorFilterKind::Flashback
+    );
+
+    // CUTIN_ALT_SET img=1 resolves image_event.dat/CG002A.gim and unlocks CG 1.
+    for _ in 0..3 {
+        rt.update(0.1).unwrap();
+    }
+    rt.advance().unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+    assert_eq!(
+        rt.state().layers[&LayerSlot::CutInAlt]
+            .asset_path
+            .as_deref(),
+        Some("resource.dat/image_event.dat/CG002A.gim")
+    );
+    assert_eq!(rt.state().stats.cg_resolved, 2);
+    assert!(rt.state().unlocked_cgs.contains("ULJS-00358:1"));
+
+    // Gallery full-screen CG resolution indexes image_event directly on Gen 2.0, Gen 2.0c, Gen 2.1
+    // (any fallthrough to `resolve_layer_gim(EventCg, 0)` would return `image_bg.dat/BG00A.gim`).
+    for generation in [
+        EngineGeneration::Gen2_0,
+        EngineGeneration::Gen2_0c,
+        EngineGeneration::Gen2_1,
+    ] {
+        rt.host.generation = generation;
+        let gallery_cg = rt
+            .host_mut()
+            .resolve_event_cg_asset(0)
+            .unwrap_or_else(|| panic!("gallery CG 0 for {generation:?}"));
+        assert_eq!(gallery_cg.path, "resource.dat/image_event.dat/CG001A.gim");
+    }
+    rt.host.generation = EngineGeneration::Gen2_0;
+
+    // Clearing both EventCg and EventCgDiff removes the flashback filter.
+    for _ in 0..3 {
+        rt.update(0.1).unwrap();
+    }
+    rt.advance().unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+    assert!(!rt.state().layers.contains_key(&LayerSlot::EventCg));
+    assert!(!rt.state().layers.contains_key(&LayerSlot::EventCgDiff));
+    assert_eq!(
+        rt.state().build_post_effect_state().filter_kind,
+        ColorFilterKind::None
+    );
+
+    // Restoring a mid-flashback snapshot re-derives the flashback filter after reset.
+    rt.restore_snapshot(flashback_snap).unwrap();
+    assert!(rt.state().layers.contains_key(&LayerSlot::EventCg));
+    assert!(rt.state().layers.contains_key(&LayerSlot::EventCgDiff));
+    assert_eq!(
+        rt.state().build_post_effect_state().filter_kind,
+        ColorFilterKind::Flashback
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn hot_swaps_multi_disc_preserving_shared_system_save() {
     let base = std::env::temp_dir().join(format!(
         "ogw_multidisc_runtime_test_{}_{}",

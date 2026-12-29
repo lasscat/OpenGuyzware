@@ -597,9 +597,13 @@ impl SceneHost {
     }
 
     pub fn resolve_event_cg_asset(&mut self, image_id: i32) -> Option<ResolvedGimAsset> {
-        let result = if self.generation == EngineGeneration::Gen2_1 {
-            // On Oreimo Tsuzuku `EVENT_CG_*` renders `image_bg` flashback backgrounds;
-            // gallery CGs remain indexed directly into `image_event` via `CUTIN_SET`.
+        let result = if matches!(
+            self.generation,
+            EngineGeneration::Gen2_0 | EngineGeneration::Gen2_0c | EngineGeneration::Gen2_1
+        ) {
+            // On Oreimo Portable, Haganai, and Oreimo Tsuzuku `EVENT_CG_*` renders `image_bg`
+            // (flashback/overlay backgrounds); gallery CGs remain indexed directly into
+            // `image_event` (via `CUTIN_SET` on Oreimo).
             self.assets.resolve_image_event_gim(&mut self.vfs, image_id)
         } else {
             self.assets
@@ -608,10 +612,13 @@ impl SceneHost {
         result.ok().flatten()
     }
 
-    /// Oreimo Tsuzuku renders `EVENT_CG_SET`/`EVENT_CG_DIFF` (`OP 208`/`209`) flashback
-    /// backgrounds (`image_bg`) desaturated with a warm tint; mirror that in the post pass.
-    pub(super) fn sync_gen21_flashback_filter(&mut self, duration_ms: u32) {
-        if self.generation != EngineGeneration::Gen2_1 {
+    /// Oreimo Portable / Oreimo Tsuzuku render `EVENT_CG_SET`/`EVENT_CG_DIFF` (`OP 208`/`209`)
+    /// flashback backgrounds (`image_bg`) desaturated with a warm tint; mirror that in the post pass.
+    pub(super) fn sync_oreimo_flashback_filter(&mut self, duration_ms: u32) {
+        if !matches!(
+            self.generation,
+            EngineGeneration::Gen2_0 | EngineGeneration::Gen2_1
+        ) {
             return;
         }
         let flashback_active = [LayerSlot::EventCg, LayerSlot::EventCgDiff]
