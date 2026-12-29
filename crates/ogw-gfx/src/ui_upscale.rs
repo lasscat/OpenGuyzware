@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 use crate::gim::{DecodedGim, GimPixelFormat};
@@ -5,21 +7,22 @@ use crate::gim::{DecodedGim, GimPixelFormat};
 /// Maximum source dimension allowed for automatic PC-recomp UI upscaling.
 /// Textures at or above this width or height (e.g. PS3 720p/1080p plates) pass through untouched.
 const MAX_UPSCALE_SOURCE_DIM: u32 = 1024;
-/// Maximum output dimension allowed after scaling to avoid GPU texture bloat.
-const MAX_UPSCALE_OUTPUT_DIM: u32 = 2048;
+/// Maximum output dimension allowed after algorithmic scaling to avoid GPU texture bloat.
+const MAX_UPSCALE_OUTPUT_DIM: u32 = 4096;
+/// Maximum dimension allowed for externally authored loose HD replacement packs.
+const MAX_HD_PACK_DIM: u32 = 4096;
 /// Lanczos kernel lobe radius (`a = 3`).
 const LANCZOS_RADIUS: f32 = 3.0;
 /// Gentle edge-preserving unsharp mask strength.
 const UNSHARP_STRENGTH: f32 = 0.35;
 /// Unsharp mask threshold (`6 / 255`) to avoid amplifying subtle noise or ringing.
 const UNSHARP_THRESHOLD: f32 = 6.0 / 255.0;
+/// Smooth-gradient threshold used by `CrispAnime` to switch between bilinear smoothing and crisp edges.
+const CRISP_ANIME_SMOOTH_THRESHOLD: f32 = 16.0;
+/// Minimum diagonal gradient margin required before `CrispAnime` applies a corner bevel.
+const CRISP_ANIME_EDGE_MARGIN: f32 = 4.0;
 
 /// Upscaling strategy selector for Legacy native UI textures.
-///
-/// Reserved future variants:
-/// - `ExternalHdPack` — load pre-authored HD replacement packs mapped by slot ID
-/// - `CrispAnime` — edge-preserving pixel-art / anime vectorization (e.g., xBRZ-class filter)
-/// - `Auto` — prefer external HD packs, falling back to algorithmic upscaling
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiUpscaleMethod {
@@ -27,6 +30,55 @@ pub enum UiUpscaleMethod {
     None,
     /// Premultiplied-alpha separable Lanczos-3 resampling with gentle edge-preserving unsharp mask.
     LanczosSharpen,
+    /// Pure-Rust edge-preserving anime / pixel-art upscaler preserving sharp diagonal/curved edges
+    /// and clean premultiplied-alpha boundaries without dark fringes (supports 2x, 3x, and 4x).
+    CrispAnime,
+    /// Load pre-authored loose HD replacement packs mapped by `slot_id` (no algorithmic fallback).
+    ExternalHdPack,
+    /// Prefer external loose HD replacement packs (when `allow_loose_hd_packs` is true),
+    /// falling back to algorithmic upscaling (`LanczosSharpen`).
+    Auto,
+}
+
+impl UiUpscaleMethod {
+    /// UI cycle order for Settings selectors.
+    pub const ALL: [Self; 5] = [
+        Self::None,
+        Self::Auto,
+        Self::LanczosSharpen,
+        Self::CrispAnime,
+        Self::ExternalHdPack,
+    ];
+
+    /// Human-readable label for Settings overlays.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "Off (Native 1x)",
+            Self::Auto => "Auto (HD Pack / Lanczos)",
+            Self::LanczosSharpen => "Lanczos-3 + Sharpen",
+            Self::CrispAnime => "Crisp Anime (Edge-Aware)",
+            Self::ExternalHdPack => "External HD Pack Only",
+        }
+    }
+
+    /// Compact label for status badges and HUD readouts.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::None => "Off",
+            Self::Auto => "Auto",
+            Self::LanczosSharpen => "Lanczos",
+            Self::CrispAnime => "Crisp",
+            Self::ExternalHdPack => "HD Pack",
+        }
+    }
+
+    /// Cycles through [`Self::ALL`] by `dir` (wrapping cleanly in both directions).
+    pub fn cycle(self, dir: i32) -> Self {
+        let len = Self::ALL.len() as i32;
+        let idx = Self::ALL.iter().position(|&m| m == self).unwrap_or(0) as i32;
+        let next = (idx + dir).rem_euclid(len) as usize;
+        Self::ALL[next]
+    }
 }
 
 /// Configuration for the optional Legacy UI texture upscaling pipeline stage.
@@ -108,8 +160,11 @@ impl UiTextureUpscaler for PassthroughUiUpscaler {
     }
 }
 
-/// Pure-Rust PC-recomp [`UiTextureUpscaler`] performing premultiplied-alpha separable Lanczos-3
-/// resampling followed by a gentle alpha-weighted edge-preserving unsharp mask.
+/// Pure-Rust PC-recomp [`UiTextureUpscaler`] performing algorithmic premultiplied-alpha upscaling:
+/// - [`UiUpscaleMethod::LanczosSharpen`] / [`UiUpscaleMethod::Auto`]: separable Lanczos-3 resampling
+///   with a gentle alpha-weighted edge-preserving unsharp mask.
+/// - [`UiUpscaleMethod::CrispAnime`]: edge-preserving directional bevel upscaler (xBR-inspired)
+///   with subpixel SDF anti-aliasing for sharp diagonal and curved UI artwork at 2x, 3x, and 4x.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RecompUiUpscaler;
 
@@ -120,11 +175,14 @@ impl UiTextureUpscaler for RecompUiUpscaler {
         source: &DecodedGim,
         config: &UiUpscaleConfig,
     ) -> Option<(DecodedGim, UiTextureMeta)> {
-        if !config.enabled
-            || config.method != UiUpscaleMethod::LanczosSharpen
-            || config.target_scale <= 1
-        {
+        if !config.enabled || config.target_scale <= 1 {
             return None;
+        }
+        match config.method {
+            UiUpscaleMethod::LanczosSharpen
+            | UiUpscaleMethod::Auto
+            | UiUpscaleMethod::CrispAnime => {}
+            UiUpscaleMethod::None | UiUpscaleMethod::ExternalHdPack => return None,
         }
         let src_w = source.width;
         let src_h = source.height;
@@ -148,14 +206,21 @@ impl UiTextureUpscaler for RecompUiUpscaler {
             return None;
         }
 
-        let rgba = upscale_lanczos_sharpen(
-            &source.rgba[..expected_len],
-            src_w as usize,
-            src_h as usize,
-            dst_w as usize,
-            dst_h as usize,
-            scale as f32,
-        );
+        let src_slice = &source.rgba[..expected_len];
+        let rgba = match config.method {
+            UiUpscaleMethod::CrispAnime => {
+                upscale_crisp_anime(src_slice, src_w as usize, src_h as usize, scale as usize)
+            }
+            UiUpscaleMethod::LanczosSharpen | UiUpscaleMethod::Auto => upscale_lanczos_sharpen(
+                src_slice,
+                src_w as usize,
+                src_h as usize,
+                dst_w as usize,
+                dst_h as usize,
+                scale as f32,
+            ),
+            UiUpscaleMethod::None | UiUpscaleMethod::ExternalHdPack => unreachable!(),
+        };
         let upscaled = DecodedGim {
             width: dst_w,
             height: dst_h,
@@ -171,6 +236,146 @@ impl UiTextureUpscaler for RecompUiUpscaler {
             is_upscaled: true,
         };
         Some((upscaled, meta))
+    }
+}
+
+/// Loads pre-authored loose HD UI texture replacements from mounted override directories.
+///
+/// Search order walks `override_dirs` from highest priority (`rev()`) and probes:
+/// 1. `<dir>/<disc_id>/ui_hd`
+/// 2. `<dir>/<disc_id_compact>/ui_hd` (skipped if identical to `disc_id`)
+/// 3. `<dir>/<disc_id>/ui_skin`
+/// 4. `<dir>/<disc_id_compact>/ui_skin`
+/// 5. `<dir>/ui_hd`
+/// 6. `<dir>/ui_skin`
+///
+/// Within each directory, `<slot_id>.png`, `<slot_id>.gim`, and `<slot_id>.gim.gz` are probed
+/// in order; the first existing file wins.
+#[derive(Debug, Clone)]
+pub struct LooseHdPackUiUpscaler {
+    override_dirs: Vec<PathBuf>,
+    disc_id: String,
+}
+
+impl LooseHdPackUiUpscaler {
+    pub fn new(override_dirs: Vec<PathBuf>, disc_id: impl Into<String>) -> Self {
+        Self {
+            override_dirs,
+            disc_id: disc_id.into(),
+        }
+    }
+
+    fn candidate_dirs(&self) -> Vec<PathBuf> {
+        let disc_id = self.disc_id.trim();
+        let disc_compact = disc_id.replace('-', "");
+        let has_compact = !disc_compact.is_empty() && disc_compact != disc_id;
+        let mut dirs = Vec::new();
+        for base in self.override_dirs.iter().rev() {
+            if !disc_id.is_empty() {
+                dirs.push(base.join(disc_id).join("ui_hd"));
+                if has_compact {
+                    dirs.push(base.join(&disc_compact).join("ui_hd"));
+                }
+                dirs.push(base.join(disc_id).join("ui_skin"));
+                if has_compact {
+                    dirs.push(base.join(&disc_compact).join("ui_skin"));
+                }
+            }
+            dirs.push(base.join("ui_hd"));
+            dirs.push(base.join("ui_skin"));
+        }
+        dirs
+    }
+}
+
+fn is_valid_slot_id(slot_id: &str) -> bool {
+    !slot_id.trim().is_empty()
+        && !slot_id.contains('/')
+        && !slot_id.contains('\\')
+        && !slot_id.contains("..")
+        && !slot_id.contains('\0')
+}
+
+impl UiTextureUpscaler for LooseHdPackUiUpscaler {
+    fn process_ui_texture(
+        &self,
+        slot_id: &str,
+        source: &DecodedGim,
+        config: &UiUpscaleConfig,
+    ) -> Option<(DecodedGim, UiTextureMeta)> {
+        let active = config.enabled
+            && (config.method == UiUpscaleMethod::ExternalHdPack
+                || (config.allow_loose_hd_packs && config.method != UiUpscaleMethod::None));
+        if !active || self.override_dirs.is_empty() || !is_valid_slot_id(slot_id) {
+            return None;
+        }
+
+        let extensions = ["png", "gim", "gim.gz"];
+        let found_path = self.candidate_dirs().into_iter().find_map(|dir| {
+            extensions.iter().find_map(|ext| {
+                let path = dir.join(format!("{slot_id}.{ext}"));
+                path.is_file().then_some(path)
+            })
+        })?;
+
+        let bytes = std::fs::read(&found_path).ok()?;
+        let decoded = crate::image_io::decode_image_rgba(&bytes).ok()?;
+        if decoded.width == 0
+            || decoded.height == 0
+            || decoded.width > MAX_HD_PACK_DIM
+            || decoded.height > MAX_HD_PACK_DIM
+        {
+            return None;
+        }
+
+        let sx = decoded.width as f32 / source.width.max(1) as f32;
+        let sy = decoded.height as f32 / source.height.max(1) as f32;
+        let effective_scale = (sx + sy) * 0.5;
+        let img = DecodedGim {
+            width: decoded.width,
+            height: decoded.height,
+            rgba: decoded.rgba,
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: source.file_info.clone(),
+        };
+        let meta = UiTextureMeta {
+            source_width: source.width,
+            source_height: source.height,
+            effective_scale,
+            is_upscaled: true,
+        };
+        Some((img, meta))
+    }
+}
+
+/// Composite [`UiTextureUpscaler`] that checks [`LooseHdPackUiUpscaler`] first and falls back
+/// to [`RecompUiUpscaler`] when no loose HD replacement matches `slot_id`.
+#[derive(Debug, Clone)]
+pub struct CompositeUiUpscaler {
+    hd_pack: LooseHdPackUiUpscaler,
+    recomp: RecompUiUpscaler,
+}
+
+impl CompositeUiUpscaler {
+    pub fn new(override_dirs: Vec<PathBuf>, disc_id: impl Into<String>) -> Self {
+        Self {
+            hd_pack: LooseHdPackUiUpscaler::new(override_dirs, disc_id),
+            recomp: RecompUiUpscaler,
+        }
+    }
+}
+
+impl UiTextureUpscaler for CompositeUiUpscaler {
+    fn process_ui_texture(
+        &self,
+        slot_id: &str,
+        source: &DecodedGim,
+        config: &UiUpscaleConfig,
+    ) -> Option<(DecodedGim, UiTextureMeta)> {
+        self.hd_pack
+            .process_ui_texture(slot_id, source, config)
+            .or_else(|| self.recomp.process_ui_texture(slot_id, source, config))
     }
 }
 
@@ -248,7 +453,7 @@ fn upscale_lanczos_sharpen(
     // 1. Convert straight RGBA8 to premultiplied linear-ish float RGBA in 0.0..=1.0.
     let inv255 = 1.0 / 255.0;
     let mut premul_src = vec![[0.0f32; 4]; src_w * src_h];
-    for (dst, px) in premul_src.iter_mut().zip(src_rgba.chunks_exact(4)) {
+    for (dst, px) in premul_src.iter_mut().zip(src_rgba.as_chunks::<4>().0) {
         let a = px[3] as f32 * inv255;
         if a > 0.0 {
             dst[0] = px[0] as f32 * inv255 * a;
@@ -369,6 +574,293 @@ fn upscale_lanczos_sharpen(
                 out[out_base + c] = (final_c * 255.0).round().clamp(0.0, 255.0) as u8;
             }
             out[out_base + 3] = a_u8;
+        }
+    }
+    out
+}
+
+#[inline]
+fn to_premul_buffer(src_rgba: &[u8], count: usize) -> Vec<[f32; 4]> {
+    let inv255 = 1.0 / 255.0;
+    let mut premul = vec![[0.0f32; 4]; count];
+    for (dst, px) in premul.iter_mut().zip(src_rgba.as_chunks::<4>().0) {
+        let a = px[3] as f32 * inv255;
+        if a > 0.0 {
+            dst[0] = px[0] as f32 * inv255 * a;
+            dst[1] = px[1] as f32 * inv255 * a;
+            dst[2] = px[2] as f32 * inv255 * a;
+            dst[3] = a;
+        }
+    }
+    premul
+}
+
+#[inline]
+fn sample_clamped(buf: &[[f32; 4]], w: usize, h: usize, x: isize, y: isize) -> [f32; 4] {
+    let cx = x.clamp(0, w.saturating_sub(1) as isize) as usize;
+    let cy = y.clamp(0, h.saturating_sub(1) as isize) as usize;
+    buf[cy * w + cx]
+}
+
+#[inline]
+fn premul_color_dist(p: [f32; 4], q: [f32; 4]) -> f32 {
+    let dr = p[0] - q[0];
+    let dg = p[1] - q[1];
+    let db = p[2] - q[2];
+    let da = p[3] - q[3];
+    let y = 0.299 * dr + 0.587 * dg + 0.114 * db;
+    let u = -0.169 * dr - 0.331 * dg + 0.500 * db;
+    let v = 0.500 * dr - 0.419 * dg - 0.081 * db;
+    48.0 * y.abs() + 7.0 * u.abs() + 6.0 * v.abs() + 64.0 * da.abs()
+}
+
+#[inline]
+fn lerp_premul(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let inv = 1.0 - t;
+    [
+        a[0] * inv + b[0] * t,
+        a[1] * inv + b[1] * t,
+        a[2] * inv + b[2] * t,
+        a[3] * inv + b[3] * t,
+    ]
+}
+
+#[inline]
+fn encode_premul_pixel(p: [f32; 4], dst: &mut [u8]) {
+    if p[3] <= 1e-4 {
+        dst.copy_from_slice(&[0, 0, 0, 0]);
+        return;
+    }
+    let a = p[3].clamp(0.0, 1.0);
+    let a_u8 = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+    if a_u8 == 0 {
+        dst.copy_from_slice(&[0, 0, 0, 0]);
+        return;
+    }
+    let inv_a = 1.0 / a;
+    dst[0] = ((p[0] * inv_a).clamp(0.0, 1.0) * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[1] = ((p[1] * inv_a).clamp(0.0, 1.0) * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[2] = ((p[2] * inv_a).clamp(0.0, 1.0) * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[3] = a_u8;
+}
+
+#[derive(Clone, Copy)]
+struct CornerBevel {
+    active: bool,
+    color: [f32; 4],
+    left_slope: bool,
+    up_slope: bool,
+}
+
+impl CornerBevel {
+    const NONE: Self = Self {
+        active: false,
+        color: [0.0; 4],
+        left_slope: false,
+        up_slope: false,
+    };
+
+    /// Evaluates the directional xBR-inspired edge bevel for a single quadrant rotated so that
+    /// `(E, F, H, I)` points toward the quadrant's outer corner.
+    #[allow(clippy::too_many_arguments)]
+    fn detect(
+        e: [f32; 4],
+        b: [f32; 4],
+        c: [f32; 4],
+        d: [f32; 4],
+        f: [f32; 4],
+        f4: [f32; 4],
+        g: [f32; 4],
+        h: [f32; 4],
+        h5: [f32; 4],
+        i: [f32; 4],
+        i4: [f32; 4],
+        i5: [f32; 4],
+    ) -> Self {
+        let df = premul_color_dist(e, f);
+        let dh = premul_color_dist(e, h);
+        if df < CRISP_ANIME_EDGE_MARGIN && dh < CRISP_ANIME_EDGE_MARGIN {
+            return Self::NONE;
+        }
+        let wd1 = premul_color_dist(e, c)
+            + premul_color_dist(e, g)
+            + premul_color_dist(i, h5)
+            + premul_color_dist(i, f4)
+            + 4.0 * premul_color_dist(h, f);
+        let wd2 = premul_color_dist(h, d)
+            + premul_color_dist(h, i5)
+            + premul_color_dist(f, b)
+            + premul_color_dist(f, i4)
+            + 4.0 * premul_color_dist(e, i);
+
+        if wd1 + CRISP_ANIME_EDGE_MARGIN >= wd2 {
+            return Self::NONE;
+        }
+
+        // Only bevel when the corner neighbor (`F` or `H`) actually forms a coherent side
+        // distinct from `E` and compatible with the diagonal crossing `F`–`H`.
+        let fg = premul_color_dist(f, g);
+        let hc = premul_color_dist(h, c);
+        let left_slope = fg * 2.0 <= hc && premul_color_dist(e, g) > CRISP_ANIME_EDGE_MARGIN;
+        let up_slope = hc * 2.0 <= fg && premul_color_dist(e, c) > CRISP_ANIME_EDGE_MARGIN;
+        let color = if df <= dh { f } else { h };
+        Self {
+            active: true,
+            color,
+            left_slope,
+            up_slope,
+        }
+    }
+
+    /// Computes subpixel coverage `[0.0..=1.0]` inside the local rotated pixel coordinates
+    /// `(u, v) in [0, 1]^2`, where `(1, 1)` is the outer corner facing neighbor `I`.
+    #[inline]
+    fn coverage(self, u: f32, v: f32, scale: f32) -> f32 {
+        if !self.active {
+            return 0.0;
+        }
+        let aa = 0.5 / scale.max(1.0);
+        let signed = if self.left_slope && !self.up_slope {
+            // 2:1 shallow slope from (0.0, 1.0) to (1.0, 0.5)
+            0.5 * u + v - 1.0
+        } else if self.up_slope && !self.left_slope {
+            // 1:2 steep slope from (0.5, 1.0) to (1.0, 0.0)
+            u + 0.5 * v - 1.0
+        } else {
+            // Pure 45-degree diagonal from (0.5, 1.0) to (1.0, 0.5)
+            u + v - 1.5
+        };
+        ((signed + aa) / (2.0 * aa)).clamp(0.0, 1.0)
+    }
+}
+
+fn upscale_crisp_anime(src_rgba: &[u8], src_w: usize, src_h: usize, scale: usize) -> Vec<u8> {
+    let premul = to_premul_buffer(src_rgba, src_w * src_h);
+    let dst_w = src_w * scale;
+    let dst_h = src_h * scale;
+    let mut out = vec![0u8; dst_w * dst_h * 4];
+    let scale_f = scale as f32;
+
+    for y in 0..src_h {
+        let yi = y as isize;
+        for x in 0..src_w {
+            let xi = x as isize;
+            let e = premul[y * src_w + x];
+
+            let b = sample_clamped(&premul, src_w, src_h, xi, yi - 1);
+            let d = sample_clamped(&premul, src_w, src_h, xi - 1, yi);
+            let f = sample_clamped(&premul, src_w, src_h, xi + 1, yi);
+            let h = sample_clamped(&premul, src_w, src_h, xi, yi + 1);
+
+            let max_card_diff = premul_color_dist(e, b)
+                .max(premul_color_dist(e, d))
+                .max(premul_color_dist(e, f))
+                .max(premul_color_dist(e, h));
+
+            // Fast path for flat regions (exact solid color preservation).
+            if max_card_diff <= 1e-4 {
+                let mut enc = [0u8; 4];
+                encode_premul_pixel(e, &mut enc);
+                for sy in 0..scale {
+                    let row_start = ((y * scale + sy) * dst_w + x * scale) * 4;
+                    for sx in 0..scale {
+                        let base = row_start + sx * 4;
+                        out[base..base + 4].copy_from_slice(&enc);
+                    }
+                }
+                continue;
+            }
+
+            let a = sample_clamped(&premul, src_w, src_h, xi - 1, yi - 1);
+            let c = sample_clamped(&premul, src_w, src_h, xi + 1, yi - 1);
+            let g = sample_clamped(&premul, src_w, src_h, xi - 1, yi + 1);
+            let i = sample_clamped(&premul, src_w, src_h, xi + 1, yi + 1);
+
+            let a0 = sample_clamped(&premul, src_w, src_h, xi - 2, yi - 1);
+            let a1 = sample_clamped(&premul, src_w, src_h, xi - 1, yi - 2);
+            let b1 = sample_clamped(&premul, src_w, src_h, xi, yi - 2);
+            let c1 = sample_clamped(&premul, src_w, src_h, xi + 1, yi - 2);
+            let c4 = sample_clamped(&premul, src_w, src_h, xi + 2, yi - 1);
+            let d0 = sample_clamped(&premul, src_w, src_h, xi - 2, yi);
+            let f4 = sample_clamped(&premul, src_w, src_h, xi + 2, yi);
+            let g0 = sample_clamped(&premul, src_w, src_h, xi - 2, yi + 1);
+            let g5 = sample_clamped(&premul, src_w, src_h, xi - 1, yi + 2);
+            let h5 = sample_clamped(&premul, src_w, src_h, xi, yi + 2);
+            let i4 = sample_clamped(&premul, src_w, src_h, xi + 2, yi + 1);
+            let i5 = sample_clamped(&premul, src_w, src_h, xi + 1, yi + 2);
+
+            // Detect bevels for all 4 corners using rotated 21-tap xBR stencils:
+            // BR: (B,C,D,F,F4,G,H,H5,I,I4,I5)
+            let br = CornerBevel::detect(e, b, c, d, f, f4, g, h, h5, i, i4, i5);
+            // BL (mirror X): C<->A, D<->F, F4<->D0, G<->I, I4<->G0, I5<->G5
+            let bl = CornerBevel::detect(e, b, a, f, d, d0, i, h, h5, g, g0, g5);
+            // TR (mirror Y): B<->H, C<->I, G<->A, H5<->B1, I4<->C4, I5<->C1
+            let tr = CornerBevel::detect(e, h, i, d, f, f4, a, b, b1, c, c4, c1);
+            // TL (rotate 180): B<->H, C<->G, D<->F, F4<->D0, H5<->B1, I<->A, I4<->A0, I5<->A1
+            let tl = CornerBevel::detect(e, h, g, f, d, d0, c, b, b1, a, a0, a1);
+
+            let has_any_bevel = br.active || bl.active || tr.active || tl.active;
+            let is_smooth_interior = !has_any_bevel && max_card_diff < CRISP_ANIME_SMOOTH_THRESHOLD;
+
+            for sy in 0..scale {
+                let v = (sy as f32 + 0.5) / scale_f;
+                let row_start = ((y * scale + sy) * dst_w + x * scale) * 4;
+                for sx in 0..scale {
+                    let u = (sx as f32 + 0.5) / scale_f;
+                    let pixel = if has_any_bevel {
+                        // Evaluate the local quadrant bevel(s); pick highest coverage cleanly.
+                        let c_br = br.coverage(u, v, scale_f);
+                        let c_bl = bl.coverage(1.0 - u, v, scale_f);
+                        let c_tr = tr.coverage(u, 1.0 - v, scale_f);
+                        let c_tl = tl.coverage(1.0 - u, 1.0 - v, scale_f);
+
+                        let (mut best_cov, mut best_col) = (c_br, br.color);
+                        if c_bl > best_cov {
+                            best_cov = c_bl;
+                            best_col = bl.color;
+                        }
+                        if c_tr > best_cov {
+                            best_cov = c_tr;
+                            best_col = tr.color;
+                        }
+                        if c_tl > best_cov {
+                            best_cov = c_tl;
+                            best_col = tl.color;
+                        }
+                        if best_cov > 0.0 {
+                            lerp_premul(e, best_col, best_cov)
+                        } else {
+                            e
+                        }
+                    } else if is_smooth_interior {
+                        // Smooth premultiplied bilinear interpolation inside gentle UI gradients.
+                        let fx = u - 0.5;
+                        let fy = v - 0.5;
+                        let (tx, px) = if fx < 0.0 { (-fx, d) } else { (fx, f) };
+                        let (ty, py) = if fy < 0.0 { (-fy, b) } else { (fy, h) };
+                        let pxy = match (fx < 0.0, fy < 0.0) {
+                            (true, true) => a,
+                            (false, true) => c,
+                            (true, false) => g,
+                            (false, false) => i,
+                        };
+                        let top = lerp_premul(e, px, tx);
+                        let bot = lerp_premul(py, pxy, tx);
+                        lerp_premul(top, bot, ty)
+                    } else {
+                        // Hard horizontal/vertical step edge: keep crisp unblurred edge pixel.
+                        e
+                    };
+                    let base = row_start + sx * 4;
+                    encode_premul_pixel(pixel, &mut out[base..base + 4]);
+                }
+            }
         }
     }
     out
@@ -523,10 +1015,10 @@ mod tests {
         // and semi-transparent edge pixels have zero dark fringe halos.
         let mut saw_transparent = false;
         let mut saw_opaque_white = false;
-        for px in out.rgba.chunks_exact(4) {
+        for px in out.rgba.as_chunks::<4>().0 {
             if px[3] == 0 {
                 saw_transparent = true;
-                assert_eq!(px, [0, 0, 0, 0]);
+                assert_eq!(*px, [0, 0, 0, 0]);
             } else {
                 assert!(
                     px[0] >= 250 && px[1] >= 250 && px[2] >= 250,
@@ -534,7 +1026,7 @@ mod tests {
                 );
                 if px[3] == 255 {
                     saw_opaque_white = true;
-                    assert_eq!(px, [255, 255, 255, 255]);
+                    assert_eq!(*px, [255, 255, 255, 255]);
                 }
             }
         }
@@ -557,8 +1049,8 @@ mod tests {
         let (solid_out, _) = upscaler
             .process_ui_texture("solid_plate", &solid, &cfg)
             .expect("expected 2x solid plate");
-        for px in solid_out.rgba.chunks_exact(4) {
-            assert_eq!(px, [64, 128, 220, 255]);
+        for px in solid_out.rgba.as_chunks::<4>().0 {
+            assert_eq!(*px, [64, 128, 220, 255]);
         }
     }
 
@@ -583,11 +1075,115 @@ mod tests {
             .process_ui_texture("ps3_plate", &hd, &cfg_2x)
             .is_none());
 
-        // 600 * 4 = 2400 > 2048 -> skipped cleanly.
-        let wide = DecodedGim {
-            width: 600,
-            height: 16,
-            rgba: vec![255u8; 600 * 16 * 4],
+        // 1023 * 4 = 4092 passes, while 1024+ source is rejected (and > 4096 output guard holds).
+        let cfg_4x = UiUpscaleConfig {
+            enabled: true,
+            target_scale: 4,
+            method: UiUpscaleMethod::LanczosSharpen,
+            allow_loose_hd_packs: false,
+        };
+        let just_under = DecodedGim {
+            width: 1023,
+            height: 8,
+            rgba: vec![255u8; 1023 * 8 * 4],
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        let (out, _) = upscaler
+            .process_ui_texture("wide_bar_ok", &just_under, &cfg_4x)
+            .expect("1023x4=4092 <= 4096 should upscale");
+        assert_eq!((out.width, out.height), (4092, 32));
+
+        let too_wide = DecodedGim {
+            width: 1025,
+            height: 8,
+            rgba: vec![255u8; 1025 * 8 * 4],
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        assert!(upscaler
+            .process_ui_texture("wide_bar_skip", &too_wide, &cfg_4x)
+            .is_none());
+    }
+
+    #[test]
+    fn upscale_method_labels_and_cycle() {
+        let expected_cycle = [
+            UiUpscaleMethod::None,
+            UiUpscaleMethod::Auto,
+            UiUpscaleMethod::LanczosSharpen,
+            UiUpscaleMethod::CrispAnime,
+            UiUpscaleMethod::ExternalHdPack,
+        ];
+        let mut cur = UiUpscaleMethod::None;
+        for &exp in &expected_cycle {
+            assert_eq!(cur, exp);
+            assert!(!cur.label().is_empty());
+            assert!(!cur.short_label().is_empty());
+            cur = cur.cycle(1);
+        }
+        assert_eq!(cur, UiUpscaleMethod::None);
+        assert_eq!(
+            UiUpscaleMethod::None.cycle(-1),
+            UiUpscaleMethod::ExternalHdPack
+        );
+    }
+
+    #[test]
+    fn crisp_anime_upscales_2x_3x_4x_clean_alpha_and_sharp_diagonals() {
+        let upscaler = RecompUiUpscaler;
+
+        // 1. Solid color preservation across 2x, 3x, 4x
+        let mut solid_rgba = Vec::with_capacity(8 * 8 * 4);
+        for _ in 0..(8 * 8) {
+            solid_rgba.extend_from_slice(&[52, 144, 212, 255]);
+        }
+        let solid = DecodedGim {
+            width: 8,
+            height: 8,
+            rgba: solid_rgba,
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        for scale in [2u8, 3, 4] {
+            let cfg = UiUpscaleConfig {
+                enabled: true,
+                target_scale: scale,
+                method: UiUpscaleMethod::CrispAnime,
+                allow_loose_hd_packs: false,
+            };
+            let (out, meta) = upscaler
+                .process_ui_texture("solid", &solid, &cfg)
+                .expect("crisp anime solid upscale");
+            assert_eq!(
+                (out.width, out.height),
+                (8 * scale as u32, 8 * scale as u32)
+            );
+            assert!((meta.effective_scale - scale as f32).abs() < f32::EPSILON);
+            assert!(meta.is_upscaled);
+            for px in out.rgba.as_chunks::<4>().0 {
+                assert_eq!(*px, [52, 144, 212, 255]);
+            }
+        }
+
+        // 2. Transparent-to-white diagonal: zero dark fringes and sharp diagonal bevels at 4x.
+        let size = 16usize;
+        let mut diag_rgba = vec![0u8; size * size * 4];
+        for y in 0..size {
+            for x in 0..size {
+                if x + y >= size {
+                    let i = (y * size + x) * 4;
+                    diag_rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        let diag = DecodedGim {
+            width: size as u32,
+            height: size as u32,
+            rgba: diag_rgba,
             pixel_format: GimPixelFormat::Rgba8888,
             swizzled: false,
             file_info: None,
@@ -595,11 +1191,202 @@ mod tests {
         let cfg_4x = UiUpscaleConfig {
             enabled: true,
             target_scale: 4,
-            method: UiUpscaleMethod::LanczosSharpen,
+            method: UiUpscaleMethod::CrispAnime,
             allow_loose_hd_packs: false,
         };
-        assert!(upscaler
-            .process_ui_texture("wide_bar", &wide, &cfg_4x)
+        let (diag_out, _) = upscaler
+            .process_ui_texture("diag", &diag, &cfg_4x)
+            .expect("crisp anime 4x diagonal");
+        assert_eq!((diag_out.width, diag_out.height), (64, 64));
+        for px in diag_out.rgba.as_chunks::<4>().0 {
+            if px[3] == 0 {
+                assert_eq!(*px, [0, 0, 0, 0]);
+            } else {
+                assert!(
+                    px[0] >= 250 && px[1] >= 250 && px[2] >= 250,
+                    "dark fringe detected in CrispAnime: {px:?}"
+                );
+            }
+        }
+        // Source pixel (8, 7) is transparent (8+7=15), facing opaque white at (9,7), (8,8), (9,8).
+        // Its far bottom-right 4x subpixel (35, 31) should be beveled to opaque white!
+        let br_idx = (31 * 64 + 35) * 4;
+        assert_eq!(
+            diag_out.rgba[br_idx + 3],
+            255,
+            "expected diagonal corner bevel to fill outer subpixel cleanly"
+        );
+        // Meanwhile its top-left subpixel (32, 28) stays cleanly transparent.
+        let tl_idx = (28 * 64 + 32) * 4;
+        assert_eq!(diag_out.rgba[tl_idx + 3], 0);
+    }
+
+    fn write_test_png(path: &std::path::Path, width: u32, height: u32, rgba: [u8; 4]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..(width * height) {
+            pixels.extend_from_slice(&rgba);
+        }
+        let png = crate::image_io::encode_png_rgba(width, height, &pixels).unwrap();
+        std::fs::write(path, png).unwrap();
+    }
+
+    #[test]
+    fn loose_hd_pack_priority_sanitization_and_composite_fallback() {
+        let base = std::env::temp_dir().join(format!(
+            "ogw_hd_pack_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let low_dir = base.join("low");
+        let high_dir = base.join("high");
+
+        // Write packs at different priority levels:
+        // Global low ui_skin
+        write_test_png(
+            &low_dir.join("ui_skin/shared.png"),
+            16,
+            16,
+            [10, 10, 10, 255],
+        );
+        // Global low ui_hd beats low ui_skin
+        write_test_png(&low_dir.join("ui_hd/shared.png"), 20, 20, [20, 20, 20, 255]);
+        // Compact disc ID in low dir beats global
+        write_test_png(
+            &low_dir.join("NPJH50568/ui_hd/compact_only.png"),
+            24,
+            24,
+            [30, 60, 90, 255],
+        );
+        // Disc-specific ui_skin in high dir beats low dir
+        write_test_png(
+            &high_dir.join("NPJH-50568/ui_skin/shared.png"),
+            32,
+            32,
+            [100, 150, 200, 255],
+        );
+        // Large replacement for a 1024px+ source should NOT be rejected by MAX_UPSCALE_SOURCE_DIM.
+        write_test_png(
+            &high_dir.join("NPJH-50568/ui_hd/hd_plate.png"),
+            1280,
+            16,
+            [200, 100, 50, 255],
+        );
+
+        let src = DecodedGim {
+            width: 8,
+            height: 8,
+            rgba: vec![255u8; 8 * 8 * 4],
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        let hd_src = DecodedGim {
+            width: 1024,
+            height: 16,
+            rgba: vec![255u8; 1024 * 16 * 4],
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+
+        let pack_upscaler =
+            LooseHdPackUiUpscaler::new(vec![low_dir.clone(), high_dir.clone()], "NPJH-50568");
+        let auto_cfg = UiUpscaleConfig {
+            enabled: true,
+            target_scale: 2,
+            method: UiUpscaleMethod::Auto,
+            allow_loose_hd_packs: true,
+        };
+
+        // Highest override dir disc-specific ui_skin beats low dir global ui_hd
+        let (out, meta) = pack_upscaler
+            .process_ui_texture("shared", &src, &auto_cfg)
+            .expect("expected high override dir pack");
+        assert_eq!((out.width, out.height), (32, 32));
+        assert_eq!(&out.rgba[..4], &[100, 150, 200, 255]);
+        assert!((meta.effective_scale - 4.0).abs() < f32::EPSILON);
+        assert!(meta.is_upscaled);
+
+        // Compact disc ID works
+        let (compact_out, _) = pack_upscaler
+            .process_ui_texture("compact_only", &src, &auto_cfg)
+            .expect("expected compact disc id pack");
+        assert_eq!((compact_out.width, compact_out.height), (24, 24));
+
+        // 1024px+ source accepted for external HD packs
+        let (plate_out, plate_meta) = pack_upscaler
+            .process_ui_texture("hd_plate", &hd_src, &auto_cfg)
+            .expect("expected 1024px+ source replacement");
+        assert_eq!((plate_out.width, plate_out.height), (1280, 16));
+        assert_eq!(plate_meta.source_width, 1024);
+
+        // Path traversal slot IDs rejected
+        for bad in ["", " ", "../shared", "a/b", "a\\b", ".."] {
+            assert!(
+                pack_upscaler
+                    .process_ui_texture(bad, &src, &auto_cfg)
+                    .is_none(),
+                "expected rejection for slot_id={bad:?}"
+            );
+        }
+
+        // allow_loose_hd_packs: false blocks pack loading for Auto & LanczosSharpen...
+        let no_pack_auto = UiUpscaleConfig {
+            allow_loose_hd_packs: false,
+            ..auto_cfg.clone()
+        };
+        assert!(pack_upscaler
+            .process_ui_texture("shared", &src, &no_pack_auto)
             .is_none());
+
+        // ...while ExternalHdPack loads pack even when allow_loose_hd_packs is false!
+        let ext_only = UiUpscaleConfig {
+            enabled: true,
+            target_scale: 1,
+            method: UiUpscaleMethod::ExternalHdPack,
+            allow_loose_hd_packs: false,
+        };
+        let (ext_out, _) = pack_upscaler
+            .process_ui_texture("shared", &src, &ext_only)
+            .expect("ExternalHdPack should load even with allow_loose_hd_packs=false");
+        assert_eq!((ext_out.width, ext_out.height), (32, 32));
+
+        // CompositeUiUpscaler: prefers pack when present, falls back to algorithmic when absent,
+        // and does NOT fall back when method == ExternalHdPack.
+        let comp = CompositeUiUpscaler::new(vec![low_dir, high_dir], "NPJH-50568");
+        let (comp_hit, _) = comp
+            .process_ui_texture("shared", &src, &auto_cfg)
+            .expect("composite prefers pack");
+        assert_eq!((comp_hit.width, comp_hit.height), (32, 32));
+
+        let (comp_fallback, meta_fb) = comp
+            .process_ui_texture("missing_slot", &src, &auto_cfg)
+            .expect("composite falls back to LanczosSharpen");
+        assert_eq!((comp_fallback.width, comp_fallback.height), (16, 16));
+        assert!((meta_fb.effective_scale - 2.0).abs() < f32::EPSILON);
+
+        let crisp_cfg = UiUpscaleConfig {
+            enabled: true,
+            target_scale: 3,
+            method: UiUpscaleMethod::CrispAnime,
+            allow_loose_hd_packs: false,
+        };
+        let (comp_crisp, meta_crisp) = comp
+            .process_ui_texture("shared", &src, &crisp_cfg)
+            .expect("composite uses CrispAnime when packs disabled");
+        assert_eq!((comp_crisp.width, comp_crisp.height), (24, 24));
+        assert!((meta_crisp.effective_scale - 3.0).abs() < f32::EPSILON);
+
+        assert!(comp
+            .process_ui_texture("missing_slot", &src, &ext_only)
+            .is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

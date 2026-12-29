@@ -33,7 +33,7 @@ use crate::ppsspp::{sync_dialogue_snapshot, PpssppUiState};
 use crate::renderer::GpuState;
 use crate::reports_ui::{render_reports_window, ReportImageView, ReportsUiAction, ReportsUiState};
 use crate::vn_player::VnSession;
-use crate::Args;
+use crate::{Args, UiLaunchOverrides};
 
 fn parse_ppsspp_addr(raw: &str, default_port: u16) -> (String, u16) {
     let trimmed = raw.trim();
@@ -83,6 +83,7 @@ pub(crate) struct DesktopApp {
     pub(crate) initial_script: Option<String>,
     pub(crate) save_dir: Option<PathBuf>,
     pub(crate) custom_font: Option<PathBuf>,
+    pub(crate) ui_overrides: UiLaunchOverrides,
     pub(crate) diagnostics: diagnostics::DiagnosticArgs,
 
     pub(crate) mode: AppMode,
@@ -190,6 +191,7 @@ impl DesktopApp {
             ppsspp.launch_and_connect(args.path.as_deref());
         }
 
+        let ui_overrides = UiLaunchOverrides::from_args(&args);
         let mut app = Self {
             umd_path: args.path,
             disc2_path: args.disc2,
@@ -198,6 +200,7 @@ impl DesktopApp {
             initial_script: args.script,
             save_dir: args.save_dir,
             custom_font: args.font,
+            ui_overrides,
             diagnostics: args.diagnostics,
             mode,
             library,
@@ -352,6 +355,7 @@ impl DesktopApp {
             self.initial_script.as_deref(),
             self.save_dir.as_ref(),
             self.custom_font.as_deref(),
+            self.ui_overrides,
             &self.diagnostics,
         ) {
             Ok(session) => {

@@ -11,6 +11,7 @@ use ogw_vfs::MultiDiscMount;
 use crate::audio_player::AudioPlayer;
 use crate::diagnostics::DiagnosticArgs;
 use crate::pmf_player::{PmfPollState, PmfVideoPlayer, PMF_VIDEO_TEXTURE_KEY};
+use crate::UiLaunchOverrides;
 
 /// Non-blocking state for the in-play Human Bug Flagger modal (`Shift+F11`).
 pub struct HumanFlagModalState {
@@ -64,6 +65,7 @@ impl VnSession {
         start_script: Option<&str>,
         save_dir: Option<&PathBuf>,
         custom_font: Option<&Path>,
+        ui_overrides: UiLaunchOverrides,
         diagnostics: &DiagnosticArgs,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut paths = vec![umd_path.to_path_buf()];
@@ -84,6 +86,7 @@ impl VnSession {
                 core.notify(format!("Custom font error: {err}"));
             }
         }
+        ui_overrides.apply_to(&mut core);
         // When launching `--play` without an explicit `--script`, greet the user with the native Title Screen.
         if start_script.is_none() {
             core.overlay_mode = PlayerOverlayMode::TitleMenu;

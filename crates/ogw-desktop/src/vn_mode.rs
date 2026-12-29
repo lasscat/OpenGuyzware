@@ -5,6 +5,7 @@ use ogw_engine::{
     compose_side_by_side_comparison_png, write_human_flag_bundle_with_reference, HumanFlagCategory,
     HumanFlagSeverity, PlayerAction, PlayerOverlayMode, RuntimeBlock, SaveSnapshot,
 };
+use ogw_gfx::{UiUpscaleConfig, UiUpscaleMethod};
 
 use crate::app::{AppMode, DesktopApp};
 use crate::diagnostics;
@@ -13,6 +14,14 @@ use crate::patch_ui::{render_patch_overlays, PatchModalAction};
 use crate::pmf_player::{ENDING_OVERLAY_REF_HEIGHT, ENDING_OVERLAY_REF_WIDTH};
 use crate::ppsspp::{render_ppsspp_panel, sync_dialogue_snapshot, PpssppUiAction};
 use crate::reports_ui::{render_reports_window, ReportsUiAction};
+
+fn ui_tex_badge_label(cfg: &UiUpscaleConfig) -> String {
+    match cfg.method {
+        UiUpscaleMethod::None => "Tex: 1x ▾".to_string(),
+        UiUpscaleMethod::ExternalHdPack => "Tex: HDPack ▾".to_string(),
+        other => format!("Tex: {} {}x ▾", other.short_label(), cfg.target_scale),
+    }
+}
 
 /// Fits a 16:9 movie viewport rectangle inside the usable screen area below `top_inset`.
 fn fit_movie_viewport(screen: egui::Rect, top_inset: f32) -> egui::Rect {
@@ -276,6 +285,56 @@ impl DesktopApp {
                     {
                         vn.core.set_modern_ui(!modern_ui);
                     }
+                    let upscale_cfg = vn.core.ui_upscale_config();
+                    let tex_label = ui_tex_badge_label(&upscale_cfg);
+                    let tex_hover = if modern_ui {
+                        "Legacy UI texture upscaling & loose HD pack options (applies to Legacy / Native UI mode)"
+                    } else {
+                        "Legacy UI texture upscaling & loose HD pack options"
+                    };
+                    ui.menu_button(tex_label, |ui| {
+                        ui.label(RichText::new("Legacy UI Texture Upscaling").strong());
+                        if modern_ui {
+                            ui.label(
+                                RichText::new("Applies to Legacy (Native) UI mode.")
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(245, 200, 120)),
+                            );
+                        }
+                        for method in UiUpscaleMethod::ALL {
+                            if ui
+                                .selectable_label(upscale_cfg.method == method, method.label())
+                                .clicked()
+                            {
+                                vn.core.set_ui_upscale_method(method);
+                            }
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label("Scale:");
+                            for scale in [2u8, 3, 4] {
+                                if ui
+                                    .selectable_label(
+                                        upscale_cfg.target_scale == scale,
+                                        format!("{scale}x"),
+                                    )
+                                    .clicked()
+                                {
+                                    vn.core.set_ui_upscale_scale(scale);
+                                }
+                            }
+                        });
+                        ui.separator();
+                        let mut allow_loose = upscale_cfg.allow_loose_hd_packs;
+                        if ui
+                            .checkbox(&mut allow_loose, "Allow Loose HD Packs (ui_hd/)")
+                            .changed()
+                        {
+                            vn.core.set_allow_loose_hd_packs(allow_loose);
+                        }
+                    })
+                    .response
+                    .on_hover_text(tex_hover);
                     if ui
                         .button("Hide")
                         .on_hover_text("Hide HUD & dialogue window (H)")

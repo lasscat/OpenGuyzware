@@ -50,7 +50,7 @@ cargo run --release -p ogw-cli -- install-patch /path/to/community-patch.zip \
 You can attach mod/translation folders without CLI flags in two ways:
 - **Desktop Game Library Launcher (`ogw-desktop`)**: Click **"+ Add Mod / Translation Folder"** and **"Choose Custom Font"** on any game card; settings are saved per game in `library.json`.
 - **Android (`MainActivity` SAF Picker)**: Select **"Game Library"** on the Title Screen (or on first launch) -> **"Select Mod / Translation Folder"** and **"Select Custom Font (.ttf / .otf)"**; staged paths persist across launches in `android_session.json`.
-- **CLI Flag**: Pass one or more `--override-dir <path>` arguments and `--font <path>` to `ogw-desktop` (later override directories take higher priority).
+- **CLI Flag**: Pass one or more `--override-dir <path>` arguments and `--font <path>` to `ogw-desktop` (or `--override-dir <path>` to `ogw-cli capture-frames` / `ogw-cli audit`); later override directories take higher priority.
 
 OpenGuyzware resolves loose overrides per Game ID before falling back to the mounted disc:
 
@@ -61,6 +61,10 @@ OpenGuyzware resolves loose overrides per Game ID before falling back to the mou
     │   ├── AKYO_0000A.json
     │   ├── _0000ESS1.json
     │   └── ...
+    ├── ui_hd/                          # Loose HD UI texture packs (.png / .gim / .gim.gz; ui_skin/ alias supported)
+    │   ├── dialogue_window.png
+    │   ├── choice_selected.png
+    │   └── title_select.png
     ├── image_bg/                       # Loose HD background / CG texture overrides (.gim / .gim.gz)
     │   └── BG00A.gim
     ├── image_event/
@@ -71,6 +75,59 @@ OpenGuyzware resolves loose overrides per Game ID before falling back to the mou
 ```
 
 > **Note:** Both hyphenated (`NPJH-50568`) and compact (`NPJH50568`) Game ID directory names are recognized, as well as global `<override_dir>/translations/<script_stem>.json` when targeting a single title.
+
+### Legacy UI Texture Upscaling & Loose HD UI Packs
+
+In **Legacy** UI mode (the default native-texture UI), OpenGuyzware can optionally upscale low-resolution PSP UI assets at load time and/or substitute pre-authored loose HD UI packs. Already-HD source plates (`>= 1024px` wide or tall) skip algorithmic upscaling automatically, and both algorithmic outputs and loose HD packs are capped at `4096×4096`.
+
+#### Resolution Priority (Loose HD UI Packs)
+Override directories are searched from **highest priority (last passed)** to lowest. Within each override directory, OpenGuyzware checks folders in this order:
+1. `<override_dir>/<GAME_ID>/ui_hd/`
+2. `<override_dir>/<COMPACT_GAME_ID>/ui_hd/` (e.g. `NPJH50568`, skipped if identical to `<GAME_ID>`)
+3. `<override_dir>/<GAME_ID>/ui_skin/`
+4. `<override_dir>/<COMPACT_GAME_ID>/ui_skin/`
+5. `<override_dir>/ui_hd/`
+6. `<override_dir>/ui_skin/`
+
+Within each candidate folder, files are probed as **`<slot_id>.png` → `<slot_id>.gim` → `<slot_id>.gim.gz`**; the first match wins.
+
+#### Common UI Skin Slot IDs
+Name replacement files after the engine's resolved slot ID (for example `dialogue_window.png`):
+- **Core Dialogue & Choices**: `dialogue_window`, `dialogue_wait_cursor`, `status_ribbons`, `choice_selected`, `choice_normal`, `choice_compact_selected`, `choice_compact_normal`
+- **Menus & Overlay Backgrounds**: `save_bg`, `load_bg`, `backlog_bg`, `settings_bg`, `flowchart_bg`, `gallery_bg`, `gallery_cg_bg`, `gallery_music_bg`, `confirm_dialog_bg`
+- **Title & Widgets**: `title_select`, `title_copyright`, `ois_icons`, `ois_focus`, `backlog_voice_on`, `backlog_voice_off`, `backlog_row_frame`, `settings_slider_knob`, `scrollbar_track`, `scrollbar_thumb`, `gallery_thumb_frame`, `gallery_thumb_cursor`, `cursor_sprite`
+- **Title- / Generation-Specific Slots**: Gen 1.1 (`toradora_item_window`, `cursor_01`), Gen 3.0 (`a001common_std`, `a001common_notice`, `title_1`, `plate_1`, `backlog_1`, `save_1`, `omake_bg_1`)
+
+#### Upscaling Methods & Scale Factors
+
+| Method (UI Label) | CLI (`--ui-upscale`) | `settings.json` | Behavior |
+| --- | --- | --- | --- |
+| **Auto (HD Pack / Lanczos)** | `auto` | `"auto"` | Prefers loose HD UI packs (when allowed), falling back to `Lanczos-3 + Sharpen`. |
+| **Lanczos-3 + Sharpen** | `lanczos` | `"lanczos_sharpen"` | Premultiplied-alpha separable Lanczos-3 resampling with gentle edge-preserving sharpening. |
+| **Crisp Anime (Edge-Aware)** | `crisp-anime` | `"crisp_anime"` | Pure-Rust directional edge-preserving upscaler tuned for clean diagonal/curved UI art. |
+| **External HD Pack Only** | `hd-pack` | `"external_hd_pack"` | Loads loose HD UI packs only with no algorithmic fallback. |
+| **Off (Native 1x)** | `off` | `"none"` | Uploads native decoded UI textures untouched at 1× scale. |
+
+- **Scale Factors**: `2x`, `3x`, or `4x` for algorithmic upscaling (default `2x`; `1x` disables algorithmic scaling). Values in `settings.json` and `--ui-upscale-scale` are clamped to `1..=4`.
+
+#### How to Configure
+- **In-Game Settings**: Select the Legacy UI Texture Upscale method, scale factor, and Loose HD UI Packs toggle (changes reload the active UI skin immediately and persist to `settings.json`).
+- **Desktop HUD**: Cycle or toggle Legacy UI texture upscaling directly from the desktop HUD controls.
+- **CLI (`ogw-cli capture-frames` & `ogw-cli audit`)**:
+  ```bash
+  cargo run --release -p ogw-cli -- capture-frames /path/to/game.iso \
+    --ui-screens \
+    --override-dir ./my-hd-ui-pack \
+    --ui-upscale auto \
+    --ui-upscale-scale 2
+
+  # Disable loose HD packs while testing pure algorithmic upscaling
+  cargo run --release -p ogw-cli -- audit /path/to/game.iso \
+    --override-dir ./my-hd-ui-pack \
+    --ui-upscale crisp-anime \
+    --ui-upscale-scale 3 \
+    --no-loose-hd-packs
+  ```
 
 ---
 
@@ -204,6 +261,18 @@ Library entries, cached PSP cover art, save slots + `160×90` PNG thumbnails, se
   "auto_advance_delay_secs": 1.2,
   "skip_unread": false,
   "custom_font_path": null,
-  "unlock_all_gallery": false
+  "unlock_all_gallery": false,
+  "show_ruby": true,
+  "font_scale": 1.0,
+  "dialogue_box_opacity": 1.0,
+  "confirm_destructive_actions": true,
+  "fullscreen": false,
+  "modern_ui": false,
+  "font_style": "vn_rounded",
+  "recomp_ui_upscale": true,
+  "ui_upscale_method": "auto",
+  "ui_upscale_scale": 2,
+  "allow_loose_hd_packs": true
 }
 ```
+> **Compatibility:** `ui_upscale_method` is optional; when omitted in older `settings.json` files, OpenGuyzware derives `"auto"` when `recomp_ui_upscale` is `true` and `"none"` when `false`.

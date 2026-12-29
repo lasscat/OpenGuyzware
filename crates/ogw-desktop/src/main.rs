@@ -17,12 +17,97 @@ mod vn_player;
 
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
+use ogw_engine::VnPlayerCore;
+use ogw_gfx::{UiUpscaleConfig, UiUpscaleMethod};
 use winit::event_loop::{ControlFlow, EventLoop};
 
 use crate::app::DesktopApp;
 use crate::model::AssetCatalog;
 pub(crate) use crate::vn_player::VnSession;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum DesktopUiMode {
+    Legacy,
+    Modern,
+}
+
+impl DesktopUiMode {
+    pub(crate) fn is_modern(self) -> bool {
+        matches!(self, Self::Modern)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum DesktopUiUpscaleMethod {
+    Off,
+    Auto,
+    Lanczos,
+    CrispAnime,
+    HdPack,
+}
+
+impl DesktopUiUpscaleMethod {
+    pub(crate) fn to_engine(self) -> UiUpscaleMethod {
+        match self {
+            Self::Off => UiUpscaleMethod::None,
+            Self::Auto => UiUpscaleMethod::Auto,
+            Self::Lanczos => UiUpscaleMethod::LanczosSharpen,
+            Self::CrispAnime => UiUpscaleMethod::CrispAnime,
+            Self::HdPack => UiUpscaleMethod::ExternalHdPack,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UiLaunchOverrides {
+    pub(crate) ui_mode: Option<DesktopUiMode>,
+    pub(crate) ui_upscale: Option<DesktopUiUpscaleMethod>,
+    pub(crate) ui_upscale_scale: Option<u8>,
+    pub(crate) no_loose_hd_packs: bool,
+}
+
+impl UiLaunchOverrides {
+    pub(crate) fn from_args(args: &Args) -> Self {
+        Self {
+            ui_mode: args.ui_mode,
+            ui_upscale: args.ui_upscale,
+            ui_upscale_scale: args.ui_upscale_scale,
+            no_loose_hd_packs: args.no_loose_hd_packs,
+        }
+    }
+
+    pub(crate) fn has_upscale_override(self) -> bool {
+        self.ui_upscale.is_some() || self.ui_upscale_scale.is_some() || self.no_loose_hd_packs
+    }
+
+    pub(crate) fn resolve_upscale_config(self, base: UiUpscaleConfig) -> Option<UiUpscaleConfig> {
+        if !self.has_upscale_override() {
+            return None;
+        }
+        let mut cfg = base;
+        if let Some(method) = self.ui_upscale {
+            cfg.method = method.to_engine();
+        }
+        if let Some(scale) = self.ui_upscale_scale {
+            cfg.target_scale = scale;
+        }
+        if self.no_loose_hd_packs {
+            cfg.allow_loose_hd_packs = false;
+        }
+        cfg.enabled = cfg.method != UiUpscaleMethod::None;
+        Some(cfg.sanitized())
+    }
+
+    pub(crate) fn apply_to(self, core: &mut VnPlayerCore) {
+        if let Some(mode) = self.ui_mode {
+            core.settings.modern_ui = mode.is_modern();
+        }
+        if let Some(cfg) = self.resolve_upscale_config(core.ui_upscale_config()) {
+            core.apply_ui_upscale_config(cfg, false);
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -58,6 +143,22 @@ pub(crate) struct Args {
     #[arg(long = "font")]
     pub(crate) font: Option<PathBuf>,
 
+    /// Launch override for in-game UI mode (does not overwrite persisted settings.json)
+    #[arg(long = "ui-mode", value_enum)]
+    pub(crate) ui_mode: Option<DesktopUiMode>,
+
+    /// Launch override for Legacy UI texture upscaling method (does not overwrite settings.json)
+    #[arg(long = "ui-upscale", value_enum)]
+    pub(crate) ui_upscale: Option<DesktopUiUpscaleMethod>,
+
+    /// Launch override for Legacy UI texture upscale factor (1..=4; does not overwrite settings.json)
+    #[arg(long = "ui-upscale-scale", value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub(crate) ui_upscale_scale: Option<u8>,
+
+    /// Disable loading loose HD UI replacement packs (ui_hd/) for this launch
+    #[arg(long = "no-loose-hd-packs")]
+    pub(crate) no_loose_hd_packs: bool,
+
     /// Enable seekmap CRC-32/MPEG-2 verification on archive reads
     #[arg(long)]
     pub(crate) verify_crc: bool,
@@ -80,6 +181,7 @@ pub(crate) struct Args {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    let ui_overrides = UiLaunchOverrides::from_args(&args);
     let (catalog, vn) = if let Some(ref path) = args.path {
         if args.play {
             let vn = VnSession::open(
@@ -90,6 +192,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 args.script.as_deref(),
                 args.save_dir.as_ref(),
                 args.font.as_deref(),
+                ui_overrides,
                 &args.diagnostics,
             )?;
             (None, Some(vn))
@@ -106,4 +209,110 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = DesktopApp::new(args, catalog, vn);
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ui_launch_override_flags_and_validates_scale() {
+        let defaults = Args::try_parse_from(["ogw-desktop"]).unwrap();
+        let default_ov = UiLaunchOverrides::from_args(&defaults);
+        assert_eq!(default_ov, UiLaunchOverrides::default());
+        assert_eq!(
+            default_ov.resolve_upscale_config(UiUpscaleConfig::default()),
+            None
+        );
+
+        let modern = Args::try_parse_from(["ogw-desktop", "--ui-mode", "modern"]).unwrap();
+        assert_eq!(modern.ui_mode, Some(DesktopUiMode::Modern));
+        assert!(modern.ui_mode.unwrap().is_modern());
+
+        let legacy = Args::try_parse_from(["ogw-desktop", "--ui-mode", "legacy"]).unwrap();
+        assert_eq!(legacy.ui_mode, Some(DesktopUiMode::Legacy));
+        assert!(!legacy.ui_mode.unwrap().is_modern());
+
+        for (flag_val, expected) in [
+            ("off", UiUpscaleMethod::None),
+            ("auto", UiUpscaleMethod::Auto),
+            ("lanczos", UiUpscaleMethod::LanczosSharpen),
+            ("crisp-anime", UiUpscaleMethod::CrispAnime),
+            ("hd-pack", UiUpscaleMethod::ExternalHdPack),
+        ] {
+            let parsed = Args::try_parse_from([
+                "ogw-desktop",
+                "--ui-upscale",
+                flag_val,
+                "--ui-upscale-scale",
+                "3",
+            ])
+            .unwrap();
+            assert_eq!(parsed.ui_upscale.unwrap().to_engine(), expected);
+            assert_eq!(parsed.ui_upscale_scale, Some(3));
+        }
+
+        assert!(Args::try_parse_from(["ogw-desktop", "--ui-upscale-scale", "0"]).is_err());
+        assert!(Args::try_parse_from(["ogw-desktop", "--ui-upscale-scale", "5"]).is_err());
+    }
+
+    #[test]
+    fn resolves_ui_upscale_overrides_without_clobbering_unspecified_fields() {
+        let base = UiUpscaleConfig {
+            enabled: true,
+            target_scale: 2,
+            method: UiUpscaleMethod::Auto,
+            allow_loose_hd_packs: true,
+        };
+
+        let no_hd = Args::try_parse_from(["ogw-desktop", "--no-loose-hd-packs"]).unwrap();
+        let resolved = UiLaunchOverrides::from_args(&no_hd)
+            .resolve_upscale_config(base.clone())
+            .unwrap();
+        assert_eq!(
+            resolved,
+            UiUpscaleConfig {
+                enabled: true,
+                target_scale: 2,
+                method: UiUpscaleMethod::Auto,
+                allow_loose_hd_packs: false,
+            }
+        );
+
+        let off = Args::try_parse_from(["ogw-desktop", "--ui-upscale", "off"]).unwrap();
+        let resolved = UiLaunchOverrides::from_args(&off)
+            .resolve_upscale_config(base.clone())
+            .unwrap();
+        assert!(!resolved.enabled);
+        assert_eq!(resolved.method, UiUpscaleMethod::None);
+        assert_eq!(resolved.target_scale, 2);
+        assert!(resolved.allow_loose_hd_packs);
+
+        let combined = Args::try_parse_from([
+            "ogw-desktop",
+            "--ui-upscale",
+            "crisp-anime",
+            "--ui-upscale-scale",
+            "4",
+            "--no-loose-hd-packs",
+        ])
+        .unwrap();
+        let resolved = UiLaunchOverrides::from_args(&combined)
+            .resolve_upscale_config(UiUpscaleConfig {
+                enabled: false,
+                target_scale: 2,
+                method: UiUpscaleMethod::None,
+                allow_loose_hd_packs: true,
+            })
+            .unwrap();
+        assert_eq!(
+            resolved,
+            UiUpscaleConfig {
+                enabled: true,
+                target_scale: 4,
+                method: UiUpscaleMethod::CrispAnime,
+                allow_loose_hd_packs: false,
+            }
+        );
+    }
 }

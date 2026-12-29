@@ -76,7 +76,7 @@ pub const SAVE_SLOT_COUNT: usize = 11;
 /// Total Save/Load overlay rows (`0` = Quick Save, `1..=11` = numbered slots `1..=11`).
 pub const SAVE_TOTAL_ROWS: usize = SAVE_SLOT_COUNT + 1;
 
-const SETTINGS_ROW_COUNT: usize = 15;
+const SETTINGS_ROW_COUNT: usize = 18;
 
 /// Destructive or session-switching action awaiting user confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,9 +534,10 @@ impl VnPlayerCore {
     fn reload_title_assets(&mut self) {
         self.title_backdrop = self.runtime.host_mut().resolve_title_backdrop_asset();
         self.title_logo = self.runtime.host_mut().resolve_title_logo_asset();
-        self.resolved_ui_skin = Some(crate::ui_skin::UiSkinResolver::load_for_host_recomp(
+        let upscale_cfg = self.settings.ui_upscale_config();
+        self.resolved_ui_skin = Some(crate::ui_skin::UiSkinResolver::load_for_host_with_config(
             self.runtime.host_mut(),
-            self.settings.recomp_ui_upscale,
+            &upscale_cfg,
         ));
         self.ui_skin_textures_uploaded = false;
         self.ui_sfx_cache.clear();
@@ -545,6 +546,23 @@ impl VnPlayerCore {
         self.gen3_free_photo_catalog = None;
         self.gen3_sns_catalog = None;
         self.gallery_ui = GalleryUiState::default();
+    }
+
+    /// Reloads the native UI skin using the active `UserSettings::ui_upscale_config()` and marks
+    /// the GPU texture cache dirty so updated textures are re-uploaded next frame.
+    pub fn reload_ui_skin(&mut self) {
+        let upscale_cfg = self.settings.ui_upscale_config();
+        self.resolved_ui_skin = Some(crate::ui_skin::UiSkinResolver::load_for_host_with_config(
+            self.runtime.host_mut(),
+            &upscale_cfg,
+        ));
+        self.ui_skin_textures_uploaded = false;
+        self.compositor_cache_dirty = true;
+    }
+
+    /// Returns the active [`ogw_gfx::UiUpscaleConfig`] derived from `self.settings`.
+    pub fn ui_upscale_config(&self) -> ogw_gfx::UiUpscaleConfig {
+        self.settings.ui_upscale_config()
     }
 
     /// Returns the active [`ogw_gfx::UiRenderStyle`] based on `settings.modern_ui` and the loaded native UI skin.
@@ -575,21 +593,73 @@ impl VnPlayerCore {
         self.notify(format!("Font style: {}", style.label()));
     }
 
-    /// Enables or disables pure-Rust 2× `LanczosSharpen` PC-recomp upscaling for Legacy UI textures.
+    /// Enables or disables pure-Rust PC-recomp upscaling for Legacy UI textures.
     pub fn set_recomp_ui_upscale(&mut self, enabled: bool) {
-        self.settings.recomp_ui_upscale = enabled;
-        self.resolved_ui_skin = Some(crate::ui_skin::UiSkinResolver::load_for_host_recomp(
-            self.runtime.host_mut(),
-            enabled,
-        ));
-        self.ui_skin_textures_uploaded = false;
-        self.compositor_cache_dirty = true;
+        let method = if enabled {
+            ogw_gfx::UiUpscaleMethod::Auto
+        } else {
+            ogw_gfx::UiUpscaleMethod::None
+        };
+        self.settings.set_ui_upscale_method(method);
+        self.reload_ui_skin();
         self.persist_settings();
         self.notify(if enabled {
             "UI Upscale (2x Recomp): ON"
         } else {
             "UI Upscale (2x Recomp): OFF (Native 1x)"
         });
+    }
+
+    /// Switches the Legacy UI texture upscaling method, reloads the UI skin, and persists settings.
+    pub fn set_ui_upscale_method(&mut self, method: ogw_gfx::UiUpscaleMethod) {
+        self.settings.set_ui_upscale_method(method);
+        self.reload_ui_skin();
+        self.persist_settings();
+        self.notify(format!("UI Texture Upscale: {}", method.label()));
+    }
+
+    /// Sets the algorithmic Legacy UI upscale factor (`1..=4`), reloads the UI skin, and persists settings.
+    pub fn set_ui_upscale_scale(&mut self, scale: u8) {
+        let clamped = scale.clamp(1, 4);
+        self.settings.ui_upscale_scale = clamped;
+        self.reload_ui_skin();
+        self.persist_settings();
+        self.notify(if clamped <= 1 {
+            "UI Upscale Scale: 1x (Off)".to_string()
+        } else {
+            format!("UI Upscale Scale: {clamped}x")
+        });
+    }
+
+    /// Enables or disables loading loose HD UI replacement packs from override dirs,
+    /// reloads the UI skin, and persists settings.
+    pub fn set_allow_loose_hd_packs(&mut self, allow: bool) {
+        self.settings.allow_loose_hd_packs = allow;
+        self.reload_ui_skin();
+        self.persist_settings();
+        self.notify(if allow {
+            "Loose HD UI Packs: ON"
+        } else {
+            "Loose HD UI Packs: OFF"
+        });
+    }
+
+    /// Applies a full [`ogw_gfx::UiUpscaleConfig`] snapshot, reloading the UI skin and
+    /// optionally persisting to `settings.json`.
+    pub fn apply_ui_upscale_config(&mut self, cfg: ogw_gfx::UiUpscaleConfig, persist: bool) {
+        let sanitized = cfg.sanitized();
+        let method = if sanitized.enabled {
+            sanitized.method
+        } else {
+            ogw_gfx::UiUpscaleMethod::None
+        };
+        self.settings.set_ui_upscale_method(method);
+        self.settings.ui_upscale_scale = sanitized.target_scale;
+        self.settings.allow_loose_hd_packs = sanitized.allow_loose_hd_packs;
+        self.reload_ui_skin();
+        if persist {
+            self.persist_settings();
+        }
     }
 
     /// Loads or resets the active font (e.g. from `--font` CLI flag or Settings).

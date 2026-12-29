@@ -1592,7 +1592,7 @@ fn legacy_vs_modern_ui_mode_defaults_settings_row_14_and_persists() {
     let mut audio = NullAudioBackend::default();
 
     // 1. Default mode is Legacy (Native Game UI) with a resolved UI skin.
-    assert_eq!(SETTINGS_ROW_COUNT, 15);
+    assert_eq!(SETTINGS_ROW_COUNT, 18);
     assert!(!core.is_modern_ui());
     assert!(!core.settings.modern_ui);
     assert!(core.resolved_ui_skin.is_some());
@@ -1606,7 +1606,9 @@ fn legacy_vs_modern_ui_mode_defaults_settings_row_14_and_persists() {
     // 2. Navigating to Settings row 14 and toggling flips to Modern UI and persists.
     core.open_settings(PlayerOverlayMode::InGame);
     assert_eq!(core.settings_selected, 0);
-    core.handle_action(PlayerAction::NavigateUp, &mut audio);
+    for _ in 0..14 {
+        core.handle_action(PlayerAction::NavigateDown, &mut audio);
+    }
     assert_eq!(core.settings_selected, 14);
     assert!(!core.set_settings_slider_from_virtual_x(14, 280.0, &mut audio));
     core.handle_action(PlayerAction::Advance, &mut audio);
@@ -1652,6 +1654,125 @@ fn legacy_vs_modern_ui_mode_defaults_settings_row_14_and_persists() {
     core.set_modern_ui(false);
     assert!(!core.is_modern_ui());
     assert!(!core.save_manager.load_or_default_settings().modern_ui);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn settings_rows_15_16_17_update_ui_upscale_persist_and_mark_skin_dirty() {
+    use ogw_gfx::{UiUpscaleConfig, UiUpscaleMethod};
+
+    let base = std::env::temp_dir().join(format!(
+        "ogw_ui_upscale_settings_test_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let disc = base.join("disc");
+    let save_dir = base.join("saves");
+    build_m7_synthetic_disc(&disc);
+
+    let mount = MultiDiscMount::open_discs(std::slice::from_ref(&disc), &[], false).unwrap();
+    let mut core = VnPlayerCore::open(mount, None, Some(&save_dir), false).unwrap();
+    let mut audio = NullAudioBackend::default();
+
+    assert_eq!(core.ui_upscale_config().method, UiUpscaleMethod::Auto);
+    assert_eq!(core.ui_upscale_config().target_scale, 2);
+    assert!(core.ui_upscale_config().allow_loose_hd_packs);
+
+    core.open_settings(PlayerOverlayMode::InGame);
+    core.ui_skin_textures_uploaded = true;
+    core.compositor_cache_dirty = false;
+
+    // Row 17 (wrap up once from row 0): Loose HD UI Packs ON -> OFF
+    core.handle_action(PlayerAction::NavigateUp, &mut audio);
+    assert_eq!(core.settings_selected, 17);
+    core.handle_action(PlayerAction::Advance, &mut audio);
+    assert!(!core.settings.allow_loose_hd_packs);
+    assert!(core.compositor_cache_dirty);
+    assert!(!core.ui_skin_textures_uploaded);
+    assert!(
+        !core
+            .save_manager
+            .load_or_default_settings()
+            .allow_loose_hd_packs
+    );
+
+    // Row 16: UI Upscale Scale 2x -> 3x -> 4x -> 2x
+    core.ui_skin_textures_uploaded = true;
+    core.compositor_cache_dirty = false;
+    core.handle_action(PlayerAction::NavigateUp, &mut audio);
+    assert_eq!(core.settings_selected, 16);
+    core.handle_action(PlayerAction::NavigateRight, &mut audio);
+    assert_eq!(core.settings.ui_upscale_scale, 3);
+    assert!(core.compositor_cache_dirty);
+    assert!(!core.ui_skin_textures_uploaded);
+    assert_eq!(
+        core.save_manager
+            .load_or_default_settings()
+            .ui_upscale_scale,
+        3
+    );
+    core.handle_action(PlayerAction::NavigateRight, &mut audio);
+    assert_eq!(core.settings.ui_upscale_scale, 4);
+    core.handle_action(PlayerAction::NavigateRight, &mut audio);
+    assert_eq!(core.settings.ui_upscale_scale, 2);
+    core.handle_action(PlayerAction::NavigateLeft, &mut audio);
+    assert_eq!(core.settings.ui_upscale_scale, 4);
+
+    // Row 15: UI Texture Upscale Auto -> LanczosSharpen -> CrispAnime
+    core.ui_skin_textures_uploaded = true;
+    core.compositor_cache_dirty = false;
+    core.handle_action(PlayerAction::NavigateUp, &mut audio);
+    assert_eq!(core.settings_selected, 15);
+    core.handle_action(PlayerAction::NavigateRight, &mut audio);
+    assert_eq!(
+        core.settings.effective_ui_upscale_method(),
+        UiUpscaleMethod::LanczosSharpen
+    );
+    core.handle_action(PlayerAction::NavigateRight, &mut audio);
+    assert_eq!(
+        core.settings.effective_ui_upscale_method(),
+        UiUpscaleMethod::CrispAnime
+    );
+    assert!(core.compositor_cache_dirty);
+    assert!(!core.ui_skin_textures_uploaded);
+    assert!(core.resolved_ui_skin.is_some());
+    let persisted = core.save_manager.load_or_default_settings();
+    assert_eq!(
+        persisted.effective_ui_upscale_method(),
+        UiUpscaleMethod::CrispAnime
+    );
+    assert_eq!(persisted.ui_upscale_scale, 4);
+    assert!(!persisted.allow_loose_hd_packs);
+
+    // Re-opening player core preserves all three upscale settings.
+    let mount2 = MultiDiscMount::open_discs(&[disc], &[], false).unwrap();
+    let mut core2 = VnPlayerCore::open(mount2, None, Some(&save_dir), false).unwrap();
+    let cfg2 = core2.ui_upscale_config();
+    assert_eq!(cfg2.method, UiUpscaleMethod::CrispAnime);
+    assert_eq!(cfg2.target_scale, 4);
+    assert!(!cfg2.allow_loose_hd_packs);
+
+    // apply_ui_upscale_config with enabled: false switches method to None and syncs legacy bool.
+    core2.apply_ui_upscale_config(
+        UiUpscaleConfig {
+            enabled: false,
+            target_scale: 3,
+            method: UiUpscaleMethod::LanczosSharpen,
+            allow_loose_hd_packs: true,
+        },
+        true,
+    );
+    assert!(!core2.settings.recomp_ui_upscale);
+    assert_eq!(
+        core2.settings.effective_ui_upscale_method(),
+        UiUpscaleMethod::None
+    );
+    assert_eq!(core2.settings.ui_upscale_scale, 3);
+    assert!(core2.settings.allow_loose_hd_packs);
 
     let _ = std::fs::remove_dir_all(&base);
 }

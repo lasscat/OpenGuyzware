@@ -107,8 +107,8 @@ pub use ui_skin::{
     UiPaletteTokens, UiRenderStyle, UiSkinSet, UiSpriteSlice, UiThemeMode, UiTitleButtonSprites,
 };
 pub use ui_upscale::{
-    PassthroughUiUpscaler, RecompUiUpscaler, UiTextureMeta, UiTextureUpscaler, UiUpscaleConfig,
-    UiUpscaleMethod,
+    CompositeUiUpscaler, LooseHdPackUiUpscaler, PassthroughUiUpscaler, RecompUiUpscaler,
+    UiTextureMeta, UiTextureUpscaler, UiUpscaleConfig, UiUpscaleMethod,
 };
 pub use vn_ui::{
     push_backlog_overlay_interactive, push_backlog_overlay_interactive_styled,

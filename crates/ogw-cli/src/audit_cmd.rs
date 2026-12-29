@@ -24,7 +24,7 @@ use ogw_gfx::{
 use ogw_vfs::MultiDiscMount;
 use serde::Deserialize;
 
-use crate::capture_cmd::CliUiMode;
+use crate::capture_cmd::{apply_cli_ui_upscale_args, CliUiMode, CliUiUpscaleMethod};
 
 const SCREENSHOT_WIDTH: u32 = 960;
 const SCREENSHOT_HEIGHT: u32 = 544;
@@ -72,6 +72,18 @@ pub struct AuditArgs {
     /// In-game UI rendering mode: native game textures (legacy, default) or OpenGuyzware procedural UI (modern)
     #[arg(long, value_enum, default_value_t = CliUiMode::Legacy)]
     pub ui_mode: CliUiMode,
+    /// Optional loose-file mod / translation / HD UI pack override directory (repeatable; later wins)
+    #[arg(long = "override-dir")]
+    pub override_dirs: Vec<PathBuf>,
+    /// Legacy UI texture upscaling method (off, auto, lanczos, crisp-anime, hd-pack)
+    #[arg(long = "ui-upscale", value_enum)]
+    pub ui_upscale: Option<CliUiUpscaleMethod>,
+    /// Target integer upscale factor (1..=4) for algorithmic Legacy UI upscaling
+    #[arg(long = "ui-upscale-scale")]
+    pub ui_upscale_scale: Option<u8>,
+    /// Disable loading loose HD UI replacement packs from override directories
+    #[arg(long = "no-loose-hd-packs")]
+    pub no_loose_hd_packs: bool,
     /// Write an offline single-file review.html dashboard and fix-queue.md into --out-dir
     #[arg(long)]
     pub review_html: bool,
@@ -531,7 +543,11 @@ pub fn cmd_audit(args: AuditArgs) -> Result<(), Box<dyn std::error::Error>> {
         print!("Auditing {label} ... ");
         let _ = std::io::stdout().flush();
 
-        let mount = match MultiDiscMount::open_discs(std::slice::from_ref(source), &[], true) {
+        let mount = match MultiDiscMount::open_discs(
+            std::slice::from_ref(source),
+            &args.override_dirs,
+            true,
+        ) {
             Ok(m) => m,
             Err(err) => {
                 println!("LOAD ERROR: {err}");
@@ -562,6 +578,12 @@ pub fn cmd_audit(args: AuditArgs) -> Result<(), Box<dyn std::error::Error>> {
             }
         };
         player.settings.modern_ui = args.ui_mode.is_modern();
+        apply_cli_ui_upscale_args(
+            &mut player,
+            args.ui_upscale,
+            args.ui_upscale_scale,
+            args.no_loose_hd_packs,
+        );
 
         // Reset compositor texture cache between distinct discs so texture keys don't collide.
         if let Some(ref mut cap) = capturer {
@@ -1327,5 +1349,56 @@ mod tests {
             crate::Cli::try_parse_from(["ogw-cli", "audit", "roms", "--ui-mode", "invalid"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn parses_audit_ui_upscale_and_override_flags() {
+        use std::path::PathBuf;
+
+        use crate::capture_cmd::CliUiUpscaleMethod;
+
+        let default_cli = crate::Cli::try_parse_from(["ogw-cli", "audit", "roms"]).unwrap();
+        let crate::Commands::Audit(default_args) = default_cli.command else {
+            panic!("expected Audit subcommand");
+        };
+        assert!(default_args.override_dirs.is_empty());
+        assert_eq!(default_args.ui_upscale, None);
+        assert_eq!(default_args.ui_upscale_scale, None);
+        assert!(!default_args.no_loose_hd_packs);
+
+        let cli = crate::Cli::try_parse_from([
+            "ogw-cli",
+            "audit",
+            "roms",
+            "--override-dir",
+            "mods/base",
+            "--override-dir",
+            "mods/hd",
+            "--ui-upscale",
+            "hd-pack",
+            "--ui-upscale-scale",
+            "4",
+            "--no-loose-hd-packs",
+        ])
+        .unwrap();
+        let crate::Commands::Audit(args) = cli.command else {
+            panic!("expected Audit subcommand");
+        };
+        assert_eq!(
+            args.override_dirs,
+            vec![PathBuf::from("mods/base"), PathBuf::from("mods/hd")]
+        );
+        assert_eq!(args.ui_upscale, Some(CliUiUpscaleMethod::HdPack));
+        assert_eq!(args.ui_upscale_scale, Some(4));
+        assert!(args.no_loose_hd_packs);
+
+        assert!(crate::Cli::try_parse_from([
+            "ogw-cli",
+            "audit",
+            "roms",
+            "--ui-upscale",
+            "invalid",
+        ])
+        .is_err());
     }
 }

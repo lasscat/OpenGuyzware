@@ -271,6 +271,7 @@ impl AndroidPlayerState {
         }
         if let Some(ref mut player) = self.player {
             player.runtime.push_override_dir(dir.clone());
+            player.reload_ui_skin();
             let name = dir
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -278,6 +279,27 @@ impl AndroidPlayerState {
             player.notify(format!("Mod/translation folder active: {name}"));
         }
         Ok(())
+    }
+
+    /// Sets the Legacy UI texture upscaling method on the active session and reloads the UI skin.
+    pub fn set_ui_upscale_method(&mut self, method: ogw_gfx::UiUpscaleMethod) {
+        if let Some(ref mut player) = self.player {
+            player.set_ui_upscale_method(method);
+        }
+    }
+
+    /// Sets the Legacy UI texture upscaling factor (`1..=4`) on the active session and reloads the UI skin.
+    pub fn set_ui_upscale_scale(&mut self, scale: u8) {
+        if let Some(ref mut player) = self.player {
+            player.set_ui_upscale_scale(scale);
+        }
+    }
+
+    /// Enables or disables loading loose HD UI replacement packs (`ui_hd/`) from override dirs.
+    pub fn set_allow_loose_hd_packs(&mut self, allow: bool) {
+        if let Some(ref mut player) = self.player {
+            player.set_allow_loose_hd_packs(allow);
+        }
     }
 
     /// Installs a downloaded community language patch (`.zip`, `.xdelta`, `.patch`, `.ppf`,
@@ -1026,6 +1048,16 @@ mod tests {
         assert_eq!(reloaded_cfg.disc2_path, Some(d2));
         assert_eq!(reloaded_cfg.override_dirs, vec![override_dir]);
         assert_eq!(reloaded_cfg.custom_font_path, None);
+
+        // UI upscale pass-through helpers update the active player config
+        state.set_ui_upscale_method(ogw_gfx::UiUpscaleMethod::CrispAnime);
+        state.set_ui_upscale_scale(3);
+        state.set_allow_loose_hd_packs(true);
+        let cfg = state.player.as_ref().unwrap().ui_upscale_config();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.method, ogw_gfx::UiUpscaleMethod::CrispAnime);
+        assert_eq!(cfg.target_scale, 3);
+        assert!(cfg.allow_loose_hd_packs);
 
         // Library picker request works via JNI request AND Title Screen Game Library button
         state.request_library_picker();

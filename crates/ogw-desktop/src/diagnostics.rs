@@ -226,6 +226,7 @@ mod tests {
                 None,
                 None,
                 None,
+                crate::UiLaunchOverrides::default(),
                 &args.diagnostics,
             )
             .err()

@@ -2,8 +2,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use ogw_gfx::{
-    DecodedGim, GimPixelFormat, PassthroughUiUpscaler, UiTextureMeta, UiTextureUpscaler,
-    UiUpscaleConfig,
+    CompositeUiUpscaler, DecodedGim, GimPixelFormat, PassthroughUiUpscaler, UiTextureMeta,
+    UiTextureUpscaler, UiUpscaleConfig, UiUpscaleMethod,
 };
 
 use super::{palette_for_surface_luma, sample_interior_luma, UiSkinBuilder};
@@ -196,4 +196,53 @@ fn gen1_1_palette_keeps_notice_and_dialogue_text_high_contrast() {
         pal.choice_text
     );
     assert!(pal.dialogue_shadow.is_some());
+}
+
+#[test]
+fn builder_with_composite_upscaler_loads_loose_hd_png_and_preserves_logical_size() {
+    let base = std::env::temp_dir().join(format!(
+        "ogw_ui_skin_hd_pack_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let pack_dir = base.join("NPJH-50568/ui_hd");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+
+    // Author a 200x100 loose HD PNG replacement for a 100x50 native atlas.
+    let hd_src = make_rgba_gim(200, 100, [40, 180, 240, 255]);
+    let png_bytes = ogw_gfx::encode_png_rgba(hd_src.width, hd_src.height, &hd_src.rgba).unwrap();
+    std::fs::write(pack_dir.join("atlas.png"), png_bytes).unwrap();
+
+    let upscaler = CompositeUiUpscaler::new(vec![base.clone()], "NPJH-50568");
+    let cfg = UiUpscaleConfig {
+        enabled: true,
+        target_scale: 2,
+        method: UiUpscaleMethod::Auto,
+        allow_loose_hd_packs: true,
+    };
+    let mut builder = UiSkinBuilder::new("ui_skin/NPJH-50568".to_string(), &upscaler, &cfg);
+
+    let atlas = Arc::new(make_rgba_gim(100, 50, [255, 255, 255, 255]));
+    let s1 = builder.slice_atlas_px("atlas", atlas.clone(), [10, 5, 40, 20]);
+    let s2 = builder.slice_atlas_px("atlas", atlas, [50, 25, 40, 20]);
+
+    let stored = &builder.textures["ui_skin/NPJH-50568/atlas"];
+    assert_eq!((stored.width, stored.height), (200, 100));
+    assert_eq!(&stored.rgba[..4], &[40, 180, 240, 255]);
+    let meta = builder.texture_meta["ui_skin/NPJH-50568/atlas"];
+    assert!(meta.is_upscaled);
+    assert!((meta.effective_scale - 2.0).abs() < f32::EPSILON);
+    assert_eq!((meta.source_width, meta.source_height), (100, 50));
+
+    // Logical source_size stays native 40x20 while UVs scale cleanly to the 200x100 PNG.
+    assert_eq!(s1.source_size, [40.0, 20.0]);
+    assert_eq!(s2.source_size, [40.0, 20.0]);
+    assert!((s1.uv[0] - (20.5 / 200.0)).abs() < 1e-6);
+    assert!((s1.uv[2] - (99.5 / 200.0)).abs() < 1e-6);
+    assert!((s2.uv[1] - (50.5 / 100.0)).abs() < 1e-6);
+
+    let _ = std::fs::remove_dir_all(&base);
 }

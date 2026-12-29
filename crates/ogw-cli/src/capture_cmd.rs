@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use clap::Args;
+use clap::{Args, ValueEnum};
 use ogw_engine::{
     DiagnosticConfig, GalleryTab, NullAudioBackend, PendingConfirmAction, PlayerOverlayMode,
     RuntimeBlock, VnPlayerCore,
@@ -118,6 +118,57 @@ impl CliUiMode {
     }
 }
 
+/// Legacy UI texture upscaling method selectable on the CLI (`--ui-upscale`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliUiUpscaleMethod {
+    /// Disable UI texture upscaling and loose HD packs (native 1x)
+    Off,
+    /// Prefer loose HD UI packs when allowed, falling back to Lanczos-3 + Sharpen
+    Auto,
+    /// Premultiplied-alpha separable Lanczos-3 with edge-preserving sharpen
+    Lanczos,
+    /// Pure-Rust edge-preserving anime upscaler (2x–4x)
+    CrispAnime,
+    /// Load loose HD UI replacement packs only (no algorithmic fallback)
+    HdPack,
+}
+
+impl CliUiUpscaleMethod {
+    pub fn to_gfx(self) -> ogw_gfx::UiUpscaleMethod {
+        match self {
+            Self::Off => ogw_gfx::UiUpscaleMethod::None,
+            Self::Auto => ogw_gfx::UiUpscaleMethod::Auto,
+            Self::Lanczos => ogw_gfx::UiUpscaleMethod::LanczosSharpen,
+            Self::CrispAnime => ogw_gfx::UiUpscaleMethod::CrispAnime,
+            Self::HdPack => ogw_gfx::UiUpscaleMethod::ExternalHdPack,
+        }
+    }
+}
+
+/// Applies optional CLI UI upscaling overrides without persisting `settings.json`.
+pub(crate) fn apply_cli_ui_upscale_args(
+    player: &mut VnPlayerCore,
+    method: Option<CliUiUpscaleMethod>,
+    scale: Option<u8>,
+    no_loose_hd_packs: bool,
+) {
+    if method.is_none() && scale.is_none() && !no_loose_hd_packs {
+        return;
+    }
+    let mut cfg = player.ui_upscale_config();
+    if let Some(m) = method {
+        cfg.method = m.to_gfx();
+    }
+    if let Some(s) = scale {
+        cfg.target_scale = s.clamp(1, 4);
+    }
+    if no_loose_hd_packs {
+        cfg.allow_loose_hd_packs = false;
+    }
+    cfg.enabled = cfg.method != ogw_gfx::UiUpscaleMethod::None;
+    player.apply_ui_upscale_config(cfg, false);
+}
+
 #[derive(Args, Debug, Clone)]
 pub struct CaptureFramesArgs {
     /// Path to a .iso file or extracted PSP/PS3 game directory
@@ -146,6 +197,18 @@ pub struct CaptureFramesArgs {
     /// In-game UI rendering mode: native game textures (legacy, default) or OpenGuyzware procedural UI (modern)
     #[arg(long, value_enum, default_value_t = CliUiMode::Legacy)]
     pub ui_mode: CliUiMode,
+    /// Optional loose-file mod / translation / HD UI pack override directory (repeatable; later wins)
+    #[arg(long = "override-dir")]
+    pub override_dirs: Vec<PathBuf>,
+    /// Legacy UI texture upscaling method (off, auto, lanczos, crisp-anime, hd-pack)
+    #[arg(long = "ui-upscale", value_enum)]
+    pub ui_upscale: Option<CliUiUpscaleMethod>,
+    /// Target integer upscale factor (1..=4) for algorithmic Legacy UI upscaling
+    #[arg(long = "ui-upscale-scale")]
+    pub ui_upscale_scale: Option<u8>,
+    /// Disable loading loose HD UI replacement packs from override directories
+    #[arg(long = "no-loose-hd-packs")]
+    pub no_loose_hd_packs: bool,
     /// Optional custom .ttf/.otf/.ttc font override used during capture
     #[arg(long)]
     pub font: Option<PathBuf>,
@@ -1197,7 +1260,7 @@ pub fn cmd_capture_frames(args: CaptureFramesArgs) -> Result<(), Box<dyn std::er
     let mut capturer = HeadlessFrameCapturer::try_new_with_size(args.width, args.height)
         .ok_or("no compatible headless wgpu adapter available for frame capture")?;
 
-    let mount = MultiDiscMount::open_single(&args.path, &[], false)?;
+    let mount = MultiDiscMount::open_single(&args.path, &args.override_dirs, false)?;
     let cleanup_save_dir = args.save_dir.is_none();
     let save_dir = match &args.save_dir {
         Some(dir) => {
@@ -1222,6 +1285,12 @@ pub fn cmd_capture_frames(args: CaptureFramesArgs) -> Result<(), Box<dyn std::er
         DiagnosticConfig::default(),
     )?;
     player.settings.modern_ui = args.ui_mode.is_modern();
+    apply_cli_ui_upscale_args(
+        &mut player,
+        args.ui_upscale,
+        args.ui_upscale_scale,
+        args.no_loose_hd_packs,
+    );
     if args.touch_hud {
         player.show_touch_hud = true;
     }
@@ -1633,6 +1702,96 @@ mod tests {
             "game.iso",
             "--ui-mode",
             "invalid",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parses_capture_frames_ui_upscale_and_override_flags() {
+        assert_eq!(
+            CliUiUpscaleMethod::Off.to_gfx(),
+            ogw_gfx::UiUpscaleMethod::None
+        );
+        assert_eq!(
+            CliUiUpscaleMethod::Auto.to_gfx(),
+            ogw_gfx::UiUpscaleMethod::Auto
+        );
+        assert_eq!(
+            CliUiUpscaleMethod::Lanczos.to_gfx(),
+            ogw_gfx::UiUpscaleMethod::LanczosSharpen
+        );
+        assert_eq!(
+            CliUiUpscaleMethod::CrispAnime.to_gfx(),
+            ogw_gfx::UiUpscaleMethod::CrispAnime
+        );
+        assert_eq!(
+            CliUiUpscaleMethod::HdPack.to_gfx(),
+            ogw_gfx::UiUpscaleMethod::ExternalHdPack
+        );
+
+        let default_cli =
+            crate::Cli::try_parse_from(["ogw-cli", "capture-frames", "game.iso"]).unwrap();
+        let crate::Commands::CaptureFrames(default_args) = default_cli.command else {
+            panic!("expected CaptureFrames subcommand");
+        };
+        assert!(default_args.override_dirs.is_empty());
+        assert_eq!(default_args.ui_upscale, None);
+        assert_eq!(default_args.ui_upscale_scale, None);
+        assert!(!default_args.no_loose_hd_packs);
+
+        let cli = crate::Cli::try_parse_from([
+            "ogw-cli",
+            "capture-frames",
+            "game.iso",
+            "--override-dir",
+            "mods/base",
+            "--override-dir",
+            "mods/hd",
+            "--ui-upscale",
+            "crisp-anime",
+            "--ui-upscale-scale",
+            "3",
+            "--no-loose-hd-packs",
+        ])
+        .unwrap();
+        let crate::Commands::CaptureFrames(args) = cli.command else {
+            panic!("expected CaptureFrames subcommand");
+        };
+        assert_eq!(
+            args.override_dirs,
+            vec![PathBuf::from("mods/base"), PathBuf::from("mods/hd")]
+        );
+        assert_eq!(args.ui_upscale, Some(CliUiUpscaleMethod::CrispAnime));
+        assert_eq!(args.ui_upscale_scale, Some(3));
+        assert!(args.no_loose_hd_packs);
+
+        for (raw, expected) in [
+            ("off", CliUiUpscaleMethod::Off),
+            ("auto", CliUiUpscaleMethod::Auto),
+            ("lanczos", CliUiUpscaleMethod::Lanczos),
+            ("crisp-anime", CliUiUpscaleMethod::CrispAnime),
+            ("hd-pack", CliUiUpscaleMethod::HdPack),
+        ] {
+            let parsed = crate::Cli::try_parse_from([
+                "ogw-cli",
+                "capture-frames",
+                "game.iso",
+                "--ui-upscale",
+                raw,
+            ])
+            .unwrap();
+            let crate::Commands::CaptureFrames(pargs) = parsed.command else {
+                panic!("expected CaptureFrames subcommand");
+            };
+            assert_eq!(pargs.ui_upscale, Some(expected));
+        }
+
+        assert!(crate::Cli::try_parse_from([
+            "ogw-cli",
+            "capture-frames",
+            "game.iso",
+            "--ui-upscale",
+            "bilinear",
         ])
         .is_err());
     }

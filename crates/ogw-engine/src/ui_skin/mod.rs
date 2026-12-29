@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ogw_gfx::{
-    compute_opaque_content_bounds, slice_from_pixels, DecodedGim, PassthroughUiUpscaler,
-    RecompUiUpscaler, UiPaletteTokens, UiSkinSet, UiSpriteSlice, UiTextureMeta, UiTextureUpscaler,
-    UiUpscaleConfig, UiUpscaleMethod,
+    compute_opaque_content_bounds, slice_from_pixels, CompositeUiUpscaler, DecodedGim,
+    PassthroughUiUpscaler, RecompUiUpscaler, UiPaletteTokens, UiSkinSet, UiSpriteSlice,
+    UiTextureMeta, UiTextureUpscaler, UiUpscaleConfig, UiUpscaleMethod,
 };
 use ogw_vfs::EngineGeneration;
 
@@ -53,6 +53,20 @@ impl UiSkinResolver {
             allow_loose_hd_packs: false,
         };
         Self::load_for_host_with_upscaler(host, &RecompUiUpscaler, &cfg)
+    }
+
+    /// Loads the native UI skin for `host` using [`CompositeUiUpscaler`] (preferring loose HD
+    /// replacement packs from `host.vfs().override_dirs()` when enabled, then falling back to
+    /// algorithmic upscaling according to `upscale_cfg`).
+    pub fn load_for_host_with_config(
+        host: &mut SceneHost,
+        upscale_cfg: &UiUpscaleConfig,
+    ) -> ResolvedUiSkin {
+        let upscaler = CompositeUiUpscaler::new(
+            host.vfs().override_dirs().to_vec(),
+            host.disc_id().to_string(),
+        );
+        Self::load_for_host_with_upscaler(host, &upscaler, upscale_cfg)
     }
 
     /// Loads the native UI skin for `host`, routing every decoded texture through `upscaler`

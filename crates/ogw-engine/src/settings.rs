@@ -46,12 +46,27 @@ pub struct UserSettings {
     pub font_style: ogw_gfx::FontStylePreference,
     /// When `true` (default), applies pure-Rust 2× LanczosSharpen upscaling to PSP-resolution
     /// Legacy UI textures (skipping already-HD `>= 1024px` plates).
+    /// Retained for backward compatibility with older `settings.json` files when
+    /// `ui_upscale_method` is omitted.
     #[serde(default = "default_true")]
     pub recomp_ui_upscale: bool,
+    /// Preferred Legacy UI texture upscaling method (`None` inherits from `recomp_ui_upscale`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_upscale_method: Option<ogw_gfx::UiUpscaleMethod>,
+    /// Target integer upscale factor (`1..=4`, default `2`) for algorithmic Legacy UI upscaling.
+    #[serde(default = "default_ui_upscale_scale")]
+    pub ui_upscale_scale: u8,
+    /// When `true` (default), allows loading loose HD UI replacement packs from override dirs.
+    #[serde(default = "default_true")]
+    pub allow_loose_hd_packs: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_ui_upscale_scale() -> u8 {
+    2
 }
 
 impl Default for UserSettings {
@@ -75,6 +90,9 @@ impl Default for UserSettings {
             modern_ui: false,
             font_style: ogw_gfx::FontStylePreference::VnRounded,
             recomp_ui_upscale: true,
+            ui_upscale_method: None,
+            ui_upscale_scale: 2,
+            allow_loose_hd_packs: true,
         }
     }
 }
@@ -92,12 +110,41 @@ impl UserSettings {
         self.auto_advance_delay_secs = clamp_finite(self.auto_advance_delay_secs, 0.2, 6.0, 1.2);
         self.font_scale = clamp_finite(self.font_scale, 0.8, 1.4, 1.0);
         self.dialogue_box_opacity = clamp_finite(self.dialogue_box_opacity, 0.35, 1.0, 1.0);
+        self.ui_upscale_scale = self.ui_upscale_scale.clamp(1, 4);
         if let Some(ref p) = self.custom_font_path {
             if p.trim().is_empty() {
                 self.custom_font_path = None;
             }
         }
         self
+    }
+
+    /// Resolves the active Legacy UI texture upscale method, honoring legacy `recomp_ui_upscale`
+    /// when `ui_upscale_method` is omitted from older `settings.json` files.
+    pub fn effective_ui_upscale_method(&self) -> ogw_gfx::UiUpscaleMethod {
+        self.ui_upscale_method.unwrap_or(if self.recomp_ui_upscale {
+            ogw_gfx::UiUpscaleMethod::Auto
+        } else {
+            ogw_gfx::UiUpscaleMethod::None
+        })
+    }
+
+    /// Builds a sanitized [`ogw_gfx::UiUpscaleConfig`] from the persisted user settings.
+    pub fn ui_upscale_config(&self) -> ogw_gfx::UiUpscaleConfig {
+        let method = self.effective_ui_upscale_method();
+        ogw_gfx::UiUpscaleConfig {
+            enabled: method != ogw_gfx::UiUpscaleMethod::None,
+            target_scale: self.ui_upscale_scale,
+            method,
+            allow_loose_hd_packs: self.allow_loose_hd_packs,
+        }
+        .sanitized()
+    }
+
+    /// Sets the explicit UI upscale method and keeps legacy `recomp_ui_upscale` in sync.
+    pub fn set_ui_upscale_method(&mut self, method: ogw_gfx::UiUpscaleMethod) {
+        self.ui_upscale_method = Some(method);
+        self.recomp_ui_upscale = method != ogw_gfx::UiUpscaleMethod::None;
     }
 
     /// Resolves the active in-game UI rendering mode (`Legacy` by default when `modern_ui` is `false`).
@@ -201,5 +248,84 @@ mod tests {
             UserSettings::default().ui_theme_mode(),
             ogw_gfx::UiThemeMode::Legacy
         );
+    }
+
+    #[test]
+    fn ui_upscale_settings_backward_compat_and_sanitization() {
+        use ogw_gfx::UiUpscaleMethod;
+
+        // Legacy false -> None / disabled
+        let legacy_off = UserSettings::from_json(r#"{"recomp_ui_upscale": false}"#).unwrap();
+        assert_eq!(legacy_off.ui_upscale_method, None);
+        assert_eq!(
+            legacy_off.effective_ui_upscale_method(),
+            UiUpscaleMethod::None
+        );
+        assert!(!legacy_off.ui_upscale_config().enabled);
+        assert_eq!(legacy_off.ui_upscale_config().target_scale, 2);
+        assert!(legacy_off.ui_upscale_config().allow_loose_hd_packs);
+
+        // Legacy true or empty JSON -> Auto / 2x / allow_loose_hd_packs: true
+        for raw in [r#"{"recomp_ui_upscale": true}"#, "{}"] {
+            let legacy_on = UserSettings::from_json(raw).unwrap();
+            assert_eq!(
+                legacy_on.effective_ui_upscale_method(),
+                UiUpscaleMethod::Auto
+            );
+            let cfg = legacy_on.ui_upscale_config();
+            assert!(cfg.enabled);
+            assert_eq!(cfg.method, UiUpscaleMethod::Auto);
+            assert_eq!(cfg.target_scale, 2);
+            assert!(cfg.allow_loose_hd_packs);
+        }
+
+        // Explicit fields round-trip and clamp ui_upscale_scale into 1..=4
+        let explicit = UserSettings {
+            ui_upscale_method: Some(UiUpscaleMethod::CrispAnime),
+            ui_upscale_scale: 9,
+            allow_loose_hd_packs: false,
+            ..Default::default()
+        };
+        let loaded = UserSettings::from_json(&explicit.to_json().unwrap()).unwrap();
+        assert_eq!(loaded.ui_upscale_method, Some(UiUpscaleMethod::CrispAnime));
+        assert_eq!(loaded.ui_upscale_scale, 4);
+        assert!(!loaded.allow_loose_hd_packs);
+        let cfg = loaded.ui_upscale_config();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.method, UiUpscaleMethod::CrispAnime);
+        assert_eq!(cfg.target_scale, 4);
+        assert!(!cfg.allow_loose_hd_packs);
+
+        let low = UserSettings {
+            ui_upscale_scale: 0,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(low.ui_upscale_scale, 1);
+
+        let mut synced = UserSettings::default();
+        synced.set_ui_upscale_method(UiUpscaleMethod::None);
+        assert!(!synced.recomp_ui_upscale);
+        assert_eq!(synced.ui_upscale_method, Some(UiUpscaleMethod::None));
+        synced.set_ui_upscale_method(UiUpscaleMethod::ExternalHdPack);
+        assert!(synced.recomp_ui_upscale);
+        assert_eq!(
+            synced.ui_upscale_method,
+            Some(UiUpscaleMethod::ExternalHdPack)
+        );
+
+        // Verify serde snake_case round-trips for every UiUpscaleMethod variant.
+        for (method, expected_json) in [
+            (UiUpscaleMethod::None, "\"none\""),
+            (UiUpscaleMethod::LanczosSharpen, "\"lanczos_sharpen\""),
+            (UiUpscaleMethod::CrispAnime, "\"crisp_anime\""),
+            (UiUpscaleMethod::ExternalHdPack, "\"external_hd_pack\""),
+            (UiUpscaleMethod::Auto, "\"auto\""),
+        ] {
+            let encoded = serde_json::to_string(&method).unwrap();
+            assert_eq!(encoded, expected_json);
+            let decoded: UiUpscaleMethod = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, method);
+        }
     }
 }

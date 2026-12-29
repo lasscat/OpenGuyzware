@@ -609,6 +609,44 @@ impl VnPlayerCore {
             }
             13 => self.settings.fullscreen = !self.settings.fullscreen,
             14 => self.settings.modern_ui = !self.settings.modern_ui,
+            15 => {
+                let next = self
+                    .settings
+                    .effective_ui_upscale_method()
+                    .cycle(dir as i32);
+                self.set_ui_upscale_method(next);
+                self.sync_audio_settings(audio);
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                return;
+            }
+            16 => {
+                const SCALES: [u8; 3] = [2, 3, 4];
+                let cur = self.settings.ui_upscale_scale;
+                let next = match SCALES.iter().position(|&s| s == cur) {
+                    Some(idx) => {
+                        let step = if dir < 0 { SCALES.len() - 1 } else { 1 };
+                        SCALES[(idx + step) % SCALES.len()]
+                    }
+                    None => {
+                        if dir < 0 {
+                            4
+                        } else {
+                            2
+                        }
+                    }
+                };
+                self.set_ui_upscale_scale(next);
+                self.sync_audio_settings(audio);
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                return;
+            }
+            17 => {
+                let next = !self.settings.allow_loose_hd_packs;
+                self.set_allow_loose_hd_packs(next);
+                self.sync_audio_settings(audio);
+                self.play_ui_sfx(UiSfxKind::Cursor, audio);
+                return;
+            }
             _ => return,
         }
         self.persist_settings();
@@ -1139,6 +1177,17 @@ impl VnPlayerCore {
             } else {
                 "Legacy (Native)".to_string()
             },
+            s.effective_ui_upscale_method().label().to_string(),
+            if s.ui_upscale_scale <= 1 {
+                "1x (Off)".to_string()
+            } else {
+                format!("{}x", s.ui_upscale_scale)
+            },
+            if s.allow_loose_hd_packs {
+                "ON".to_string()
+            } else {
+                "OFF".to_string()
+            },
         ];
 
         let rows = [
@@ -1246,6 +1295,27 @@ impl VnPlayerCore {
                 value_text: &vals[14],
                 bar_fill: None,
                 selected: self.settings_selected == 14,
+            },
+            SettingsRowView {
+                index: 15,
+                label: "UI Texture Upscale",
+                value_text: &vals[15],
+                bar_fill: None,
+                selected: self.settings_selected == 15,
+            },
+            SettingsRowView {
+                index: 16,
+                label: "UI Upscale Scale",
+                value_text: &vals[16],
+                bar_fill: None,
+                selected: self.settings_selected == 16,
+            },
+            SettingsRowView {
+                index: 17,
+                label: "Loose HD UI Packs",
+                value_text: &vals[17],
+                bar_fill: None,
+                selected: self.settings_selected == 17,
             },
         ];
 
