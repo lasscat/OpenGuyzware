@@ -219,9 +219,18 @@ pub fn compose_phyre_scene_commands(
                 continue;
             };
             let (positions, normals) = resolve_submesh_geometry(part.mesh, sub, part.world_mats);
+            let alpha_mode = part
+                .resolve_alpha_mode
+                .map_or(part.options.alpha_mode, |f| f(sub));
+            let mut sub_opts = part.options;
+            sub_opts.alpha_mode = alpha_mode;
+            if matches!(alpha_mode, AlphaMode::AlphaBlend) {
+                sub_opts.depth_write = false;
+                sub_opts.painter_sort = true;
+            }
             let mcs =
-                sub.project_skinned_to_mesh3d(tex_key, &positions, &normals, camera, &part.options);
-            match part.options.alpha_mode {
+                sub.project_skinned_to_mesh3d(tex_key, &positions, &normals, camera, &sub_opts);
+            match alpha_mode {
                 AlphaMode::Opaque | AlphaMode::AlphaTest { .. } => {
                     for mc in mcs {
                         opaque.push(DrawCommand::Mesh3d(mc));
@@ -233,7 +242,7 @@ pub fn compose_phyre_scene_commands(
                         (sub.bounds_min[1] + sub.bounds_max[1]) * 0.5,
                         (sub.bounds_min[2] + sub.bounds_max[2]) * 0.5,
                     ];
-                    let wc = mat4_transform_point(&part.options.model_matrix, center);
+                    let wc = mat4_transform_point(&sub_opts.model_matrix, center);
                     let rel = [
                         wc[0] - camera.eye[0],
                         wc[1] - camera.eye[1],

@@ -335,6 +335,7 @@ pub struct SceneHost {
     pending_loose_voice_lip_sync: Option<VoicePackEntry>,
     pending_loose_voice_name: Option<String>,
     pending_document_yield: bool,
+    pending_wait_ms: Option<u32>,
     pending_gen3_route_ui: Option<(String, String, String)>,
     active_gen3_route_ui_var: Option<String>,
     pending_local_writes: Vec<(u32, i32)>,

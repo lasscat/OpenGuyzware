@@ -41,6 +41,10 @@ pub struct SpriteSheetLayout {
     pub face_rect: [f32; 4],
     /// Mouth frame destination rect inside the logical canvas.
     pub mouth_rect: [f32; 4],
+    /// Optional anchor origin `[origin_x, origin_y]` inside the logical canvas (e.g. `.sup`
+    /// stand-up sprites anchor bottom-center at `(x, y)` and cut-ins anchor at their center).
+    /// When `None`, defaults to horizontal-center, top-aligned `[canvas_size[0] * 0.5, 0.0]`.
+    pub origin: Option<[f32; 2]>,
     /// `OP 504` expression id -> pre-cropped frame layers.
     pub expression_layers: BTreeMap<u32, ExpressionFrameLayers>,
     /// Fallback expression id when the requested expression id is absent.
@@ -426,8 +430,10 @@ impl StaticSpritePortrait {
             return Vec::new();
         }
         let scale = self.scale;
-        let origin_x = self.x - cw * scale * 0.5;
-        let origin_y = self.y;
+        let [origin_x, origin_y] = match layout.origin {
+            Some([ox, oy]) => [self.x - ox * scale, self.y - oy * scale],
+            None => [self.x - cw * scale * 0.5, self.y],
+        };
         let map_rect = |r: [f32; 4]| -> [f32; 4] {
             [
                 origin_x + r[0] * scale,
@@ -522,7 +528,11 @@ impl StaticSpritePortrait {
                 .collect();
             let w = cw * self.scale;
             let h = ch * self.scale;
-            let dest_rect = [self.x - w * 0.5, self.y, w, h];
+            let [origin_x, origin_y] = match layout.origin {
+                Some([ox, oy]) => [self.x - ox * self.scale, self.y - oy * self.scale],
+                None => [self.x - w * 0.5, self.y],
+            };
+            let dest_rect = [origin_x, origin_y, w, h];
             return Some((placements, canvas_w, canvas_h, dest_rect));
         }
 
@@ -978,12 +988,15 @@ pub struct Live2dPortraitActor {
     pub active_motion_id: Option<usize>,
     pub active_motion_name: Option<String>,
     pub motion_looping: bool,
+    /// Optional embedded `.lbd` named motion cache (`lowercase_name -> (idx, clip, looping)`).
+    pub lbd_motions: HashMap<String, (usize, Arc<MotionClip>, bool)>,
 
     // Smooth position tween (`OP 1500 subcmd 12` when duration_ms > 0)
     pos_from: (f32, f32),
     pos_to: (f32, f32),
     pos_elapsed: f32,
     pos_duration: f32,
+    slid_offscreen: bool,
 
     // Smooth scale tween (`OP 1500 subcmd 13` when duration_ms > 0)
     scale_from: (f32, f32),
@@ -1039,10 +1052,12 @@ impl Live2dPortraitActor {
             active_motion_id: None,
             active_motion_name: None,
             motion_looping: false,
+            lbd_motions: HashMap::new(),
             pos_from: (default_x, default_y),
             pos_to: (default_x, default_y),
             pos_elapsed: 0.0,
             pos_duration: 0.0,
+            slid_offscreen: false,
             scale_from: (0.32, 0.32),
             scale_to: (0.32, 0.32),
             scale_elapsed: 0.0,
@@ -1066,12 +1081,48 @@ impl Live2dPortraitActor {
             self.pos_to = (x, y);
             self.pos_elapsed = 0.0;
             self.pos_duration = 0.0;
+            self.slid_offscreen = false;
         } else {
+            let src_onscreen =
+                (-240.0..=720.0).contains(&self.x) && (-240.0..=720.0).contains(&self.y);
+            let dst_onscreen = (-240.0..=720.0).contains(&x) && (-240.0..=720.0).contains(&y);
+            let dst_reasonable_wing =
+                (-1000.0..=1500.0).contains(&x) && (-1000.0..=1500.0).contains(&y);
+            self.slid_offscreen = src_onscreen && !dst_onscreen && dst_reasonable_wing;
             self.pos_from = (self.x, self.y);
             self.pos_to = (x, y);
             self.pos_elapsed = 0.0;
             self.pos_duration = duration_ms as f32 / 1000.0;
         }
+    }
+
+    /// Remaining duration of an active position tween in seconds (`0.0` when settled).
+    pub fn remaining_pos_duration_secs(&self) -> f32 {
+        (self.pos_duration - self.pos_elapsed).max(0.0)
+    }
+
+    /// Immediately completes any active position tween, landing at `pos_to`.
+    pub fn finish_position_tween(&mut self) {
+        if self.pos_duration > 0.0 {
+            self.x = self.pos_to.0;
+            self.y = self.pos_to.1;
+            self.pos_from = self.pos_to;
+            self.pos_elapsed = 0.0;
+            self.pos_duration = 0.0;
+        }
+    }
+
+    /// Returns `true` when this actor is legitimately offscreen during a slide-in tween heading
+    /// onscreen or after an intentional slide-out exit tween.
+    pub fn is_intentional_offscreen_tween(&self) -> bool {
+        let dst_onscreen =
+            (-240.0..=720.0).contains(&self.pos_to.0) && (-240.0..=720.0).contains(&self.pos_to.1);
+        if self.pos_duration > 0.0 && dst_onscreen {
+            return true;
+        }
+        self.slid_offscreen
+            && (-1000.0..=1500.0).contains(&self.x)
+            && (-1000.0..=1500.0).contains(&self.y)
     }
 
     /// Sets or smoothly tweens model scale (`OP 1500 subcmd 13`).
@@ -1701,6 +1752,7 @@ mod tests {
             base_rect: [0.0, 0.0, 264.0, 512.0],
             face_rect: [87.0, 155.0, 88.0, 56.0],
             mouth_rect: [117.0, 197.0, 28.0, 24.0],
+            origin: None,
             expression_layers,
             default_expression: 0,
         });
@@ -1774,6 +1826,7 @@ mod tests {
             base_rect: [0.0, 0.0, 8.0, 8.0],
             face_rect: [2.0, 2.0, 4.0, 4.0],
             mouth_rect: [3.0, 4.0, 2.0, 2.0],
+            origin: None,
             expression_layers,
             default_expression: 0,
         });
@@ -1853,6 +1906,7 @@ mod tests {
             base_rect: [0.0, 0.0, 8.0, 8.0],
             face_rect: [2.0, 2.0, 4.0, 4.0],
             mouth_rect: [3.0, 4.0, 2.0, 2.0],
+            origin: None,
             expression_layers,
             default_expression: 0,
         });
@@ -2082,5 +2136,78 @@ mod tests {
                 .any(|m| m.texture_key == ogw_motionportrait::FGEO2_SOLID_TEXTURE_KEY),
             "3D rigs should keep emitting .fgeo2 stage prop geometry"
         );
+    }
+
+    #[test]
+    fn anchors_sprite_sheet_layout_at_origin_when_present() {
+        let solid = |w: u32, h: u32, px: [u8; 4]| DecodedGim {
+            width: w,
+            height: h,
+            rgba: px
+                .iter()
+                .copied()
+                .cycle()
+                .take((w * h * 4) as usize)
+                .collect(),
+            pixel_format: ogw_gfx::GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+
+        // 1. Multi-layer stand-up .SUP anchored at bottom-center origin (108, 301)
+        let mut expression_layers = BTreeMap::new();
+        expression_layers.insert(
+            0,
+            ExpressionFrameLayers {
+                face: [1, 1, 1],
+                mouth: [usize::MAX; 3],
+            },
+        );
+        let layout = Arc::new(SpriteSheetLayout {
+            canvas_size: [205.0, 301.0],
+            base_rect: [0.0, 0.0, 205.0, 301.0],
+            face_rect: [103.0, 52.0, 51.0, 34.0],
+            mouth_rect: [0.0; 4],
+            origin: Some([108.0, 301.0]),
+            expression_layers,
+            default_expression: 0,
+        });
+        let mut bust = StaticSpritePortrait::new(0);
+        bust.set_asset_with_layout(
+            "DATA.cpk/C_TOU.SUP".into(),
+            Arc::new(vec![
+                solid(205, 301, [10, 20, 30, 255]),
+                solid(51, 34, [40, 200, 40, 255]),
+            ]),
+            Some(layout),
+        );
+        bust.set_position(240.0, 322.0);
+        bust.set_scale_pct(100);
+        let parts = bust.render_parts();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].dest_rect, [132.0, 21.0, 205.0, 301.0]);
+        assert_eq!(parts[1].dest_rect, [235.0, 73.0, 51.0, 34.0]);
+        let composed = bust.composed_sprite_mut().expect("bust composes");
+        assert_eq!(composed.dest_rect, [132.0, 21.0, 205.0, 301.0]);
+
+        // 2. Single-layer centered cut-in anchored at (75, 75)
+        let mut cutin = StaticSpritePortrait::new(4);
+        cutin.set_asset_with_layout(
+            "DATA.cpk/CI003.SUP".into(),
+            Arc::new(vec![solid(150, 150, [200, 200, 0, 255])]),
+            Some(Arc::new(SpriteSheetLayout {
+                canvas_size: [150.0, 150.0],
+                base_rect: [0.0, 0.0, 150.0, 150.0],
+                face_rect: [0.0; 4],
+                mouth_rect: [0.0; 4],
+                origin: Some([75.0, 75.0]),
+                expression_layers: BTreeMap::new(),
+                default_expression: 0,
+            })),
+        );
+        cutin.set_position(240.0, 85.0);
+        let ci_parts = cutin.render_parts();
+        assert_eq!(ci_parts.len(), 1);
+        assert_eq!(ci_parts[0].dest_rect, [165.0, 10.0, 150.0, 150.0]);
     }
 }

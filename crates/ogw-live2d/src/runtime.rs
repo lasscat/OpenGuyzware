@@ -316,6 +316,9 @@ pub struct Live2dModelInstance {
     /// When `true` (e.g. interactive slider scrubbing), suppresses motion/procedural overwrite
     /// of manually scrubbed parameters until `update` is re-enabled or motions play.
     manual_override_mask: Vec<bool>,
+    /// Persistent model-variant parameter overrides (e.g. `.lbd` chunk `type=7` variant flags)
+    /// that survive `play_motion`, `set_idle_motion`, and `reset_state`.
+    variant_param_overrides: Vec<Option<f32>>,
 
     // Scratch buffers reused across frames to avoid allocations
     eval_deformers: Vec<EvaluatedDeformer>,
@@ -337,6 +340,7 @@ impl Live2dModelInstance {
             .map(|p| if p.visible { 1.0 } else { 0.0 })
             .collect();
         let manual_override_mask = vec![false; model.params.len()];
+        let variant_param_overrides = vec![None; model.params.len()];
         let eval_deformers = vec![
             EvaluatedDeformer::Rotation {
                 origin: [0.0, 0.0],
@@ -377,6 +381,7 @@ impl Live2dModelInstance {
             tint_elapsed: 0.0,
             tint_duration: 0.0,
             manual_override_mask,
+            variant_param_overrides,
             eval_deformers,
         }
     }
@@ -411,10 +416,26 @@ impl Live2dModelInstance {
         }
     }
 
-    /// Clears manual parameter pins and resets all parameters to their `.moc` defaults.
+    /// Sets a persistent model-variant parameter override (e.g. `.lbd` chunk `type=7` flags)
+    /// that survives motion playback and `reset_state`.
+    pub fn set_variant_param(&mut self, id: &str, value: f32) -> bool {
+        let Some(&idx) = self.param_index_map.get(id) else {
+            return false;
+        };
+        if let Some(def) = self.model.params.get(idx) {
+            let clamped = value.clamp(def.min, def.max);
+            self.variant_param_overrides[idx] = Some(clamped);
+            self.param_values[idx] = clamped;
+            return true;
+        }
+        false
+    }
+
+    /// Clears manual parameter pins and resets all parameters to their `.moc` defaults
+    /// (preserving persistent model-variant overrides).
     pub fn reset_params_to_default(&mut self) {
         for (i, def) in self.model.params.iter().enumerate() {
-            self.param_values[i] = def.default;
+            self.param_values[i] = self.variant_param_overrides[i].unwrap_or(def.default);
             self.manual_override_mask[i] = false;
         }
     }
@@ -598,10 +619,10 @@ impl Live2dModelInstance {
             }
         }
 
-        // 1. Reset non-pinned parameters to defaults before evaluating motions + overlays.
+        // 1. Reset non-pinned parameters to defaults (or persistent variant overrides) before evaluating motions + overlays.
         for (i, def) in self.model.params.iter().enumerate() {
             if !self.manual_override_mask[i] {
-                self.param_values[i] = def.default;
+                self.param_values[i] = self.variant_param_overrides[i].unwrap_or(def.default);
             }
         }
 
@@ -609,6 +630,7 @@ impl Live2dModelInstance {
         self.motion_player.update(dt);
         let param_map = &self.param_index_map;
         let manual = &self.manual_override_mask;
+        let variant_overrides = &self.variant_param_overrides;
         let mut motion_buf = self.param_values.clone();
         let driven_indices = self
             .motion_player
@@ -616,7 +638,7 @@ impl Live2dModelInstance {
         let mut breath_driven = false;
         let mut eye_driven = false;
         for idx in driven_indices {
-            if !manual[idx] {
+            if !manual[idx] && variant_overrides[idx].is_none() {
                 self.param_values[idx] = motion_buf[idx];
                 let pid = self.model.params[idx].id.as_str();
                 if pid == "PARAM_BREATH" {

@@ -1493,3 +1493,68 @@ impl SceneHost {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ogw_script::{build_synthetic_obj, IrOp, IrScript, ObjScript};
+    use ogw_vfs::EngineGeneration;
+
+    use crate::scene::ScreenOverlayState;
+
+    #[test]
+    fn gen3_op202_white_flash_and_dark_fade_behave_without_permanent_blackout() {
+        // Synthetic Gen 3.0 script carrying `OP 202 [0, 0x00FFFFFF, 255, 0, 500, 0]`
+        // (white flash fading out over 500ms) and `[0, 1, 0, 255, 1000, 0]` (dark fade).
+        let mut p_white = Vec::new();
+        for w in [0i32, 0x00FF_FFFF, 255, 0, 500, 0] {
+            p_white.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut p_dark = Vec::new();
+        for w in [0i32, 1, 0, 255, 1000, 0] {
+            p_dark.extend_from_slice(&w.to_le_bytes());
+        }
+        let raw = build_synthetic_obj(
+            "2013/08/10 00:00:00",
+            &[(202, p_white.as_slice()), (202, p_dark.as_slice())],
+        );
+        let obj = ObjScript::parse(&raw, EngineGeneration::Gen3_0).unwrap();
+        let ir = IrScript::lower(&obj, None, None);
+
+        let mut overlay = ScreenOverlayState::default();
+        match ir.instructions[0].op {
+            IrOp::ScreenFade {
+                color_idx,
+                alpha_from,
+                alpha_to,
+                duration_ms,
+                mode,
+                is_flash,
+            } => {
+                overlay.apply(color_idx, alpha_from, alpha_to, duration_ms, mode, is_flash);
+            }
+            ref other => panic!("expected ScreenFade, got {other:?}"),
+        }
+        assert_eq!(overlay.color_rgb, [1.0, 1.0, 1.0]);
+        assert!((overlay.alpha - 1.0).abs() < 1e-5);
+        overlay.update(0.6);
+        assert!(overlay.alpha <= 1e-4, "white flash should end transparent");
+
+        match ir.instructions[1].op {
+            IrOp::ScreenFade {
+                color_idx,
+                alpha_from,
+                alpha_to,
+                duration_ms,
+                mode,
+                is_flash,
+            } => {
+                overlay.apply(color_idx, alpha_from, alpha_to, duration_ms, mode, is_flash);
+            }
+            ref other => panic!("expected ScreenFade, got {other:?}"),
+        }
+        assert_eq!(overlay.color_rgb, [0.0, 0.0, 0.0]);
+        assert_eq!(overlay.alpha, 0.0);
+        overlay.update(1.1);
+        assert!((overlay.alpha - 1.0).abs() < 1e-5);
+    }
+}

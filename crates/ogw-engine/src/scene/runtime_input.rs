@@ -43,6 +43,9 @@ impl SceneRuntime {
                 self.step_until_blocked(256)
             }
             RuntimeBlock::Wait { .. } => {
+                for actor in self.host.state.live2d_portraits.values_mut() {
+                    actor.finish_position_tween();
+                }
                 self.block = RuntimeBlock::Ready;
                 self.step_until_blocked(256)
             }

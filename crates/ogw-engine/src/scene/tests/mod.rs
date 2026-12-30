@@ -1846,3 +1846,232 @@ fn loose_png_overrides_shadow_bg_standalone_portrait_and_multilayer_bundle() {
     let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("{unique}_disc")));
     let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("{unique}_mods")));
 }
+
+#[test]
+fn applies_lbd_variant_flag_caches_motions_and_handles_toaru_live2d_and_sup_ops() {
+    use ogw_live2d::{build_synthetic_lbd, LbdBundle};
+    use ogw_script::{IrOp, ObjOperands, VmHost};
+    use std::sync::Arc;
+
+    // Minimal v9 .moc containing PARAM_WANSHO (0.0..1.0, default 1.0) and PARAM_ANGLE_X.
+    let mut moc = Vec::new();
+    moc.extend_from_slice(ogw_live2d::MOC_MAGIC);
+    moc.push(9);
+    let write_num = |buf: &mut Vec<u8>, val: usize| {
+        if val < 0x80 {
+            buf.push(val as u8);
+        } else {
+            buf.push(((val >> 7) as u8 & 0x7F) | 0x80);
+            buf.push((val as u8) & 0x7F);
+        }
+    };
+    let write_str = |buf: &mut Vec<u8>, cno: usize, s: &str| {
+        write_num(buf, cno);
+        write_num(buf, s.len());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    write_num(&mut moc, 136); // ModelImpl
+    write_num(&mut moc, 137); // ParamDefSet
+    write_num(&mut moc, 15);
+    write_num(&mut moc, 2);
+    for (pid, mn, mx, df) in [
+        ("PARAM_ANGLE_X", -30.0f32, 30.0f32, 0.0f32),
+        ("PARAM_WANSHO", 0.0f32, 1.0f32, 1.0f32),
+    ] {
+        write_num(&mut moc, 131);
+        moc.extend_from_slice(&mn.to_be_bytes());
+        moc.extend_from_slice(&mx.to_be_bytes());
+        moc.extend_from_slice(&df.to_be_bytes());
+        write_str(&mut moc, 60, pid);
+    }
+    write_num(&mut moc, 15); // parts
+    write_num(&mut moc, 0);
+    moc.extend_from_slice(&1000i32.to_be_bytes());
+    moc.extend_from_slice(&1000i32.to_be_bytes());
+    moc.extend_from_slice(&ogw_live2d::MOC_EOF_SENTINEL.to_be_bytes());
+
+    let idle_mtn = b"# Live2D Animator Motion Data\r\n$fps=30\r\nPARAM_ANGLE_X=10,10,10\r\n";
+    let mut raw_lbd = build_synthetic_lbd(
+        &moc,
+        &[],
+        &[("mot01H", idle_mtn)],
+        &["PARAM_ANGLE_X", "PARAM_WANSHO"],
+        Some("PARAM_WANSHO"),
+    );
+    // Mark mot01H chunk type=2 payload flags word = 1 (looping idle motion).
+    let fco = u32::from_le_bytes(raw_lbd[4..8].try_into().unwrap()) as usize;
+    let mut pos = fco;
+    while pos + 16 <= raw_lbd.len() {
+        let ct = u32::from_le_bytes(raw_lbd[pos..pos + 4].try_into().unwrap());
+        let cl = u32::from_le_bytes(raw_lbd[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        if ct == 2 {
+            raw_lbd[pos + 16..pos + 20].copy_from_slice(&1u32.to_le_bytes());
+            break;
+        }
+        pos += cl;
+    }
+
+    let lbd = LbdBundle::parse(&raw_lbd).unwrap();
+    let parsed_moc = Arc::new(lbd.parse_moc().unwrap());
+    let mut actor0 = Live2dPortraitActor::new(
+        0,
+        0,
+        "mikoto.lbd".into(),
+        Arc::clone(&parsed_moc),
+        vec![],
+        vec![],
+        vec![],
+    );
+    let mut actor1 = Live2dPortraitActor::new(
+        1,
+        0,
+        "kuroko_no_wanshou.lbd".into(),
+        parsed_moc,
+        vec![],
+        vec![],
+        vec![],
+    );
+    actor0.visible = true;
+    actor1.visible = true;
+    crate::scene::host_vm::apply_lbd_bundle_metadata(&mut actor1, &lbd);
+
+    // type=7 flag with param_b=0 pins PARAM_WANSHO to 0.0 so armband stays hidden even after update().
+    assert_eq!(actor1.instance.get_param("PARAM_WANSHO"), Some(0.0));
+    assert!(actor1.lbd_motions.contains_key("mot01h"));
+
+    let unique = format!(
+        "ogw_toaru_lbd_sup_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let root = std::env::temp_dir().join(&unique);
+    let usr_dir = root.join("PSP_GAME/USRDIR");
+    std::fs::create_dir_all(&usr_dir).unwrap();
+    std::fs::write(
+        root.join("UMD_DATA.BIN"),
+        b"NPJH-50700|0000000000000000|0001|G             |",
+    )
+    .unwrap();
+    let mut ssb = Vec::new();
+    for w in [0x0Du32, 0, 4, 0, 0x0Fu32] {
+        ssb.extend_from_slice(&w.to_le_bytes());
+    }
+    let data_cpk = ogw_vfs::build_synthetic_cpk(
+        1,
+        2048,
+        &[("", "D1_0700_KMJ.ssb", 0, ssb.len() as u64, &ssb)],
+    );
+    let strm_cpk = ogw_vfs::build_synthetic_cpk(1, 2048, &[]);
+    std::fs::write(usr_dir.join("DATA.cpk"), &data_cpk).unwrap();
+    std::fs::write(usr_dir.join("STRM.cpk"), &strm_cpk).unwrap();
+    let mut host = SceneHost::open(MountedVfs::open(&root).unwrap()).unwrap();
+    assert_eq!(host.generation(), EngineGeneration::CpkSsb);
+    host.state.live2d_portraits.insert(0, actor0);
+    host.state.live2d_portraits.insert(1, actor1);
+
+    // SYS 124 moves slot 0 offscreen left (-240), stages slot 1 offscreen right (1200, dur=0)
+    // hidden without warning, then slides slot 1 to center (240, dur=1000) and waits on SYS 129.
+    host.on_game_command(
+        124,
+        "TOARU_L2D_POS",
+        &ObjOperands::FixedI32(vec![0, -240, -136, -120, 0]),
+    );
+    host.on_game_command(
+        124,
+        "TOARU_L2D_POS",
+        &ObjOperands::FixedI32(vec![1, 1200, -136, -121, 0]),
+    );
+    assert!(!host.state.live2d_portraits[&1].visible);
+    host.diagnostics
+        .check_scene_anomalies(&host.state, &crate::AssetResolutionStats::default());
+    assert!(
+        !host
+            .diagnostics
+            .warnings_and_errors()
+            .iter()
+            .any(|e| e.code == "offscreen_portrait"),
+        "offscreen-staged Live2D actor must not trigger offscreen_portrait"
+    );
+
+    host.on_game_command(
+        124,
+        "TOARU_L2D_POS",
+        &ObjOperands::FixedI32(vec![1, 240, -136, -121, 1000]),
+    );
+    assert!(host.state.live2d_portraits[&1].visible);
+    assert!(host.state.live2d_portraits[&1].is_intentional_offscreen_tween());
+    host.diagnostics
+        .check_scene_anomalies(&host.state, &crate::AssetResolutionStats::default());
+    assert!(
+        !host
+            .diagnostics
+            .warnings_and_errors()
+            .iter()
+            .any(|e| e.code == "offscreen_portrait"),
+        "slide-in Live2D tween must not trigger offscreen_portrait"
+    );
+    host.on_game_command(
+        125,
+        "TOARU_L2D_MOTION",
+        &ObjOperands::NamedStringArgs {
+            tag: "mot01H".into(),
+            args: vec![1],
+        },
+    );
+    host.on_game_command(
+        126,
+        "TOARU_L2D_EXPR",
+        &ObjOperands::FixedI32(vec![1, 3, 500]),
+    );
+    host.on_game_command(128, "TOARU_L2D_SYNC_128", &ObjOperands::FixedI32(vec![1]));
+    host.on_game_command(129, "TOARU_L2D_SYNC_129", &ObjOperands::FixedI32(vec![1]));
+    assert_eq!(host.take_pending_wait_ms(), Some(1000));
+
+    // Completing the wait/tween lands slot 1 cleanly at x = 240.
+    host.state
+        .live2d_portraits
+        .get_mut(&1)
+        .unwrap()
+        .finish_position_tween();
+
+    let a0 = &host.state.live2d_portraits[&0];
+    assert_eq!(a0.x, -240.0);
+    assert!((a0.y - 272.0 * 0.32).abs() < 1e-3);
+
+    let a1 = host.state.live2d_portraits.get_mut(&1).unwrap();
+    assert_eq!(a1.x, 240.0);
+    assert_eq!(a1.remaining_pos_duration_secs(), 0.0);
+    assert!(a1.visible, "SYS 128/129 must not hide active speaker");
+    assert_eq!(a1.expression_id, 3);
+    assert!(a1.idle_motion_id.is_some());
+    a1.instance.update(0.1);
+    assert_eq!(a1.instance.get_param("PARAM_WANSHO"), Some(0.0));
+    assert!((a1.instance.get_param("PARAM_ANGLE_X").unwrap() - 10.0).abs() < 1e-3);
+
+    // .SUP positioning / hide commands address slot directly.
+    let mut sup = StaticSpritePortrait::new(2);
+    sup.show(255, 255, 0);
+    host.state.portraits.insert(2, sup);
+    host.on_game_command(
+        78,
+        "TOARU_SUP_POS",
+        &ObjOperands::FixedI32(vec![2, 100, 307, 0]),
+    );
+    assert_eq!(host.state.portraits[&2].x, 100.0);
+    assert_eq!(host.state.portraits[&2].y, 307.0);
+    host.on_game_command(75, "TOARU_SUP_HIDE", &ObjOperands::FixedI32(vec![2, 0]));
+    assert!(!host.state.portraits[&2].visible);
+
+    // Empty-name clear on CpkSsb clears both static and Live2D portraits.
+    let _ = IrOp::LoadSpriteByName {
+        slot: u16::MAX,
+        name: String::new(),
+    };
+    host.on_load_sprite_by_name(u16::MAX, "");
+    assert!(host.state.portraits.is_empty());
+    assert!(host.state.live2d_portraits.is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}

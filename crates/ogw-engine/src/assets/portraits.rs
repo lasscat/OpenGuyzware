@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use ogw_gfx::{decode_psp_tex, BustUpBundle, DecodedGim, DecodedPspTex};
+use ogw_gfx::{decode_psp_tex, BustUpBundle, DecodedGim, DecodedPspTex, SupRect, SupSprite};
 use ogw_live2d::{HitMask, LbdBundle, MocModel, MotionClip};
 use ogw_motionportrait::{
     AimScene, Fgeo2Geometry, FmdlModel, FmotClip, FsklSkeleton, FuniArchive, FuniEntryKind,
@@ -15,7 +15,7 @@ use crate::fingerprint::{EngineError, Result};
 use crate::portrait::{ExpressionFrameLayers, SpriteSheetLayout};
 
 use super::textures::{
-    apply_layer_png_overrides, decode_gim_bundle_with_layout, decode_gim_or_png, is_png,
+    apply_layer_png_overrides, crop_gim, decode_gim_bundle_with_layout, decode_gim_or_png, is_png,
     maybe_crop_ano_fullscreen, psp_tex_to_gim, try_read_cpk_override_png,
 };
 use super::{
@@ -1072,6 +1072,39 @@ impl SceneAssetResolver {
         Ok(Some(lbd))
     }
 
+    /// Resolves a *Toaru Ensemble* `.sup` stand-up sprite or cut-in from `DATA.cpk` and crops its
+    /// body canvas + eye/mouth animation frames into a layered [`ResolvedPortraitAsset`].
+    pub fn resolve_toaru_sup_portrait(
+        &mut self,
+        vfs: &mut MountedVfs,
+        name: &str,
+    ) -> Result<Option<ResolvedPortraitAsset>> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        if let Some((leaf, gim)) = try_read_cpk_override_png(vfs, "data_cpk", clean) {
+            return Ok(Some(ResolvedPortraitAsset {
+                path: format!("DATA.cpk/{leaf}"),
+                layers: Arc::new(vec![gim]),
+                layout: None,
+                logical_size: None,
+            }));
+        }
+        let Some(cpk) = self.open_cached_cpk(vfs, "PSP_GAME/USRDIR/DATA.cpk")? else {
+            return Ok(None);
+        };
+        let Some(entry) = cpk.find(clean).cloned() else {
+            return Ok(None);
+        };
+        let raw =
+            self.read_cpk_entry_decompressed(vfs, &cpk, "PSP_GAME/USRDIR/DATA.cpk", &entry)?;
+        let sup = SupSprite::parse(&raw)?;
+        let atlas = sup.decode_rgba()?;
+        let asset_path = format!("DATA.cpk/{}", entry.file_name);
+        Ok(Some(build_sup_portrait_asset(&sup, &atlas, asset_path)))
+    }
+
     /// Loads a specific `MP_*.dat` bundle by its bundle name (e.g. `"MP_YASUKO"` for Toradora Clock Mode).
     pub fn resolve_mp_bundle_by_name(
         &mut self,
@@ -1098,12 +1131,11 @@ pub(super) fn find_ano_uv_entry<'a>(
     let stem = up.strip_suffix(".PSP").unwrap_or(&up);
     let mut parts = stem.split('_');
     let ch_str = parts.next()?.strip_prefix("CHR")?;
-    let v_str = parts.next()?;
     let pose_str = parts.next()?;
     let ch = u8::from_str_radix(ch_str, 16).ok()? as u16;
-    let v = u8::from_str_radix(v_str, 16).ok()? as u16;
     let pose = u8::from_str_radix(pose_str, 16).ok()? as u16;
-    let candidates = [(ch << 8) | pose, (ch << 8) | v, ch << 8];
+    // Filename format is `CHR{ch}_{pose}_{outfit}_{variant}.PSP`; `dat_uv.dat` indexes `(ch, pose)`.
+    let candidates = [(ch << 8) | pose, ch << 8];
     candidates
         .iter()
         .find_map(|&id| table.entries.iter().find(|e| e.tex_id == id))
@@ -1183,6 +1215,7 @@ pub fn build_ano_portrait_asset(
             mw as f32,
             mh as u32 as f32,
         ],
+        origin: None,
         expression_layers,
         default_expression: 0,
     };
@@ -1192,6 +1225,153 @@ pub fn build_ano_portrait_asset(
         layout: Some(Arc::new(layout)),
         logical_size: None,
     })
+}
+
+/// Crops a *Toaru Ensemble* `.sup` stand-up sprite atlas into a layered [`ResolvedPortraitAsset`]
+/// using `canvas_rect`, `origin_x/y`, `sub_rects`, and the `"eye"`, `"close"`, and `"speak"` tracks.
+///
+/// Static cut-in `.sup` files without sub-rects/tracks return a single cropped body layer with
+/// `layout.origin` preserved so `SYS 78`/`SYS 79` positioning anchors both busts and cut-ins cleanly.
+pub fn build_sup_portrait_asset(
+    sup: &SupSprite,
+    atlas: &DecodedGim,
+    asset_path: String,
+) -> ResolvedPortraitAsset {
+    let atlas_w = atlas.width.max(1);
+    let atlas_h = atlas.height.max(1);
+    let rect = sup.canvas_rect.unwrap_or(SupRect {
+        x: 0,
+        y: 0,
+        w: atlas_w as i32,
+        h: atlas_h as i32,
+    });
+    let cx = rect.x.max(0).min(atlas_w.saturating_sub(1) as i32) as u32;
+    let cy = rect.y.max(0).min(atlas_h.saturating_sub(1) as i32) as u32;
+    let cw = rect.w.max(1).min((atlas_w - cx) as i32) as u32;
+    let ch = rect.h.max(1).min((atlas_h - cy) as i32) as u32;
+
+    let mut body = crop_gim(atlas, cx, cy, cw, ch);
+    body.file_info = Some(asset_path.clone());
+    let mut layers = vec![body];
+
+    let mut push_crop = |sx: i32, sy: i32, w: i32, h: i32| -> Option<usize> {
+        if sx < 0 || sy < 0 || w <= 0 || h <= 0 {
+            return None;
+        }
+        let (sx, sy, w, h) = (sx as u32, sy as u32, w as u32, h as u32);
+        if sx.saturating_add(w) > atlas.width || sy.saturating_add(h) > atlas.height {
+            return None;
+        }
+        let idx = layers.len();
+        layers.push(crop_gim(atlas, sx, sy, w, h));
+        Some(idx)
+    };
+
+    let eye_sr = sup.sub_rects.iter().find(|s| s.id == 1);
+    let mouth_sr = sup.sub_rects.iter().find(|s| s.id == 2);
+
+    let mut face = [usize::MAX; 3];
+    let mut face_rect = [0.0f32; 4];
+    let mut has_face = false;
+    if let (Some(sr), Some(track)) = (eye_sr, sup.find_track("eye")) {
+        if let Some(part) = track
+            .parts
+            .iter()
+            .find(|p| p.part_id == 1)
+            .or_else(|| track.parts.first())
+        {
+            if !part.frames.is_empty() {
+                let open = part.frames[0];
+                let half = part.frames.get(1).copied().unwrap_or(open);
+                let closed = part.frames.get(2).copied().unwrap_or(half);
+                if let Some(i0) = push_crop(open.src_x, open.src_y, sr.w, sr.h) {
+                    let i1 = push_crop(half.src_x, half.src_y, sr.w, sr.h).unwrap_or(i0);
+                    let i2 = push_crop(closed.src_x, closed.src_y, sr.w, sr.h).unwrap_or(i1);
+                    face = [i0, i1, i2];
+                    face_rect = [
+                        (sr.x - rect.x) as f32,
+                        (sr.y - rect.y) as f32,
+                        sr.w as f32,
+                        sr.h as f32,
+                    ];
+                    has_face = true;
+                }
+            }
+        }
+    }
+
+    let mut mouth = [usize::MAX; 3];
+    let mut mouth_rect = [0.0f32; 4];
+    let mut has_mouth = false;
+    if let Some(sr) = mouth_sr {
+        let speak_frames = sup
+            .find_track("speak")
+            .and_then(|t| {
+                t.parts
+                    .iter()
+                    .find(|p| p.part_id == 2)
+                    .or_else(|| t.parts.first())
+            })
+            .map(|p| p.frames.as_slice())
+            .unwrap_or(&[]);
+        let close_frames = sup
+            .find_track("close")
+            .and_then(|t| {
+                t.parts
+                    .iter()
+                    .find(|p| p.part_id == 2)
+                    .or_else(|| t.parts.first())
+            })
+            .map(|p| p.frames.as_slice())
+            .unwrap_or(&[]);
+        let f_closed = close_frames
+            .first()
+            .copied()
+            .or_else(|| speak_frames.first().copied());
+        let f_half = speak_frames.get(1).copied().or(f_closed);
+        let f_open = speak_frames.get(2).copied().or(f_half);
+        if let Some(fc) = f_closed {
+            if let Some(i0) = push_crop(fc.src_x, fc.src_y, sr.w, sr.h) {
+                let i1 = f_half
+                    .and_then(|f| push_crop(f.src_x, f.src_y, sr.w, sr.h))
+                    .unwrap_or(i0);
+                let i2 = f_open
+                    .and_then(|f| push_crop(f.src_x, f.src_y, sr.w, sr.h))
+                    .unwrap_or(i1);
+                mouth = [i0, i1, i2];
+                mouth_rect = [
+                    (sr.x - rect.x) as f32,
+                    (sr.y - rect.y) as f32,
+                    sr.w as f32,
+                    sr.h as f32,
+                ];
+                has_mouth = true;
+            }
+        }
+    }
+
+    let mut expression_layers = BTreeMap::new();
+    if has_face || has_mouth {
+        expression_layers.insert(0, ExpressionFrameLayers { face, mouth });
+    }
+
+    let origin_x = (sup.origin_x - rect.x) as f32;
+    let origin_y = (sup.origin_y - rect.y) as f32;
+    let layout = SpriteSheetLayout {
+        canvas_size: [cw as f32, ch as f32],
+        base_rect: [0.0, 0.0, cw as f32, ch as f32],
+        face_rect,
+        mouth_rect,
+        origin: Some([origin_x, origin_y]),
+        expression_layers,
+        default_expression: 0,
+    };
+    ResolvedPortraitAsset {
+        path: asset_path,
+        layers: Arc::new(layers),
+        layout: Some(Arc::new(layout)),
+        logical_size: None,
+    }
 }
 
 fn resolve_funi_motion_entry(

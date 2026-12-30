@@ -270,6 +270,10 @@ pub struct PhyreScenePart<'a> {
     pub world_mats: Option<&'a [Mat4]>,
     pub options: PhyreRenderOptions,
     pub resolve_texture: &'a dyn Fn(&PhyreSubmesh) -> Option<String>,
+    /// Optional per-submesh alpha-mode override for multi-material meshes (e.g. stages mixing
+    /// opaque ground, alpha-tested foliage cutouts, and alpha-blended clouds).
+    /// When `None`, every submesh uses `options.alpha_mode`.
+    pub resolve_alpha_mode: Option<&'a dyn Fn(&PhyreSubmesh) -> AlphaMode>,
 }
 
 /// Projected 2D virtual-space vertex with depth, UV, and soft half-Lambert lighting tint.

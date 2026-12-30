@@ -120,6 +120,11 @@ impl VisualLayerState {
         self.alpha_duration > 0.0
     }
 
+    /// Whether this layer is currently visible enough to draw or actively fading in.
+    pub fn is_visible_or_fading_in(&self) -> bool {
+        self.visible && (self.alpha > 0.001 || (self.alpha_duration > 0.0 && self.alpha_to > 0.001))
+    }
+
     pub fn update(&mut self, dt_seconds: f32) {
         if self.alpha_duration > 0.0 {
             self.alpha_elapsed += dt_seconds.max(0.0);

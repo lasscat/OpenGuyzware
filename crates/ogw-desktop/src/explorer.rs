@@ -509,6 +509,7 @@ impl ExplorerState {
                     world_mats: None,
                     options: opts,
                     resolve_texture: &resolve_tex,
+                    resolve_alpha_mode: None,
                 };
                 let cmds = compose_phyre_scene_commands(&[part], &cam);
                 pmesh.last_cmd_count = cmds.len();

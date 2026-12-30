@@ -254,8 +254,8 @@ impl SsbScript {
         if entry >= 4 && entry < self.code_end_word && !self.words.is_empty() {
             let mut pc = entry;
             let mut stk: Vec<Val> = Vec::new();
-            let mut locals: BTreeMap<u32, Val> = BTreeMap::new();
-            let mut frames: Vec<(usize, BTreeMap<u32, Val>)> = Vec::new();
+            let mut fp: usize = 0;
+            let mut frames: Vec<(usize, usize, usize)> = Vec::new();
             let mut visits: BTreeMap<usize, u32> = BTreeMap::new();
             let max_steps = 200_000usize;
 
@@ -281,8 +281,9 @@ impl SsbScript {
                         pc += 2;
                     }
                     0x04 if pc + 1 < self.code_end_word => {
-                        let idx = self.words[pc + 1];
-                        stk.push(locals.get(&idx).cloned().unwrap_or(Val::Int(0)));
+                        let idx = fp.saturating_add(self.words[pc + 1] as usize);
+                        let v = stk.get(idx).cloned().unwrap_or(Val::Int(0));
+                        stk.push(v);
                         pc += 2;
                     }
                     0x05 if pc + 1 < self.code_end_word => {
@@ -307,16 +308,19 @@ impl SsbScript {
                     0x0d if pc + 2 < self.code_end_word => {
                         let argc = self.words[pc + 1] as usize;
                         let target = self.words[pc + 2] as usize;
-                        let drain = stk.len().saturating_sub(argc);
-                        let args: Vec<Val> = stk.drain(drain..).collect();
-                        if frames.len() >= 32 || target < 4 || target >= self.code_end_word {
+                        if frames.len() >= 32
+                            || target < 4
+                            || target >= self.code_end_word
+                            || stk.len() < argc
+                        {
+                            let drain = stk.len().saturating_sub(argc);
+                            stk.drain(drain..);
                             stk.push(Val::Int(0));
                             pc += 3;
                         } else {
-                            frames.push((pc + 3, std::mem::take(&mut locals)));
-                            for (i, a) in args.into_iter().enumerate() {
-                                locals.insert(i as u32, a);
-                            }
+                            let frame_base = stk.len() - argc;
+                            frames.push((pc + 3, fp, frame_base));
+                            fp = frame_base;
                             pc = target;
                         }
                     }
@@ -331,8 +335,9 @@ impl SsbScript {
                     }
                     0x0f => {
                         let ret = stk.pop().unwrap_or(Val::Int(0));
-                        if let Some((ret_pc, caller_locals)) = frames.pop() {
-                            locals = caller_locals;
+                        if let Some((ret_pc, old_fp, frame_base)) = frames.pop() {
+                            stk.truncate(frame_base);
+                            fp = old_fp;
                             stk.push(ret);
                             pc = ret_pc;
                         } else {
@@ -343,9 +348,12 @@ impl SsbScript {
                         pc += 1;
                     }
                     0x12 if pc + 1 < self.code_end_word => {
-                        let idx = self.words[pc + 1];
-                        let v = stk.last().cloned().unwrap_or(Val::Int(0));
-                        locals.insert(idx, v);
+                        let idx = fp.saturating_add(self.words[pc + 1] as usize);
+                        if let Some(v) = stk.last().cloned() {
+                            if idx < stk.len() {
+                                stk[idx] = v;
+                            }
+                        }
                         pc += 2;
                     }
                     0x30 => {
@@ -524,13 +532,7 @@ impl SsbScript {
                     if let Some(name) = args.get(2).and_then(Val::as_str) {
                         let trimmed = name.trim();
                         if !trimmed.is_empty() {
-                            let slot_raw = args.first().map(Val::as_i32).unwrap_or(0);
-                            let char_id = args.get(1).map(Val::as_i32).unwrap_or(0);
-                            let slot = if char_id > 0 {
-                                char_id as u16
-                            } else {
-                                slot_raw.max(0) as u16
-                            };
+                            let slot = args.first().map(|v| v.as_i32().max(0) as u16).unwrap_or(0);
                             out.push(IrInstruction {
                                 source_index: idx,
                                 opcode: 71,
@@ -542,7 +544,26 @@ impl SsbScript {
                         }
                     }
                 }
-                // SYS 121: load Live2D `.lbd` model `(slot, variant, filename)`
+                // SYS 74/75/78/79: `.SUP` visibility, position, and move commands
+                74 | 75 | 78 | 79 => {
+                    let vals: Vec<i32> = args.iter().map(Val::as_i32).collect();
+                    let mnemonic = match id {
+                        74 => "TOARU_SUP_SHOW",
+                        75 => "TOARU_SUP_HIDE",
+                        78 => "TOARU_SUP_POS",
+                        _ => "TOARU_SUP_MOVE",
+                    };
+                    out.push(IrInstruction {
+                        source_index: idx,
+                        opcode: id as u16,
+                        op: IrOp::GameCommand {
+                            opcode: id as u16,
+                            mnemonic: mnemonic.to_string(),
+                            operands: ObjOperands::FixedI32(vals),
+                        },
+                    });
+                }
+                // SYS 121: load Live2D `.lbd` model `(slot, char_id, filename)`
                 121 => {
                     if let Some(name) = args.get(2).and_then(Val::as_str) {
                         let trimmed = name.trim();
@@ -557,6 +578,46 @@ impl SsbScript {
                                 },
                             });
                         }
+                    }
+                }
+                // SYS 122/123/124/126/128/129: Live2D slot visibility, position, expression, sync
+                122 | 123 | 124 | 126 | 128 | 129 => {
+                    let vals: Vec<i32> = args.iter().map(Val::as_i32).collect();
+                    let mnemonic = match id {
+                        122 => "TOARU_L2D_INIT",
+                        123 => "TOARU_L2D_SHOW",
+                        124 => "TOARU_L2D_POS",
+                        126 => "TOARU_L2D_EXPR",
+                        128 => "TOARU_L2D_SYNC_128",
+                        _ => "TOARU_L2D_SYNC_129",
+                    };
+                    out.push(IrInstruction {
+                        source_index: idx,
+                        opcode: id as u16,
+                        op: IrOp::GameCommand {
+                            opcode: id as u16,
+                            mnemonic: mnemonic.to_string(),
+                            operands: ObjOperands::FixedI32(vals),
+                        },
+                    });
+                }
+                // SYS 125: play Live2D `.lbd` embedded motion `(slot, motion_name)`
+                125 => {
+                    let slot = args.first().map(Val::as_i32).unwrap_or(0);
+                    let tag = args.get(1).and_then(Val::as_str).unwrap_or("").trim();
+                    if !tag.is_empty() {
+                        out.push(IrInstruction {
+                            source_index: idx,
+                            opcode: 125,
+                            op: IrOp::GameCommand {
+                                opcode: 125,
+                                mnemonic: "TOARU_L2D_MOTION".to_string(),
+                                operands: ObjOperands::NamedStringArgs {
+                                    tag: tag.to_string(),
+                                    args: vec![slot],
+                                },
+                            },
+                        });
                     }
                 }
                 // SYS 19: SE play `(filename, ...)`
@@ -892,9 +953,147 @@ mod tests {
         ));
         assert!(matches!(
             &ir.instructions[1].op,
-            IrOp::LoadSpriteByName { slot: 7, name } if name == "TEST.SUP"
+            IrOp::LoadSpriteByName { slot: 0, name } if name == "TEST.SUP"
         ));
         assert_eq!(ir.instructions.len(), 2);
+    }
+
+    #[test]
+    fn frame_relative_locals_prevent_stack_leak_and_lower_sup_and_live2d_ops() {
+        // Helper @4 (mirrors fn@5748): allocates local 1 initialized to L0, maps 101 -> 8, returns L1.
+        // Helper @24 (mirrors fn@2755): allocates local 1 initialized to 322, returns L1.
+        // Entry @30: pushes stack-allocated locals [loc0=0, loc1=1, loc2=-120, loc3=-121],
+        // loads Live2D slot 0/1, positions with SYS 124, plays motion SYS 125, sets expr SYS 126,
+        // loads SUP slot 2 (char_id 16), positions with SYS 78 (using helper @24), moves SYS 79,
+        // shows SYS 74, hides SYS 75.
+        let mut words: Vec<u32> = vec![
+            0x0d, 0x00, 30, 0x00, // [0..4] header (entry=30)
+            // fn@4(L0)
+            0x04, 0, // [4..6] local 1 = L0 (stays on stack!)
+            0x04, 0, 0x02, 101, 0x40, // [6..11] L0 == 101
+            0x09, 21, // [11..13] JZ 21
+            0x10, 0x02, 8, 0x12, 1, 0x06, 0x11, // [13..20] L1 = 8
+            0x04, 1, 0x0f, // [20..23] Wait: pad below to align 21
+            0x0f, // [23]
+            // fn@24(L0)
+            0x02, 322, // [24..26] local 1 = 322 (stays on stack!)
+            0x04, 1, 0x0f, // [26..29] return L1
+            0x0f, // [29]
+        ];
+        // Fix JZ target to 20 (return L1)
+        words[12] = 20;
+        assert_eq!(words.len(), 30);
+
+        // Entry @30
+        let entry_words: [u32; 58] = [
+            0x02, 0, // loc0 = 0
+            0x02, 1, // loc1 = 1
+            0x02, 120, 0x3c, // loc2 = -120
+            0x02, 121, 0x3c, // loc3 = -121
+            // SYS 121(loc1, fn@4(101), "kuroko.lbd")
+            0x04, 1, 0x02, 101, 0x0d, 1, 4, 0x03, 0, // patch lbd str
+            0x0e, 3, 121, 0x06, // SYS 121
+            // SYS 122(loc1); SYS 123(loc1)
+            0x04, 1, 0x0e, 1, 122, 0x06, 0x04, 1, 0x0e, 1, 123, 0x06,
+            // SYS 124(loc1, 240, -136, loc3, 1000)
+            0x04, 1, 0x02, 240, 0x02, 136, 0x3c, 0x04, 3, 0x02, 1000, 0x0e, 5, 124, 0x06,
+            // SYS 125(loc1, "mot01H")
+            0x04, 1, 0x03, 0, // patch mot str
+            0x0e, 2, 125, 0x06,
+        ];
+        words.extend_from_slice(&entry_words);
+        let lbd_str_idx = 30 + 18;
+        let mot_str_idx = 30 + 53;
+
+        let tail_words: [u32; 35] = [
+            // SYS 126(loc1, 1, 500)
+            0x04, 1, 0x02, 1, 0x02, 500, 0x0e, 3, 126, 0x06,
+            // SYS 71(2, 16, "C_PAN.SUP")
+            0x02, 2, 0x02, 16, 0x03, 0, // patch sup str
+            0x0e, 3, 71, 0x06, // SYS 78(2, 100, fn@24(16), 0)
+            0x02, 2, 0x02, 100, 0x02, 16, 0x0d, 1, 24, 0x02, 0, 0x0e, 4, 78, 0x06,
+        ];
+        let sup_str_idx = words.len() + 15;
+        words.extend_from_slice(&tail_words);
+        words.extend_from_slice(&[
+            0x02, 2, 0x02, 200, 0x02, 310, 0x02, 0, 0x02, 500, 0x0e, 5, 79, 0x06, // SYS 79
+            0x02, 2, 0x02, 300, 0x0e, 2, 74, 0x06, // SYS 74
+            0x02, 2, 0x02, 0, 0x0e, 2, 75, 0x06, // SYS 75
+            0x04, 1, 0x0e, 1, 129, 0x06, // SYS 129
+            0x0f, // RET
+        ]);
+
+        let lbd_word = words.len() as u32;
+        let mut pool = b"kuroko.lbd\0\0".to_vec();
+        let mot_word = lbd_word + (pool.len() as u32) / 4;
+        pool.extend_from_slice(b"mot01H\0\0");
+        let sup_word = lbd_word + (pool.len() as u32) / 4;
+        pool.extend_from_slice(b"C_PAN.SUP\0\0\0");
+        words[lbd_str_idx] = lbd_word;
+        words[mot_str_idx] = mot_word;
+        words[sup_str_idx] = sup_word;
+
+        let mut raw = Vec::new();
+        for w in &words {
+            raw.extend_from_slice(&w.to_le_bytes());
+        }
+        raw.extend_from_slice(&pool);
+
+        let script = SsbScript::parse(&raw).unwrap();
+        let ir = script.to_ir(0, "D_FRAME_TEST.ssb");
+
+        assert!(matches!(
+            &ir.instructions[0].op,
+            IrOp::LoadSpriteByName { slot: 1, name } if name == "kuroko.lbd"
+        ));
+        assert!(matches!(
+            &ir.instructions[1].op,
+            IrOp::GameCommand { opcode: 122, operands: ObjOperands::FixedI32(v), .. } if v == &[1]
+        ));
+        assert!(matches!(
+            &ir.instructions[2].op,
+            IrOp::GameCommand { opcode: 123, operands: ObjOperands::FixedI32(v), .. } if v == &[1]
+        ));
+        assert!(matches!(
+            &ir.instructions[3].op,
+            IrOp::GameCommand { opcode: 124, operands: ObjOperands::FixedI32(v), .. }
+            if v == &[1, 240, -136, -121, 1000]
+        ));
+        assert!(matches!(
+            &ir.instructions[4].op,
+            IrOp::GameCommand { opcode: 125, operands: ObjOperands::NamedStringArgs { tag, args }, .. }
+            if tag == "mot01H" && args == &[1]
+        ));
+        assert!(matches!(
+            &ir.instructions[5].op,
+            IrOp::GameCommand { opcode: 126, operands: ObjOperands::FixedI32(v), .. } if v == &[1, 1, 500]
+        ));
+        assert!(matches!(
+            &ir.instructions[6].op,
+            IrOp::LoadSpriteByName { slot: 2, name } if name == "C_PAN.SUP"
+        ));
+        assert!(matches!(
+            &ir.instructions[7].op,
+            IrOp::GameCommand { opcode: 78, operands: ObjOperands::FixedI32(v), .. }
+            if v == &[2, 100, 322, 0]
+        ));
+        assert!(matches!(
+            &ir.instructions[8].op,
+            IrOp::GameCommand { opcode: 79, operands: ObjOperands::FixedI32(v), .. }
+            if v == &[2, 200, 310, 0, 500]
+        ));
+        assert!(matches!(
+            &ir.instructions[9].op,
+            IrOp::GameCommand { opcode: 74, operands: ObjOperands::FixedI32(v), .. } if v == &[2, 300]
+        ));
+        assert!(matches!(
+            &ir.instructions[10].op,
+            IrOp::GameCommand { opcode: 75, operands: ObjOperands::FixedI32(v), .. } if v == &[2, 0]
+        ));
+        assert!(matches!(
+            &ir.instructions[11].op,
+            IrOp::GameCommand { opcode: 129, operands: ObjOperands::FixedI32(v), .. } if v == &[1]
+        ));
     }
 
     #[test]

@@ -967,6 +967,7 @@ fn gen3_free_photo_v2_accessory_crossfade_and_snap_lifecycle() {
         meshes: Vec::new(),
         parts: Vec::new(),
         textures: HashMap::new(),
+        texture_alpha_modes: HashMap::new(),
     });
     core.gallery_ui
         .free_photo
@@ -1034,6 +1035,7 @@ fn gen3_free_photo_v2_accessory_crossfade_and_snap_lifecycle() {
                 default_texture_key: None,
             }],
             textures: HashMap::new(),
+            texture_alpha_modes: HashMap::new(),
         }));
 
     core.step_gen3_free_photo_motion(1);

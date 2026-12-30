@@ -246,3 +246,136 @@ fn builder_with_composite_upscaler_loads_loose_hd_png_and_preserves_logical_size
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn cpk_ssb_slices_atlases_cleanly_and_leaves_non_panel_slots_none() {
+    let cfg = UiUpscaleConfig::default();
+    let upscaler = PassthroughUiUpscaler;
+    let mut builder = UiSkinBuilder::new("ui_skin/NPJH-50700".to_string(), &upscaler, &cfg);
+    let mut skin = ogw_gfx::UiSkinSet {
+        backlog_row_frame: Some(ogw_gfx::slice_full_texture("stale_backlog", 64, 256)),
+        confirm_dialog_bg: Some(ogw_gfx::slice_full_texture("stale_dialog", 128, 128)),
+        gallery_thumb_frame: Some(ogw_gfx::slice_full_texture("stale_gallery", 512, 512)),
+        ..Default::default()
+    };
+
+    let luma = super::other_gens::apply_cpk_ssb_ui_assets(
+        &mut skin,
+        &mut builder,
+        super::other_gens::CpkSsbUiAssets {
+            common_message: Some(Arc::new(make_rgba_gim(512, 256, [48, 52, 58, 220]))),
+            common_select: Some(Arc::new(make_rgba_gim(512, 64, [30, 60, 120, 230]))),
+        },
+    );
+    assert!(luma.is_some_and(|v| v < 0.35));
+
+    let win = skin.dialogue_window.as_ref().unwrap();
+    let notice = skin.dialogue_window_notice.as_ref().unwrap();
+    let skip = skin.status_skip.as_ref().unwrap();
+    let auto = skin.status_auto.as_ref().unwrap();
+    assert_eq!(win.source_size, [478.0, 106.0]);
+    assert_eq!(notice.source_size, [478.0, 106.0]);
+    assert_eq!(skip.source_size, [61.0, 17.0]);
+    assert_eq!(auto.source_size, [61.0, 17.0]);
+    // All slices share one uploaded atlas and never overlap vertically/horizontally.
+    assert_eq!(win.tex_key, notice.tex_key);
+    assert_eq!(win.tex_key, skip.tex_key);
+    assert!(win.uv[3] < notice.uv[1]);
+    assert!(notice.uv[3] < skip.uv[1]);
+    assert!(skip.uv[2] < auto.uv[0]);
+    for slice in [win, notice, skip, auto] {
+        assert!(slice.uv[0] >= 0.0 && slice.uv[2] <= 1.0);
+        assert!(slice.uv[1] >= 0.0 && slice.uv[3] <= 1.0);
+    }
+
+    let sel = skin.choice_selected.as_ref().unwrap();
+    let norm = skin.choice_normal.as_ref().unwrap();
+    assert_eq!(sel.source_size, [291.0, 26.0]);
+    assert_eq!(norm.source_size, [291.0, 26.0]);
+    assert!(sel.nine_slice.is_some() && norm.nine_slice.is_some());
+    assert!(sel.uv[3] < norm.uv[1]);
+    assert_eq!(builder.textures.len(), 2);
+
+    assert!(skin.dialogue_layout.nameplate_integrated);
+    assert!(skin.backlog_row_frame.is_none());
+    assert!(skin.confirm_dialog_bg.is_none());
+    assert!(skin.gallery_thumb_frame.is_none());
+}
+
+#[test]
+fn cpk_ano_slices_adv_window_and_calibrates_dark_panel_palette() {
+    let cfg = UiUpscaleConfig::default();
+    let upscaler = PassthroughUiUpscaler;
+    let mut builder = UiSkinBuilder::new("ui_skin/ULJM-06115".to_string(), &upscaler, &cfg);
+    let mut skin = ogw_gfx::UiSkinSet {
+        load_bg: Some(ogw_gfx::slice_full_texture("stale_save", 512, 512)),
+        save_bg: Some(ogw_gfx::slice_full_texture("stale_save", 512, 512)),
+        gallery_bg: Some(ogw_gfx::slice_full_texture("stale_gallery", 512, 512)),
+        gallery_music_bg: Some(ogw_gfx::slice_full_texture("stale_music", 512, 512)),
+        gallery_cg_bg: Some(ogw_gfx::slice_full_texture("stale_cg", 512, 512)),
+        ..Default::default()
+    };
+
+    // Bright white/pink atlas surrounding the dark translucent dialogue box at [224, 240, 192, 144].
+    let mut atlas = make_rgba_gim(512, 512, [255, 255, 255, 255]);
+    let [ax, ay, aw, ah] = super::other_gens::ANO_ADV_WINDOW_RECT;
+    for y in ay..(ay + ah) {
+        for x in ax..(ax + aw) {
+            let i = ((y * 512 + x) * 4) as usize;
+            atlas.rgba[i..i + 4].copy_from_slice(&[34, 17, 34, 187]);
+        }
+    }
+
+    let (window_luma, menu_luma) = super::other_gens::apply_cpk_ano_ui_assets(
+        &mut skin,
+        &mut builder,
+        super::other_gens::CpkAnoUiAssets {
+            adv_00: Some(Arc::new(atlas)),
+            option_bg_00: Some(Arc::new(make_rgba_gim(512, 512, [250, 220, 235, 255]))),
+        },
+    );
+
+    let win = skin.dialogue_window.as_ref().unwrap();
+    assert_eq!(win.source_size, [192.0, 144.0]);
+    assert_eq!(
+        win.nine_slice,
+        Some(ogw_gfx::NineSliceInsets {
+            left: 12.0,
+            top: 12.0,
+            right: 0.0,
+            bottom: 12.0,
+        })
+    );
+    // Half-texel inset keeps UVs strictly inside [224..416, 240..384], excluding white row y=239.
+    assert!(win.uv[0] > 224.0 / 512.0 && win.uv[2] < 416.0 / 512.0);
+    assert!(win.uv[1] > 240.0 / 512.0 && win.uv[3] < 384.0 / 512.0);
+
+    // Interior luminance must reflect the dark window, not the bright surrounding atlas.
+    assert!(
+        window_luma.is_some_and(|v| v < 0.15),
+        "expected dark window luma, got {window_luma:?}"
+    );
+    let pal = palette_for_surface_luma(
+        window_luma.unwrap(),
+        menu_luma,
+        [0.34, 0.72, 0.94],
+        [0.94, 0.76, 0.36],
+    );
+    let fg_luma = 0.2126 * pal.dialogue_text[0]
+        + 0.7152 * pal.dialogue_text[1]
+        + 0.0722 * pal.dialogue_text[2];
+    assert!(
+        fg_luma > 0.90,
+        "expected bright dialogue ink on dark panel, got {:?}",
+        pal.dialogue_text
+    );
+    assert!(pal.dialogue_shadow.is_some());
+
+    // Genuine settings background stays wired; atlas-packed overlay slots are cleared.
+    assert!(skin.settings_bg.is_some());
+    assert!(skin.load_bg.is_none());
+    assert!(skin.save_bg.is_none());
+    assert!(skin.gallery_bg.is_none());
+    assert!(skin.gallery_music_bg.is_none());
+    assert!(skin.gallery_cg_bg.is_none());
+}

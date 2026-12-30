@@ -1126,6 +1126,7 @@ impl VmHost for SceneHost {
                     }
                     EngineGeneration::CpkSsb => {
                         self.state.portraits.clear();
+                        self.state.live2d_portraits.clear();
                         self.state.toaru.active_actors.clear();
                     }
                     _ => {}
@@ -1198,12 +1199,34 @@ impl VmHost for SceneHost {
                                     tex_paths,
                                     textures,
                                 );
+                                apply_lbd_bundle_metadata(&mut actor, &lbd);
                                 actor.visible = true;
                                 self.state.live2d_portraits.insert(u32::from(slot), actor);
                                 self.state.stats.live2d_models_loaded += 1;
                                 self.state.stats.portrait_resolved += 1;
                             }
                         }
+                    }
+                    return;
+                }
+                if trimmed.to_ascii_lowercase().ends_with(".sup") {
+                    let result = self
+                        .assets
+                        .resolve_toaru_sup_portrait(&mut self.vfs, trimmed);
+                    if let Some(asset) = self.resolved(
+                        Category::Portrait,
+                        format_args!("Sup {trimmed} slot {slot}"),
+                        result,
+                    ) {
+                        self.state.stats.portrait_resolved += 1;
+                        let p = self
+                            .state
+                            .portraits
+                            .entry(slot)
+                            .or_insert_with(|| StaticSpritePortrait::new(slot));
+                        p.set_asset_with_layout(asset.path, asset.layers, asset.layout);
+                        p.logical_size = asset.logical_size;
+                        p.show(255, 255, 0);
                     }
                     return;
                 }
@@ -1269,6 +1292,12 @@ impl VmHost for SceneHost {
         // --- CpkAno (*Anohana*) sprite, window, layer-toggle, and time-of-day commands ---
         if self.generation == EngineGeneration::CpkAno
             && self.handle_cpk_ano_game_command(opcode, operands)
+        {
+            return true;
+        }
+        // --- CpkSsb (*Toaru Ensemble*) .SUP portrait & Live2D .lbd commands ---
+        if self.generation == EngineGeneration::CpkSsb
+            && self.handle_cpk_ssb_game_command(opcode, operands)
         {
             return true;
         }
@@ -1591,5 +1620,150 @@ impl VmHost for SceneHost {
             _ => return false,
         }
         true
+    }
+}
+
+impl SceneHost {
+    fn handle_cpk_ssb_game_command(&mut self, opcode: u16, operands: &ObjOperands) -> bool {
+        match (opcode, operands) {
+            // SYS 74: show/fade-in `.SUP` portrait `(slot, duration_ms)`
+            (74, ObjOperands::FixedI32(vals)) => {
+                let slot = vals.first().copied().unwrap_or(0).max(0) as u16;
+                let dur_ms = vals.get(1).copied().unwrap_or(0).max(0) as u32;
+                if let Some(p) = self.state.portraits.get_mut(&slot) {
+                    let from = if p.visible {
+                        (p.alpha * 255.0).round() as u32
+                    } else {
+                        0
+                    };
+                    p.show(from, 255, dur_ms);
+                }
+            }
+            // SYS 75: hide/fade-out `.SUP` portrait `(slot, duration_ms)`
+            (75, ObjOperands::FixedI32(vals)) => {
+                let slot = vals.first().copied().unwrap_or(0).max(0) as u16;
+                let dur_ms = vals.get(1).copied().unwrap_or(0);
+                if let Some(p) = self.state.portraits.get_mut(&slot) {
+                    if dur_ms <= 0 {
+                        p.hide();
+                    } else {
+                        p.fade_out(dur_ms as u32);
+                    }
+                }
+            }
+            // SYS 78: position `.SUP` portrait `(slot, x, y, duration_ms)`
+            (78, ObjOperands::FixedI32(vals)) => {
+                if vals.len() >= 3 {
+                    let slot = vals[0].max(0) as u16;
+                    let x = vals[1] as f32;
+                    let y = vals[2] as f32;
+                    let dur_ms = vals.get(3).copied().unwrap_or(0).max(0) as u32;
+                    if let Some(p) = self.state.portraits.get_mut(&slot) {
+                        p.move_to(x, y, dur_ms);
+                    }
+                }
+            }
+            // SYS 79: move `.SUP` portrait `(slot, x, y, _, duration_ms)`
+            (79, ObjOperands::FixedI32(vals)) => {
+                if vals.len() >= 3 {
+                    let slot = vals[0].max(0) as u16;
+                    let x = vals[1] as f32;
+                    let y = vals[2] as f32;
+                    let dur_ms = vals.get(4).copied().unwrap_or(0).max(0) as u32;
+                    if let Some(p) = self.state.portraits.get_mut(&slot) {
+                        p.move_to(x, y, dur_ms);
+                    }
+                }
+            }
+            // SYS 122 / 123: Live2D init / show `(slot)`
+            (122 | 123, ObjOperands::FixedI32(vals)) => {
+                let slot = vals.first().copied().unwrap_or(0).max(0) as u32;
+                if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    actor.visible = true;
+                }
+            }
+            // SYS 124: Live2D position `(slot, x, y, z, duration_ms)`
+            // In Toaru's PSP Live2D scripts, `y == -136` centers vertically on the 272px screen.
+            (124, ObjOperands::FixedI32(vals)) => {
+                if vals.len() >= 3 {
+                    let slot = vals[0].max(0) as u32;
+                    let x = vals[1] as f32;
+                    let y_offset = (vals[2] + 136) as f32;
+                    let y = crate::profile::PSP_VIRTUAL_HEIGHT as f32 * 0.32 + y_offset;
+                    let dur_ms = vals.get(4).copied().unwrap_or(0).max(0) as u32;
+                    if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                        let onscreen =
+                            (-240.0..=720.0).contains(&x) && (-240.0..=720.0).contains(&y);
+                        if dur_ms == 0 && !onscreen {
+                            // Initial offscreen staging (e.g. x=1200) must not render or emit
+                            // spurious `offscreen_portrait` diagnostics before its slide-in tween.
+                            actor.visible = false;
+                        } else {
+                            actor.visible = true;
+                        }
+                        actor.set_position(x, y, dur_ms);
+                    }
+                }
+            }
+            // SYS 125: play embedded `.lbd` motion `(slot, motion_name)`
+            (125, ObjOperands::NamedStringArgs { tag, args }) => {
+                let slot = args.first().copied().unwrap_or(0).max(0) as u32;
+                let key = tag.trim().to_ascii_lowercase();
+                if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    if let Some((idx, clip, looping)) = actor.lbd_motions.get(&key).cloned() {
+                        if looping {
+                            actor.set_idle_motion_clip(idx, clip);
+                        } else {
+                            actor.play_motion_clip(idx, tag.trim().to_string(), clip, false);
+                        }
+                    }
+                }
+            }
+            // SYS 126: Live2D expression `(slot, expr_id, fade_ms)`
+            (126, ObjOperands::FixedI32(vals)) => {
+                let slot = vals.first().copied().unwrap_or(0).max(0) as u32;
+                let expr_id = vals.get(1).copied().unwrap_or(0).max(0) as u32;
+                if let Some(actor) = self.state.live2d_portraits.get_mut(&slot) {
+                    actor.set_expression_id(expr_id, if expr_id == 0 { 0.0 } else { 1.0 });
+                }
+            }
+            // SYS 128: Live2D motion/expression sync marker (must not hide active speaker)
+            (128, _) => {}
+            // SYS 129: wait for Live2D position tween on `slot` (175/177 callers follow SYS 124)
+            (129, ObjOperands::FixedI32(vals)) => {
+                let slot = vals.first().copied().unwrap_or(0).max(0) as u32;
+                if let Some(actor) = self.state.live2d_portraits.get(&slot) {
+                    let rem_ms = (actor.remaining_pos_duration_secs() * 1000.0).ceil() as u32;
+                    if rem_ms > 0 {
+                        self.pending_wait_ms = Some(self.pending_wait_ms.unwrap_or(0).max(rem_ms));
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// Caches embedded `.lbd` motion clips on `actor` and applies `type=7` variant parameter flags
+/// (e.g. `*_no_wanshou_model.lbd` pins `PARAM_WANSHO` to `param_b as f32` = `0.0` to hide the
+/// Judgement armband whose default is `1.0`).
+pub(crate) fn apply_lbd_bundle_metadata(
+    actor: &mut Live2dPortraitActor,
+    lbd: &ogw_live2d::LbdBundle,
+) {
+    actor.lbd_motions.clear();
+    for (idx, entry) in lbd.motions().iter().enumerate() {
+        if let Ok(clip) = ogw_live2d::MotionClip::parse(&entry.bytes) {
+            actor.lbd_motions.insert(
+                entry.name.to_ascii_lowercase(),
+                (idx, Arc::new(clip), entry.flags != 0),
+            );
+        }
+    }
+    for vf in lbd.variant_flags() {
+        if let Some(ref pname) = vf.resolved_name {
+            actor.instance.set_variant_param(pname, vf.param_b as f32);
+        }
     }
 }

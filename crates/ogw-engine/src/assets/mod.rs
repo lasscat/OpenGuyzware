@@ -22,7 +22,9 @@ mod textures;
 mod tests;
 
 pub use phyre3d::{Gen3PhyreModelBundle, Gen3PhyreMotionBundle, Gen3PhyrePart, Gen3PhyrePartRole};
-pub use portraits::{build_ano_portrait_asset, infer_live2d_textures_for_model};
+pub use portraits::{
+    build_ano_portrait_asset, build_sup_portrait_asset, infer_live2d_textures_for_model,
+};
 #[allow(unused_imports)]
 pub(crate) use textures::{crop_padded_512_right_black_bar, crop_padded_512_top_layer};
 pub use textures::{

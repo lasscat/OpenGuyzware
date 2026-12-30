@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use ogw_gfx::{
     decode_phyre_anim, decode_phyre_mesh, decode_phyre_texture_as_gim, is_phyre, is_phyre_anim,
-    is_phyre_mesh, DecodedGim, PhyreAnimationSet, PhyreMesh,
+    is_phyre_mesh, AlphaMode, DecodedGim, PhyreAnimationSet, PhyreMesh,
 };
 use ogw_vfs::{maybe_gunzip, GpdaArchive, MountedVfs};
 
@@ -48,6 +48,44 @@ pub struct Gen3PhyreModelBundle {
     pub parts: Vec<Gen3PhyrePart>,
     /// All decoded `.dds.phyre` textures from the bundle keyed by unique GPU texture ID.
     pub textures: HashMap<String, Arc<DecodedGim>>,
+    /// Per-texture [`AlphaMode`] classification populated **only** for stage bundles
+    /// (character DXT5 textures store lighting masks in alpha and must remain `AlphaMode::Opaque`).
+    pub texture_alpha_modes: HashMap<String, AlphaMode>,
+}
+
+/// Default alpha-test cutoff for cutout foliage/grass/flower stage textures.
+pub const GEN3_STAGE_ALPHA_TEST_THRESHOLD: f32 = 0.4;
+
+/// Classifies a decoded stage texture's alpha channel into `Opaque`, `AlphaTest`, or `AlphaBlend`.
+///
+/// Must only be used for stage textures — character DXT5 textures store lighting masks in alpha.
+pub fn classify_stage_texture_alpha_mode(img: &DecodedGim) -> AlphaMode {
+    let total = (img.width as usize).saturating_mul(img.height as usize);
+    if total == 0 || img.rgba.len() < total * 4 {
+        return AlphaMode::Opaque;
+    }
+    let mut transparent = 0usize;
+    let mut semi = 0usize;
+    let mut opaque = 0usize;
+    for px in img.rgba[..total * 4].as_chunks::<4>().0 {
+        let a = px[3];
+        if a < 16 {
+            transparent += 1;
+        } else if a < 240 {
+            semi += 1;
+        } else {
+            opaque += 1;
+        }
+    }
+    if transparent * 100 < total && semi * 100 < total {
+        AlphaMode::Opaque
+    } else if semi > opaque || (opaque * 20 < total && transparent * 20 > total) {
+        AlphaMode::AlphaBlend
+    } else {
+        AlphaMode::AlphaTest {
+            threshold: GEN3_STAGE_ALPHA_TEST_THRESHOLD,
+        }
+    }
 }
 
 /// Decoded Gen 3.0 `.ags.phyre` animation bundle (`RESOURCE.DAT/motion.dat/<bundle>.dat`).
@@ -539,6 +577,14 @@ fn decode_gen3_phyre_gpda_bundle(
         });
     }
 
+    let texture_alpha_modes: HashMap<String, AlphaMode> = if is_stage {
+        tex_entries
+            .iter()
+            .map(|t| (t.key.clone(), classify_stage_texture_alpha_mode(&t.img)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
     let textures: HashMap<String, Arc<DecodedGim>> =
         tex_entries.into_iter().map(|t| (t.key, t.img)).collect();
 
@@ -547,5 +593,150 @@ fn decode_gen3_phyre_gpda_bundle(
         meshes,
         parts,
         textures,
+        texture_alpha_modes,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ogw_gfx::GimPixelFormat;
+
+    fn solid_or_pattern_gim(
+        w: u32,
+        h: u32,
+        mut alpha_at: impl FnMut(u32, u32) -> u8,
+    ) -> DecodedGim {
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                rgba.extend_from_slice(&[120, 180, 90, alpha_at(x, y)]);
+            }
+        }
+        DecodedGim {
+            width: w,
+            height: h,
+            rgba,
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        }
+    }
+
+    #[test]
+    fn classifies_stage_texture_alpha_modes_accurately() {
+        let opaque = solid_or_pattern_gim(10, 10, |_, _| 255);
+        assert_eq!(
+            classify_stage_texture_alpha_mode(&opaque),
+            AlphaMode::Opaque
+        );
+
+        let cutout = solid_or_pattern_gim(10, 10, |x, _| if x < 6 { 0 } else { 255 });
+        assert_eq!(
+            classify_stage_texture_alpha_mode(&cutout),
+            AlphaMode::AlphaTest {
+                threshold: GEN3_STAGE_ALPHA_TEST_THRESHOLD,
+            }
+        );
+
+        let cutout_with_aa = solid_or_pattern_gim(10, 10, |x, y| {
+            if x < 6 {
+                0
+            } else if x == 6 && y < 5 {
+                128
+            } else {
+                255
+            }
+        });
+        assert_eq!(
+            classify_stage_texture_alpha_mode(&cutout_with_aa),
+            AlphaMode::AlphaTest {
+                threshold: GEN3_STAGE_ALPHA_TEST_THRESHOLD,
+            }
+        );
+
+        let cloud_soft = solid_or_pattern_gim(10, 10, |x, _| if x < 5 { 0 } else { 128 });
+        assert_eq!(
+            classify_stage_texture_alpha_mode(&cloud_soft),
+            AlphaMode::AlphaBlend
+        );
+
+        let cloud_mostly_clear = solid_or_pattern_gim(10, 10, |x, y| {
+            if x < 8 {
+                0
+            } else if x == 8 && y < 2 {
+                255
+            } else {
+                160
+            }
+        });
+        assert_eq!(
+            classify_stage_texture_alpha_mode(&cloud_mostly_clear),
+            AlphaMode::AlphaBlend
+        );
+    }
+
+    #[test]
+    fn stage_bundle_populates_alpha_modes_while_character_bundle_stays_empty() {
+        use ogw_gfx::{
+            build_synthetic_phyre_mesh, build_synthetic_phyre_texture,
+            CELL_GCM_TEXTURE_A8R8G8B8_LINEAR,
+        };
+        use ogw_vfs::build_synthetic_gpda;
+
+        // 2x2 linear RGBA8 cutout texture (2 transparent, 2 opaque pixels).
+        let vram = [
+            0, 0, 0, 0, 0, 0, 0, 0, // row 0: transparent
+            255, 100, 180, 90, 255, 100, 180, 90, // row 1: opaque (ARGB8 -> 0x0000aae4)
+        ];
+        let tex = build_synthetic_phyre_texture(
+            2,
+            2,
+            CELL_GCM_TEXTURE_A8R8G8B8_LINEAR,
+            0x0000_aae4,
+            0,
+            "ARGB8",
+            &vram,
+        );
+        let mesh = build_synthetic_phyre_mesh(
+            &[[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            &[[0.0, 0.0, 1.0]; 3],
+            &[[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
+            &[0, 1, 2],
+            &["leaf.dds"],
+        );
+        let gpda =
+            build_synthetic_gpda(&[("leaf.dds.phyre", &tex), ("hero_body.dae.phyre", &mesh)]);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ogw_phyre3d_alpha_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let usrdir = temp_dir.join("PS3_GAME/USRDIR");
+        std::fs::create_dir_all(usrdir.join("ENV")).unwrap();
+        std::fs::create_dir_all(usrdir.join("MOVIE")).unwrap();
+        std::fs::write(temp_dir.join("PS3_DISC.SFB"), b"BLJS-10238\0").unwrap();
+        let vfs = MountedVfs::open(&temp_dir).unwrap();
+
+        let stage = decode_gen3_phyre_gpda_bundle(&vfs, "stage_test", &gpda, true)
+            .unwrap()
+            .expect("stage bundle should decode");
+        assert_eq!(stage.texture_alpha_modes.len(), 1);
+        assert_eq!(
+            *stage.texture_alpha_modes.values().next().unwrap(),
+            AlphaMode::AlphaTest {
+                threshold: GEN3_STAGE_ALPHA_TEST_THRESHOLD,
+            }
+        );
+
+        let character = decode_gen3_phyre_gpda_bundle(&vfs, "hero", &gpda, false)
+            .unwrap()
+            .expect("character bundle should decode");
+        assert!(character.texture_alpha_modes.is_empty());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }

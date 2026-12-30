@@ -187,8 +187,16 @@ pub fn decode_phyre_mesh(data: &[u8]) -> Result<PhyreMesh> {
     // (`PMeshSegment` -> `PMaterial` -> `PParameterBuffer` -> `PUserFixup` -> `PAssetReferenceImport`).
     let skeleton = decode_skeleton(&container, &af_decoded);
     let nodes = decode_pnodes(&container, &af_decoded);
-    let (materials, seg_to_mat_idx) =
-        decode_material_bindings_and_segment_map(&container, &import_refs, segments.len());
+    let mesh_count = container.find_list("PMesh").map_or(0, |l| l.count);
+    let seg_list_index = container.find_list("PMeshSegment").map(|l| l.index);
+    let seg_local_mats: Vec<u32> = segments.iter().map(|s| s.material_index).collect();
+    let (materials, seg_to_mat_idx) = decode_material_bindings_and_segment_map(
+        &container,
+        &import_refs,
+        mesh_count,
+        seg_list_index,
+        &seg_local_mats,
+    );
 
     // Check whether exact sequential `vertex_data_count` slicing matches `data_blocks.len()`.
     let total_vd: usize = segments.iter().map(|s| s.vertex_data_count as usize).sum();
@@ -593,8 +601,11 @@ fn decode_pnode_links(container: &PhyrContainer, plist: &PhyrInstanceList) -> PN
 fn decode_material_bindings_and_segment_map(
     container: &PhyrContainer,
     import_refs: &[String],
-    seg_count: usize,
+    mesh_count: usize,
+    seg_list_index: Option<usize>,
+    seg_local_mats: &[u32],
 ) -> (Vec<PhyreMaterialBinding>, Vec<Option<usize>>) {
+    let seg_count = seg_local_mats.len();
     let pf = container.pointer_fixups();
     if pf.is_empty() || import_refs.is_empty() {
         return (Vec::new(), Vec::new());
@@ -694,80 +705,106 @@ fn decode_material_bindings_and_segment_map(
             }
         }
 
-        // 3. Decode `PMeshSegment[seg_idx] -> PMaterial[mat_idx]` (`0x75` sparse pairs or `0x78` dense list).
+        // 3. Decode `PMeshSegment[seg_idx] -> PMaterial[mat_idx]`.
         if mat_count > 0 && seg_count > 0 {
-            let mut best: Option<(u8, usize, Vec<Option<usize>>)> = None;
-            for start in 0..pf.len().saturating_sub(2) {
-                let tag = pf[start];
-                if tag != 0x75 && tag != 0x78 {
-                    continue;
-                }
-                let mut p = start + 1;
-                let Ok(field_tag) = read_uleb128(pf, &mut p) else {
-                    continue;
-                };
-                let Ok(target_list) = read_uleb128(pf, &mut p) else {
-                    continue;
-                };
-                if target_list as usize != mat_list.index {
-                    continue;
-                }
-                let field_score = u8::from(field_tag == 0x79);
-                if tag == 0x78 {
-                    let mut map = vec![None; seg_count];
-                    let mut ok = true;
-                    for slot in &mut map {
-                        let Ok(mat_idx) = read_uleb128(pf, &mut p) else {
-                            ok = false;
-                            break;
-                        };
-                        if mat_idx as usize >= mat_count {
-                            ok = false;
-                            break;
-                        }
-                        *slot = Some(mat_idx as usize);
-                    }
-                    if ok {
-                        let key = (field_score, seg_count);
-                        if best.as_ref().is_none_or(|(bs, bc, _)| key > (*bs, *bc)) {
-                            best = Some((field_score, seg_count, map));
-                        }
-                    }
-                } else {
-                    let Ok(pair_count) = read_uleb128(pf, &mut p) else {
-                        continue;
-                    };
-                    let pc = pair_count as usize;
-                    if pc == 0 || pc > seg_count {
-                        continue;
-                    }
-                    let mut map = vec![None; seg_count];
-                    let mut ok = true;
-                    for _ in 0..pc {
-                        let (Ok(mat_idx), Ok(seg_idx)) =
-                            (read_uleb128(pf, &mut p), read_uleb128(pf, &mut p))
-                        else {
-                            ok = false;
-                            break;
-                        };
-                        let mi = mat_idx as usize;
-                        let si = seg_idx as usize;
-                        if mi >= mat_count || si >= seg_count || map[si].is_some() {
-                            ok = false;
-                            break;
-                        }
-                        map[si] = Some(mi);
-                    }
-                    if ok {
-                        let key = (field_score, pc);
-                        if best.as_ref().is_none_or(|(bs, bc, _)| key > (*bs, *bc)) {
-                            best = Some((field_score, pc, map));
+            // 3a. Multi-mesh assets (`PMesh.count > 1`): `0x70 <field> <seg_list>` encodes
+            // `(start_seg, seg_count)` ranges per `PMesh`, followed by `0x75 <field> <mat_list> <pc>`
+            // 3-ULEB128 triplets `(mesh_idx, global_mat_idx, local_mat_idx)` (entries may be
+            // ordered by material slot rather than `seg_idx`).
+            if mesh_count > 1 {
+                if let Some(seg_li) = seg_list_index {
+                    if let Some(mesh_of_seg) =
+                        decode_mesh_index_per_segment(pf, seg_li, mesh_count, seg_count)
+                    {
+                        if let Some(map) = decode_multi_mesh_segment_materials(
+                            pf,
+                            mat_list.index,
+                            mat_count,
+                            mesh_count,
+                            &mesh_of_seg,
+                            seg_local_mats,
+                        ) {
+                            seg_to_mat = map;
                         }
                     }
                 }
             }
-            if let Some((_, _, map)) = best {
-                seg_to_mat = map;
+
+            // 3b. Single-mesh `0x75` sparse `(mat_idx, seg_idx)` pairs or `0x78` dense list fallback.
+            if seg_to_mat.is_empty() {
+                let mut best: Option<(u8, usize, Vec<Option<usize>>)> = None;
+                for start in 0..pf.len().saturating_sub(2) {
+                    let tag = pf[start];
+                    if tag != 0x75 && tag != 0x78 {
+                        continue;
+                    }
+                    let mut p = start + 1;
+                    let Ok(field_tag) = read_uleb128(pf, &mut p) else {
+                        continue;
+                    };
+                    let Ok(target_list) = read_uleb128(pf, &mut p) else {
+                        continue;
+                    };
+                    if target_list as usize != mat_list.index {
+                        continue;
+                    }
+                    let field_score = u8::from(field_tag == 0x79);
+                    if tag == 0x78 {
+                        let mut map = vec![None; seg_count];
+                        let mut ok = true;
+                        for slot in &mut map {
+                            let Ok(mat_idx) = read_uleb128(pf, &mut p) else {
+                                ok = false;
+                                break;
+                            };
+                            if mat_idx as usize >= mat_count {
+                                ok = false;
+                                break;
+                            }
+                            *slot = Some(mat_idx as usize);
+                        }
+                        if ok {
+                            let key = (field_score, seg_count);
+                            if best.as_ref().is_none_or(|(bs, bc, _)| key > (*bs, *bc)) {
+                                best = Some((field_score, seg_count, map));
+                            }
+                        }
+                    } else {
+                        let Ok(pair_count) = read_uleb128(pf, &mut p) else {
+                            continue;
+                        };
+                        let pc = pair_count as usize;
+                        if pc == 0 || pc > seg_count {
+                            continue;
+                        }
+                        let mut map = vec![None; seg_count];
+                        let mut ok = true;
+                        for _ in 0..pc {
+                            let (Ok(mat_idx), Ok(seg_idx)) =
+                                (read_uleb128(pf, &mut p), read_uleb128(pf, &mut p))
+                            else {
+                                ok = false;
+                                break;
+                            };
+                            let mi = mat_idx as usize;
+                            let si = seg_idx as usize;
+                            if mi >= mat_count || si >= seg_count || map[si].is_some() {
+                                ok = false;
+                                break;
+                            }
+                            map[si] = Some(mi);
+                        }
+                        if ok {
+                            let key = (field_score, pc);
+                            if best.as_ref().is_none_or(|(bs, bc, _)| key > (*bs, *bc)) {
+                                best = Some((field_score, pc, map));
+                            }
+                        }
+                    }
+                }
+                if let Some((_, _, map)) = best {
+                    seg_to_mat = map;
+                }
             }
         }
     }
@@ -785,6 +822,143 @@ fn decode_material_bindings_and_segment_map(
     out.sort_by_key(|m| m.material_index);
     out.dedup_by_key(|m| m.material_index);
     (out, seg_to_mat)
+}
+
+/// Decodes `0x70 <field> <seg_list>` records containing `mesh_count` `(start_seg, seg_count)`
+/// ULEB128 pairs mapping every `PMeshSegment` index to its owning `PMesh` index.
+fn decode_mesh_index_per_segment(
+    pf: &[u8],
+    seg_list_index: usize,
+    mesh_count: usize,
+    seg_count: usize,
+) -> Option<Vec<usize>> {
+    let mut best: Option<(u8, Vec<usize>)> = None;
+    for start in 0..pf.len().saturating_sub(2) {
+        if pf[start] != 0x70 {
+            continue;
+        }
+        let mut p = start + 1;
+        let Ok(field_tag) = read_uleb128(pf, &mut p) else {
+            continue;
+        };
+        let Ok(target_list) = read_uleb128(pf, &mut p) else {
+            continue;
+        };
+        if target_list as usize != seg_list_index {
+            continue;
+        }
+        let mut map = vec![None; seg_count];
+        let mut ok = true;
+        for m in 0..mesh_count {
+            let (Ok(start_seg), Ok(cnt)) = (read_uleb128(pf, &mut p), read_uleb128(pf, &mut p))
+            else {
+                ok = false;
+                break;
+            };
+            let ss = start_seg as usize;
+            let c = cnt as usize;
+            if ss > seg_count || c > seg_count - ss {
+                ok = false;
+                break;
+            }
+            for slot in &mut map[ss..ss + c] {
+                if slot.is_some() {
+                    ok = false;
+                    break;
+                }
+                *slot = Some(m);
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok && map.iter().all(Option::is_some) {
+            let score = u8::from(field_tag == 0x11);
+            let resolved: Vec<usize> = map.into_iter().map(Option::unwrap).collect();
+            if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+                best = Some((score, resolved));
+                if score == 1 {
+                    break;
+                }
+            }
+        }
+    }
+    best.map(|(_, m)| m)
+}
+
+/// Decodes multi-mesh `0x75 <field> <mat_list> <count>` records storing 3-ULEB128 triplets
+/// `(mesh_idx, global_mat_idx, local_mat_idx)` and resolves `seg_to_mat` using
+/// `(mesh_of_seg[seg_idx], seg_local_mats[seg_idx])`.
+fn decode_multi_mesh_segment_materials(
+    pf: &[u8],
+    mat_list_index: usize,
+    mat_count: usize,
+    mesh_count: usize,
+    mesh_of_seg: &[usize],
+    seg_local_mats: &[u32],
+) -> Option<Vec<Option<usize>>> {
+    let seg_count = seg_local_mats.len();
+    let mut best: Option<(u8, usize, Vec<Option<usize>>)> = None;
+    for start in 0..pf.len().saturating_sub(2) {
+        if pf[start] != 0x75 {
+            continue;
+        }
+        let mut p = start + 1;
+        let Ok(field_tag) = read_uleb128(pf, &mut p) else {
+            continue;
+        };
+        let Ok(target_list) = read_uleb128(pf, &mut p) else {
+            continue;
+        };
+        if target_list as usize != mat_list_index {
+            continue;
+        }
+        let Ok(triplet_count) = read_uleb128(pf, &mut p) else {
+            continue;
+        };
+        let tc = triplet_count as usize;
+        if tc == 0 || tc > seg_count {
+            continue;
+        }
+        let mut lut: std::collections::BTreeMap<(usize, u32), usize> =
+            std::collections::BTreeMap::new();
+        let mut ok = true;
+        for _ in 0..tc {
+            let (Ok(mesh_idx), Ok(mat_idx), Ok(local_mat_idx)) = (
+                read_uleb128(pf, &mut p),
+                read_uleb128(pf, &mut p),
+                read_uleb128(pf, &mut p),
+            ) else {
+                ok = false;
+                break;
+            };
+            let msi = mesh_idx as usize;
+            let mi = mat_idx as usize;
+            if msi >= mesh_count
+                || mi >= mat_count
+                || lut.insert((msi, local_mat_idx), mi).is_some()
+            {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let map: Vec<Option<usize>> = (0..seg_count)
+            .map(|si| lut.get(&(mesh_of_seg[si], seg_local_mats[si])).copied())
+            .collect();
+        let hits = map.iter().filter(|m| m.is_some()).count();
+        if hits == 0 {
+            continue;
+        }
+        let field_score = u8::from(field_tag == 0x79);
+        let key = (field_score, hits);
+        if best.as_ref().is_none_or(|(bs, bh, _)| key > (*bs, *bh)) {
+            best = Some((field_score, hits, map));
+        }
+    }
+    best.map(|(_, _, map)| map)
 }
 
 fn find_af_field(fields: &[ArrayFixupField], byte_offset: usize) -> Option<&ArrayFixupField> {

@@ -756,6 +756,11 @@ impl SceneRuntime {
                 let speed = if self.skip_read_mode { 8.0 } else { 1.0 };
                 *remaining_secs = (*remaining_secs - dt * speed).max(0.0);
                 if *remaining_secs <= 0.0 {
+                    if self.skip_read_mode {
+                        for actor in self.host.state.live2d_portraits.values_mut() {
+                            actor.finish_position_tween();
+                        }
+                    }
                     self.block = RuntimeBlock::Ready;
                 }
             }
@@ -896,6 +901,14 @@ impl SceneRuntime {
                     if self.host.take_pending_document_yield() {
                         self.block = RuntimeBlock::DocumentPopup;
                         return Ok(());
+                    }
+                    if let Some(wait_ms) = self.host.take_pending_wait_ms() {
+                        if wait_ms > 0 {
+                            self.block = RuntimeBlock::Wait {
+                                remaining_secs: wait_ms as f32 / 1000.0,
+                            };
+                            return Ok(());
+                        }
                     }
                     if let Some((prompt, title, var_expr)) = self.host.pending_gen3_route_ui.take()
                     {

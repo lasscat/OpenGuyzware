@@ -823,17 +823,28 @@ impl VnPlayerCore {
 
                 if !gen3_chat_mode && (has_stage || has_actors) {
                     type SegTexResolver<'a> = Box<dyn Fn(&PhyreSubmesh) -> Option<String> + 'a>;
+                    type SegAlphaResolver<'a> =
+                        Box<dyn Fn(&PhyreSubmesh) -> ogw_gfx::AlphaMode + 'a>;
+                    struct PartSpec<'a> {
+                        mesh: &'a ogw_gfx::PhyreMesh,
+                        world_mats: Option<Vec<ogw_gfx::Mat4>>,
+                        options: PhyreRenderOptions,
+                        tex_resolver_idx: usize,
+                        alpha_resolver_idx: Option<usize>,
+                    }
                     let gen3_cam = gen3_state.effective_camera();
                     let mut resolver_fns: Vec<SegTexResolver<'_>> = Vec::new();
-                    let mut part_specs: Vec<(
-                        &ogw_gfx::PhyreMesh,
-                        Option<Vec<ogw_gfx::Mat4>>,
-                        PhyreRenderOptions,
-                        usize,
-                    )> = Vec::new();
+                    let mut alpha_resolver_fns: Vec<SegAlphaResolver<'_>> = Vec::new();
+                    let mut part_specs: Vec<PartSpec<'_>> = Vec::new();
+                    let mut stage_has_alpha_blend = false;
 
-                    // Upload stage textures and queue static 3D stage geometry (`stage_opaque`).
+                    // Upload stage textures and queue static 3D stage geometry with per-submesh
+                    // alpha mode (`Opaque` / `AlphaTest` / `AlphaBlend`).
                     if let Some(ref stage_bundle) = gen3_state.stage_bundle {
+                        stage_has_alpha_blend = stage_bundle
+                            .texture_alpha_modes
+                            .values()
+                            .any(|m| matches!(m, ogw_gfx::AlphaMode::AlphaBlend));
                         for (key, img) in &stage_bundle.textures {
                             compositor.ensure_texture(
                                 device, queue, key, img.width, img.height, &img.rgba,
@@ -852,12 +863,40 @@ impl VnPlayerCore {
                                     .and_then(|i| seg_textures.get(i).and_then(|o| o.clone()))
                                     .or_else(|| default_tex.clone())
                             }));
-                            part_specs.push((
-                                &*part.mesh,
-                                None,
-                                PhyreRenderOptions::stage_opaque(),
-                                resolver_idx,
-                            ));
+                            let seg_alphas: Vec<ogw_gfx::AlphaMode> = part
+                                .segment_textures
+                                .iter()
+                                .map(|tex_opt| {
+                                    tex_opt
+                                        .as_deref()
+                                        .or(part.default_texture_key.as_deref())
+                                        .and_then(|k| stage_bundle.texture_alpha_modes.get(k))
+                                        .copied()
+                                        .unwrap_or(ogw_gfx::AlphaMode::Opaque)
+                                })
+                                .collect();
+                            let default_alpha = part
+                                .default_texture_key
+                                .as_deref()
+                                .and_then(|k| stage_bundle.texture_alpha_modes.get(k))
+                                .copied()
+                                .unwrap_or(ogw_gfx::AlphaMode::Opaque);
+                            let alpha_idx = alpha_resolver_fns.len();
+                            alpha_resolver_fns.push(Box::new(move |sub: &PhyreSubmesh| {
+                                mesh_ptr
+                                    .submeshes
+                                    .iter()
+                                    .position(|s| std::ptr::eq(s, sub))
+                                    .and_then(|i| seg_alphas.get(i).copied())
+                                    .unwrap_or(default_alpha)
+                            }));
+                            part_specs.push(PartSpec {
+                                mesh: &part.mesh,
+                                world_mats: None,
+                                options: PhyreRenderOptions::stage_opaque(),
+                                tex_resolver_idx: resolver_idx,
+                                alpha_resolver_idx: Some(alpha_idx),
+                            });
                         }
                     }
 
@@ -912,7 +951,13 @@ impl VnPlayerCore {
                                     .and_then(|i| seg_textures.get(i).and_then(|o| o.clone()))
                                     .or_else(|| default_tex.clone())
                             }));
-                            part_specs.push((&*part.mesh, world_mats, char_opts, resolver_idx));
+                            part_specs.push(PartSpec {
+                                mesh: &part.mesh,
+                                world_mats,
+                                options: char_opts,
+                                tex_resolver_idx: resolver_idx,
+                                alpha_resolver_idx: None,
+                            });
                             total_rig_parts += 1;
                         }
 
@@ -942,7 +987,13 @@ impl VnPlayerCore {
                                         .and_then(|i| seg_textures.get(i).and_then(|o| o.clone()))
                                         .or_else(|| default_tex.clone())
                                 }));
-                                part_specs.push((&*part.mesh, None, acc_opts, resolver_idx));
+                                part_specs.push(PartSpec {
+                                    mesh: &part.mesh,
+                                    world_mats: None,
+                                    options: acc_opts,
+                                    tex_resolver_idx: resolver_idx,
+                                    alpha_resolver_idx: None,
+                                });
                             }
                         }
                         if collect_bounds {
@@ -956,16 +1007,20 @@ impl VnPlayerCore {
 
                     let scene_parts: Vec<PhyreScenePart<'_>> = part_specs
                         .iter()
-                        .map(|(mesh, wm, opts, r_idx)| PhyreScenePart {
-                            mesh,
-                            world_mats: wm.as_deref(),
-                            options: *opts,
-                            resolve_texture: resolver_fns[*r_idx].as_ref(),
+                        .map(|spec| PhyreScenePart {
+                            mesh: spec.mesh,
+                            world_mats: spec.world_mats.as_deref(),
+                            options: spec.options,
+                            resolve_texture: resolver_fns[spec.tex_resolver_idx].as_ref(),
+                            resolve_alpha_mode: spec
+                                .alpha_resolver_idx
+                                .map(|i| alpha_resolver_fns[i].as_ref()),
                         })
                         .collect();
-                    let has_alpha_blend = scene_parts
-                        .iter()
-                        .any(|p| matches!(p.options.alpha_mode, ogw_gfx::AlphaMode::AlphaBlend));
+                    let has_alpha_blend = stage_has_alpha_blend
+                        || scene_parts.iter().any(|p| {
+                            matches!(p.options.alpha_mode, ogw_gfx::AlphaMode::AlphaBlend)
+                        });
                     let phyre_cmds = if collect_bounds && !has_alpha_blend {
                         // Emit stage once and each actor slice once so debug bounds reuse the
                         // already-emitted draw commands instead of skinning/projecting twice.

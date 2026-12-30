@@ -65,13 +65,17 @@ impl VnPlayerCore {
         let (has_stage_3d, has_actor_3d) = {
             let fp = &self.gallery_ui.free_photo;
             type SegTexResolver<'a> = Box<dyn Fn(&PhyreSubmesh) -> Option<String> + 'a>;
+            type SegAlphaResolver<'a> = Box<dyn Fn(&PhyreSubmesh) -> ogw_gfx::AlphaMode + 'a>;
+            struct PartSpec<'a> {
+                mesh: &'a ogw_gfx::PhyreMesh,
+                world_mats: Option<Vec<ogw_gfx::Mat4>>,
+                options: PhyreRenderOptions,
+                tex_resolver_idx: usize,
+                alpha_resolver_idx: Option<usize>,
+            }
             let mut resolver_fns: Vec<SegTexResolver<'_>> = Vec::new();
-            let mut part_specs: Vec<(
-                &ogw_gfx::PhyreMesh,
-                Option<Vec<ogw_gfx::Mat4>>,
-                PhyreRenderOptions,
-                usize,
-            )> = Vec::new();
+            let mut alpha_resolver_fns: Vec<SegAlphaResolver<'_>> = Vec::new();
+            let mut part_specs: Vec<PartSpec<'_>> = Vec::new();
 
             if let Some(ref stage_bundle) = fp.stage_bundle {
                 for (key, img) in &stage_bundle.textures {
@@ -90,12 +94,41 @@ impl VnPlayerCore {
                             .and_then(|i| seg_textures.get(i).and_then(|o| o.clone()))
                             .or_else(|| default_tex.clone())
                     }));
-                    part_specs.push((
-                        &*part.mesh,
-                        None,
-                        PhyreRenderOptions::stage_opaque().with_lighting_preset(fp.lighting_preset),
-                        r_idx,
-                    ));
+                    let seg_alphas: Vec<ogw_gfx::AlphaMode> = part
+                        .segment_textures
+                        .iter()
+                        .map(|tex_opt| {
+                            tex_opt
+                                .as_deref()
+                                .or(part.default_texture_key.as_deref())
+                                .and_then(|k| stage_bundle.texture_alpha_modes.get(k))
+                                .copied()
+                                .unwrap_or(ogw_gfx::AlphaMode::Opaque)
+                        })
+                        .collect();
+                    let default_alpha = part
+                        .default_texture_key
+                        .as_deref()
+                        .and_then(|k| stage_bundle.texture_alpha_modes.get(k))
+                        .copied()
+                        .unwrap_or(ogw_gfx::AlphaMode::Opaque);
+                    let a_idx = alpha_resolver_fns.len();
+                    alpha_resolver_fns.push(Box::new(move |sub: &PhyreSubmesh| {
+                        mesh_ptr
+                            .submeshes
+                            .iter()
+                            .position(|s| std::ptr::eq(s, sub))
+                            .and_then(|i| seg_alphas.get(i).copied())
+                            .unwrap_or(default_alpha)
+                    }));
+                    part_specs.push(PartSpec {
+                        mesh: &part.mesh,
+                        world_mats: None,
+                        options: PhyreRenderOptions::stage_opaque()
+                            .with_lighting_preset(fp.lighting_preset),
+                        tex_resolver_idx: r_idx,
+                        alpha_resolver_idx: Some(a_idx),
+                    });
                 }
             }
 
@@ -137,7 +170,13 @@ impl VnPlayerCore {
                                     .and_then(|i| seg_textures.get(i).and_then(|o| o.clone()))
                                     .or_else(|| default_tex.clone())
                             }));
-                            part_specs.push((&*part.mesh, world_mats, char_opts, r_idx));
+                            part_specs.push(PartSpec {
+                                mesh: &part.mesh,
+                                world_mats,
+                                options: char_opts,
+                                tex_resolver_idx: r_idx,
+                                alpha_resolver_idx: None,
+                            });
                         }
 
                         for (acc_idx, acc) in actor.accessories.iter().enumerate() {
@@ -167,7 +206,13 @@ impl VnPlayerCore {
                                         .and_then(|i| seg_textures.get(i).and_then(|o| o.clone()))
                                         .or_else(|| default_tex.clone())
                                 }));
-                                part_specs.push((&*part.mesh, None, acc_opts, r_idx));
+                                part_specs.push(PartSpec {
+                                    mesh: &part.mesh,
+                                    world_mats: None,
+                                    options: acc_opts,
+                                    tex_resolver_idx: r_idx,
+                                    alpha_resolver_idx: None,
+                                });
                             }
                         }
                     }
@@ -177,11 +222,14 @@ impl VnPlayerCore {
             if !part_specs.is_empty() {
                 let scene_parts: Vec<PhyreScenePart<'_>> = part_specs
                     .iter()
-                    .map(|(mesh, wm, opts, r_idx)| PhyreScenePart {
-                        mesh,
-                        world_mats: wm.as_deref(),
-                        options: *opts,
-                        resolve_texture: resolver_fns[*r_idx].as_ref(),
+                    .map(|spec| PhyreScenePart {
+                        mesh: spec.mesh,
+                        world_mats: spec.world_mats.as_deref(),
+                        options: spec.options,
+                        resolve_texture: resolver_fns[spec.tex_resolver_idx].as_ref(),
+                        resolve_alpha_mode: spec
+                            .alpha_resolver_idx
+                            .map(|i| alpha_resolver_fns[i].as_ref()),
                     })
                     .collect();
                 let cam = fp.effective_camera();

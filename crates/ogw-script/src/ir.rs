@@ -821,6 +821,20 @@ fn lower_instruction(insn: &ObjInstruction, generation: EngineGeneration) -> IrO
         (200 | 201, ObjOperands::FixedI32(v)) => IrOp::Wait {
             duration_ms: first_u32(v, 0),
         },
+        (202 | 203, ObjOperands::FixedI32(v)) if is_gen30 => IrOp::ScreenFade {
+            // Verified across all 1,086 OP 202 instructions in BLJS-10238:
+            // 6-word layout [mode, color, alpha_from, alpha_to, duration_ms, trailing_flag].
+            // `color == 1` encodes dark fades in Gen 3.0 (while `0x00FFFFFF` encodes white).
+            color_idx: match v.get(1).copied().unwrap_or(0) {
+                1 => 0,
+                c => c,
+            },
+            alpha_from: v.get(2).copied().unwrap_or(0),
+            alpha_to: v.get(3).copied().unwrap_or(0),
+            duration_ms: first_u32(v, 4),
+            mode: v.first().copied().unwrap_or(0),
+            is_flash: insn.opcode == 203,
+        },
         (202 | 203, ObjOperands::FixedI32(v)) => IrOp::ScreenFade {
             color_idx: v.first().copied().unwrap_or(0),
             alpha_from: v.get(1).copied().unwrap_or(0),
@@ -1244,5 +1258,74 @@ fn lower_instruction(insn: &ObjInstruction, generation: EngineGeneration) -> IrO
             mnemonic: insn.mnemonic.clone(),
             operands: insn.operands.clone(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::obj::ObjInstruction;
+
+    fn make_op202(values: Vec<i32>) -> ObjInstruction {
+        ObjInstruction {
+            index: 0,
+            offset: 0,
+            size: 6 + values.len() as u32 * 4,
+            opcode: 202,
+            mnemonic: "SCREEN_FADE".into(),
+            operands: ObjOperands::FixedI32(values),
+        }
+    }
+
+    #[test]
+    fn lowers_gen30_op202_with_gen3_operand_order_and_dark_color_one() {
+        let white_flash = lower_instruction(
+            &make_op202(vec![0, 0x00FF_FFFF, 255, 0, 500, 0]),
+            EngineGeneration::Gen3_0,
+        );
+        assert!(matches!(
+            white_flash,
+            IrOp::ScreenFade {
+                color_idx: 0x00FF_FFFF,
+                alpha_from: 255,
+                alpha_to: 0,
+                duration_ms: 500,
+                mode: 0,
+                is_flash: false,
+            }
+        ));
+
+        let dark_fade = lower_instruction(
+            &make_op202(vec![0, 1, 0, 255, 1000, 0]),
+            EngineGeneration::Gen3_0,
+        );
+        assert!(matches!(
+            dark_fade,
+            IrOp::ScreenFade {
+                color_idx: 0,
+                alpha_from: 0,
+                alpha_to: 255,
+                duration_ms: 1000,
+                mode: 0,
+                is_flash: false,
+            }
+        ));
+
+        // Non-Gen 3.0 keeps legacy `[color_idx, alpha_from, alpha_to, duration_ms, mode]` order.
+        let legacy = lower_instruction(
+            &make_op202(vec![1, 0, 255, 350, 2]),
+            EngineGeneration::Gen2_2,
+        );
+        assert!(matches!(
+            legacy,
+            IrOp::ScreenFade {
+                color_idx: 1,
+                alpha_from: 0,
+                alpha_to: 255,
+                duration_ms: 350,
+                mode: 2,
+                is_flash: false,
+            }
+        ));
     }
 }

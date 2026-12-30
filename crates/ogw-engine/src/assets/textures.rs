@@ -724,8 +724,10 @@ impl SceneAssetResolver {
         Ok(Some(img))
     }
 
-    /// Resolves the best real Title Screen backdrop GIM from `image_title` (e.g. `id_bg.gim.gz`,
-    /// `image_music.dat/ABG01.gim.gz`, `tt_bgka.gim.gz`) or landscape opaque `first.dat/logo` fallback.
+    /// Resolves the best real Title Screen backdrop from `image_title` (e.g. `id_bg.gim.gz`,
+    /// `image_music.dat/ABG01.gim.gz`, `tt_bgka.gim.gz`) or falls back to `PIC1.PNG`
+    /// (`PSP_GAME/PIC1.PNG` / `PS3_GAME/PIC1.PNG`). Never falls back to `first.dat/logo`, which
+    /// contains publisher, CESA, and anti-piracy/warning splash cards rather than title backdrops.
     /// Excludes minigame/block-breaker containers, portrait/narrow UI sprites, and alpha masks.
     pub fn resolve_title_backdrop(
         &mut self,
@@ -808,20 +810,8 @@ impl SceneAssetResolver {
                     }
                 }
             }
-            if let Some(png_bytes) = vfs.read_pic1_png() {
-                if let Ok(img) = ogw_gfx::decode_png_rgba(&png_bytes) {
-                    return Ok(Some(ResolvedGimAsset {
-                        path: "PS3_GAME/PIC1.PNG".to_string(),
-                        layers: Arc::new(vec![DecodedGim {
-                            width: img.width,
-                            height: img.height,
-                            rgba: img.rgba,
-                            pixel_format: GimPixelFormat::Rgba8888,
-                            swizzled: false,
-                            file_info: Some("PS3_GAME/PIC1.PNG".to_string()),
-                        }]),
-                    }));
-                }
+            if let Some(asset) = load_pic1_backdrop(vfs) {
+                return Ok(Some(asset));
             }
             return Ok(None);
         }
@@ -875,24 +865,11 @@ impl SceneAssetResolver {
                 }
             }
         }
-        // Fallback: first landscape opaque GIM in `first.dat/logo`
-        if let Ok(first) = vfs.first_dat() {
-            if let Ok(logo) = first.open_nested("logo") {
-                for (i, e) in logo.entries().iter().enumerate() {
-                    let low = e.name.to_ascii_lowercase();
-                    if low.ends_with(".gim") || low.ends_with(".gim.gz") {
-                        let raw = logo.entry_bytes(i)?.to_vec();
-                        if let Ok(layers) = decode_gim_or_bundle(&e.name, &raw) {
-                            if layers.first().is_some_and(is_valid_title_backdrop_image) {
-                                return Ok(Some(ResolvedGimAsset {
-                                    path: format!("first.dat/logo/{}", e.name),
-                                    layers: Arc::new(layers),
-                                }));
-                            }
-                        }
-                    }
-                }
-            }
+        // Fallback: official disc wallpaper (`PSP_GAME/PIC1.PNG` / `PS3_GAME/PIC1.PNG`).
+        // Never fall back to `first.dat/logo` — it contains opaque publisher, CESA, and
+        // anti-piracy/warning splash cards (e.g. `tt_CESA.gim.gz`, `tt_attention.gim.gz`).
+        if let Some(asset) = load_pic1_backdrop(vfs) {
+            return Ok(Some(asset));
         }
         Ok(None)
     }
@@ -1241,7 +1218,7 @@ pub(crate) fn crop_padded_512_top_layer(src: &DecodedGim) -> Option<DecodedGim> 
     }
 }
 
-fn crop_gim(src: &DecodedGim, x: u32, y: u32, w: u32, h: u32) -> DecodedGim {
+pub(super) fn crop_gim(src: &DecodedGim, x: u32, y: u32, w: u32, h: u32) -> DecodedGim {
     let w = w.max(1);
     let h = h.max(1);
     let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
@@ -1382,6 +1359,7 @@ fn try_decode_layered_character_sprite(
         base_rect,
         face_rect,
         mouth_rect,
+        origin: None,
         expression_layers,
         default_expression,
     };
@@ -1484,6 +1462,33 @@ pub(super) fn is_valid_title_logo_image(img: &DecodedGim) -> bool {
     opaque.saturating_mul(100) / total < 96
 }
 
+fn load_pic1_backdrop(vfs: &mut MountedVfs) -> Option<ResolvedGimAsset> {
+    let png_bytes = vfs.read_pic1_png()?;
+    let img = ogw_gfx::decode_png_rgba(&png_bytes).ok()?;
+    let mut gim = DecodedGim {
+        width: img.width,
+        height: img.height,
+        rgba: img.rgba,
+        pixel_format: GimPixelFormat::Rgba8888,
+        swizzled: false,
+        file_info: None,
+    };
+    if !is_valid_title_backdrop_image(&gim) {
+        return None;
+    }
+    let path = if vfs.features().is_ps3 {
+        "PS3_GAME/PIC1.PNG"
+    } else {
+        "PSP_GAME/PIC1.PNG"
+    }
+    .to_string();
+    gim.file_info = Some(path.clone());
+    Some(ResolvedGimAsset {
+        path,
+        layers: Arc::new(vec![gim]),
+    })
+}
+
 pub(super) fn is_excluded_title_backdrop_name(name_lower: &str) -> bool {
     const EXCLUDED_SUBSTRS: &[&str] = &[
         "logo",
@@ -1502,6 +1507,16 @@ pub(super) fn is_excluded_title_backdrop_name(name_lower: &str) -> bool {
         "plus.",
         "select",
         "copyright",
+        "attention",
+        "warning",
+        "cesa",
+        "bannamu",
+        "banpre",
+        "guyzware",
+        "cri",
+        "frontier",
+        "konami",
+        "bd_t_bg",
         "chara",
         "empty",
         "blank",
@@ -1541,4 +1556,119 @@ pub(super) fn is_valid_title_backdrop_image(img: &DecodedGim) -> bool {
     let white_ratio = pure_white as f32 / total as f32;
     // Reject alpha-mask overlays (<75% opaque) and blank/nearly-white cutout canvases (>80% pure white).
     opaque_ratio >= 0.75 && white_ratio <= 0.80
+}
+
+#[cfg(test)]
+mod title_backdrop_tests {
+    use super::*;
+    use ogw_gfx::encode_png_rgba;
+    use ogw_vfs::build_synthetic_gpda;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn make_temp_umd(tag: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ogw_title_backdrop_test_{tag}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("PSP_GAME/USRDIR")).unwrap();
+        dir
+    }
+
+    fn solid_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let pixels = rgba.repeat((width * height) as usize);
+        encode_png_rgba(width, height, &pixels).unwrap()
+    }
+
+    fn write_first_dat_with_cesa_splash(umd_dir: &std::path::Path) {
+        // Light-grey opaque 512x272 card (below RGB 245 so `is_valid_title_backdrop_image` accepts it,
+        // matching real `tt_CESA.gim.gz` anti-piracy splash behavior).
+        let cesa_splash = solid_png(512, 272, [220, 220, 220, 255]);
+        let logo_dat = build_synthetic_gpda(&[("tt_CESA.gim", &cesa_splash)]);
+        let first_dat = build_synthetic_gpda(&[("logo.dat ", &logo_dat)]);
+        std::fs::write(umd_dir.join("PSP_GAME/USRDIR/first.dat"), first_dat).unwrap();
+    }
+
+    #[test]
+    fn title_backdrop_name_exclusions_reject_splashes_and_minigame_bg() {
+        for bad in [
+            "tt_CESA.gim.gz",
+            "tt_attention.gim.gz",
+            "tt_warning.gim.gz",
+            "tt_bannamu.gim.gz",
+            "tt_banpre.gim.gz",
+            "tt_guyzware.gim.gz",
+            "tt_cri.gim.gz",
+            "tt00_frontier.gim",
+            "tt_konami.gim.gz",
+            "bd_t_bg.gim.gz",
+        ] {
+            let low = bad.to_ascii_lowercase();
+            assert!(
+                is_excluded_title_backdrop_name(&low),
+                "expected {bad} to be excluded as a title backdrop"
+            );
+        }
+        for good in ["id_bg.gim.gz", "title_bg.gim", "tt_bgka.gim.gz"] {
+            assert!(
+                !is_excluded_title_backdrop_name(good),
+                "expected {good} to remain allowed as a title backdrop"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_title_backdrop_uses_pic1_instead_of_first_dat_logo_splash() {
+        let umd_dir = make_temp_umd("prefers_pic1");
+        write_first_dat_with_cesa_splash(&umd_dir);
+        let pic1 = solid_png(480, 272, [40, 110, 200, 255]);
+        std::fs::write(umd_dir.join("PSP_GAME/PIC1.PNG"), pic1).unwrap();
+
+        let mut vfs = MountedVfs::open(&umd_dir).unwrap();
+        let mut resolver = SceneAssetResolver::index(&vfs);
+        let backdrop = resolver
+            .resolve_title_backdrop(&mut vfs)
+            .unwrap()
+            .expect("should fall back to PSP_GAME/PIC1.PNG");
+        assert_eq!(backdrop.path, "PSP_GAME/PIC1.PNG");
+        assert_eq!(backdrop.layers[0].width, 480);
+        assert_eq!(backdrop.layers[0].height, 272);
+        assert_eq!(&backdrop.layers[0].rgba[0..4], &[40, 110, 200, 255]);
+
+        let _ = std::fs::remove_dir_all(&umd_dir);
+    }
+
+    #[test]
+    fn resolve_title_backdrop_returns_none_instead_of_first_dat_logo_without_pic1() {
+        let umd_dir = make_temp_umd("no_pic1");
+        write_first_dat_with_cesa_splash(&umd_dir);
+
+        let mut vfs = MountedVfs::open(&umd_dir).unwrap();
+        let mut resolver = SceneAssetResolver::index(&vfs);
+        let backdrop = resolver.resolve_title_backdrop(&mut vfs).unwrap();
+        assert!(
+            backdrop.is_none(),
+            "must never fall back to first.dat/logo splash cards, got {backdrop:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&umd_dir);
+    }
+
+    #[test]
+    fn resolve_title_backdrop_rejects_mostly_white_pic1() {
+        let umd_dir = make_temp_umd("white_pic1");
+        write_first_dat_with_cesa_splash(&umd_dir);
+        let white_pic1 = solid_png(480, 272, [255, 255, 255, 255]);
+        std::fs::write(umd_dir.join("PSP_GAME/PIC1.PNG"), white_pic1).unwrap();
+
+        let mut vfs = MountedVfs::open(&umd_dir).unwrap();
+        let mut resolver = SceneAssetResolver::index(&vfs);
+        let backdrop = resolver.resolve_title_backdrop(&mut vfs).unwrap();
+        assert!(backdrop.is_none());
+
+        let _ = std::fs::remove_dir_all(&umd_dir);
+    }
 }

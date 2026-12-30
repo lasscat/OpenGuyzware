@@ -71,8 +71,11 @@ impl SceneHost {
     }
 
     pub(super) fn check_anomalies(&mut self) {
-        self.diagnostics
-            .check_scene_anomalies(&self.state, &self.state.stats);
+        self.diagnostics.check_scene_anomalies_for_generation(
+            &self.state,
+            &self.state.stats,
+            Some(self.generation),
+        );
     }
 
     /// Opens a `SceneHost` over an owned `MountedVfs`.
@@ -136,6 +139,7 @@ impl SceneHost {
             pending_loose_voice_lip_sync: None,
             pending_loose_voice_name: None,
             pending_document_yield: false,
+            pending_wait_ms: None,
             pending_gen3_route_ui: None,
             active_gen3_route_ui_var: None,
             pending_local_writes: Vec::new(),
@@ -773,6 +777,7 @@ impl SceneHost {
         self.pending_loose_voice_lip_sync = None;
         self.pending_loose_voice_name = None;
         self.pending_document_yield = false;
+        self.pending_wait_ms = None;
         self.pending_gen3_route_ui = None;
         self.active_gen3_route_ui_var = None;
         self.pending_local_writes.clear();
@@ -797,6 +802,10 @@ impl SceneHost {
 
     pub(super) fn take_pending_document_yield(&mut self) -> bool {
         std::mem::take(&mut self.pending_document_yield)
+    }
+
+    pub(super) fn take_pending_wait_ms(&mut self) -> Option<u32> {
+        self.pending_wait_ms.take()
     }
 
     pub(super) fn take_pending_local_writes(&mut self) -> Vec<(u32, i32)> {

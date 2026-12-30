@@ -269,6 +269,73 @@ mod ano_tests {
     }
 
     #[test]
+    fn find_ano_uv_entry_indexes_pose_before_outfit() {
+        let uv_table = AnoUvTable {
+            entries: vec![
+                AnoUvEntry {
+                    tex_id: 0x0500,
+                    mouth_rect: [0, 396, 20, 16],
+                    mouth_dst: [105, 88],
+                    eye_rect: [0, 288, 52, 36],
+                    eye_dst: [88, 62],
+                    layout_flag: 0,
+                },
+                AnoUvEntry {
+                    tex_id: 0x0501,
+                    mouth_rect: [0, 396, 20, 16],
+                    mouth_dst: [102, 90],
+                    eye_rect: [0, 288, 48, 36],
+                    eye_dst: [84, 65],
+                    layout_flag: 0,
+                },
+                AnoUvEntry {
+                    tex_id: 0x0600,
+                    mouth_rect: [0, 384, 20, 16],
+                    mouth_dst: [103, 70],
+                    eye_rect: [0, 288, 48, 32],
+                    eye_dst: [91, 43],
+                    layout_flag: 0,
+                },
+                AnoUvEntry {
+                    tex_id: 0x0601,
+                    mouth_rect: [0, 384, 20, 16],
+                    mouth_dst: [93, 70],
+                    eye_rect: [0, 288, 44, 32],
+                    eye_dst: [81, 42],
+                    layout_flag: 0,
+                },
+            ],
+        };
+
+        // `CHR{ch}_{pose}_{outfit}_{variant}.PSP`: low byte of tex_id is parts[1] (pose), not parts[2] (outfit).
+        assert_eq!(
+            find_ano_uv_entry(&uv_table, "CHR05_00_01_01.PSP")
+                .unwrap()
+                .tex_id,
+            0x0500
+        );
+        assert_eq!(
+            find_ano_uv_entry(&uv_table, "CHR06_00_01_02.PSP")
+                .unwrap()
+                .tex_id,
+            0x0600
+        );
+        assert_eq!(
+            find_ano_uv_entry(&uv_table, "CHR06_01_00_02.PSP")
+                .unwrap()
+                .tex_id,
+            0x0601
+        );
+        // Unknown pose falls back to default pose 00 for the character.
+        assert_eq!(
+            find_ano_uv_entry(&uv_table, "CHR06_99_00_00.PSP")
+                .unwrap()
+                .tex_id,
+            0x0600
+        );
+    }
+
+    #[test]
     fn gen3_bundle_filter_and_duplicate_face_texture_disambiguation() {
         // Fallback costumes embedded inside `kirino_uni_a.dat` and `kanako_bla.dat` must be excluded.
         assert!(should_keep_gen3_mesh(
@@ -554,5 +621,184 @@ mod ano_tests {
         assert_eq!(data, b"CACHED!");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn builds_layered_sup_portrait_and_static_cutin_with_origin() {
+        use ogw_gfx::{
+            build_synthetic_sup, SupAnimFrame, SupAnimPart, SupAnimTrack, SupRect, SupSprite,
+            SupSubRect,
+        };
+
+        let mut atlas = DecodedGim {
+            width: 32,
+            height: 32,
+            rgba: vec![0u8; 32 * 32 * 4],
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        let fill = |img: &mut DecodedGim, x0: u32, y0: u32, w: u32, h: u32, px: [u8; 4]| {
+            for y in y0..(y0 + h) {
+                for x in x0..(x0 + w) {
+                    let i = ((y * img.width + x) * 4) as usize;
+                    img.rgba[i..i + 4].copy_from_slice(&px);
+                }
+            }
+        };
+        // Body [0, 0, 16, 20], eye frames (4x2), mouth frames (3x2)
+        fill(&mut atlas, 0, 0, 16, 20, [20, 40, 200, 255]);
+        fill(&mut atlas, 16, 0, 4, 2, [0, 220, 0, 255]); // eye open
+        fill(&mut atlas, 0, 20, 4, 2, [0, 160, 0, 255]); // eye half
+        fill(&mut atlas, 16, 2, 4, 2, [0, 100, 0, 255]); // eye closed
+        fill(&mut atlas, 4, 20, 3, 2, [220, 0, 0, 255]); // mouth closed
+        fill(&mut atlas, 0, 22, 3, 2, [220, 120, 0, 255]); // mouth half
+        fill(&mut atlas, 16, 4, 3, 2, [240, 240, 0, 255]); // mouth open
+
+        let raw_bust = build_synthetic_sup(
+            1.0,
+            b"MIG.00.1PSP\0\0\0\0\0",
+            SupRect {
+                x: 0,
+                y: 0,
+                w: 16,
+                h: 20,
+            },
+            &[
+                SupSubRect {
+                    id: 1,
+                    x: 6,
+                    y: 4,
+                    w: 4,
+                    h: 2,
+                },
+                SupSubRect {
+                    id: 2,
+                    x: 7,
+                    y: 8,
+                    w: 3,
+                    h: 2,
+                },
+            ],
+            &[
+                SupAnimTrack {
+                    chunk_type: 5,
+                    name: "eye".into(),
+                    param: Some(400),
+                    parts: vec![SupAnimPart {
+                        part_id: 1,
+                        frames: vec![
+                            SupAnimFrame {
+                                param: 2,
+                                src_x: 16,
+                                src_y: 0,
+                            },
+                            SupAnimFrame {
+                                param: 4,
+                                src_x: 0,
+                                src_y: 20,
+                            },
+                            SupAnimFrame {
+                                param: 6,
+                                src_x: 16,
+                                src_y: 2,
+                            },
+                        ],
+                    }],
+                },
+                SupAnimTrack {
+                    chunk_type: 4,
+                    name: "speak".into(),
+                    param: None,
+                    parts: vec![SupAnimPart {
+                        part_id: 2,
+                        frames: vec![
+                            SupAnimFrame {
+                                param: 4,
+                                src_x: 4,
+                                src_y: 20,
+                            },
+                            SupAnimFrame {
+                                param: 8,
+                                src_x: 0,
+                                src_y: 22,
+                            },
+                            SupAnimFrame {
+                                param: 12,
+                                src_x: 16,
+                                src_y: 4,
+                            },
+                        ],
+                    }],
+                },
+                SupAnimTrack {
+                    chunk_type: 4,
+                    name: "close".into(),
+                    param: None,
+                    parts: vec![SupAnimPart {
+                        part_id: 2,
+                        frames: vec![SupAnimFrame {
+                            param: 2,
+                            src_x: 4,
+                            src_y: 20,
+                        }],
+                    }],
+                },
+            ],
+        );
+        let sup_bust = SupSprite::parse(&raw_bust).unwrap();
+        let asset = crate::assets::build_sup_portrait_asset(
+            &sup_bust,
+            &atlas,
+            "DATA.cpk/C_TEST.SUP".into(),
+        );
+        assert_eq!((asset.layers[0].width, asset.layers[0].height), (16, 20));
+        assert_eq!(&asset.layers[0].rgba[0..4], &[20, 40, 200, 255]);
+        let layout = asset.layout.expect("bust .sup should emit layout");
+        assert_eq!(layout.canvas_size, [16.0, 20.0]);
+        assert_eq!(layout.origin, Some([8.0, 20.0]));
+        assert_eq!(layout.face_rect, [6.0, 4.0, 4.0, 2.0]);
+        assert_eq!(layout.mouth_rect, [7.0, 8.0, 3.0, 2.0]);
+        let expr0 = &layout.expression_layers[&0];
+        assert_eq!(&asset.layers[expr0.face[0]].rgba[0..4], &[0, 220, 0, 255]);
+        assert_eq!(&asset.layers[expr0.face[1]].rgba[0..4], &[0, 160, 0, 255]);
+        assert_eq!(&asset.layers[expr0.face[2]].rgba[0..4], &[0, 100, 0, 255]);
+        assert_eq!(&asset.layers[expr0.mouth[0]].rgba[0..4], &[220, 0, 0, 255]);
+        assert_eq!(
+            &asset.layers[expr0.mouth[1]].rgba[0..4],
+            &[220, 120, 0, 255]
+        );
+        assert_eq!(
+            &asset.layers[expr0.mouth[2]].rgba[0..4],
+            &[240, 240, 0, 255]
+        );
+
+        // Static cut-in with no sub-rects or tracks keeps a single cropped layer + centered origin.
+        let mut raw_ci = build_synthetic_sup(
+            1.0,
+            b"MIG.00.1PSP\0\0\0\0\0",
+            SupRect {
+                x: 0,
+                y: 0,
+                w: 12,
+                h: 10,
+            },
+            &[],
+            &[],
+        );
+        // Set origin_y to 5 (vertical center, mirroring CI003.SUP).
+        let t2_off = 20 + 16;
+        raw_ci[t2_off + 28..t2_off + 32].copy_from_slice(&5i32.to_le_bytes());
+        let sup_ci = SupSprite::parse(&raw_ci).unwrap();
+        let ci_asset =
+            crate::assets::build_sup_portrait_asset(&sup_ci, &atlas, "DATA.cpk/CI001.SUP".into());
+        assert_eq!(ci_asset.layers.len(), 1);
+        assert_eq!(
+            (ci_asset.layers[0].width, ci_asset.layers[0].height),
+            (12, 10)
+        );
+        let ci_layout = ci_asset.layout.expect("cut-in .sup should emit origin");
+        assert_eq!(ci_layout.origin, Some([6.0, 5.0]));
+        assert!(ci_layout.expression_layers.is_empty());
     }
 }

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ogw_script::{IrOp, LayerSlot, TextSegment, VarScope};
+use ogw_vfs::EngineGeneration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -615,21 +616,38 @@ impl RuntimeDiagnostics {
     }
 
     pub fn check_scene_anomalies(&mut self, state: &SceneState, stats: &AssetResolutionStats) {
+        self.check_scene_anomalies_for_generation(state, stats, None);
+    }
+
+    pub fn check_scene_anomalies_for_generation(
+        &mut self,
+        state: &SceneState,
+        stats: &AssetResolutionStats,
+        generation: Option<EngineGeneration>,
+    ) {
         self.collect_errors(stats);
         use DiagnosticCategory::*;
         use DiagnosticSeverity::*;
         if let Some(d) = &state.dialogue {
             let window_closed = !state.window_open || state.window_alpha <= 0.01;
+            let cutin_is_fullscreen_cg = matches!(
+                generation,
+                Some(
+                    EngineGeneration::Gen2_0 | EngineGeneration::Gen2_0c | EngineGeneration::Gen2_1
+                )
+            );
             let has_2d_bg = state.layers.values().any(|l| {
-                matches!(
+                let is_backdrop_slot = matches!(
                     l.layer,
                     LayerSlot::Background
                         | LayerSlot::BackgroundOverlay
                         | LayerSlot::BackgroundSub
                         | LayerSlot::EventCg
                         | LayerSlot::EventCgDiff
-                ) && l.visible
-                    && l.alpha > 0.001
+                ) || (cutin_is_fullscreen_cg
+                    && matches!(l.layer, LayerSlot::CutIn | LayerSlot::CutInAlt));
+                is_backdrop_slot
+                    && l.is_visible_or_fading_in()
                     && l.textures.as_ref().is_some_and(|v| !v.is_empty())
             });
             let has_gen3_stage = state.gen3.stage_name.is_some();
@@ -689,7 +707,7 @@ impl RuntimeDiagnostics {
                 slot,
                 p.visible,
                 [p.x, p.y, p.scale_x, p.scale_y, p.tint[3]],
-                false,
+                p.is_intentional_offscreen_tween(),
             );
         }
         if let Some(mp) = &state.motion_portrait {
@@ -1165,5 +1183,121 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    fn make_synthetic_layer(
+        layer: LayerSlot,
+        alpha_from: i32,
+        alpha_to: i32,
+        duration_ms: u32,
+    ) -> crate::scene::VisualLayerState {
+        let cmd = ogw_script::LayerImageCmd {
+            layer,
+            image_id: 0,
+            alpha_from,
+            alpha_to,
+            duration_ms,
+            mode: 0,
+            scale_pct: 100,
+        };
+        let gim = ogw_gfx::DecodedGim {
+            width: 4,
+            height: 4,
+            rgba: vec![255; 4 * 4 * 4],
+            pixel_format: ogw_gfx::GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        };
+        let asset = crate::assets::ResolvedGimAsset {
+            path: "synthetic.gim".into(),
+            layers: std::sync::Arc::new(vec![gim]),
+        };
+        crate::scene::VisualLayerState::from_cmd(&cmd, Some(asset))
+    }
+
+    fn make_open_dialogue_state() -> SceneState {
+        let mut s = SceneState::default();
+        s.window_open = true;
+        s.window_alpha = 1.0;
+        s.dialogue = Some(DialoguePresentation::new(
+            1,
+            10,
+            None,
+            false,
+            -1,
+            -1,
+            None,
+            DialogueLine::parse("synthetic line"),
+            None,
+            false,
+            None,
+        ));
+        s
+    }
+
+    #[test]
+    fn fade_in_layer_does_not_emit_blank_dialogue() {
+        let mut s = make_open_dialogue_state();
+        // Fresh fade-in started with alpha=0 -> 255 over 2000ms (0ms elapsed).
+        s.layers.insert(
+            LayerSlot::EventCg,
+            make_synthetic_layer(LayerSlot::EventCg, 0, 255, 2000),
+        );
+        let mut d = RuntimeDiagnostics::default();
+        d.check_scene_anomalies(&s, &s.stats);
+        assert_eq!(d.counters.blank_dialogue_frames, 0);
+        assert_eq!(
+            d.events()
+                .iter()
+                .filter(|e| e.code == "blank_dialogue")
+                .count(),
+            0
+        );
+
+        // Hidden layer (alpha 0 -> 0, dur 0) still emits blank_dialogue.
+        s.layers.insert(
+            LayerSlot::EventCg,
+            make_synthetic_layer(LayerSlot::EventCg, 0, 0, 0),
+        );
+        d.check_scene_anomalies(&s, &s.stats);
+        assert_eq!(d.counters.blank_dialogue_frames, 1);
+        assert_eq!(
+            d.events()
+                .iter()
+                .filter(|e| e.code == "blank_dialogue")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn gen2_fullscreen_cutin_cg_suppresses_blank_dialogue() {
+        for gen in [
+            EngineGeneration::Gen2_0,
+            EngineGeneration::Gen2_0c,
+            EngineGeneration::Gen2_1,
+        ] {
+            for slot in [LayerSlot::CutIn, LayerSlot::CutInAlt] {
+                let mut s = make_open_dialogue_state();
+                s.layers
+                    .insert(slot, make_synthetic_layer(slot, 255, 255, 0));
+                let mut d = RuntimeDiagnostics::default();
+                d.check_scene_anomalies_for_generation(&s, &s.stats, Some(gen));
+                assert_eq!(
+                    d.counters.blank_dialogue_frames, 0,
+                    "expected CutIn/CutInAlt to satisfy backdrop on {gen:?}/{slot:?}"
+                );
+            }
+        }
+
+        // Generations where CutIn is an ornament (not a full-screen CG) still emit blank_dialogue.
+        let mut s = make_open_dialogue_state();
+        s.layers.insert(
+            LayerSlot::CutIn,
+            make_synthetic_layer(LayerSlot::CutIn, 255, 255, 0),
+        );
+        let mut d = RuntimeDiagnostics::default();
+        d.check_scene_anomalies_for_generation(&s, &s.stats, Some(EngineGeneration::Gen1_0));
+        assert_eq!(d.counters.blank_dialogue_frames, 1);
     }
 }

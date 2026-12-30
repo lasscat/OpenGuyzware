@@ -205,18 +205,21 @@ fn repeat_uv_sampling_and_telephoto_camera_framing_and_scene_compositing() {
             world_mats: None,
             options: PhyreRenderOptions::stage_transparent(),
             resolve_texture: &resolve_glass,
+            resolve_alpha_mode: None,
         },
         PhyreScenePart {
             mesh: &stage_opaque,
             world_mats: None,
             options: PhyreRenderOptions::stage_opaque(),
             resolve_texture: &resolve_stage,
+            resolve_alpha_mode: None,
         },
         PhyreScenePart {
             mesh: &char_opaque,
             world_mats: None,
             options: PhyreRenderOptions::character(),
             resolve_texture: &resolve_char,
+            resolve_alpha_mode: None,
         },
     ];
 
@@ -556,5 +559,301 @@ fn character_half_lambert_rim_and_stage_shading_and_all_presets() {
     assert!(
         cool_lit[2] > cool_lit[0],
         "cool should lean blue: {cool_lit:?}"
+    );
+}
+
+#[test]
+fn decodes_multi_mesh_0x70_0x75_triplet_material_bindings() {
+    use crate::phyre_common::INSTANCE_LIST_HEADER_SIZE;
+    use crate::phyre_tex::{PHYR_HEADER_MIN_SIZE, PHYR_MAGIC, PHYR_PLATFORM_GCM};
+
+    // Build a minimal valid PHYR namespace with the 7 classes referenced below.
+    let classes = [
+        "PAssetReferenceImport",
+        "PDataBlockGCM",
+        "PMaterial",
+        "PMesh",
+        "PMeshSegment",
+        "PParameterBuffer",
+    ];
+    let mut str_tbl = Vec::new();
+    let mut name_offs = Vec::new();
+    for c in &classes {
+        name_offs.push(str_tbl.len() as u32);
+        str_tbl.extend_from_slice(c.as_bytes());
+        str_tbl.push(0);
+    }
+    let mut ns = Vec::new();
+    ns.extend_from_slice(&0x0102_0304u32.to_be_bytes());
+    ns.extend_from_slice(&0u32.to_be_bytes()); // ns_size patched below
+    ns.extend_from_slice(&0u32.to_be_bytes()); // type_count
+    ns.extend_from_slice(&(classes.len() as u32).to_be_bytes());
+    ns.extend_from_slice(&0u32.to_be_bytes()); // member_count
+    ns.extend_from_slice(&(str_tbl.len() as u32).to_be_bytes());
+    ns.extend_from_slice(&[0u8; 8]);
+    for off in &name_offs {
+        // 36-byte class def with name offset at +8
+        let mut rec = [0u8; 36];
+        rec[8..12].copy_from_slice(&off.to_be_bytes());
+        ns.extend_from_slice(&rec);
+    }
+    ns.extend_from_slice(&str_tbl);
+    let ns_len = ns.len() as u32;
+    ns[4..8].copy_from_slice(&ns_len.to_be_bytes());
+
+    // 4 imported textures (0=sky, 1=bark, 2=leaf, 3=flower).
+    let imports = [
+        "stage/sky.dds",
+        "stage/bark.dds",
+        "stage/leaf.dds",
+        "stage/flower.dds",
+    ];
+    let mut imp_arr = Vec::new();
+    let mut imp_offs = Vec::new();
+    for s in &imports {
+        imp_offs.push(imp_arr.len() as u32);
+        imp_arr.extend_from_slice(s.as_bytes());
+        imp_arr.push(0);
+    }
+    let imp_objs = vec![0u8; imports.len() * 12];
+
+    // 5 segments across 3 meshes:
+    //   mesh 0: seg[0] (local_mat=0 -> global 0 sky)
+    //   mesh 1: seg[1] (local_mat=0 -> global 1 bark),
+    //           seg[2] (local_mat=1 -> global 2 leaf),
+    //           seg[3] (local_mat=2 -> global 3 flower)
+    //   mesh 2: seg[4] (local_mat=0 -> global 2 leaf)
+    let seg_local_mats = [0u32, 0, 1, 2, 0];
+    let mut vram = Vec::new();
+    let mut seg_objs = Vec::new();
+    let mut db_objs = Vec::new();
+    let tri_pos: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let tri_idx: [u16; 3] = [0, 1, 2];
+
+    for &local_mat in &seg_local_mats {
+        let idx_off = vram.len() as u32;
+        for &i in &tri_idx {
+            vram.extend_from_slice(&i.to_be_bytes());
+        }
+        vram.resize(vram.len().next_multiple_of(4), 0);
+        let pos_off = vram.len() as u32;
+        for p in &tri_pos {
+            for &c in p {
+                vram.extend_from_slice(&c.to_be_bytes());
+            }
+        }
+        let mut seg = [0u8; 104];
+        seg[0x00..0x04].copy_from_slice(&local_mat.to_be_bytes());
+        seg[0x04..0x08].copy_from_slice(&(-1i32).to_be_bytes());
+        seg[0x14..0x18].copy_from_slice(&1u32.to_be_bytes()); // vertex_data_count = 1
+        seg[0x20..0x24].copy_from_slice(&2u32.to_be_bytes()); // raw_vc = vertex_count - 1
+        seg[0x24..0x28].copy_from_slice(&3u32.to_be_bytes()); // index_count
+        seg[0x34..0x38].copy_from_slice(&6u32.to_be_bytes()); // index_byte_size
+        seg[0x3c..0x40].copy_from_slice(&idx_off.to_be_bytes());
+        seg_objs.extend_from_slice(&seg);
+
+        let mut db = [0u8; 80];
+        db[0x00..0x04].copy_from_slice(&12u32.to_be_bytes()); // stride = 12 (pos)
+        db[0x04..0x08].copy_from_slice(&3u32.to_be_bytes()); // element_count = 3
+        db[0x24..0x28].copy_from_slice(&pos_off.to_be_bytes());
+        db_objs.extend_from_slice(&db);
+    }
+
+    // Instance lists:
+    // 0: PAssetReferenceImport (cnt=4)
+    // 1: PDataBlockGCM (cnt=5)
+    // 2: PMaterial (cnt=4)
+    // 3: PMesh (cnt=3)
+    // 4: PMeshSegment (cnt=5)
+    // 5..=8: PParameterBuffer (cnt=1 each)
+    let list_defs: Vec<(u32, u32, Vec<u8>, Vec<u8>)> = vec![
+        (1, 4, imp_objs, imp_arr),
+        (2, 5, db_objs, Vec::new()),
+        (3, 4, vec![0u8; 4 * 16], Vec::new()),
+        (4, 3, vec![0u8; 3 * 64], Vec::new()),
+        (5, 5, seg_objs, Vec::new()),
+        (6, 1, vec![0u8; 88], Vec::new()),
+        (6, 1, vec![0u8; 88], Vec::new()),
+        (6, 1, vec![0u8; 88], Vec::new()),
+        (6, 1, vec![0u8; 88], Vec::new()),
+    ];
+
+    // User fixups: uf#1..#4 point to import_idx 0..4 (u16 BE).
+    let mut uf_data = Vec::new();
+    let mut uf_recs = Vec::new();
+    for imp_i in 0u16..4 {
+        let doff = uf_data.len() as u32;
+        uf_data.extend_from_slice(&imp_i.to_be_bytes());
+        uf_recs.extend_from_slice(&35u32.to_be_bytes());
+        uf_recs.extend_from_slice(&2u32.to_be_bytes());
+        uf_recs.extend_from_slice(&doff.to_be_bytes());
+    }
+
+    // Pointer fixups:
+    let mut pf = Vec::new();
+    // 1. PMaterial[0..4] -> PParameterBuffer lists 5..9
+    pf.extend_from_slice(&[0x58, 0xbc]);
+    for pb_list in 5u8..9 {
+        pf.push(0);
+        pf.push(pb_list);
+    }
+    // 2. 0x70 0x11 <seg_list=4> (start_seg, cnt) for 3 meshes: (0,1), (1,3), (4,1)
+    pf.extend_from_slice(&[0x70, 0x11, 4, 0, 1, 1, 3, 4, 1]);
+    // 3. 0x75 0x79 <mat_list=2> <pc=5> with intentionally out-of-order local_mat_idx for mesh 1
+    pf.extend_from_slice(&[
+        0x75, 0x79, 2, 5, //
+        0, 0, 0, // mesh 0, mat 0 (sky), local 0
+        1, 3, 2, // mesh 1, mat 3 (flower), local 2  (out of order!)
+        1, 1, 0, // mesh 1, mat 1 (bark), local 0
+        1, 2, 1, // mesh 1, mat 2 (leaf), local 1
+        2, 2, 0, // mesh 2, mat 2 (leaf), local 0
+    ]);
+    // 4. PParameterBuffer[0..4] -> PUserFixup #1..#4
+    for pb_idx in 0u8..4 {
+        pf.extend_from_slice(&[0x58, 0x31, pb_idx, 9, 0x48, 0x39, pb_idx + 1]);
+    }
+
+    // Array fixup for PAssetReferenceImport string offsets at field 0x04.
+    let mut af = Vec::new();
+    // Minimal header: list 0, field 0x04, explicit u16/u32 offsets unsupported by brute guess —
+    // extract_asset_strings fallback parses null-terminated `imp_arr` directly in order!
+    af.clear();
+
+    let mut body = Vec::new();
+    for (cid, cnt, objs, arrs) in &list_defs {
+        let mut lh = [0u8; INSTANCE_LIST_HEADER_SIZE];
+        lh[0x00..0x04].copy_from_slice(&cid.to_be_bytes());
+        lh[0x04..0x08].copy_from_slice(&cnt.to_be_bytes());
+        let sz = (objs.len() + arrs.len()) as u32;
+        lh[0x08..0x0c].copy_from_slice(&sz.to_be_bytes());
+        lh[0x0c..0x10].copy_from_slice(&(objs.len() as u32).to_be_bytes());
+        lh[0x10..0x14].copy_from_slice(&(arrs.len() as u32).to_be_bytes());
+        body.extend_from_slice(&lh);
+    }
+    for (_, _, objs, arrs) in &list_defs {
+        body.extend_from_slice(objs);
+        body.extend_from_slice(arrs);
+    }
+    body.extend_from_slice(&uf_data);
+    body.extend_from_slice(&uf_recs);
+    body.extend_from_slice(&pf);
+    body.extend_from_slice(&af);
+    body.extend_from_slice(&vram);
+
+    let mut phyr = vec![0u8; PHYR_HEADER_MIN_SIZE];
+    phyr[0x00..0x04].copy_from_slice(PHYR_MAGIC);
+    phyr[0x04..0x08].copy_from_slice(&(PHYR_HEADER_MIN_SIZE as u32).to_be_bytes());
+    phyr[0x08..0x0c].copy_from_slice(&(ns.len() as u32).to_be_bytes());
+    phyr[0x0c..0x10].copy_from_slice(PHYR_PLATFORM_GCM);
+    phyr[0x10..0x14].copy_from_slice(&(list_defs.len() as u32).to_be_bytes());
+    phyr[0x14..0x18].copy_from_slice(&(af.len() as u32).to_be_bytes());
+    phyr[0x1c..0x20].copy_from_slice(&(pf.len() as u32).to_be_bytes());
+    phyr[0x30..0x34].copy_from_slice(&4u32.to_be_bytes()); // uf_count
+    phyr[0x34..0x38].copy_from_slice(&(uf_data.len() as u32).to_be_bytes());
+    phyr[0x48..0x4c].copy_from_slice(&(vram.len() as u32).to_be_bytes());
+    phyr.extend_from_slice(&ns);
+    phyr.extend_from_slice(&body);
+
+    let mesh = decode_phyre_mesh(&phyr).unwrap();
+    assert_eq!(mesh.submeshes.len(), 5);
+    let resolved: Vec<Option<&str>> = mesh
+        .submeshes
+        .iter()
+        .map(|s| s.resolved_texture_ref.as_deref())
+        .collect();
+    assert_eq!(
+        resolved,
+        vec![
+            Some("stage/sky.dds"),
+            Some("stage/bark.dds"),
+            Some("stage/leaf.dds"),
+            Some("stage/flower.dds"),
+            Some("stage/leaf.dds"),
+        ]
+    );
+}
+
+#[test]
+fn compose_phyre_scene_commands_honors_per_submesh_alpha_modes() {
+    let make_sub = |z: f32, tex: &str, mat_idx: u32| PhyreSubmesh {
+        vertex_count: 3,
+        index_count: 3,
+        positions: vec![[-0.2, 1.0, z], [0.2, 1.0, z], [0.0, 1.4, z]],
+        normals: vec![[0.0, 0.0, 1.0]; 3],
+        uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
+        indices: vec![0, 1, 2],
+        bounds_min: [-0.2, 1.0, z],
+        bounds_max: [0.2, 1.4, z],
+        material_index: mat_idx,
+        matrix_index: -1,
+        skin_bones: Vec::new(),
+        skin_weights: Vec::new(),
+        skin_indices: Vec::new(),
+        resolved_texture_ref: Some(tex.to_string()),
+    };
+    let stage = PhyreMesh {
+        submeshes: vec![
+            make_sub(-3.0, "cloud_near", 0),
+            make_sub(-1.0, "ground", 1),
+            make_sub(-5.0, "cloud_far", 2),
+            make_sub(-2.0, "leaves", 3),
+        ],
+        bounds_min: [-0.2, 1.0, -5.0],
+        bounds_max: [0.2, 1.4, -1.0],
+        texture_refs: Vec::new(),
+        asset_refs: Vec::new(),
+        skeleton: None,
+        nodes: Vec::new(),
+        materials: Vec::new(),
+        import_refs: Vec::new(),
+    };
+    let cam = PhyreCamera {
+        eye: [0.0, 1.2, 5.0],
+        target: [0.0, 1.2, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_y_deg: 35.0,
+        aspect: VIRTUAL_WIDTH / VIRTUAL_HEIGHT,
+        near: 0.05,
+        far: 100.0,
+    };
+    let resolve_tex = |s: &PhyreSubmesh| s.resolved_texture_ref.clone();
+    let resolve_alpha = |s: &PhyreSubmesh| match s.resolved_texture_ref.as_deref() {
+        Some("cloud_near" | "cloud_far") => AlphaMode::AlphaBlend,
+        Some("leaves") => AlphaMode::AlphaTest { threshold: 0.4 },
+        _ => AlphaMode::Opaque,
+    };
+    let part = PhyreScenePart {
+        mesh: &stage,
+        world_mats: None,
+        options: PhyreRenderOptions::stage_opaque(),
+        resolve_texture: &resolve_tex,
+        resolve_alpha_mode: Some(&resolve_alpha),
+    };
+    let cmds = compose_phyre_scene_commands(&[part], &cam);
+    assert_eq!(cmds.len(), 4);
+    let keys: Vec<(String, AlphaMode, bool)> = cmds
+        .iter()
+        .map(|c| match c {
+            DrawCommand::Mesh3d(m) => match &m.texture {
+                crate::compositor::TextureRef::Cached(k) => {
+                    (k.clone(), m.alpha_mode, m.depth_write)
+                }
+                _ => panic!("expected cached texture"),
+            },
+            _ => panic!("expected Mesh3d"),
+        })
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            ("ground".to_string(), AlphaMode::Opaque, true),
+            (
+                "leaves".to_string(),
+                AlphaMode::AlphaTest { threshold: 0.4 },
+                true
+            ),
+            ("cloud_far".to_string(), AlphaMode::AlphaBlend, false),
+            ("cloud_near".to_string(), AlphaMode::AlphaBlend, false),
+        ]
     );
 }
