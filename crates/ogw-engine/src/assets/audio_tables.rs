@@ -8,7 +8,7 @@ use ogw_audio::{
     VolEnvelope,
 };
 use ogw_script::{BtdTopicTable, SeList, YakusokuMapTable};
-use ogw_vfs::{maybe_gunzip, CpkArchive, EngineGeneration, GpdaArchive, MountedVfs};
+use ogw_vfs::{maybe_gunzip, EngineGeneration, GpdaArchive, MountedVfs};
 
 use crate::fingerprint::Result;
 
@@ -437,6 +437,8 @@ impl SceneAssetResolver {
             "PSP_GAME/USRDIR/BGM.acb",
             "PSP_GAME/USRDIR/BGM.AWB",
             cue_name,
+            &self.acb_cue_cache,
+            &self.bank_index_cache,
         )
     }
 
@@ -451,6 +453,8 @@ impl SceneAssetResolver {
             "PSP_GAME/USRDIR/VOICE.acb",
             "PSP_GAME/USRDIR/VOICE.AWB",
             cue_name,
+            &self.acb_cue_cache,
+            &self.bank_index_cache,
         )
     }
 
@@ -460,19 +464,17 @@ impl SceneAssetResolver {
         vfs: &mut MountedVfs,
         se_id: u32,
     ) -> Result<Option<ResolvedAudioHeader>> {
-        if !vfs.umd().exists("PSP_GAME/USRDIR/SE.CPK") {
-            return Ok(None);
-        }
-        let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/SE.CPK")?;
-        let cpk = CpkArchive::parse(&cpk_bytes)?;
-        let Some(entry) = cpk.find_by_id(se_id) else {
+        let Some(cpk) = self.open_cached_cpk(vfs, "PSP_GAME/USRDIR/SE.CPK")? else {
             return Ok(None);
         };
-        let raw = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
+        let Some(entry) = cpk.find_by_id(se_id).cloned() else {
+            return Ok(None);
+        };
+        let raw = self.read_cpk_entry_decompressed(vfs, &cpk, "PSP_GAME/USRDIR/SE.CPK", &entry)?;
         let info = inspect_audio(&raw)?;
         Ok(Some(ResolvedAudioHeader {
             bank_path: "PSP_GAME/USRDIR/SE.CPK".to_string(),
-            track_label: entry.file_name.clone(),
+            track_label: entry.file_name,
             info,
         }))
     }
@@ -483,19 +485,17 @@ impl SceneAssetResolver {
         vfs: &mut MountedVfs,
         se_id: u32,
     ) -> Result<Option<ResolvedAudioTrack>> {
-        if !vfs.umd().exists("PSP_GAME/USRDIR/SE.CPK") {
-            return Ok(None);
-        }
-        let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/SE.CPK")?;
-        let cpk = CpkArchive::parse(&cpk_bytes)?;
-        let Some(entry) = cpk.find_by_id(se_id) else {
+        let Some(cpk) = self.open_cached_cpk(vfs, "PSP_GAME/USRDIR/SE.CPK")? else {
             return Ok(None);
         };
-        let raw = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
+        let Some(entry) = cpk.find_by_id(se_id).cloned() else {
+            return Ok(None);
+        };
+        let raw = self.read_cpk_entry_decompressed(vfs, &cpk, "PSP_GAME/USRDIR/SE.CPK", &entry)?;
         let decoded = decode_audio(&raw)?;
         Ok(Some(ResolvedAudioTrack {
             bank_path: "PSP_GAME/USRDIR/SE.CPK".to_string(),
-            track_label: entry.file_name.clone(),
+            track_label: entry.file_name,
             decoded,
         }))
     }
@@ -506,24 +506,24 @@ impl SceneAssetResolver {
         vfs: &mut MountedVfs,
         name: &str,
     ) -> Result<Option<ResolvedAudioTrack>> {
-        if !vfs.umd().exists("PSP_GAME/USRDIR/STRM.cpk") {
+        let Some(cpk) = self.open_cached_cpk(vfs, "PSP_GAME/USRDIR/STRM.cpk")? else {
             return Ok(None);
-        }
-        let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/STRM.cpk")?;
-        let cpk = CpkArchive::parse(&cpk_bytes)?;
+        };
         let clean = name.trim();
         let entry = cpk
             .find(clean)
             .or_else(|| cpk.find(&format!("{clean}.adx")))
-            .or_else(|| cpk.find(&format!("{clean}.hca")));
+            .or_else(|| cpk.find(&format!("{clean}.hca")))
+            .cloned();
         let Some(entry) = entry else {
             return Ok(None);
         };
-        let raw = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
+        let raw =
+            self.read_cpk_entry_decompressed(vfs, &cpk, "PSP_GAME/USRDIR/STRM.cpk", &entry)?;
         let decoded = decode_audio(&raw)?;
         Ok(Some(ResolvedAudioTrack {
             bank_path: "PSP_GAME/USRDIR/STRM.cpk".to_string(),
-            track_label: entry.file_name.clone(),
+            track_label: entry.file_name,
             decoded,
         }))
     }
@@ -534,15 +534,14 @@ impl SceneAssetResolver {
         vfs: &mut MountedVfs,
         id: usize,
     ) -> Result<Option<ResolvedAudioTrack>> {
-        if !vfs.umd().exists("PSP_GAME/USRDIR/DATA.cpk") {
-            return Ok(None);
-        }
-        let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/DATA.cpk")?;
-        let cpk = CpkArchive::parse(&cpk_bytes)?;
-        let Some(entry) = cpk.find("systemSE.awb") else {
+        let Some(cpk) = self.open_cached_cpk(vfs, "PSP_GAME/USRDIR/DATA.cpk")? else {
             return Ok(None);
         };
-        let awb_bytes = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
+        let Some(entry) = cpk.find("systemSE.awb").cloned() else {
+            return Ok(None);
+        };
+        let awb_bytes =
+            self.read_cpk_entry_decompressed(vfs, &cpk, "PSP_GAME/USRDIR/DATA.cpk", &entry)?;
         let mut awb = AwbReader::open(std::io::Cursor::new(&awb_bytes))?;
         let Some(idx) = resolve_awb_index(&awb, id) else {
             return Ok(None);
@@ -849,27 +848,36 @@ fn decode_acb_awb_cue(
     acb_path: &str,
     awb_path: &str,
     cue_name: &str,
+    acb_cache: &Mutex<HashMap<String, Arc<AcbCueTable>>>,
+    bank_index_cache: &Mutex<HashMap<String, Arc<CachedBankIndex>>>,
 ) -> Result<Option<ResolvedAudioTrack>> {
-    if !vfs.umd().exists(acb_path) || !vfs.umd().exists(awb_path) {
+    if !vfs.umd().exists(awb_path) {
         return Ok(None);
     }
-    let acb_bytes = vfs.umd_mut().read_file(acb_path)?;
-    let acb = AcbCueTable::parse(&acb_bytes)?;
-    let Some(awb_id) = acb.awb_id_for_name(cue_name.trim()) else {
+    let acb_key = acb_path.replace('\\', "/").to_ascii_lowercase();
+    let cached_acb = acb_cache.lock().ok().and_then(|g| g.get(&acb_key).cloned());
+    let acb = if let Some(acb) = cached_acb {
+        acb
+    } else {
+        if !vfs.umd().exists(acb_path) {
+            return Ok(None);
+        }
+        let acb_bytes = vfs.umd_mut().read_file(acb_path)?;
+        let parsed = Arc::new(AcbCueTable::parse(&acb_bytes)?);
+        if let Ok(mut guard) = acb_cache.lock() {
+            guard.insert(acb_key, Arc::clone(&parsed));
+        }
+        parsed
+    };
+    let label = cue_name.trim();
+    let Some(awb_id) = acb.awb_id_for_name(label) else {
         return Ok(None);
     };
-    let reader = vfs.open_umd_reader(awb_path)?;
-    let mut awb = AwbReader::open(reader)?;
-    let Some(entry_idx) = resolve_awb_index(&awb, awb_id as usize) else {
-        return Ok(None);
+    let bank = AudioBankRef {
+        umd_path: awb_path.to_string(),
+        is_afs: false,
     };
-    let raw = awb.read_entry(entry_idx)?;
-    let decoded = decode_audio(&raw)?;
-    Ok(Some(ResolvedAudioTrack {
-        bank_path: awb_path.to_string(),
-        track_label: cue_name.trim().to_string(),
-        decoded,
-    }))
+    decode_bank_entry_cached(vfs, &bank, awb_id as usize, Some(label), bank_index_cache)
 }
 
 fn load_cached_bank_index(

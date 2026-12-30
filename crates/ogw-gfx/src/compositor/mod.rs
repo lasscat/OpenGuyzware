@@ -6,13 +6,19 @@ mod shaders;
 mod tests;
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
-use draw::{build_indexed_batches, build_render_steps, RenderStep};
+use draw::build_indexed_batches;
+#[cfg(test)]
+use draw::build_render_steps;
+use draw::RenderStep;
 pub use pipelines::calculate_mip_levels;
-use pipelines::create_gpu_texture;
+use pipelines::{create_gpu_texture, record_mipgen_passes};
+use post_effects::ThumbnailReadbackCache;
+use shaders::CompositorVertex;
 pub use shaders::PostEffectUniforms;
 
 /// Original PSP virtual viewport width (`480` logical pixels).
@@ -661,11 +667,12 @@ struct DepthAttachment {
 }
 
 struct GpuTextureEntry {
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     repeat_bind_group: wgpu::BindGroup,
     width: u32,
     height: u32,
+    mip_level_count: u32,
 }
 
 struct OffscreenSceneTarget {
@@ -699,6 +706,8 @@ pub struct SceneCompositor {
     post_bgl: wgpu::BindGroupLayout,
     post_uniform_buf: wgpu::Buffer,
     post_bind_group: Option<wgpu::BindGroup>,
+    scene_copy_bind_group: Option<wgpu::BindGroup>,
+    last_post_effect_uniforms: Option<PostEffectUniforms>,
     scene_rt: Option<OffscreenSceneTarget>,
     prev_scene_rt: Option<OffscreenSceneTarget>,
     group_rt: Option<OffscreenSceneTarget>,
@@ -711,14 +720,27 @@ pub struct SceneCompositor {
     white_tex: GpuTextureEntry,
     glyph_tex: GpuTextureEntry,
     cached_textures: HashMap<String, GpuTextureEntry>,
+    pending_mipgen: Vec<String>,
     vertex_buffer: wgpu::Buffer,
     vertex_capacity: usize,
     index_buffer: wgpu::Buffer,
     index_capacity: usize,
+    scratch_vertices: Vec<CompositorVertex>,
+    scratch_indices: Vec<u32>,
+    scratch_steps: Vec<RenderStep>,
+    scratch_ui_steps: Vec<RenderStep>,
+    thumb_cache: Mutex<ThumbnailReadbackCache>,
 }
 
 impl SceneCompositor {
+    /// Returns `true` if a texture with `key` is currently cached on the GPU.
+    pub fn has_texture(&self, key: &str) -> bool {
+        self.cached_textures.contains_key(key)
+    }
+
     /// Uploads a named RGBA8888 texture (e.g. a decoded GIM) into the GPU cache if not already present.
+    /// Mipmap generation (for textures with `width >= 256 || height >= 256`) is queued and flushed
+    /// in a single batched `CommandEncoder` submission before rendering.
     pub fn ensure_texture(
         &mut self,
         device: &wgpu::Device,
@@ -744,7 +766,47 @@ impl SceneCompositor {
             wgpu::TextureFormat::Rgba8UnormSrgb,
             Some(&self.mip_blit_pipeline),
         );
-        self.cached_textures.insert(key.to_string(), entry);
+        let needs_mipgen = entry.mip_level_count > 1;
+        let owned_key = key.to_string();
+        if needs_mipgen {
+            self.pending_mipgen.push(owned_key.clone());
+        }
+        self.cached_textures.insert(owned_key, entry);
+    }
+
+    /// Flushes all queued GPU mipmap generation passes in a single `CommandEncoder` submission.
+    pub fn flush_pending_mipmaps(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.pending_mipgen.is_empty() {
+            return;
+        }
+        let keys = std::mem::take(&mut self.pending_mipgen);
+        let mut encoder: Option<wgpu::CommandEncoder> = None;
+        for key in keys {
+            let Some(entry) = self.cached_textures.get(&key) else {
+                continue;
+            };
+            if entry.mip_level_count <= 1 {
+                continue;
+            }
+            let enc = encoder.get_or_insert_with(|| {
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("ogw-gfx-mipgen-batched-encoder"),
+                })
+            });
+            record_mipgen_passes(
+                device,
+                enc,
+                &self.bind_group_layout,
+                &self.sampler_linear,
+                &self.mip_blit_pipeline,
+                &entry.texture,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                entry.mip_level_count,
+            );
+        }
+        if let Some(enc) = encoder {
+            queue.submit(Some(enc.finish()));
+        }
     }
 
     /// Uploads or updates a named RGBA8888 texture in-place (for dynamic video frames without reallocating).
@@ -763,7 +825,7 @@ impl SceneCompositor {
             if existing.width == w && existing.height == h {
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
-                        texture: &existing._texture,
+                        texture: &existing.texture,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
@@ -780,9 +842,15 @@ impl SceneCompositor {
                         depth_or_array_layers: 1,
                     },
                 );
+                if existing.texture.mip_level_count() > 1
+                    && !self.pending_mipgen.iter().any(|k| k == key)
+                {
+                    self.pending_mipgen.push(key.to_string());
+                }
                 return;
             }
         }
+        self.pending_mipgen.retain(|k| k != key);
         let entry = create_gpu_texture(
             device,
             queue,
@@ -799,16 +867,28 @@ impl SceneCompositor {
         self.cached_textures.insert(key.to_string(), entry);
     }
 
+    /// Evicts cached textures whose keys start with `prefix` without clearing unrelated scene
+    /// textures or offscreen render targets.
+    pub fn remove_textures_with_prefix(&mut self, prefix: &str) {
+        self.cached_textures.retain(|k, _| !k.starts_with(prefix));
+        self.pending_mipgen.retain(|k| !k.starts_with(prefix));
+    }
+
     /// Drops all cached scene textures and transition render targets
     /// (e.g. when switching games, discs, or scripts).
     pub fn clear_texture_cache(&mut self) {
         self.cached_textures.clear();
+        self.pending_mipgen.clear();
         self.post_bind_group = None;
+        self.scene_copy_bind_group = None;
+        self.last_post_effect_uniforms = None;
         self.scene_rt = None;
         self.prev_scene_rt = None;
         self.group_rt = None;
         self.group_bind_group = None;
         self.has_rendered_scene_rt = false;
+        *self.thumb_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            ThumbnailReadbackCache::default();
     }
 
     /// Uploads or updates the dynamic HiDPI glyph atlas texture.
@@ -820,23 +900,51 @@ impl SceneCompositor {
         height: u32,
         rgba: &[u8],
     ) {
+        self.update_glyph_atlas_region(device, queue, width, height, rgba, Some((0, height)));
+    }
+
+    /// Uploads only the dirty vertical row range `(y_min, y_max)` (inclusive start, exclusive end)
+    /// of the dynamic HiDPI glyph atlas texture when the atlas dimensions are unchanged.
+    pub fn update_glyph_atlas_region(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        dirty_y_range: Option<(u32, u32)>,
+    ) {
         if self.glyph_tex.width == width && self.glyph_tex.height == height {
+            let Some((y_min, y_max)) = dirty_y_range else {
+                return;
+            };
+            let y0 = y_min.min(height);
+            let y1 = y_max.min(height);
+            if y1 <= y0 {
+                return;
+            }
+            let row_bytes = 4 * width;
+            let start = (y0 as usize).saturating_mul(row_bytes as usize);
+            let end = (y1 as usize).saturating_mul(row_bytes as usize);
+            if end > rgba.len() {
+                return;
+            }
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &self.glyph_tex._texture,
+                    texture: &self.glyph_tex.texture,
                     mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
+                    origin: wgpu::Origin3d { x: 0, y: y0, z: 0 },
                     aspect: wgpu::TextureAspect::All,
                 },
-                rgba,
+                &rgba[start..end],
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(4 * width),
-                    rows_per_image: Some(height),
+                    bytes_per_row: Some(row_bytes),
+                    rows_per_image: Some(y1 - y0),
                 },
                 wgpu::Extent3d {
                     width,
-                    height,
+                    height: y1 - y0,
                     depth_or_array_layers: 1,
                 },
             );

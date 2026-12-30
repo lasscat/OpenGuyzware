@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use ogw_script::{DialogueLine, TextSegment};
@@ -294,7 +295,9 @@ pub struct GlyphAtlas {
     cursor_y: u32,
     shelf_h: u32,
     cache: HashMap<GlyphCacheKey, CachedGlyph>,
+    advance_cache: Mutex<HashMap<(char, u32), f32>>,
     dirty: bool,
+    dirty_y_range: Option<(u32, u32)>,
     pending_reset: bool,
 }
 
@@ -309,7 +312,9 @@ impl GlyphAtlas {
             cursor_y: ATLAS_PAD,
             shelf_h: 0,
             cache: HashMap::new(),
+            advance_cache: Mutex::new(HashMap::new()),
             dirty: true,
+            dirty_y_range: Some((0, ATLAS_SIZE)),
             pending_reset: false,
         }
     }
@@ -322,6 +327,10 @@ impl GlyphAtlas {
     /// shelf packer and marking the GPU atlas dirty for upload on the next frame.
     pub fn set_font(&mut self, font: JapaneseFont) {
         self.font = font;
+        self.advance_cache
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.reset_atlas();
     }
 
@@ -337,13 +346,25 @@ impl GlyphAtlas {
         self.dirty
     }
 
+    /// Returns the dirty vertical row range `(y_min, y_max)` (inclusive start, exclusive end)
+    /// modified since the last upload, or `None` when the atlas is clean.
+    pub fn dirty_y_range(&self) -> Option<(u32, u32)> {
+        self.dirty_y_range
+    }
+
     /// Marks the atlas as uploaded. If a mid-frame overflow was deferred to avoid invalidating
     /// live quad UVs, resets the shelf packer now so the next frame repacks cleanly.
     pub fn clear_dirty(&mut self) {
         self.dirty = false;
+        self.dirty_y_range = None;
         if self.pending_reset {
             self.reset_atlas();
         }
+    }
+
+    /// Alias for [`Self::clear_dirty`] clearing the dirty flag and dirty row range.
+    pub fn mark_clean(&mut self) {
+        self.clear_dirty();
     }
 
     /// Explicitly begins a new frame, applying any deferred atlas reset before new quads are built.
@@ -361,6 +382,7 @@ impl GlyphAtlas {
         self.shelf_h = 0;
         self.cache.clear();
         self.dirty = true;
+        self.dirty_y_range = Some((0, self.height));
         self.pending_reset = false;
     }
 
@@ -412,15 +434,26 @@ impl GlyphAtlas {
         self.cursor_x += r.width + ATLAS_PAD;
         self.shelf_h = self.shelf_h.max(r.height);
 
-        for gy in 0..r.height {
-            for gx in 0..r.width {
-                let a = r.alpha[(gy * r.width + gx) as usize];
-                let dst_idx = (((dst_y + gy) * self.width + (dst_x + gx)) * 4) as usize;
-                self.rgba[dst_idx] = 255;
-                self.rgba[dst_idx + 1] = 255;
-                self.rgba[dst_idx + 2] = 255;
-                self.rgba[dst_idx + 3] = a;
+        let row_stride = self.width as usize * 4;
+        for gy in 0..r.height as usize {
+            let src_off = gy * r.width as usize;
+            let dst_off = (dst_y as usize + gy) * row_stride + dst_x as usize * 4;
+            for gx in 0..r.width as usize {
+                let a = r.alpha[src_off + gx];
+                let p = dst_off + gx * 4;
+                self.rgba[p] = 255;
+                self.rgba[p + 1] = 255;
+                self.rgba[p + 2] = 255;
+                self.rgba[p + 3] = a;
             }
+        }
+        let y0 = dst_y.min(self.height);
+        let y1 = dst_y.saturating_add(r.height).min(self.height);
+        if y1 > y0 {
+            self.dirty_y_range = Some(match self.dirty_y_range {
+                Some((min_y, max_y)) => (min_y.min(y0), max_y.max(y1)),
+                None => (y0, y1),
+            });
         }
         self.dirty = true;
 
@@ -447,9 +480,10 @@ impl GlyphAtlas {
     pub fn measure_plain_width(&self, text: &str, virtual_size: f32, viewport_scale: f32) -> f32 {
         let scale = viewport_scale.max(0.5);
         let px_size = virtual_size * scale;
+        let mut cache = self.advance_cache.lock().unwrap_or_else(|e| e.into_inner());
         let total_px: f32 = text
             .chars()
-            .map(|ch| self.font.advance_px(ch, px_size))
+            .map(|ch| cached_advance_with(&self.font, &mut cache, ch, px_size))
             .sum();
         total_px / scale
     }
@@ -468,8 +502,8 @@ impl GlyphAtlas {
         }
         let scale = viewport_scale.max(0.5);
         let px_size = virtual_size * scale;
-        let advance = |ch: char| self.font.advance_px(ch, px_size) / scale;
-        let ellipsis_w = advance('…');
+        let mut cache = self.advance_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let ellipsis_w = cached_advance_with(&self.font, &mut cache, '…', px_size) / scale;
         let mut remaining = max_width;
         let mut end = 0usize;
         for (i, ch) in text.char_indices() {
@@ -479,7 +513,7 @@ impl GlyphAtlas {
                 }
                 return format!("{}…", &text[..end]);
             }
-            let adv = advance(ch);
+            let adv = cached_advance_with(&self.font, &mut cache, ch, px_size) / scale;
             remaining -= adv;
             if remaining < 0.0 {
                 return if max_width >= ellipsis_w {
@@ -660,6 +694,10 @@ impl GlyphAtlas {
         let mut units: Vec<LayoutUnit<'_>> = Vec::new();
         let mut active_color = base_color;
         let mut next_idx = 0usize;
+        let adv_cache = self
+            .advance_cache
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
 
         for seg in &line.segments {
             match seg {
@@ -670,7 +708,9 @@ impl GlyphAtlas {
                     }
                 }
                 TextSegment::Text(text) => {
-                    self.push_units_for_run(
+                    push_units_for_run_cached(
+                        &self.font,
+                        adv_cache,
                         &mut units,
                         text,
                         base_px,
@@ -681,7 +721,9 @@ impl GlyphAtlas {
                     );
                 }
                 TextSegment::Tag { content, .. } => {
-                    self.push_units_for_run(
+                    push_units_for_run_cached(
+                        &self.font,
+                        adv_cache,
                         &mut units,
                         content,
                         base_px,
@@ -694,12 +736,12 @@ impl GlyphAtlas {
                 TextSegment::Ruby { base, reading } => {
                     let base_w: f32 = base
                         .chars()
-                        .map(|c| self.font.advance_px(c, base_px) / scale)
+                        .map(|c| cached_advance_with(&self.font, adv_cache, c, base_px) / scale)
                         .sum();
                     let read_w: f32 = if options.show_ruby {
                         reading
                             .chars()
-                            .map(|c| self.font.advance_px(c, ruby_px) / scale)
+                            .map(|c| cached_advance_with(&self.font, adv_cache, c, ruby_px) / scale)
                             .sum()
                     } else {
                         0.0
@@ -878,55 +920,6 @@ impl GlyphAtlas {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn push_units_for_run<'a>(
-        &self,
-        out: &mut Vec<LayoutUnit<'a>>,
-        text: &'a str,
-        base_px: f32,
-        scale: f32,
-        color: [f32; 4],
-        shadow_mul: f32,
-        next_idx: &mut usize,
-    ) {
-        for atom in tokenize_wrap_atoms(text) {
-            match atom {
-                WrapAtom::Space(ch) => {
-                    let width = self.font.advance_px(ch, base_px) / scale;
-                    out.push(LayoutUnit::Space { width });
-                    *next_idx += 1;
-                }
-                WrapAtom::Word(word) => {
-                    let width: f32 = word
-                        .chars()
-                        .map(|c| self.font.advance_px(c, base_px) / scale)
-                        .sum();
-                    let start_idx = *next_idx;
-                    *next_idx += word.chars().count();
-                    out.push(LayoutUnit::Word {
-                        text: word,
-                        width,
-                        color,
-                        shadow_mul,
-                        start_idx,
-                    });
-                }
-                WrapAtom::CjkChar(ch) => {
-                    let width = self.font.advance_px(ch, base_px) / scale;
-                    let idx = *next_idx;
-                    *next_idx += 1;
-                    out.push(LayoutUnit::CjkChar {
-                        ch,
-                        width,
-                        color,
-                        shadow_mul,
-                        idx,
-                    });
-                }
-            }
-        }
-    }
-
     /// Computes wrapped plain-text lines using hybrid Latin word-boundary wrapping, CJK character
     /// wrapping, and Japanese kinsoku shori rules. Useful for multi-line UI cards and layout checks.
     pub fn wrap_lines(
@@ -940,12 +933,21 @@ impl GlyphAtlas {
         let px_size = virtual_size * scale;
         let max_w = max_width.max(virtual_size);
         let mut out_lines = Vec::new();
+        let mut adv_cache = self.advance_cache.lock().unwrap_or_else(|e| e.into_inner());
 
         for raw_line in text.split('\n') {
             let mut units = Vec::new();
             let mut idx = 0usize;
-            self.push_units_for_run(
-                &mut units, raw_line, px_size, scale, [1.0; 4], 0.75, &mut idx,
+            push_units_for_run_cached(
+                &self.font,
+                &mut adv_cache,
+                &mut units,
+                raw_line,
+                px_size,
+                scale,
+                [1.0; 4],
+                0.75,
+                &mut idx,
             );
             let wrapped = wrap_layout_units(&units, max_w);
             for line in wrapped {
@@ -966,6 +968,72 @@ impl GlyphAtlas {
             out_lines.push(String::new());
         }
         out_lines
+    }
+}
+
+#[inline]
+fn cached_advance_with(
+    font: &JapaneseFont,
+    cache: &mut HashMap<(char, u32), f32>,
+    ch: char,
+    px_size: f32,
+) -> f32 {
+    let key = (ch, (px_size.max(1.0) * 2.0).round() as u32);
+    if let Some(&adv) = cache.get(&key) {
+        return adv;
+    }
+    let adv = font.advance_px(ch, px_size);
+    cache.insert(key, adv);
+    adv
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_units_for_run_cached<'a>(
+    font: &JapaneseFont,
+    adv_cache: &mut HashMap<(char, u32), f32>,
+    out: &mut Vec<LayoutUnit<'a>>,
+    text: &'a str,
+    base_px: f32,
+    scale: f32,
+    color: [f32; 4],
+    shadow_mul: f32,
+    next_idx: &mut usize,
+) {
+    for atom in tokenize_wrap_atoms(text) {
+        match atom {
+            WrapAtom::Space(ch) => {
+                let width = cached_advance_with(font, adv_cache, ch, base_px) / scale;
+                out.push(LayoutUnit::Space { width });
+                *next_idx += 1;
+            }
+            WrapAtom::Word(word) => {
+                let width: f32 = word
+                    .chars()
+                    .map(|c| cached_advance_with(font, adv_cache, c, base_px) / scale)
+                    .sum();
+                let start_idx = *next_idx;
+                *next_idx += word.chars().count();
+                out.push(LayoutUnit::Word {
+                    text: word,
+                    width,
+                    color,
+                    shadow_mul,
+                    start_idx,
+                });
+            }
+            WrapAtom::CjkChar(ch) => {
+                let width = cached_advance_with(font, adv_cache, ch, base_px) / scale;
+                let idx = *next_idx;
+                *next_idx += 1;
+                out.push(LayoutUnit::CjkChar {
+                    ch,
+                    width,
+                    color,
+                    shadow_mul,
+                    idx,
+                });
+            }
+        }
     }
 }
 
@@ -1068,43 +1136,45 @@ fn wrap_layout_units<'a>(units: &[LayoutUnit<'a>], max_width: f32) -> Vec<Vec<La
 
     // Split by explicit LineBreak first so kinsoku never merges across forced newlines.
     for para in units.split(|u| matches!(u, LayoutUnit::LineBreak)) {
-        // Build kinsoku-atomic clusters:
+        // Build kinsoku-atomic index ranges into `para` without per-character Vec allocations:
         // - no-end opening brackets attach to the following unit
         // - no-start closing punctuation attaches to the preceding cluster
-        let mut clusters: Vec<Vec<LayoutUnit<'a>>> = Vec::new();
+        let mut clusters: Vec<(usize, usize)> = Vec::new();
         let mut i = 0usize;
         while i < para.len() {
-            let mut cluster = vec![para[i]];
+            let start = i;
+            let mut end = i + 1;
             // Consume any run of opening brackets so they stay attached to the following unit.
-            while matches!(cluster.last(), Some(u) if u.is_no_end()) && i + 1 < para.len() {
+            while para[end - 1].is_no_end() && i + 1 < para.len() {
                 if matches!(para[i + 1], LayoutUnit::Space { .. }) {
                     break;
                 }
                 i += 1;
-                cluster.push(para[i]);
+                end = i + 1;
             }
             // Attach any immediately following line-start-prohibited punctuation.
             while i + 1 < para.len() && para[i + 1].is_no_start() {
                 i += 1;
-                cluster.push(para[i]);
+                end = i + 1;
             }
             // If this cluster itself starts with no-start punctuation and we have a preceding
             // non-space cluster, merge it onto the preceding cluster.
-            if cluster.first().is_some_and(LayoutUnit::is_no_start)
-                && clusters
-                    .last()
-                    .is_some_and(|prev| !matches!(prev.last(), Some(LayoutUnit::Space { .. })))
+            if para[start].is_no_start()
+                && clusters.last().is_some_and(|&(_, prev_end)| {
+                    !matches!(para[prev_end - 1], LayoutUnit::Space { .. })
+                })
             {
                 if let Some(prev) = clusters.last_mut() {
-                    prev.extend(cluster);
+                    prev.1 = end;
                 }
             } else {
-                clusters.push(cluster);
+                clusters.push((start, end));
             }
             i += 1;
         }
 
-        for cluster in clusters {
+        for (c_start, c_end) in clusters {
+            let cluster = &para[c_start..c_end];
             let is_space_cluster =
                 cluster.len() == 1 && matches!(cluster[0], LayoutUnit::Space { .. });
             if is_space_cluster {
@@ -1125,12 +1195,12 @@ fn wrap_layout_units<'a>(units: &[LayoutUnit<'a>], max_width: f32) -> Vec<Vec<La
                 if !current_line.is_empty() && cur_w + cluster_w > max_width {
                     flush_line(&mut lines, &mut current_line, &mut cur_w);
                 }
-                current_line.extend(cluster);
+                current_line.extend_from_slice(cluster);
                 cur_w += cluster_w;
             } else {
                 // Single cluster (e.g. very long URL/word or punctuation run) exceeds max_width:
                 // wrap cleanly within it so text never overflows horizontally.
-                for unit in cluster {
+                for &unit in cluster {
                     match unit {
                         LayoutUnit::Word {
                             text,
@@ -1755,5 +1825,59 @@ mod tests {
             let mincho = system_japanese_font_candidates_for_style(FontStylePreference::Mincho);
             assert!(mincho[0].to_string_lossy().contains("ヒラギノ明朝"));
         }
+    }
+
+    #[test]
+    fn dirty_y_range_tracks_single_multiple_reset_and_mark_clean() {
+        let mut atlas = GlyphAtlas::new(JapaneseFont::fallback());
+        assert_eq!(atlas.dirty_y_range(), Some((0, ATLAS_SIZE)));
+        atlas.mark_clean();
+        assert!(!atlas.is_dirty());
+        assert_eq!(atlas.dirty_y_range(), None);
+
+        let g1 = atlas.get_or_rasterize('A', 20.0);
+        assert!(g1.height > 0.0);
+        let r1 = atlas
+            .dirty_y_range()
+            .expect("dirty range after first glyph");
+        assert!(r1.0 < r1.1 && r1.1 <= ATLAS_SIZE);
+        assert_eq!(r1.0, ATLAS_PAD);
+        assert_eq!(r1.1, ATLAS_PAD + g1.height as u32);
+
+        // Rasterize a taller glyph so dirty_y_range expands downward without resetting r1.0.
+        let g2 = atlas.get_or_rasterize('B', 48.0);
+        let r2 = atlas
+            .dirty_y_range()
+            .expect("dirty range after second glyph");
+        assert_eq!(r2.0, r1.0);
+        assert!(r2.1 >= r1.1 && r2.1 <= ATLAS_SIZE);
+        assert!(r2.1 >= ATLAS_PAD + g2.height as u32);
+
+        // Resetting the atlas marks the entire vertical span dirty.
+        atlas.reset_atlas();
+        assert!(atlas.is_dirty());
+        assert_eq!(atlas.dirty_y_range(), Some((0, ATLAS_SIZE)));
+
+        // mark_clean clears both dirty flag and dirty_y_range.
+        atlas.mark_clean();
+        assert!(!atlas.is_dirty());
+        assert_eq!(atlas.dirty_y_range(), None);
+    }
+
+    #[test]
+    fn advance_cache_matches_font_advance_and_resets_on_set_font() {
+        let atlas = GlyphAtlas::new(JapaneseFont::fallback());
+        let w1 = atlas.measure_plain_width("Hello 桐乃", 12.0, 2.0);
+        let w2 = atlas.measure_plain_width("Hello 桐乃", 12.0, 2.0);
+        assert!((w1 - w2).abs() < 1e-6);
+        assert!(w1 > 0.0);
+        {
+            let cache = atlas.advance_cache.lock().unwrap();
+            assert!(!cache.is_empty());
+        }
+
+        let mut atlas = atlas;
+        atlas.set_font(JapaneseFont::fallback());
+        assert!(atlas.advance_cache.lock().unwrap().is_empty());
     }
 }

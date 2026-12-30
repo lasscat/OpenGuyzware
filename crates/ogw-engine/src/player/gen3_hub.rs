@@ -41,13 +41,39 @@ pub(super) enum Gen3HubPane {
     Sns,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(super) struct Gen3HubUiState {
     pub(super) pane: Gen3HubPane,
     pub(super) event_selected: usize,
     pub(super) sns_selected: usize,
     pub(super) reply_selected: usize,
     pub(super) last_reply_preview: Option<(String, String)>,
+    pub(super) cached_route_idx: Option<usize>,
+    pub(super) cached_events: Vec<Gen3HubEventItem>,
+    pub(super) cached_threads: Vec<Gen3HubSnsThread>,
+    pub(super) cache_dirty: bool,
+}
+
+impl Default for Gen3HubUiState {
+    fn default() -> Self {
+        Self {
+            pane: Gen3HubPane::default(),
+            event_selected: 0,
+            sns_selected: 0,
+            reply_selected: 0,
+            last_reply_preview: None,
+            cached_route_idx: None,
+            cached_events: Vec::new(),
+            cached_threads: Vec::new(),
+            cache_dirty: true,
+        }
+    }
+}
+
+impl Gen3HubUiState {
+    pub(super) fn invalidate_cache(&mut self) {
+        self.cache_dirty = true;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -288,6 +314,7 @@ impl VnPlayerCore {
         self.gen3_hub_ui.sns_selected = 0;
         self.gen3_hub_ui.reply_selected = 0;
         self.gen3_hub_ui.last_reply_preview = None;
+        self.gen3_hub_ui.invalidate_cache();
         self.overlay_mode = PlayerOverlayMode::Gen3Hub;
         self.persist_system_save();
         if is_new_completion && is_gen3_mini_event_stem(&finished_up) {
@@ -479,6 +506,18 @@ impl VnPlayerCore {
             }
         }
         out
+    }
+
+    pub(super) fn ensure_gen3_hub_cache(&mut self, route_idx: usize) {
+        if !self.gen3_hub_ui.cache_dirty && self.gen3_hub_ui.cached_route_idx == Some(route_idx) {
+            return;
+        }
+        let events = self.build_gen3_hub_events(route_idx);
+        let threads = self.build_gen3_hub_sns_threads(route_idx);
+        self.gen3_hub_ui.cached_route_idx = Some(route_idx);
+        self.gen3_hub_ui.cached_events = events;
+        self.gen3_hub_ui.cached_threads = threads;
+        self.gen3_hub_ui.cache_dirty = false;
     }
 
     pub(super) fn build_gen3_hub_sns_threads(&self, route_idx: usize) -> Vec<Gen3HubSnsThread> {
@@ -730,6 +769,7 @@ impl VnPlayerCore {
             .progression
             .replied_sns_threads
             .insert(thread.thread_id.clone(), choice);
+        self.gen3_hub_ui.invalidate_cache();
         self.gen3_hub_ui.last_reply_preview = Some((thread.speaker.clone(), reply_text));
         self.notify(format!(
             "SNS Reply: P1={p1} P2={p2} P3={p3} Views={}k",
@@ -780,16 +820,23 @@ impl VnPlayerCore {
         self.ensure_gen3_catalogs_loaded();
         let route_idx = self.resolve_gen3_route_index().unwrap_or(0);
         let (hero_name, _, param_names) = HEROINE_ROUTES[route_idx.min(4)];
-        let events = self.build_gen3_hub_events(route_idx);
-        let threads = self.build_gen3_hub_sns_threads(route_idx);
-        if !events.is_empty() && self.gen3_hub_ui.event_selected >= events.len() {
+        self.ensure_gen3_hub_cache(route_idx);
+        if !self.gen3_hub_ui.cached_events.is_empty()
+            && self.gen3_hub_ui.event_selected >= self.gen3_hub_ui.cached_events.len()
+        {
             self.gen3_hub_ui.event_selected = 0;
         }
-        if !threads.is_empty() && self.gen3_hub_ui.sns_selected >= threads.len() {
+        if !self.gen3_hub_ui.cached_threads.is_empty()
+            && self.gen3_hub_ui.sns_selected >= self.gen3_hub_ui.cached_threads.len()
+        {
             self.gen3_hub_ui.sns_selected = 0;
         }
+        let events = &self.gen3_hub_ui.cached_events;
+        let threads = &self.gen3_hub_ui.cached_threads;
 
-        let prog = self.runtime.state().gen3.progression.clone();
+        let prog_year = self.runtime.state().gen3.progression.year;
+        let prog_month = self.runtime.state().gen3.progression.month;
+        let prog_day = self.runtime.state().gen3.progression.day;
         let p1 = self.runtime.vm().get_var(VarScope::Local, 500);
         let p2 = self.runtime.vm().get_var(VarScope::Local, 501);
         let p3 = self.runtime.vm().get_var(VarScope::Local, 502);
@@ -817,9 +864,9 @@ impl VnPlayerCore {
         let date_str = format!(
             "{} Route  •  {:04}/{:02}/{:02}  •  Views: {}  •  Fav: {}",
             hero_name,
-            prog.year.max(2013),
-            prog.month.max(7),
-            prog.day.max(1),
+            prog_year.max(2013),
+            prog_month.max(7),
+            prog_day.max(1),
             views_k * 1000 + views_o,
             fav,
         );
@@ -991,7 +1038,7 @@ impl VnPlayerCore {
         );
         self.glyph_atlas.push_plain_text(
             ui_quads,
-            &format!("Monthly SNS Feed (Month {:02})", prog.month.max(7)),
+            &format!("Monthly SNS Feed (Month {:02})", prog_month.max(7)),
             right[0] + 10.0,
             right[1] + 7.0,
             8.4,

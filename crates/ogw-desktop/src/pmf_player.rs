@@ -668,7 +668,11 @@ impl ActivePmfStream {
         self.frame_rx = None;
         self.audio_rx = None;
         if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+            let _ = thread::Builder::new()
+                .name("ogw-pmf-reaper".to_string())
+                .spawn(move || {
+                    let _ = handle.join();
+                });
         }
     }
 }

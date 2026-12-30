@@ -1,5 +1,7 @@
 //! Lighting presets, anime half-Lambert + Fresnel rim shading, camera projection, and scene compositing.
 
+use std::borrow::Cow;
+
 use crate::compositor::{
     AlphaMode, DrawCommand, Mesh3dCommand, MeshCommand, MeshTransform, TextureRef, VIRTUAL_HEIGHT,
     VIRTUAL_WIDTH,
@@ -11,6 +13,26 @@ use super::{
     PhyreCamera, PhyreCameraParams, PhyreMesh, PhyreProjectedVertex, PhyreRenderOptions,
     PhyreScenePart, PhyreSubmesh,
 };
+
+type Vec3Slice<'a> = Cow<'a, [[f32; 3]]>;
+
+#[inline]
+fn resolve_submesh_geometry<'a>(
+    mesh: &'a PhyreMesh,
+    sub: &'a PhyreSubmesh,
+    world_mats: Option<&[Mat4]>,
+) -> (Vec3Slice<'a>, Vec3Slice<'a>) {
+    match (mesh.skeleton.as_ref(), world_mats) {
+        (Some(skel), Some(wm)) => {
+            let (p, n) = sub.skin_vertices(skel, wm);
+            (Cow::Owned(p), Cow::Owned(n))
+        }
+        _ => (
+            Cow::Borrowed(sub.positions.as_slice()),
+            Cow::Borrowed(sub.normals.as_slice()),
+        ),
+    }
+}
 
 impl PhyreMesh {
     /// Evaluates optional skeletal skinning and emits [`DrawCommand::Mesh3d`] commands for every
@@ -30,10 +52,7 @@ impl PhyreMesh {
             let Some(tex_key) = texture_resolver(sub) else {
                 continue;
             };
-            let (positions, normals) = match (self.skeleton.as_ref(), world_mats) {
-                (Some(skel), Some(wm)) => sub.skin_vertices(skel, wm),
-                _ => (sub.positions.clone(), sub.normals.clone()),
-            };
+            let (positions, normals) = resolve_submesh_geometry(self, sub, world_mats);
             let mcs = sub.project_skinned_to_mesh3d(tex_key, &positions, &normals, camera, opts);
             for mc in mcs {
                 out.push(DrawCommand::Mesh3d(mc));
@@ -199,10 +218,7 @@ pub fn compose_phyre_scene_commands(
             let Some(tex_key) = (part.resolve_texture)(sub) else {
                 continue;
             };
-            let (positions, normals) = match (part.mesh.skeleton.as_ref(), part.world_mats) {
-                (Some(skel), Some(wm)) => sub.skin_vertices(skel, wm),
-                _ => (sub.positions.clone(), sub.normals.clone()),
-            };
+            let (positions, normals) = resolve_submesh_geometry(part.mesh, sub, part.world_mats);
             let mcs =
                 sub.project_skinned_to_mesh3d(tex_key, &positions, &normals, camera, &part.options);
             match part.options.alpha_mode {

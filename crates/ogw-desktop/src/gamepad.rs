@@ -13,6 +13,17 @@ pub struct GamepadInput {
     pub scroll_lines: i32,
 }
 
+impl GamepadInput {
+    pub fn is_empty(&self) -> bool {
+        self.actions.is_empty() && self.scroll_lines == 0
+    }
+
+    pub fn extend(&mut self, other: GamepadInput) {
+        self.actions.extend(other.actions);
+        self.scroll_lines += other.scroll_lines;
+    }
+}
+
 /// Maps a standard controller button press into a platform-independent [`PlayerAction`].
 pub fn map_gamepad_button(button: Button) -> Option<PlayerAction> {
     match button {
@@ -148,6 +159,18 @@ impl GamepadController {
         }
     }
 
+    /// Returns `true` if `gilrs` initialized successfully on this system.
+    pub fn is_available(&self) -> bool {
+        self.gilrs.is_some()
+    }
+
+    /// Returns `true` if at least one gamepad is currently connected.
+    pub fn has_connected_gamepad(&self) -> bool {
+        self.gilrs
+            .as_ref()
+            .is_some_and(|g| g.gamepads().any(|(_, gp)| gp.is_connected()))
+    }
+
     /// Polls all queued gamepad events and analog-stick repeats, returning discrete actions and scroll deltas.
     pub fn poll_inputs(&mut self, dt_seconds: f32) -> GamepadInput {
         let mut input = GamepadInput::default();
@@ -243,5 +266,25 @@ mod tests {
         assert_eq!(scroll.tick(0.15), -1);
         assert_eq!(scroll.update_axis(Axis::RightStickY, 0.0), 0);
         assert_eq!(scroll.tick(0.5), 0);
+    }
+
+    #[test]
+    fn gamepad_input_is_empty_and_extend_batches_events() {
+        let mut buf = GamepadInput::default();
+        assert!(buf.is_empty());
+        buf.extend(GamepadInput {
+            actions: vec![PlayerAction::Advance],
+            scroll_lines: 1,
+        });
+        assert!(!buf.is_empty());
+        buf.extend(GamepadInput {
+            actions: vec![PlayerAction::ToggleBacklog],
+            scroll_lines: -2,
+        });
+        assert_eq!(
+            buf.actions,
+            vec![PlayerAction::Advance, PlayerAction::ToggleBacklog]
+        );
+        assert_eq!(buf.scroll_lines, -1);
     }
 }

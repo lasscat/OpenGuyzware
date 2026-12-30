@@ -398,12 +398,14 @@ pub fn android_main(app: AndroidApp) {
     let mut audio = AndroidAudioBridge::new();
     let mut gpu: Option<AndroidGpuContext> = None;
     let mut should_exit = false;
+    let mut dirty = true;
     let mut last_frame = Instant::now();
 
     while !should_exit {
         // 1. Drain any JNI commands queued by Kotlin MainActivity (SAF disc/mod/font pickers, movie finish)
         if let Ok(mut q) = jni_queue().lock() {
             if let Some(cfg) = q.launch_config.take() {
+                dirty = true;
                 let show_title = cfg.start_script.is_none();
                 match state.open_config(cfg) {
                     Ok(()) => {
@@ -418,58 +420,70 @@ pub fn android_main(app: AndroidApp) {
                 }
             }
             if let Some(d2) = q.disc2_path.take() {
+                dirty = true;
                 if let Err(err) = state.attach_disc2(d2) {
                     log::error!("Failed to attach Disc 2: {err}");
                 }
             }
             if let Some(ov_dir) = q.override_dir.take() {
+                dirty = true;
                 if let Err(err) = state.set_override_dir(ov_dir) {
                     log::error!("Failed to set override dir: {err}");
                 }
             }
             if let Some(patch_path) = q.community_patch.take() {
+                dirty = true;
                 if let Err(err) = state.install_community_patch(patch_path) {
                     log::error!("Failed to install community patch: {err}");
                     state.last_error = Some(err);
                 }
             }
             if let Some(font_opt) = q.custom_font.take() {
+                dirty = true;
                 if let Err(err) = state.set_custom_font(font_opt) {
                     log::error!("Failed to set custom font: {err}");
                 }
             }
             if q.request_disc_switch {
                 q.request_disc_switch = false;
+                dirty = true;
                 state.handle_action(PlayerAction::SwitchDisc, &mut audio);
             }
             if q.request_library_picker {
                 q.request_library_picker = false;
+                dirty = true;
                 state.request_library_picker();
             }
             if let Some(completed) = q.movie_finished.take() {
+                dirty = true;
                 state.on_movie_finished(completed, &mut audio);
             }
         }
 
         // Open Kotlin SAF Library / Mod Picker when requested from Title Screen or JNI
         if state.take_library_picker_request() {
+            dirty = true;
             if state.is_movie_playing_externally() {
                 call_kotlin_stop_pmf_movie(&app);
             }
             call_kotlin_open_library_picker(&app);
         }
 
-        // 2. Poll Android lifecycle & input events
-        let timeout = if state.paused || gpu.is_none() {
-            Some(Duration::from_millis(50))
+        // 2. Poll Android lifecycle & input events (sleep ~75ms when static/idle, waking immediately on events)
+        let active_redraw = dirty || state.needs_continuous_redraw();
+        let (timeout, slept_idle) = if state.paused || gpu.is_none() {
+            (Some(Duration::from_millis(50)), true)
+        } else if active_redraw || state.has_active_input_timers() {
+            (Some(Duration::from_millis(8)), false)
         } else {
-            Some(Duration::from_millis(8))
+            (Some(Duration::from_millis(75)), true)
         };
 
         app.poll_events(timeout, |event| {
             if let PollEvent::Main(main_event) = event {
                 match main_event {
                     MainEvent::InitWindow { .. } => {
+                        dirty = true;
                         if let Some(win) = app.native_window() {
                             let w = win.width().max(1) as u32;
                             let h = win.height().max(1) as u32;
@@ -487,6 +501,7 @@ pub fn android_main(app: AndroidApp) {
                         gpu = None;
                     }
                     MainEvent::WindowResized { .. } | MainEvent::ContentRectChanged { .. } => {
+                        dirty = true;
                         if let Some(win) = app.native_window() {
                             let w = win.width().max(1) as u32;
                             let h = win.height().max(1) as u32;
@@ -503,6 +518,8 @@ pub fn android_main(app: AndroidApp) {
                         state.on_pause(&mut audio);
                     }
                     MainEvent::Resume { .. } | MainEvent::GainedFocus => {
+                        dirty = true;
+                        last_frame = Instant::now();
                         state.on_resume(&mut audio);
                     }
                     MainEvent::Destroy => {
@@ -513,14 +530,18 @@ pub fn android_main(app: AndroidApp) {
                         should_exit = true;
                     }
                     MainEvent::InputAvailable => {
-                        drain_android_input(&app, &mut state, &mut audio, gpu.as_ref());
+                        if drain_android_input(&app, &mut state, &mut audio, gpu.as_ref()) {
+                            dirty = true;
+                        }
                     }
                     _ => {}
                 }
             }
         });
 
-        drain_android_input(&app, &mut state, &mut audio, gpu.as_ref());
+        if drain_android_input(&app, &mut state, &mut audio, gpu.as_ref()) {
+            dirty = true;
+        }
 
         if should_exit {
             break;
@@ -528,19 +549,25 @@ pub fn android_main(app: AndroidApp) {
 
         // 3. Tick simulation and hand off any newly triggered `.pmf` cutscene to Kotlin MediaCodec
         let now = Instant::now();
-        let dt = now.duration_since(last_frame).as_secs_f32().min(0.1);
+        let max_dt = if slept_idle { 1.0 / 60.0 } else { 0.1 };
+        let dt = now.duration_since(last_frame).as_secs_f32().min(max_dt);
         last_frame = now;
 
-        state.tick(dt, &mut audio);
+        let was_animating = state.needs_continuous_redraw();
+        if state.tick(dt, &mut audio) {
+            dirty = true;
+        }
 
         if !state.paused {
             if let Some((prepared, volume)) = state.poll_pending_android_movie() {
+                dirty = true;
                 call_kotlin_start_pmf_movie(&app, &prepared, volume);
             }
         }
 
-        // 4. Render frame via shared SceneCompositor
-        if !state.paused && !state.is_movie_playing_externally() {
+        // 4. Render frame via shared SceneCompositor only when dirty or animating
+        let should_render = dirty || was_animating || state.needs_continuous_redraw();
+        if should_render && !state.paused && !state.is_movie_playing_externally() {
             if let Some(ref mut g) = gpu {
                 match g.surface.get_current_texture() {
                     Ok(frame) => {
@@ -562,15 +589,19 @@ pub fn android_main(app: AndroidApp) {
                         );
                         g.queue.submit(Some(encoder.finish()));
                         frame.present();
+                        dirty = false;
                     }
                     Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                         g.surface.configure(&g.device, &g.config);
+                        dirty = true;
                     }
                     Err(wgpu::SurfaceError::OutOfMemory) => {
                         log::error!("wgpu surface out of memory; shutting down");
                         should_exit = true;
                     }
-                    Err(wgpu::SurfaceError::Timeout | wgpu::SurfaceError::Other) => {}
+                    Err(wgpu::SurfaceError::Timeout | wgpu::SurfaceError::Other) => {
+                        dirty = true;
+                    }
                 }
             }
         }
@@ -582,13 +613,15 @@ fn drain_android_input(
     state: &mut AndroidPlayerState,
     audio: &mut AndroidAudioBridge,
     gpu: Option<&AndroidGpuContext>,
-) {
+) -> bool {
     let Ok(mut iter) = app.input_events_iter() else {
-        return;
+        return false;
     };
+    let mut handled_any = false;
     loop {
         if !iter.next(|event| match event {
             InputEvent::MotionEvent(me) => {
+                handled_any = true;
                 // Detect hardware joystick / gamepad analog stick + L2/R2 trigger motion events
                 let src = u32::from(me.source());
                 let is_joystick =
@@ -651,6 +684,7 @@ fn drain_android_input(
                 if ke.action() == KeyAction::Down {
                     let raw: i32 = u32::from(ke.key_code()) as i32;
                     if let Some(act) = map_android_raw_keycode(raw) {
+                        handled_any = true;
                         if matches!(act, PlayerAction::QuickSave | PlayerAction::ToggleSaveModal) {
                             if let Some(g) = gpu {
                                 state.refresh_gpu_thumbnail(&g.device, &g.queue, &g.compositor);
@@ -667,4 +701,5 @@ fn drain_android_input(
             break;
         }
     }
+    handled_any
 }

@@ -29,8 +29,11 @@ pub fn decode_png_rgba(bytes: &[u8]) -> Result<DecodedRgbaImage> {
         .saturating_mul(height as usize)
         .saturating_mul(4);
 
-    let rgba = match info.color_type {
-        png::ColorType::Rgba => frame.to_vec(),
+    let mut rgba = match info.color_type {
+        png::ColorType::Rgba => {
+            buf.truncate(info.buffer_size());
+            buf
+        }
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity(expected_rgba);
             for px in frame.as_chunks::<3>().0 {
@@ -66,11 +69,12 @@ pub fn decode_png_rgba(bytes: &[u8]) -> Result<DecodedRgbaImage> {
             expected_rgba
         )));
     }
+    rgba.truncate(expected_rgba);
 
     Ok(DecodedRgbaImage {
         width,
         height,
-        rgba: rgba[..expected_rgba].to_vec(),
+        rgba,
     })
 }
 

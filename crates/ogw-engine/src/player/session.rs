@@ -346,6 +346,7 @@ impl VnPlayerCore {
 
     /// Persists `settings.json` and syncs settings to `SceneRuntime` & `AudioOutputBackend`.
     pub fn persist_settings(&mut self) {
+        self.settings_save_dirty_secs = None;
         self.settings = self.settings.clone().sanitized();
         self.runtime.apply_settings(&self.settings);
         self.audio_volumes_synced = false;
@@ -356,6 +357,140 @@ impl VnPlayerCore {
                 "save_settings",
                 err.to_string(),
             );
+        }
+    }
+
+    /// Applies settings immediately in memory and schedules a debounced write to `settings.json`
+    /// so dragging sliders doesn't hit disk on every pointer event.
+    pub(super) fn schedule_settings_save(&mut self) {
+        const SETTINGS_SAVE_DEBOUNCE_SECS: f32 = 0.35;
+        self.settings = self.settings.clone().sanitized();
+        self.runtime.apply_settings(&self.settings);
+        self.audio_volumes_synced = false;
+        self.settings_save_dirty_secs = Some(SETTINGS_SAVE_DEBOUNCE_SECS);
+    }
+
+    /// Immediately writes any pending debounced `settings.json` changes to disk.
+    pub fn flush_pending_settings_save(&mut self) {
+        if self.settings_save_dirty_secs.take().is_some() {
+            self.persist_settings();
+        }
+    }
+
+    /// Returns `true` when the active screen has time-varying visuals or pending timers
+    /// that require continued ticking and redrawing without user input.
+    ///
+    /// Conservative by design: returns `true` for active fades, transitions, typewriter reveals,
+    /// auto/skip modes, live 2D/3D/Live2D/MotionPortrait rigs, Clock Mode, Free Photo animation,
+    /// active toasts, pending settings writes, and movies. Returns `false` on clearly static
+    /// screens (Title Menu, Save/Load, Flowchart, Settings, Backlog, CG/Music/Movies/Voice/SNS
+    /// tabs, Gen3Hub, and settled static 2D dialogue lines).
+    pub fn needs_continuous_redraw(&self) -> bool {
+        if self.toast_message.is_some()
+            || self.settings_save_dirty_secs.is_some()
+            || self.free_photo_snap_requested
+            || self.compositor_cache_dirty
+            || self.ui_skin_cache_dirty
+            || self.transition_snapshot_dirty
+        {
+            return true;
+        }
+        match self.overlay_mode {
+            PlayerOverlayMode::TitleMenu
+            | PlayerOverlayMode::SaveSlot
+            | PlayerOverlayMode::LoadSlot
+            | PlayerOverlayMode::Flowchart
+            | PlayerOverlayMode::Settings
+            | PlayerOverlayMode::Gen3Hub => false,
+            PlayerOverlayMode::Gallery => match self.gallery_ui.tab {
+                GalleryTab::Cg | GalleryTab::Music | GalleryTab::Movies | GalleryTab::Sns => false,
+                GalleryTab::ToradoraExtras => match self.gallery_ui.toradora_tab {
+                    ToradoraExtraTab::CardAlbum => {
+                        self.gallery_ui.card_auto_spin || self.gallery_ui.card_rig_preview.is_some()
+                    }
+                    ToradoraExtraTab::MpClock => true,
+                    ToradoraExtraTab::VoiceGallery => false,
+                },
+                GalleryTab::FreePhoto => {
+                    self.gallery_ui.free_photo.auto_turntable
+                        || self.gallery_ui.free_photo.actor.as_ref().is_some_and(|a| {
+                            a.visible
+                                && a.motion_bundle.is_some()
+                                && (a.active_body_clip.is_some()
+                                    || a.active_hair_clip.is_some()
+                                    || a.face_clip_name.is_some())
+                        })
+                }
+            },
+            PlayerOverlayMode::InGame => {
+                let block = self.runtime.block();
+                if self.active_video_frame_key.is_some()
+                    || self.movie_loading
+                    || *block == RuntimeBlock::Movie
+                    || self.runtime.auto_mode
+                    || self.runtime.skip_read_mode
+                    || self.backlog_playing_entry.is_some()
+                {
+                    return true;
+                }
+                if matches!(
+                    *block,
+                    RuntimeBlock::Ready
+                        | RuntimeBlock::Wait { .. }
+                        | RuntimeBlock::Tsukkomi
+                        | RuntimeBlock::AaaChoice
+                ) {
+                    return true;
+                }
+                let state = self.runtime.state();
+                if *block == RuntimeBlock::Halted
+                    && (state.screen_overlay.is_fading() || state.banner_remaining_secs > 0.0)
+                {
+                    return true;
+                }
+                if state
+                    .toradora_map
+                    .as_ref()
+                    .is_some_and(|m| m.active_scene.is_some())
+                {
+                    return true;
+                }
+                if let Some(ref dlg) = state.dialogue {
+                    if !dlg.is_typewriter_complete()
+                        || dlg.auto_wait_ms.is_some()
+                        || dlg.voice_playing
+                    {
+                        return true;
+                    }
+                }
+                if state.screen_overlay.is_fading()
+                    || state.scene_transition.is_active()
+                    || state.color_grading.is_fading()
+                    || state.camera.is_animating()
+                    || state.is_window_fading()
+                    || state.banner_remaining_secs > 0.0
+                    || state.last_ois_hit_remaining_secs > 0.0
+                    || state.keyword_toast.is_some()
+                    || !state.haganai.aaa_bubbles.is_empty()
+                {
+                    return true;
+                }
+                if state.layers.values().any(|l| l.is_animating())
+                    || state.portraits.values().any(|p| p.is_animating())
+                    || state
+                        .live2d_portraits
+                        .values()
+                        .any(|a| a.visible && a.tint[3] > 0.001)
+                    || state
+                        .motion_portrait
+                        .as_ref()
+                        .is_some_and(|a| a.instance.visible && a.instance.alpha > 0.001)
+                    || state.gen3.has_active_animation()
+                {
+                    return true;
+                }
+                false
+            }
         }
     }
 
@@ -393,6 +528,12 @@ impl VnPlayerCore {
             *rem -= dt;
             if *rem <= 0.0 {
                 self.toast_message = None;
+            }
+        }
+        if let Some(ref mut rem) = self.settings_save_dirty_secs {
+            *rem -= dt;
+            if *rem <= 0.0 {
+                self.flush_pending_settings_save();
             }
         }
 
@@ -654,7 +795,9 @@ impl VnPlayerCore {
         self.runtime.host_mut().state.active_voice_label = None;
         self.reset_player_transient_visual_state();
         self.slot_thumb_cache.clear();
+        self.slot_thumb_gpu_uploaded.clear();
         self.slot_thumb_cache_gen = self.slot_thumb_cache_gen.wrapping_add(1);
+        self.invalidate_save_slot_cache();
         let mut sys = self.system_save.clone();
         match self.runtime.switch_next_disc(None, &mut sys) {
             Ok(disc_id) => {

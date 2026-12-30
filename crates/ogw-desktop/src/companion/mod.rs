@@ -434,6 +434,7 @@ pub struct CompanionTeleportStore {
     loaded_disc_id: Option<String>,
     bookmarks: Vec<CompanionTeleportBookmark>,
     bookmark_source_dirs: HashMap<String, PathBuf>,
+    bookmark_has_companion: HashMap<String, bool>,
     legacy_ids: HashMap<String, bool>,
 }
 
@@ -454,7 +455,62 @@ impl CompanionTeleportStore {
             loaded_disc_id: None,
             bookmarks: Vec::new(),
             bookmark_source_dirs: HashMap::new(),
+            bookmark_has_companion: HashMap::new(),
             legacy_ids: HashMap::new(),
+        }
+    }
+
+    fn compute_has_companion(source_dir: &Path, bm: &CompanionTeleportBookmark) -> bool {
+        let has_state =
+            !bm.state_file.trim().is_empty() && source_dir.join(&bm.state_file).is_file();
+        let has_savedata = bm
+            .savedata_dir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .is_some_and(|rel| source_dir.join(rel).is_dir());
+        has_state || has_savedata
+    }
+
+    pub fn has_companion_file(&self, bookmark: &CompanionTeleportBookmark) -> bool {
+        self.bookmark_has_companion
+            .get(&bookmark.id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub fn refresh_companion_exists_for_path(&mut self, saved_path: Option<&Path>) {
+        let Some(target) = saved_path else {
+            return;
+        };
+        let target_canon = std::fs::canonicalize(target).ok();
+        let target_name = target.file_name();
+        let paths_match = |candidate: &Path| -> bool {
+            if candidate == target {
+                return true;
+            }
+            if let Some(ref tc) = target_canon {
+                if std::fs::canonicalize(candidate)
+                    .ok()
+                    .is_some_and(|cc| cc == *tc)
+                {
+                    return true;
+                }
+            }
+            target_name.is_some() && candidate.file_name() == target_name
+        };
+        for bm in &self.bookmarks {
+            let dir = self.source_dir_for(bm);
+            let matches_state =
+                !bm.state_file.trim().is_empty() && paths_match(&dir.join(&bm.state_file));
+            let matches_savedata = bm
+                .savedata_dir
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .is_some_and(|rel| paths_match(&dir.join(rel)));
+            if matches_state || matches_savedata {
+                let exists = Self::compute_has_companion(&dir, bm);
+                self.bookmark_has_companion.insert(bm.id.clone(), exists);
+            }
         }
     }
 
@@ -557,8 +613,13 @@ impl CompanionTeleportStore {
 
         let mut merged = Vec::new();
         let mut source_dirs = HashMap::new();
+        let mut has_companion = HashMap::new();
         let mut legacy_ids = HashMap::new();
         for bm in primary {
+            has_companion.insert(
+                bm.id.clone(),
+                Self::compute_has_companion(&primary_dir, &bm),
+            );
             source_dirs.insert(bm.id.clone(), primary_dir.clone());
             merged.push(bm);
         }
@@ -569,6 +630,7 @@ impl CompanionTeleportStore {
                         && existing.script_stem.eq_ignore_ascii_case(&bm.script_stem))
             });
             if !duplicate {
+                has_companion.insert(bm.id.clone(), Self::compute_has_companion(&legacy_dir, &bm));
                 source_dirs.insert(bm.id.clone(), legacy_dir.clone());
                 legacy_ids.insert(bm.id.clone(), true);
                 merged.push(bm);
@@ -577,6 +639,7 @@ impl CompanionTeleportStore {
 
         self.bookmarks = merged;
         self.bookmark_source_dirs = source_dirs;
+        self.bookmark_has_companion = has_companion;
         self.legacy_ids = legacy_ids;
         self.loaded_disc_id = Some(disc_id.to_string());
     }
@@ -663,8 +726,12 @@ impl CompanionTeleportStore {
         });
         for id in removed_ids {
             self.bookmark_source_dirs.remove(&id);
+            self.bookmark_has_companion.remove(&id);
             self.legacy_ids.remove(&id);
         }
+        let exists = Self::compute_has_companion(&dir, &bookmark);
+        self.bookmark_has_companion
+            .insert(bookmark.id.clone(), exists);
         self.bookmark_source_dirs
             .insert(bookmark.id.clone(), dir.clone());
         self.bookmarks.push(bookmark.clone());
@@ -696,6 +763,7 @@ impl CompanionTeleportStore {
                 touched_legacy = true;
             }
             self.bookmark_source_dirs.remove(&bm.id);
+            self.bookmark_has_companion.remove(&bm.id);
         }
         let _ = self.persist_primary(disc_id);
         if touched_legacy {
@@ -1705,7 +1773,9 @@ impl CompanionUiState {
                     self.preview_dirty = true;
                 }
                 CompanionEvent::InputAck => {}
-                CompanionEvent::StateSaved { message, .. } => {
+                CompanionEvent::StateSaved { path, message, .. } => {
+                    self.teleport_store
+                        .refresh_companion_exists_for_path(path.as_deref());
                     self.last_status = message;
                 }
                 CompanionEvent::StateLoaded { message, .. } => {
@@ -1801,7 +1871,12 @@ pub fn render_companion_panel<F>(
     mut upload_rgba: F,
 ) -> Option<CompanionUiAction>
 where
-    F: FnMut(u32, u32, &[u8]) -> (wgpu::Texture, egui::TextureId),
+    F: FnMut(
+        u32,
+        u32,
+        &[u8],
+        Option<(egui::TextureId, wgpu::Texture, [u32; 2])>,
+    ) -> (wgpu::Texture, egui::TextureId),
 {
     if !state.panel_open {
         return None;
@@ -1815,7 +1890,8 @@ where
 
     if state.preview_dirty || (state.preview_texture.is_none() && state.last_frame.is_some()) {
         if let Some(ref frame) = state.last_frame {
-            let (texture, tex_id) = upload_rgba(frame.width, frame.height, &frame.rgba);
+            let existing = state.preview_texture.take();
+            let (texture, tex_id) = upload_rgba(frame.width, frame.height, &frame.rgba, existing);
             state.preview_texture = Some((tex_id, texture, [frame.width, frame.height]));
         }
         state.preview_dirty = false;
@@ -2142,10 +2218,8 @@ where
                                             state.teleport_store.resolve_state_path(&bm);
                                         let savedata_dir =
                                             state.teleport_store.resolve_savedata_path(&bm);
-                                        let has_companion = state_path
-                                            .as_ref()
-                                            .is_some_and(|p| p.is_file())
-                                            || savedata_dir.as_ref().is_some_and(|p| p.is_dir());
+                                        let has_companion =
+                                            state.teleport_store.has_companion_file(&bm);
                                         ui.horizontal(|ui| {
                                             let badge = format!("[{}]", bm.backend.display_name());
                                             ui.label(RichText::new(badge).weak().size(10.5));
@@ -2649,6 +2723,50 @@ mod tests {
                 .as_deref(),
             Some("SCENE02_savedata")
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refresh_companion_exists_handles_symlinked_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "ogw_companion_refresh_symlink_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let primary = root.join("primary");
+        let legacy = root.join("legacy");
+        let _ = fs::create_dir_all(&primary);
+
+        let mut store = CompanionTeleportStore::new(primary.clone(), legacy);
+        let (bm, _, state_path) = store
+            .save_bookmark(
+                "ULJS00358",
+                CompanionBackendKind::Ppsspp,
+                1,
+                "CH01",
+                10,
+                b"state",
+            )
+            .unwrap();
+        assert!(!store.has_companion_file(&bm));
+
+        #[cfg(unix)]
+        let alt_path = {
+            let link_dir = root.join("primary_link");
+            std::os::unix::fs::symlink(&primary, &link_dir).unwrap();
+            link_dir.join("ULJS00358/CH01.ppst")
+        };
+        #[cfg(not(unix))]
+        let alt_path = PathBuf::from("other/dir/CH01.ppst");
+
+        fs::write(&state_path, b"created").unwrap();
+        store.refresh_companion_exists_for_path(Some(&alt_path));
+        assert!(store.has_companion_file(&bm));
+
+        fs::remove_file(&state_path).unwrap();
+        store.refresh_companion_exists_for_path(Some(&alt_path));
+        assert!(!store.has_companion_file(&bm));
 
         let _ = fs::remove_dir_all(&root);
     }

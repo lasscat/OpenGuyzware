@@ -1,5 +1,14 @@
 use std::sync::Arc;
 
+use super::free_photo::allowed_stage_indices_for_costume;
+use super::sns::{
+    crop_tweeticon_cell, match_sns_avatar_name, sns_filter_counts, sns_kind_badge,
+    sns_route_display_label, sns_speaker_style,
+};
+use super::{CachedSnsRouteView, FREE_PHOTO_EXPRESSIONS};
+use crate::assets::{Gen3PhyrePartRole, ResolvedGimAsset};
+use crate::gen3_catalog::decode_gen3_sns_avatar_gim;
+use crate::player::{ui_render_style_for, VnPlayerCore};
 use ogw_gfx::{
     compose_phyre_scene_commands, mat4_from_offset_yaw_scale, mat4_mul,
     push_gallery_header_overlay_ui_styled, push_gen3_free_photo_ui_styled,
@@ -7,17 +16,6 @@ use ogw_gfx::{
     Gen3SnsPostCardView, Gen3SnsRouteTabView, PhyreRenderOptions, PhyreScenePart, PhyreSubmesh,
     QuadCommand, SceneCompositor, UiHitRect, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
 };
-use ogw_script::SnsPostEntry;
-
-use super::free_photo::allowed_stage_indices_for_costume;
-use super::sns::{
-    crop_tweeticon_cell, filtered_sns_posts, match_sns_avatar_name, sns_filter_counts,
-    sns_kind_badge, sns_route_display_label, sns_speaker_style,
-};
-use super::FREE_PHOTO_EXPRESSIONS;
-use crate::assets::{Gen3PhyrePartRole, ResolvedGimAsset};
-use crate::gen3_catalog::decode_gen3_sns_avatar_gim;
-use crate::player::{ui_render_style_for, VnPlayerCore};
 
 impl VnPlayerCore {
     #[allow(clippy::too_many_arguments)]
@@ -324,25 +322,7 @@ impl VnPlayerCore {
         vp_scale: f32,
         hits: &mut Vec<UiHitRect>,
     ) {
-        let route_snapshot = self.gen3_sns_catalog.as_ref().map(|cat| {
-            let route_tabs: Vec<(usize, String, usize, bool)> = cat
-                .routes
-                .iter()
-                .enumerate()
-                .map(|(i, r)| {
-                    (
-                        i,
-                        sns_route_display_label(&r.route_name),
-                        r.posts.len(),
-                        i == self.gallery_ui.sns.route_index,
-                    )
-                })
-                .collect();
-            let active_route = cat.routes.get(self.gallery_ui.sns.route_index).cloned();
-            (route_tabs, active_route, cat.avatar_names.clone())
-        });
-
-        let Some((route_tabs_raw, active_route_opt, avatar_names)) = route_snapshot else {
+        let Some(ref cat) = self.gen3_sns_catalog else {
             let view = Gen3SnsBrowserView {
                 routes: &[],
                 posts: &[],
@@ -365,146 +345,260 @@ impl VnPlayerCore {
             return;
         };
 
-        let route_tabs: Vec<Gen3SnsRouteTabView<'_>> = route_tabs_raw
-            .iter()
-            .map(|(i, lbl, cnt, sel)| Gen3SnsRouteTabView {
-                index: *i,
-                label: lbl.as_str(),
-                post_count: *cnt,
-                selected: *sel,
-            })
-            .collect();
-
+        let route_index = self.gallery_ui.sns.route_index;
         let active_filter = self.gallery_ui.sns.filter;
-        let (schedule_summary, event_badges, filter_counts, posts_raw) = match active_route_opt {
-            Some(ref route) => {
-                let sum = format!(
+        let needs_rebuild = match (
+            cat.routes.get(route_index),
+            &self.gallery_ui.sns.cached_view,
+        ) {
+            (Some(route), Some(cached)) => {
+                cached.route_index != route_index
+                    || cached.filter != active_filter
+                    || cached.route_name != route.route_name
+                    || cached.post_count != route.posts.len()
+                    || cached.schedule_count != route.schedule.len()
+                    || cached.b_event_count != route.b_event_triggers.len()
+                    || cached.sa_event_count != route.sa_event_triggers.len()
+            }
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if needs_rebuild {
+            if let Some(route) = cat.routes.get(route_index) {
+                let schedule_summary = format!(
                     "Sch:{}  B:{}  SA:{}",
                     route.schedule.len(),
                     route.b_event_triggers.len(),
                     route.sa_event_triggers.len()
                 );
-                let mut badges = Vec::new();
+                let mut event_badges = Vec::new();
                 for ev in route.b_event_triggers.iter().take(2) {
-                    badges.push(format!(
+                    event_badges.push(format!(
                         "B {}/{}-{}/{}",
                         ev.start_month, ev.start_day, ev.end_month, ev.end_day
                     ));
                 }
                 for ev in route.sa_event_triggers.iter().take(2) {
-                    badges.push(format!(
+                    event_badges.push(format!(
                         "SA {}/{}-{}/{}",
                         ev.start_month, ev.start_day, ev.end_month, ev.end_day
                     ));
                 }
-                let counts = sns_filter_counts(route);
-                let filtered: Vec<SnsPostEntry> = filtered_sns_posts(route, active_filter)
-                    .into_iter()
-                    .cloned()
+                let filter_counts = sns_filter_counts(route);
+                let filtered_indices: Vec<usize> = route
+                    .posts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| active_filter.matches(p, route).then_some(i))
                     .collect();
-                (sum, badges, counts, filtered)
+                let mut thread_meta_tags: std::collections::HashMap<String, Vec<String>> =
+                    std::collections::HashMap::new();
+                for s in &route.schedule {
+                    if !s.thread_id.is_empty() {
+                        thread_meta_tags
+                            .entry(s.thread_id.to_ascii_lowercase())
+                            .or_default()
+                            .push(format!("M{}", s.month));
+                    }
+                }
+                for ev in &route.b_event_triggers {
+                    if !ev.event_script_stem.is_empty() {
+                        thread_meta_tags
+                            .entry(ev.event_script_stem.to_ascii_lowercase())
+                            .or_default()
+                            .push(format!(
+                                "B {}/{}-{}/{}",
+                                ev.start_month, ev.start_day, ev.end_month, ev.end_day
+                            ));
+                    }
+                }
+                for ev in &route.sa_event_triggers {
+                    if !ev.event_script_stem.is_empty() {
+                        thread_meta_tags
+                            .entry(ev.event_script_stem.to_ascii_lowercase())
+                            .or_default()
+                            .push(format!(
+                                "SA {}/{}-{}/{}",
+                                ev.start_month, ev.start_day, ev.end_month, ev.end_day
+                            ));
+                    }
+                }
+                self.gallery_ui.sns.cached_view = Some(CachedSnsRouteView {
+                    route_index,
+                    route_name: route.route_name.clone(),
+                    filter: active_filter,
+                    post_count: route.posts.len(),
+                    schedule_count: route.schedule.len(),
+                    b_event_count: route.b_event_triggers.len(),
+                    sa_event_count: route.sa_event_triggers.len(),
+                    filtered_indices,
+                    filter_counts,
+                    schedule_summary,
+                    event_badges,
+                    thread_meta_tags,
+                });
             }
-            None => (
-                "No route data".to_string(),
-                Vec::new(),
-                [0usize; 4],
-                Vec::new(),
-            ),
-        };
-        let total_posts = posts_raw.len();
+        }
 
-        // Clamp scroll index to filtered post list
+        let total_posts = self
+            .gallery_ui
+            .sns
+            .cached_view
+            .as_ref()
+            .filter(|_| cat.routes.get(route_index).is_some())
+            .map_or(0, |c| c.filtered_indices.len());
         let scroll_idx = if total_posts == 0 {
             0
         } else {
             self.gallery_ui.sns.scroll_index.min(total_posts - 1)
         };
         self.gallery_ui.sns.scroll_index = scroll_idx;
+        let visible_end = (scroll_idx + 10).min(total_posts);
 
-        // Lazily resolve & upload avatars only for the small visible slice starting at `scroll_idx`
-        struct PreparedPost {
+        // Fetch any uncached avatars for the visible slice before borrowing `gen3_sns_catalog` for rendering.
+        let avatars_to_load: Vec<String> = if let (Some(route), Some(cached)) = (
+            cat.routes.get(route_index),
+            &self.gallery_ui.sns.cached_view,
+        ) {
+            let mut list = Vec::new();
+            for &post_idx in &cached.filtered_indices[scroll_idx..visible_end] {
+                if let Some(post) = route.posts.get(post_idx) {
+                    if let Some(av_name) = match_sns_avatar_name(
+                        &cat.avatar_names,
+                        &post.speaker_code,
+                        post.icon_expr_id,
+                    ) {
+                        if !self.gallery_ui.sns.avatar_cache.contains_key(&av_name)
+                            && !list.contains(&av_name)
+                        {
+                            list.push(av_name);
+                        }
+                    }
+                }
+            }
+            list
+        } else {
+            Vec::new()
+        };
+        for av_name in avatars_to_load {
+            let asset = self
+                .runtime
+                .host_mut()
+                .decode_seekmap_gim_asset(&av_name)
+                .or_else(|| {
+                    decode_gen3_sns_avatar_gim(self.runtime.host_mut().vfs_mut(), &av_name).map(
+                        |(path, gim)| ResolvedGimAsset {
+                            path,
+                            layers: Arc::new(vec![gim]),
+                        },
+                    )
+                });
+            self.gallery_ui.sns.avatar_cache.insert(av_name, asset);
+        }
+
+        let Some(ref cat) = self.gen3_sns_catalog else {
+            return;
+        };
+        let route_tab_labels: Vec<String> = cat
+            .routes
+            .iter()
+            .map(|r| sns_route_display_label(&r.route_name))
+            .collect();
+        let route_tabs: Vec<Gen3SnsRouteTabView<'_>> = cat
+            .routes
+            .iter()
+            .enumerate()
+            .map(|(i, r)| Gen3SnsRouteTabView {
+                index: i,
+                label: route_tab_labels[i].as_str(),
+                post_count: r.posts.len(),
+                selected: i == route_index,
+            })
+            .collect();
+
+        // Only construct full `PreparedPost` entries for the visible viewport slice (`scroll_idx..visible_end`).
+        struct PreparedVisiblePost<'a> {
             index: usize,
             kind_badge: &'static str,
             speaker_name: String,
             speaker_monogram: &'static str,
             accent_rgb: [f32; 3],
             avatar_tex_key: Option<String>,
-            body_text: String,
-            thread_id: String,
-            meta_tags: Vec<String>,
+            body_text: &'a str,
+            thread_id: &'a str,
+            meta_tags: Vec<&'a str>,
         }
 
-        let visible_end = (scroll_idx + 10).min(posts_raw.len());
-        let mut prepared: Vec<PreparedPost> = Vec::with_capacity(posts_raw.len());
-        for (idx, post) in posts_raw.iter().enumerate() {
-            let (speaker_name, speaker_monogram, accent_rgb) =
-                sns_speaker_style(&post.speaker_code);
-            let avatar_tex_key = if (scroll_idx..visible_end).contains(&idx) {
-                if let Some(av_name) =
-                    match_sns_avatar_name(&avatar_names, &post.speaker_code, post.icon_expr_id)
+        let (schedule_summary, event_badges, filter_counts, visible_prepared) =
+            if let (Some(route), Some(ref cached)) = (
+                cat.routes.get(route_index),
+                &self.gallery_ui.sns.cached_view,
+            ) {
+                let mut vis = Vec::with_capacity(visible_end.saturating_sub(scroll_idx));
+                for (rel, &post_idx) in cached.filtered_indices[scroll_idx..visible_end]
+                    .iter()
+                    .enumerate()
                 {
-                    if !self.gallery_ui.sns.avatar_cache.contains_key(&av_name) {
-                        let asset = self
-                            .runtime
-                            .host_mut()
-                            .decode_seekmap_gim_asset(&av_name)
-                            .or_else(|| {
-                                decode_gen3_sns_avatar_gim(
-                                    self.runtime.host_mut().vfs_mut(),
-                                    &av_name,
-                                )
-                                .map(|(path, gim)| {
-                                    ResolvedGimAsset {
-                                        path,
-                                        layers: Arc::new(vec![gim]),
-                                    }
-                                })
-                            });
+                    let Some(post) = route.posts.get(post_idx) else {
+                        continue;
+                    };
+                    let idx = scroll_idx + rel;
+                    let (speaker_name, speaker_monogram, accent_rgb) =
+                        sns_speaker_style(&post.speaker_code);
+                    let avatar_tex_key = match_sns_avatar_name(
+                        &cat.avatar_names,
+                        &post.speaker_code,
+                        post.icon_expr_id,
+                    )
+                    .and_then(|av_name| {
                         self.gallery_ui
                             .sns
                             .avatar_cache
-                            .insert(av_name.clone(), asset);
-                    }
-                    self.gallery_ui
-                        .sns
-                        .avatar_cache
-                        .get(&av_name)
-                        .and_then(|o| o.as_ref())
-                        .and_then(|asset| {
-                            asset.layers.first().map(|img| {
-                                if img.width >= 560 && img.height >= 224 {
-                                    let cell_req = post.icon_expr_id.saturating_sub(1) as usize;
-                                    let cache_key = (asset.path.clone(), cell_req);
-                                    if let Some(cached_cell) =
-                                        self.gallery_ui.sns.avatar_cell_cache.get(&cache_key)
-                                    {
-                                        let key = format!("sns_av#{}#{}", asset.path, cell_req);
-                                        compositor.ensure_texture(
-                                            device,
-                                            queue,
-                                            &key,
-                                            cached_cell.width,
-                                            cached_cell.height,
-                                            &cached_cell.rgba,
-                                        );
-                                        key
-                                    } else if let Some((_, cell)) =
-                                        crop_tweeticon_cell(img, post.icon_expr_id)
-                                    {
-                                        let key = format!("sns_av#{}#{}", asset.path, cell_req);
-                                        compositor.ensure_texture(
-                                            device,
-                                            queue,
-                                            &key,
-                                            cell.width,
-                                            cell.height,
-                                            &cell.rgba,
-                                        );
-                                        self.gallery_ui
-                                            .sns
-                                            .avatar_cell_cache
-                                            .insert(cache_key, cell);
-                                        key
+                            .get(&av_name)
+                            .and_then(|o| o.as_ref())
+                            .and_then(|asset| {
+                                asset.layers.first().map(|img| {
+                                    if img.width >= 560 && img.height >= 224 {
+                                        let cell_req = post.icon_expr_id.saturating_sub(1) as usize;
+                                        let cache_key = (asset.path.clone(), cell_req);
+                                        if let Some(cached_cell) =
+                                            self.gallery_ui.sns.avatar_cell_cache.get(&cache_key)
+                                        {
+                                            let key = format!("sns_av#{}#{}", asset.path, cell_req);
+                                            compositor.ensure_texture(
+                                                device,
+                                                queue,
+                                                &key,
+                                                cached_cell.width,
+                                                cached_cell.height,
+                                                &cached_cell.rgba,
+                                            );
+                                            key
+                                        } else if let Some((_, cell)) =
+                                            crop_tweeticon_cell(img, post.icon_expr_id)
+                                        {
+                                            let key = format!("sns_av#{}#{}", asset.path, cell_req);
+                                            compositor.ensure_texture(
+                                                device,
+                                                queue,
+                                                &key,
+                                                cell.width,
+                                                cell.height,
+                                                &cell.rgba,
+                                            );
+                                            self.gallery_ui
+                                                .sns
+                                                .avatar_cell_cache
+                                                .insert(cache_key, cell);
+                                            key
+                                        } else {
+                                            let key = format!("sns_av#{}", asset.path);
+                                            compositor.ensure_texture(
+                                                device, queue, &key, img.width, img.height,
+                                                &img.rgba,
+                                            );
+                                            key
+                                        }
                                     } else {
                                         let key = format!("sns_av#{}", asset.path);
                                         compositor.ensure_texture(
@@ -512,87 +606,79 @@ impl VnPlayerCore {
                                         );
                                         key
                                     }
-                                } else {
-                                    let key = format!("sns_av#{}", asset.path);
-                                    compositor.ensure_texture(
-                                        device, queue, &key, img.width, img.height, &img.rgba,
-                                    );
-                                    key
-                                }
+                                })
                             })
-                        })
-                } else {
-                    None
+                    });
+
+                    let mut meta_tags: Vec<&str> = post
+                        .extra_tags
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|t| !t.trim().is_empty())
+                        .collect();
+                    if !post.thread_id.is_empty() {
+                        if let Some(extra) = cached
+                            .thread_meta_tags
+                            .get(&post.thread_id.to_ascii_lowercase())
+                        {
+                            meta_tags.extend(extra.iter().map(String::as_str));
+                        }
+                    }
+
+                    vis.push(PreparedVisiblePost {
+                        index: idx,
+                        kind_badge: sns_kind_badge(post.kind),
+                        speaker_name,
+                        speaker_monogram,
+                        accent_rgb,
+                        avatar_tex_key,
+                        body_text: post.body_text.as_str(),
+                        thread_id: post.thread_id.as_str(),
+                        meta_tags,
+                    });
                 }
+                (
+                    cached.schedule_summary.as_str(),
+                    cached.event_badges.as_slice(),
+                    cached.filter_counts,
+                    vis,
+                )
             } else {
-                None
+                ("No route data", &[][..], [0usize; 4], Vec::new())
             };
 
-            let mut meta_tags: Vec<String> = post
-                .extra_tags
-                .iter()
-                .filter(|t| !t.trim().is_empty())
-                .cloned()
-                .collect();
-            if let Some(ref route) = active_route_opt {
-                if !post.thread_id.is_empty() {
-                    if let Some(sched) = route
-                        .schedule
-                        .iter()
-                        .find(|s| s.thread_id.eq_ignore_ascii_case(&post.thread_id))
-                    {
-                        meta_tags.push(format!("M{}", sched.month));
-                    }
-                    if let Some(ev) = route
-                        .b_event_triggers
-                        .iter()
-                        .find(|e| e.event_script_stem.eq_ignore_ascii_case(&post.thread_id))
-                    {
-                        meta_tags.push(format!(
-                            "B {}/{}-{}/{}",
-                            ev.start_month, ev.start_day, ev.end_month, ev.end_day
-                        ));
-                    }
-                    if let Some(ev) = route
-                        .sa_event_triggers
-                        .iter()
-                        .find(|e| e.event_script_stem.eq_ignore_ascii_case(&post.thread_id))
-                    {
-                        meta_tags.push(format!(
-                            "SA {}/{}-{}/{}",
-                            ev.start_month, ev.start_day, ev.end_month, ev.end_day
-                        ));
-                    }
-                }
-            }
-
-            prepared.push(PreparedPost {
+        let mut card_views: Vec<Gen3SnsPostCardView<'_>> = (0..total_posts)
+            .map(|idx| Gen3SnsPostCardView {
                 index: idx,
-                kind_badge: sns_kind_badge(post.kind),
-                speaker_name,
-                speaker_monogram,
-                accent_rgb,
-                avatar_tex_key,
-                body_text: post.body_text.clone(),
-                thread_id: post.thread_id.clone(),
-                meta_tags,
-            });
-        }
-
-        let card_views: Vec<Gen3SnsPostCardView<'_>> = prepared
-            .iter()
-            .map(|p| Gen3SnsPostCardView {
-                index: p.index,
-                kind_badge: p.kind_badge,
-                speaker_name: &p.speaker_name,
-                speaker_monogram: p.speaker_monogram,
-                accent_rgb: p.accent_rgb,
-                avatar_tex_key: p.avatar_tex_key.as_deref(),
-                body_text: &p.body_text,
-                thread_id: &p.thread_id,
-                meta_tags: &p.meta_tags,
+                kind_badge: "",
+                speaker_name: "",
+                speaker_monogram: "",
+                accent_rgb: [0.0; 3],
+                avatar_tex_key: None,
+                body_text: "",
+                thread_id: "",
+                meta_tags: &[],
             })
             .collect();
+        let meta_slices: Vec<Vec<String>> = visible_prepared
+            .iter()
+            .map(|p| p.meta_tags.iter().map(|s| (*s).to_string()).collect())
+            .collect();
+        for (i, p) in visible_prepared.iter().enumerate() {
+            if let Some(slot) = card_views.get_mut(p.index) {
+                *slot = Gen3SnsPostCardView {
+                    index: p.index,
+                    kind_badge: p.kind_badge,
+                    speaker_name: &p.speaker_name,
+                    speaker_monogram: p.speaker_monogram,
+                    accent_rgb: p.accent_rgb,
+                    avatar_tex_key: p.avatar_tex_key.as_deref(),
+                    body_text: p.body_text,
+                    thread_id: p.thread_id,
+                    meta_tags: &meta_slices[i],
+                };
+            }
+        }
 
         let ui_style = ui_render_style_for(&self.settings, self.resolved_ui_skin.as_ref());
         push_gen3_sns_browser_ui_styled(
@@ -605,8 +691,8 @@ impl VnPlayerCore {
                 total_posts_in_route: total_posts,
                 filter_index: active_filter.index(),
                 filter_counts,
-                schedule_summary: &schedule_summary,
-                event_badges: &event_badges,
+                schedule_summary,
+                event_badges,
             },
             vp_scale,
             hits,

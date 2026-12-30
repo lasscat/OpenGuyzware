@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ogw_engine::{
     HumanFlagCategory, HumanFlagSeverity, PlayerAction, PlayerOverlayMode, RuntimeBlock,
@@ -161,6 +161,19 @@ impl VnSession {
 
     pub fn set_diagnostic_toast(&mut self, message: String) {
         self.diagnostic_toast = Some((Instant::now(), message));
+    }
+
+    /// Returns remaining display duration for the desktop diagnostic toast, if active.
+    pub fn diagnostic_toast_remaining(&self) -> Option<Duration> {
+        let (start, _) = self.diagnostic_toast.as_ref()?;
+        let elapsed = start.elapsed().as_secs_f32();
+        (elapsed < 6.0).then(|| Duration::from_secs_f32((6.0 - elapsed).max(0.0)))
+    }
+
+    /// Resets the frame delta clock when waking from idle sleep so a newly started fade,
+    /// transition, or typewriter reveal does not jump ahead on its first frame.
+    pub fn reset_idle_clock(&mut self) {
+        self.last_tick = Instant::now();
     }
 
     pub fn notify(&mut self, msg: impl Into<String>) {

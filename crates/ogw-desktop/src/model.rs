@@ -1316,6 +1316,7 @@ pub fn decode_gim_or_bundle(label: &str, raw: &[u8]) -> Result<Vec<DecodedLayer>
 }
 
 /// Filters a list of seekmap entries by case-insensitive substring and optional GIM-only toggle.
+#[cfg(test)]
 pub fn filter_seekmap_entries<'a>(
     entries: &'a [SeekmapEntry],
     query: &str,

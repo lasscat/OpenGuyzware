@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use egui::{Color32, RichText};
 use ogw_engine::{
     compose_side_by_side_comparison_png_labeled, write_human_flag_bundle_with_reference,
@@ -45,11 +43,11 @@ fn fit_movie_viewport(screen: egui::Rect, top_inset: f32) -> egui::Rect {
 }
 
 impl DesktopApp {
-    pub(crate) fn render_playable_frame(&mut self) {
+    pub(crate) fn render_playable_frame(&mut self) -> std::time::Duration {
         if !self.ensure_vn_session() {
             self.mode = AppMode::Library;
             self.update_window_title();
-            return;
+            return std::time::Duration::ZERO;
         }
 
         // Check if the user selected "Game Library" on the native Title Screen
@@ -59,31 +57,33 @@ impl DesktopApp {
             .is_some_and(|v| v.core.take_return_to_library_request())
         {
             self.switch_mode(AppMode::Library);
-            return;
+            return std::time::Duration::ZERO;
         }
 
         // Keep window fullscreen synchronized with persisted `settings.fullscreen` (including in-game Settings toggles)
         self.sync_window_fullscreen_from_vn();
 
-        // Poll standard gamepad input (buttons, left-stick nav, right-stick overlay scroll)
-        let gp_now = Instant::now();
-        let gp_dt = gp_now
-            .duration_since(self.last_gamepad_poll)
-            .as_secs_f32()
-            .min(0.1);
-        self.last_gamepad_poll = gp_now;
-        let gp_input = self.gamepad.poll_inputs(gp_dt);
-        if !gp_input.actions.is_empty() || gp_input.scroll_lines != 0 {
+        // Drain any gamepad input buffered during idle `about_to_wait` polling plus live poll.
+        let _ = self.poll_gamepad_into_pending();
+        let gp_input = std::mem::take(&mut self.pending_gamepad_input);
+        let companion_syncing = self.companion.is_connected() && self.companion.config.sync_enabled;
+        if !gp_input.is_empty() {
             if let Some(ref mut vn) = self.vn {
                 for act in gp_input.actions {
                     if act == PlayerAction::Advance {
-                        let before = sync_dialogue_snapshot(vn);
-                        vn.handle_action(act, &mut self.audio);
-                        let after = sync_dialogue_snapshot(vn);
-                        self.companion.on_synced_advance(before, after, false);
+                        if companion_syncing {
+                            let before = sync_dialogue_snapshot(vn);
+                            vn.handle_action(act, &mut self.audio);
+                            let after = sync_dialogue_snapshot(vn);
+                            self.companion.on_synced_advance(before, after, false);
+                        } else {
+                            vn.handle_action(act, &mut self.audio);
+                        }
                     } else {
                         vn.handle_action(act, &mut self.audio);
-                        self.companion.mirror_player_action(act);
+                        if companion_syncing {
+                            self.companion.mirror_player_action(act);
+                        }
                     }
                 }
                 if gp_input.scroll_lines != 0 {
@@ -94,11 +94,17 @@ impl DesktopApp {
         self.sync_window_fullscreen_from_vn();
 
         let Some(gpu) = self.gpu.as_mut() else {
-            return;
+            return std::time::Duration::MAX;
         };
+        gpu.free_textures(self.reports_ui.textures.drain_pending_free());
 
         if let Some(ref mut vn) = self.vn {
-            let prev_snap = sync_dialogue_snapshot(vn);
+            if !self.was_playable_animating {
+                vn.reset_idle_clock();
+            }
+            let companion_syncing =
+                self.companion.is_connected() && self.companion.config.sync_enabled;
+            let prev_snap = companion_syncing.then(|| sync_dialogue_snapshot(vn));
             if let Err(err) = vn.tick(
                 &mut self.audio,
                 &gpu.device,
@@ -107,8 +113,10 @@ impl DesktopApp {
             ) {
                 self.status_message = format!("VN runtime error: {err}");
             }
-            let curr_snap = sync_dialogue_snapshot(vn);
-            self.companion.on_engine_tick(prev_snap, curr_snap);
+            if let Some(prev) = prev_snap {
+                let curr_snap = sync_dialogue_snapshot(vn);
+                self.companion.on_engine_tick(prev, curr_snap);
+            }
             if let Some(target_key) = self.companion.take_pending_engine_reveal() {
                 if vn.core.overlay_mode == PlayerOverlayMode::InGame
                     && *vn.core.runtime.block() == RuntimeBlock::Dialogue
@@ -164,21 +172,7 @@ impl DesktopApp {
         let companion_has_frame = self.companion.latest_frame_png().is_some();
         let active_companion_label = self.companion.active_backend_label();
 
-        let active_patch_badge = self
-            .playing_series_id
-            .as_deref()
-            .and_then(|sid| self.library.find_game(sid))
-            .and_then(|g| {
-                g.active_language_patches().first().map(|p| {
-                    (
-                        g.logical_series_id.clone(),
-                        p.id.clone(),
-                        p.language_code.clone(),
-                        p.display_name.clone(),
-                        p.authors.clone(),
-                    )
-                })
-            });
+        let active_patch_badge = &self.cached_active_patch_badge;
 
         let ui_hidden = self.vn.as_ref().is_some_and(|v| {
             v.core.overlay_mode == PlayerOverlayMode::InGame && v.core.runtime.ui_hidden
@@ -197,8 +191,14 @@ impl DesktopApp {
                 &mut self.companion,
                 current_source_path.as_deref(),
                 current_disc_id.as_deref(),
-                |w, h, rgba| {
-                    gpu_ref.upload_rgba_texture(w, h, rgba, wgpu::FilterMode::Linear, None)
+                |w, h, rgba, existing| {
+                    gpu_ref.update_or_upload_rgba_texture(
+                        w,
+                        h,
+                        rgba,
+                        wgpu::FilterMode::Linear,
+                        existing,
+                    )
                 },
             );
             reports_action = render_reports_window(
@@ -905,6 +905,12 @@ impl DesktopApp {
                 .update_texture(&gpu.device, &gpu.queue, *id, delta);
         }
 
+        let egui_repaint_delay = full_output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(std::time::Duration::MAX);
+
         let screen_desc = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [gpu.config.width, gpu.config.height],
             pixels_per_point: full_output.pixels_per_point,
@@ -914,9 +920,9 @@ impl DesktopApp {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 gpu.surface.configure(&gpu.device, &gpu.config);
-                return;
+                return std::time::Duration::from_millis(16);
             }
-            Err(_) => return,
+            Err(_) => return std::time::Duration::from_millis(16),
         };
 
         // Consume F11 only after acquiring a valid frame, so resize/loss can retry.
@@ -1209,11 +1215,11 @@ impl DesktopApp {
         }
         if switch_to_library {
             self.switch_mode(AppMode::Library);
-            return;
+            return std::time::Duration::ZERO;
         }
         if switch_to_explorer {
             self.switch_mode(AppMode::Explorer);
-            return;
+            return std::time::Duration::ZERO;
         }
         if req_toggle_fullscreen {
             self.toggle_fullscreen();
@@ -1307,10 +1313,14 @@ impl DesktopApp {
             if let Some(c_act) = companion_action {
                 match c_act {
                     CompanionUiAction::StepBoth => {
-                        let before = sync_dialogue_snapshot(vn);
-                        vn.handle_action(PlayerAction::Advance, &mut self.audio);
-                        let after = sync_dialogue_snapshot(vn);
-                        self.companion.on_synced_advance(before, after, true);
+                        if self.companion.is_connected() && self.companion.config.sync_enabled {
+                            let before = sync_dialogue_snapshot(vn);
+                            vn.handle_action(PlayerAction::Advance, &mut self.audio);
+                            let after = sync_dialogue_snapshot(vn);
+                            self.companion.on_synced_advance(before, after, true);
+                        } else {
+                            vn.handle_action(PlayerAction::Advance, &mut self.audio);
+                        }
                     }
                     CompanionUiAction::NudgeEngineAdvance => {
                         self.companion.clear_pending_text_sync();
@@ -1498,6 +1508,7 @@ impl DesktopApp {
                 self.switch_mode(AppMode::Library);
             }
         }
+        egui_repaint_delay
     }
 }
 

@@ -1,8 +1,11 @@
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
 use crate::gim::{DecodedGim, GimPixelFormat};
+use crate::image_io::DecodedRgbaImage;
 
 /// Maximum source dimension allowed for automatic PC-recomp UI upscaling.
 /// Textures at or above this width or height (e.g. PS3 720p/1080p plates) pass through untouched.
@@ -160,6 +163,77 @@ impl UiTextureUpscaler for PassthroughUiUpscaler {
     }
 }
 
+const MAX_UPSCALE_CACHE_ENTRIES: usize = 64;
+const MAX_UPSCALE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_UPSCALE_CACHE_ITEM_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct UpscaleCacheKey {
+    src_w: u32,
+    src_h: u32,
+    scale: u32,
+    method: UiUpscaleMethod,
+    hash_lo: u64,
+    hash_hi: u64,
+}
+
+#[derive(Default)]
+struct RecompUpscaleCache {
+    entries: HashMap<UpscaleCacheKey, DecodedRgbaImage>,
+    order: VecDeque<UpscaleCacheKey>,
+    total_bytes: usize,
+}
+
+impl RecompUpscaleCache {
+    fn get(&self, key: &UpscaleCacheKey) -> Option<DecodedRgbaImage> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: UpscaleCacheKey, image: DecodedRgbaImage) {
+        let item_bytes = image.rgba.len();
+        if item_bytes > MAX_UPSCALE_CACHE_ITEM_BYTES || self.entries.contains_key(&key) {
+            return;
+        }
+        while self.entries.len() >= MAX_UPSCALE_CACHE_ENTRIES
+            || self.total_bytes.saturating_add(item_bytes) > MAX_UPSCALE_CACHE_BYTES
+        {
+            let Some(evict_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.rgba.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(item_bytes);
+        self.order.push_back(key);
+        self.entries.insert(key, image);
+    }
+}
+
+fn global_upscale_cache() -> &'static Mutex<RecompUpscaleCache> {
+    static CACHE: OnceLock<Mutex<RecompUpscaleCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(RecompUpscaleCache::default()))
+}
+
+fn hash_rgba_128(bytes: &[u8]) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let v = u64::from_le_bytes(*chunk);
+        h1 = (h1 ^ v).wrapping_mul(0x0100_0000_01b3);
+        h2 = h2.rotate_left(13) ^ v.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    for &b in rem {
+        let v = u64::from(b);
+        h1 = (h1 ^ v).wrapping_mul(0x0100_0000_01b3);
+        h2 = h2.rotate_left(7) ^ v.wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    h1 ^= bytes.len() as u64;
+    h2 ^= (bytes.len() as u64).rotate_left(32);
+    (h1, h2)
+}
+
 /// Pure-Rust PC-recomp [`UiTextureUpscaler`] performing algorithmic premultiplied-alpha upscaling:
 /// - [`UiUpscaleMethod::LanczosSharpen`] / [`UiUpscaleMethod::Auto`]: separable Lanczos-3 resampling
 ///   with a gentle alpha-weighted edge-preserving unsharp mask.
@@ -207,6 +281,37 @@ impl UiTextureUpscaler for RecompUiUpscaler {
         }
 
         let src_slice = &source.rgba[..expected_len];
+        let (hash_lo, hash_hi) = hash_rgba_128(src_slice);
+        let cache_key = UpscaleCacheKey {
+            src_w,
+            src_h,
+            scale,
+            method: config.method,
+            hash_lo,
+            hash_hi,
+        };
+        if let Some(cached) = global_upscale_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+        {
+            let upscaled = DecodedGim {
+                width: cached.width,
+                height: cached.height,
+                rgba: cached.rgba,
+                pixel_format: GimPixelFormat::Rgba8888,
+                swizzled: false,
+                file_info: source.file_info.clone(),
+            };
+            let meta = UiTextureMeta {
+                source_width: src_w,
+                source_height: src_h,
+                effective_scale: scale as f32,
+                is_upscaled: true,
+            };
+            return Some((upscaled, meta));
+        }
+
         let rgba = match config.method {
             UiUpscaleMethod::CrispAnime => {
                 upscale_crisp_anime(src_slice, src_w as usize, src_h as usize, scale as usize)
@@ -221,6 +326,17 @@ impl UiTextureUpscaler for RecompUiUpscaler {
             ),
             UiUpscaleMethod::None | UiUpscaleMethod::ExternalHdPack => unreachable!(),
         };
+        global_upscale_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                cache_key,
+                DecodedRgbaImage {
+                    width: dst_w,
+                    height: dst_h,
+                    rgba: rgba.clone(),
+                },
+            );
         let upscaled = DecodedGim {
             width: dst_w,
             height: dst_h,
@@ -249,28 +365,68 @@ impl UiTextureUpscaler for RecompUiUpscaler {
 /// 5. `<dir>/ui_hd`
 /// 6. `<dir>/ui_skin`
 ///
-/// Within each directory, `<slot_id>.png`, `<slot_id>.gim`, and `<slot_id>.gim.gz` are probed
-/// in order; the first existing file wins.
+/// Within each directory, `<slot_id>.png`, `<slot_id>.gim`, and `<slot_id>.gim.gz` are indexed
+/// once at construction time; the highest-priority existing file wins.
 #[derive(Debug, Clone)]
 pub struct LooseHdPackUiUpscaler {
-    override_dirs: Vec<PathBuf>,
-    disc_id: String,
+    index: HashMap<String, PathBuf>,
 }
 
 impl LooseHdPackUiUpscaler {
     pub fn new(override_dirs: Vec<PathBuf>, disc_id: impl Into<String>) -> Self {
-        Self {
-            override_dirs,
-            disc_id: disc_id.into(),
+        let disc_id = disc_id.into();
+        let candidate_dirs = Self::candidate_dirs_for(&override_dirs, &disc_id);
+        let mut index = HashMap::new();
+        for dir in candidate_dirs {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut dir_hits: HashMap<String, (u8, PathBuf)> = HashMap::new();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let file_name_lower = file_name.to_ascii_lowercase();
+                let (stem, rank) = if let Some(s) = file_name_lower.strip_suffix(".gim.gz") {
+                    (s, 2u8)
+                } else if let Some(s) = file_name_lower.strip_suffix(".gim") {
+                    (s, 1u8)
+                } else if let Some(s) = file_name_lower.strip_suffix(".png") {
+                    (s, 0u8)
+                } else {
+                    continue;
+                };
+                if !is_valid_slot_id(stem) {
+                    continue;
+                }
+                match dir_hits.get_mut(stem) {
+                    Some((best_rank, best_path)) if rank < *best_rank => {
+                        *best_rank = rank;
+                        *best_path = path;
+                    }
+                    None => {
+                        dir_hits.insert(stem.to_string(), (rank, path));
+                    }
+                    _ => {}
+                }
+            }
+            for (stem, (_, path)) in dir_hits {
+                index.entry(stem).or_insert(path);
+            }
         }
+        Self { index }
     }
 
-    fn candidate_dirs(&self) -> Vec<PathBuf> {
-        let disc_id = self.disc_id.trim();
+    fn candidate_dirs_for(override_dirs: &[PathBuf], disc_id: &str) -> Vec<PathBuf> {
+        let disc_id = disc_id.trim();
         let disc_compact = disc_id.replace('-', "");
         let has_compact = !disc_compact.is_empty() && disc_compact != disc_id;
         let mut dirs = Vec::new();
-        for base in self.override_dirs.iter().rev() {
+        for base in override_dirs.iter().rev() {
             if !disc_id.is_empty() {
                 dirs.push(base.join(disc_id).join("ui_hd"));
                 if has_compact {
@@ -306,19 +462,14 @@ impl UiTextureUpscaler for LooseHdPackUiUpscaler {
         let active = config.enabled
             && (config.method == UiUpscaleMethod::ExternalHdPack
                 || (config.allow_loose_hd_packs && config.method != UiUpscaleMethod::None));
-        if !active || self.override_dirs.is_empty() || !is_valid_slot_id(slot_id) {
+        if !active || self.index.is_empty() || !is_valid_slot_id(slot_id) {
             return None;
         }
 
-        let extensions = ["png", "gim", "gim.gz"];
-        let found_path = self.candidate_dirs().into_iter().find_map(|dir| {
-            extensions.iter().find_map(|ext| {
-                let path = dir.join(format!("{slot_id}.{ext}"));
-                path.is_file().then_some(path)
-            })
-        })?;
+        let lookup_key = slot_id.to_ascii_lowercase();
+        let found_path = self.index.get(&lookup_key)?;
 
-        let bytes = std::fs::read(&found_path).ok()?;
+        let bytes = std::fs::read(found_path).ok()?;
         let decoded = crate::image_io::decode_image_rgba(&bytes).ok()?;
         if decoded.width == 0
             || decoded.height == 0
@@ -379,10 +530,9 @@ impl UiTextureUpscaler for CompositeUiUpscaler {
     }
 }
 
-struct LanczosTap {
-    weights: Vec<(usize, f32)>,
-    i0: usize,
-    i1: usize,
+struct FlatLanczosTaps {
+    entries: Vec<(usize, f32)>,
+    ranges: Vec<(usize, usize, usize, usize)>,
 }
 
 fn sinc(x: f32) -> f32 {
@@ -403,43 +553,63 @@ fn lanczos3(x: f32) -> f32 {
     }
 }
 
-fn build_lanczos_taps(src_len: usize, dst_len: usize, scale: f32) -> Vec<LanczosTap> {
+fn build_lanczos_taps(src_len: usize, dst_len: usize, scale: f32) -> FlatLanczosTaps {
     let max_i = src_len.saturating_sub(1);
-    let mut taps = Vec::with_capacity(dst_len);
+    let mut entries = Vec::with_capacity(dst_len * (LANCZOS_RADIUS as usize * 2 + 2));
+    let mut ranges = Vec::with_capacity(dst_len);
     for dst_i in 0..dst_len {
         let center = (dst_i as f32 + 0.5) / scale - 0.5;
         let start = (center - LANCZOS_RADIUS).floor() as isize;
         let end = (center + LANCZOS_RADIUS).ceil() as isize;
-        let mut weights = Vec::with_capacity((end - start + 1).max(0) as usize);
+        let entry_start = entries.len();
         let mut sum = 0.0f32;
         for k in start..=end {
             let w = lanczos3(center - k as f32);
             if w.abs() > 1e-7 {
                 let idx = k.clamp(0, max_i as isize) as usize;
-                weights.push((idx, w));
+                entries.push((idx, w));
                 sum += w;
             }
         }
         if sum.abs() > 1e-7 {
             let inv = 1.0 / sum;
-            for (_, w) in &mut weights {
+            for (_, w) in &mut entries[entry_start..] {
                 *w *= inv;
             }
         } else {
             let nearest = center.round().clamp(0.0, max_i as f32) as usize;
-            weights.push((nearest, 1.0));
+            entries.push((nearest, 1.0));
         }
         let i0 = center.floor().clamp(0.0, max_i as f32) as usize;
         let i1 = center.ceil().clamp(0.0, max_i as f32) as usize;
-        taps.push(LanczosTap { weights, i0, i1 });
+        ranges.push((entry_start, entries.len(), i0, i1));
     }
-    taps
+    FlatLanczosTaps { entries, ranges }
 }
 
 #[inline]
 fn clamp_pair(v: f32, a: f32, b: f32) -> f32 {
     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
     v.clamp(lo, hi)
+}
+
+#[inline]
+fn fill_horiz_box_sum_row(resampled: &[[f32; 4]], y: usize, w: usize, out_row: &mut [[f32; 4]]) {
+    let src_row = &resampled[y * w..(y + 1) * w];
+    for (x, slot) in out_row.iter_mut().enumerate().take(w) {
+        let x_min = x.saturating_sub(1);
+        let x_max = (x + 1).min(w - 1);
+        let mut sum = [0.0f32; 4];
+        for &np in &src_row[x_min..=x_max] {
+            if np[3] > 1e-4 {
+                sum[0] += np[0];
+                sum[1] += np[1];
+                sum[2] += np[2];
+                sum[3] += np[3];
+            }
+        }
+        *slot = sum;
+    }
 }
 
 fn upscale_lanczos_sharpen(
@@ -469,17 +639,17 @@ fn upscale_lanczos_sharpen(
     for y in 0..src_h {
         let src_row = &premul_src[y * src_w..(y + 1) * src_w];
         let dst_row = &mut horiz[y * dst_w..(y + 1) * dst_w];
-        for (x, tap) in x_taps.iter().enumerate() {
+        for (x, &(entry_start, entry_end, i0, i1)) in x_taps.ranges.iter().enumerate() {
             let mut acc = [0.0f32; 4];
-            for &(sx, w) in &tap.weights {
+            for &(sx, w) in &x_taps.entries[entry_start..entry_end] {
                 let p = src_row[sx];
                 acc[0] += p[0] * w;
                 acc[1] += p[1] * w;
                 acc[2] += p[2] * w;
                 acc[3] += p[3] * w;
             }
-            let p0 = src_row[tap.i0];
-            let p1 = src_row[tap.i1];
+            let p0 = src_row[i0];
+            let p1 = src_row[i1];
             let a = clamp_pair(acc[3], p0[3], p1[3]).clamp(0.0, 1.0);
             if a <= 1e-4 {
                 dst_row[x] = [0.0; 4];
@@ -497,13 +667,13 @@ fn upscale_lanczos_sharpen(
     // 3. Separable Lanczos-3 vertical pass with anti-ringing local bracketing clamp.
     let y_taps = build_lanczos_taps(src_h, dst_h, scale);
     let mut resampled = vec![[0.0f32; 4]; dst_w * dst_h];
-    for (y, tap) in y_taps.iter().enumerate() {
+    for (y, &(entry_start, entry_end, i0, i1)) in y_taps.ranges.iter().enumerate() {
         let dst_row = &mut resampled[y * dst_w..(y + 1) * dst_w];
-        let row0 = &horiz[tap.i0 * dst_w..(tap.i0 + 1) * dst_w];
-        let row1 = &horiz[tap.i1 * dst_w..(tap.i1 + 1) * dst_w];
+        let row0 = &horiz[i0 * dst_w..(i0 + 1) * dst_w];
+        let row1 = &horiz[i1 * dst_w..(i1 + 1) * dst_w];
         for x in 0..dst_w {
             let mut acc = [0.0f32; 4];
-            for &(sy, w) in &tap.weights {
+            for &(sy, w) in &y_taps.entries[entry_start..entry_end] {
                 let p = horiz[sy * dst_w + x];
                 acc[0] += p[0] * w;
                 acc[1] += p[1] * w;
@@ -526,16 +696,40 @@ fn upscale_lanczos_sharpen(
         }
     }
 
-    // 4. Gentle alpha-weighted radius-1 box-blur unsharp mask in straight RGB space
-    //    (prevents dark fringe halos along transparent-to-opaque edges), then encode RGBA8.
+    // 4. Separable (3-row rolling horizontal + vertical, 6 taps vs 9) alpha-weighted radius-1
+    //    box-blur unsharp mask in straight RGB space (prevents dark fringe halos along
+    //    transparent-to-opaque edges), then encode RGBA8.
     let mut out = vec![0u8; dst_w * dst_h * 4];
+    if dst_w == 0 || dst_h == 0 {
+        return out;
+    }
+    let mut h_ring = vec![[0.0f32; 4]; dst_w * 3];
+    fill_horiz_box_sum_row(&resampled, 0, dst_w, &mut h_ring[..dst_w]);
+    if dst_h > 1 {
+        fill_horiz_box_sum_row(&resampled, 1, dst_w, &mut h_ring[dst_w..dst_w * 2]);
+    }
     for y in 0..dst_h {
         let y_min = y.saturating_sub(1);
         let y_max = (y + 1).min(dst_h - 1);
+        if y > 0 && y + 1 < dst_h {
+            let slot = (y + 1) % 3;
+            fill_horiz_box_sum_row(
+                &resampled,
+                y + 1,
+                dst_w,
+                &mut h_ring[slot * dst_w..(slot + 1) * dst_w],
+            );
+        }
+        let r0 = &h_ring[(y_min % 3) * dst_w..((y_min % 3) + 1) * dst_w];
+        let r1 = &h_ring[(y % 3) * dst_w..((y % 3) + 1) * dst_w];
+        let r2 = &h_ring[(y_max % 3) * dst_w..((y_max % 3) + 1) * dst_w];
+        let has_prev = y != y_min;
+        let has_next = y != y_max;
+        let src_row = &resampled[y * dst_w..(y + 1) * dst_w];
+
         for x in 0..dst_w {
-            let idx = y * dst_w + x;
-            let p = resampled[idx];
-            let out_base = idx * 4;
+            let p = src_row[x];
+            let out_base = (y * dst_w + x) * 4;
             if p[3] <= 1e-4 {
                 continue;
             }
@@ -544,20 +738,19 @@ fn upscale_lanczos_sharpen(
                 continue;
             }
 
-            let x_min = x.saturating_sub(1);
-            let x_max = (x + 1).min(dst_w - 1);
-            let mut sum_rgb = [0.0f32; 3];
-            let mut sum_a = 0.0f32;
-            for ny in y_min..=y_max {
-                let row = &resampled[ny * dst_w..(ny + 1) * dst_w];
-                for &np in &row[x_min..=x_max] {
-                    if np[3] > 1e-4 {
-                        sum_rgb[0] += np[0];
-                        sum_rgb[1] += np[1];
-                        sum_rgb[2] += np[2];
-                        sum_a += np[3];
-                    }
-                }
+            let mut sum_rgb = [r1[x][0], r1[x][1], r1[x][2]];
+            let mut sum_a = r1[x][3];
+            if has_prev {
+                sum_rgb[0] += r0[x][0];
+                sum_rgb[1] += r0[x][1];
+                sum_rgb[2] += r0[x][2];
+                sum_a += r0[x][3];
+            }
+            if has_next {
+                sum_rgb[0] += r2[x][0];
+                sum_rgb[1] += r2[x][1];
+                sum_rgb[2] += r2[x][2];
+                sum_a += r2[x][3];
             }
 
             let inv_a = 1.0 / p[3];
@@ -1004,6 +1197,11 @@ mod tests {
         let (out, meta) = upscaler
             .process_ui_texture("dialogue_window", &sample, &cfg)
             .expect("expected 2x upscaled texture");
+        let (out_cached, meta_cached) = upscaler
+            .process_ui_texture("dialogue_window_repeat", &sample, &cfg)
+            .expect("expected cached 2x upscaled texture");
+        assert_eq!(out_cached.rgba, out.rgba);
+        assert_eq!(meta_cached, meta);
         assert_eq!((out.width, out.height), (32, 32));
         assert_eq!(meta.source_width, 16);
         assert_eq!(meta.source_height, 16);
@@ -1277,6 +1475,13 @@ mod tests {
             16,
             [200, 100, 50, 255],
         );
+        // Mixed-case filename & lookup stem match case-insensitively.
+        write_test_png(
+            &high_dir.join("NPJH-50568/ui_hd/MixedCase_Slot.PNG"),
+            16,
+            16,
+            [40, 80, 160, 255],
+        );
 
         let src = DecodedGim {
             width: 8,
@@ -1325,6 +1530,13 @@ mod tests {
             .expect("expected 1024px+ source replacement");
         assert_eq!((plate_out.width, plate_out.height), (1280, 16));
         assert_eq!(plate_meta.source_width, 1024);
+
+        // Case-insensitive index lookup matches differing stem and extension casing
+        let (mixed_out, _) = pack_upscaler
+            .process_ui_texture("mixedcase_slot", &src, &auto_cfg)
+            .expect("expected case-insensitive pack match");
+        assert_eq!((mixed_out.width, mixed_out.height), (16, 16));
+        assert_eq!(&mixed_out.rgba[..4], &[40, 80, 160, 255]);
 
         // Path traversal slot IDs rejected
         for bad in ["", " ", "../shared", "a/b", "a\\b", ".."] {

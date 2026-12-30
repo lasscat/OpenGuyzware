@@ -472,7 +472,7 @@ impl VnPlayerCore {
                 if let Some(hit) = self.choice_hit_rects.iter().find(|r| r.contains(vx, vy)) {
                     let idx = hit.index;
                     if idx == HIT_BACK {
-                        self.persist_settings();
+                        self.flush_pending_settings_save();
                         self.play_ui_sfx(UiSfxKind::Cancel, audio);
                         self.overlay_mode = self.return_mode;
                     } else if idx < SETTINGS_ROW_COUNT {

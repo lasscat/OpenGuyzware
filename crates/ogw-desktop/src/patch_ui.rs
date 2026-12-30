@@ -3,15 +3,31 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use egui::{Color32, RichText, Vec2};
 use ogw_engine::{
-    install_community_patch_for_game, load_patch_credit_docs, GameLibrary, GameLibraryEntry,
-    InspectedCommunityPatch, InstalledLanguagePatch, PatchCreditDoc, PatchInstallOutcome,
-    PatchInstallProgress,
+    inspect_community_patch, install_community_patch_for_game, load_patch_credit_docs,
+    match_patch_to_library, GameLibrary, GameLibraryEntry, InspectedCommunityPatch,
+    InstalledLanguagePatch, PatchCreditDoc, PatchInstallOutcome, PatchInstallProgress,
+    PatchMatchResult,
 };
 
 /// Message streamed from the background patch installation worker thread.
 pub(crate) enum PatchWorkerMsg {
     Progress(PatchInstallProgress),
     Done(Box<std::result::Result<PatchInstallOutcome, String>>),
+}
+
+/// Result emitted when background patch inspection & library matching finishes.
+pub(crate) struct PatchInspectOutcome {
+    pub(crate) path: PathBuf,
+    pub(crate) explicit_series_id: Option<String>,
+    pub(crate) auto_reload_playing: bool,
+    pub(crate) result:
+        std::result::Result<(InspectedCommunityPatch, Option<PatchMatchResult>), String>,
+}
+
+/// Active non-blocking community patch inspection running on a worker thread.
+pub(crate) struct PatchInspectJob {
+    pub(crate) filename: String,
+    rx: Receiver<PatchInspectOutcome>,
 }
 
 /// Active non-blocking community patch installation running on a worker thread.
@@ -61,6 +77,7 @@ pub(crate) enum PatchModalAction {
 #[derive(Default)]
 pub(crate) struct PatchUiState {
     pub(crate) hovered_files: Vec<PathBuf>,
+    pub(crate) inspect_job: Option<PatchInspectJob>,
     pub(crate) active_job: Option<PatchInstallJob>,
     pub(crate) pending_picker: Option<PendingPatchTargetPicker>,
     pub(crate) credits_modal: Option<PatchCreditsModal>,
@@ -69,10 +86,67 @@ pub(crate) struct PatchUiState {
 
 impl PatchUiState {
     pub(crate) fn has_blocking_modal(&self) -> bool {
-        self.active_job.is_some()
+        self.inspect_job.is_some()
+            || self.active_job.is_some()
             || self.pending_picker.is_some()
             || self.credits_modal.is_some()
             || self.notice_modal.is_some()
+    }
+
+    pub(crate) fn start_inspect(
+        &mut self,
+        path: PathBuf,
+        library: GameLibrary,
+        preferred_series_id: Option<String>,
+        explicit_series_id: Option<String>,
+        auto_reload_playing: bool,
+    ) {
+        let filename = display_basename(&path);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = inspect_community_patch(&path)
+                .map(|inspected| {
+                    let match_res = if explicit_series_id.is_some() {
+                        None
+                    } else {
+                        Some(match_patch_to_library(
+                            &inspected,
+                            &library,
+                            preferred_series_id.as_deref(),
+                        ))
+                    };
+                    (inspected, match_res)
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(PatchInspectOutcome {
+                path,
+                explicit_series_id,
+                auto_reload_playing,
+                result,
+            });
+        });
+        self.inspect_job = Some(PatchInspectJob { filename, rx });
+    }
+
+    pub(crate) fn poll_inspect_worker(&mut self) -> Option<PatchInspectOutcome> {
+        let job = self.inspect_job.as_mut()?;
+        match job.rx.try_recv() {
+            Ok(outcome) => {
+                self.inspect_job = None;
+                Some(outcome)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                let filename = job.filename.clone();
+                self.inspect_job = None;
+                Some(PatchInspectOutcome {
+                    path: PathBuf::from(filename),
+                    explicit_series_id: None,
+                    auto_reload_playing: false,
+                    result: Err("patch inspection worker stopped unexpectedly".into()),
+                })
+            }
+        }
     }
 
     pub(crate) fn start_install(
@@ -208,6 +282,31 @@ pub(crate) fn render_patch_overlays(
             });
     }
 
+    // 1b. Non-blocking background patch inspection modal.
+    if let Some(ref job) = state.inspect_job {
+        egui::Window::new("Inspecting Community Language Patch")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([440.0, 115.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    ui.label(RichText::new("Inspecting patch...").strong().size(14.0));
+                });
+                ui.add_space(6.0);
+                ui.label(RichText::new(&job.filename).weak().size(12.0));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Checking patch format, attribution docs, and matching clean disc dumps in the background.",
+                    )
+                    .weak()
+                    .size(11.0),
+                );
+            });
+    }
+
     // 2. Non-blocking background patch installation progress modal.
     if let Some(ref job) = state.active_job {
         egui::Window::new("Installing Community Language Patch")
@@ -232,8 +331,7 @@ pub(crate) fn render_patch_overlays(
                 ui.add_space(10.0);
                 ui.add(
                     egui::ProgressBar::new(job.progress.fraction.clamp(0.0, 1.0))
-                        .show_percentage()
-                        .animate(true),
+                        .show_percentage(),
                 );
                 ui.add_space(6.0);
                 ui.label(RichText::new(&job.progress.stage).size(12.0));

@@ -9,7 +9,7 @@ use ogw_motionportrait::{
     MpExpressionPreset, RigManifest, RigPart, UnionActorActionTable, ZmapDepthGrid,
 };
 use ogw_script::{AnoUvEntry, AnoUvTable};
-use ogw_vfs::{maybe_gunzip, CpkArchive, MountedVfs, SeekmapEntry};
+use ogw_vfs::{maybe_gunzip, MountedVfs, SeekmapEntry};
 
 use crate::fingerprint::{EngineError, Result};
 use crate::portrait::{ExpressionFrameLayers, SpriteSheetLayout};
@@ -1006,15 +1006,14 @@ impl SceneAssetResolver {
                 logical_size: None,
             }));
         }
-        if !vfs.umd().exists("PSP_GAME/USRDIR/GRAPH.CPK") {
-            return Ok(None);
-        }
-        let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/GRAPH.CPK")?;
-        let cpk = CpkArchive::parse(&cpk_bytes)?;
-        let Some(entry) = cpk.find(clean) else {
+        let Some(cpk) = self.open_cached_cpk(vfs, "PSP_GAME/USRDIR/GRAPH.CPK")? else {
             return Ok(None);
         };
-        let raw = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
+        let Some(entry) = cpk.find(clean).cloned() else {
+            return Ok(None);
+        };
+        let raw =
+            self.read_cpk_entry_decompressed(vfs, &cpk, "PSP_GAME/USRDIR/GRAPH.CPK", &entry)?;
         let asset_path = format!("GRAPH.CPK/{}", entry.file_name);
         if entry.file_name.to_ascii_lowercase().ends_with(".psp") {
             let psp = decode_psp_tex(&raw)?;
@@ -1041,15 +1040,14 @@ impl SceneAssetResolver {
 
     /// Loads a Sony `OMG.00.1PSP` `.gmo` 3D model/motion file from *Anohana* `GRAPH.CPK`.
     pub fn load_ano_gmo(&mut self, vfs: &mut MountedVfs, name: &str) -> Result<Option<GmoFile>> {
-        if !vfs.umd().exists("PSP_GAME/USRDIR/GRAPH.CPK") {
-            return Ok(None);
-        }
-        let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/GRAPH.CPK")?;
-        let cpk = CpkArchive::parse(&cpk_bytes)?;
-        let Some(entry) = cpk.find(name.trim()) else {
+        let Some(cpk) = self.open_cached_cpk(vfs, "PSP_GAME/USRDIR/GRAPH.CPK")? else {
             return Ok(None);
         };
-        let raw = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
+        let Some(entry) = cpk.find(name.trim()).cloned() else {
+            return Ok(None);
+        };
+        let raw =
+            self.read_cpk_entry_decompressed(vfs, &cpk, "PSP_GAME/USRDIR/GRAPH.CPK", &entry)?;
         let gmo = GmoFile::parse(&raw)
             .map_err(|e| EngineError::Runtime(format!("GMO parse error for {name}: {e}")))?;
         Ok(Some(gmo))
@@ -1061,15 +1059,14 @@ impl SceneAssetResolver {
         vfs: &mut MountedVfs,
         name: &str,
     ) -> Result<Option<LbdBundle>> {
-        if !vfs.umd().exists("PSP_GAME/USRDIR/DATA.cpk") {
-            return Ok(None);
-        }
-        let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/DATA.cpk")?;
-        let cpk = CpkArchive::parse(&cpk_bytes)?;
-        let Some(entry) = cpk.find(name.trim()) else {
+        let Some(cpk) = self.open_cached_cpk(vfs, "PSP_GAME/USRDIR/DATA.cpk")? else {
             return Ok(None);
         };
-        let raw = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
+        let Some(entry) = cpk.find(name.trim()).cloned() else {
+            return Ok(None);
+        };
+        let raw =
+            self.read_cpk_entry_decompressed(vfs, &cpk, "PSP_GAME/USRDIR/DATA.cpk", &entry)?;
         let lbd = LbdBundle::parse(&raw)
             .map_err(|e| EngineError::Runtime(format!("LBD parse error for {name}: {e}")))?;
         Ok(Some(lbd))

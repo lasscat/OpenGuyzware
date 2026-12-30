@@ -237,6 +237,11 @@ impl Default for SceneState {
 }
 
 impl SceneState {
+    /// Returns `true` while the dialogue window alpha is actively interpolating toward its target.
+    pub fn is_window_fading(&self) -> bool {
+        self.window_fade_speed > 0.0 && (self.window_alpha - self.window_target_alpha).abs() > 1e-4
+    }
+
     /// Clears transient overlays, banners, topic menus, prompts, and restores dialogue window visibility.
     pub fn reset_transient_overlays(&mut self) {
         self.map_select = None;

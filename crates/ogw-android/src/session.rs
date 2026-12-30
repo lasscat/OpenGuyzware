@@ -219,6 +219,9 @@ impl AndroidPlayerState {
         self.session_config = persisted;
         self.attempted_movie_filename = None;
         self.movie_playing_externally = false;
+        if let Some(ref mut prev) = self.player {
+            prev.flush_pending_settings_save();
+        }
         self.player = Some(core);
         self.last_error = None;
         Ok(())
@@ -465,6 +468,22 @@ impl AndroidPlayerState {
         self.movie_playing_externally
     }
 
+    /// Returns `true` when the active screen has animations, fades, typewriter reveals,
+    /// live rigs, or timers requiring continuous frame redraws without user input.
+    pub fn needs_continuous_redraw(&self) -> bool {
+        if self.paused || self.movie_playing_externally {
+            return false;
+        }
+        self.player
+            .as_ref()
+            .is_some_and(VnPlayerCore::needs_continuous_redraw)
+    }
+
+    /// Returns `true` while a long-press touch or gamepad analog-stick repeat timer is active.
+    pub fn has_active_input_timers(&self) -> bool {
+        !self.paused && (self.gestures.has_active_timer() || self.gamepad.has_active_repeat())
+    }
+
     /// Invoked when Kotlin `PmfMediaCodecPlayer` finishes, is tapped to skip (`completed == true`),
     /// or fails / is unsupported (`completed == false`, keeping the clean skippable fallback card).
     pub fn on_movie_finished(&mut self, completed: bool, audio: &mut AndroidAudioBridge) {
@@ -487,6 +506,7 @@ impl AndroidPlayerState {
         self.gestures.reset();
         self.gamepad.reset();
         if let Some(ref mut player) = self.player {
+            player.flush_pending_settings_save();
             player.quick_save();
             self.auto_quicksave_count += 1;
         }
@@ -743,21 +763,39 @@ impl AndroidPlayerState {
     }
 
     /// Advances long-press timers, gamepad stick repeaters, and [`VnPlayerCore`] when active.
-    pub fn tick(&mut self, dt_seconds: f32, audio: &mut AndroidAudioBridge) {
+    /// Returns `true` when an input timer dispatches an action or visible overlay/audio state
+    /// changes requiring a redraw.
+    pub fn tick(&mut self, dt_seconds: f32, audio: &mut AndroidAudioBridge) -> bool {
         if self.paused {
-            return;
+            return false;
         }
+        let mut changed = false;
         if let Some(gesture) = self.gestures.tick(dt_seconds) {
             self.dispatch_gesture(gesture, audio);
+            changed = true;
         }
         if let Some(gp_act) = self.gamepad.tick(dt_seconds) {
             self.handle_action(gp_act, audio);
+            changed = true;
         }
         if let Some(ref mut player) = self.player {
+            let prev_block = player.runtime.block().clone();
+            let prev_overlay = player.overlay_mode;
+            let prev_backlog_voice = player.backlog_playing_entry.is_some();
+            let prev_toast_some = player.toast_message.is_some();
             if let Err(err) = player.tick(dt_seconds, audio) {
                 self.last_error = Some(err);
+                changed = true;
+            }
+            if player.runtime.block() != &prev_block
+                || player.overlay_mode != prev_overlay
+                || player.backlog_playing_entry.is_some() != prev_backlog_voice
+                || player.toast_message.is_some() != prev_toast_some
+            {
+                changed = true;
             }
         }
+        changed
     }
 
     /// Refreshes the cached `160×90` GPU scene thumbnail before opening Save Slots or pausing.
@@ -1311,5 +1349,28 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tick_reports_dirty_on_long_press_and_gamepad_repeat() {
+        let mut audio = AndroidAudioBridge::new();
+        let mut state = AndroidSession::new();
+        assert!(!state.tick(0.05, &mut audio));
+
+        // Long-press timer firing returns true once, then false while idle.
+        state.on_touch(0, TouchPhase::Down, 200.0, 200.0, &mut audio);
+        assert!(!state.tick(0.2, &mut audio));
+        assert!(state.tick(0.5, &mut audio));
+        assert!(!state.tick(0.05, &mut audio));
+        state.on_touch(0, TouchPhase::Up, 200.0, 200.0, &mut audio);
+
+        // Gamepad analog-stick repeat firing returns true.
+        let _ = state.gamepad.update_axes(0.0, -1.0, 0.0, 0.0, 0.0, 0.0);
+        assert!(!state.tick(0.05, &mut audio));
+        assert!(state.tick(0.3, &mut audio));
+
+        // Paused session never reports dirty from tick.
+        state.paused = true;
+        assert!(!state.tick(0.5, &mut audio));
     }
 }

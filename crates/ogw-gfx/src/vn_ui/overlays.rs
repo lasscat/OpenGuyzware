@@ -2627,19 +2627,21 @@ pub fn push_mobile_touch_hud_ui_with_inset(
     let pad_x = 5.0;
     let font_size = 7.0;
 
-    let widths: Vec<f32> = items
+    let widths: Vec<(f32, f32)> = items
         .iter()
         .map(|(_, lbl, _)| {
-            (atlas.measure_plain_width(lbl, font_size, viewport_scale) + 12.0).max(34.0)
+            let tw = atlas.measure_plain_width(lbl, font_size, viewport_scale);
+            (tw, (tw + 12.0).max(34.0))
         })
         .collect();
-    let total_w: f32 = widths.iter().sum::<f32>() + (items.len().saturating_sub(1) as f32) * gap;
+    let total_w: f32 =
+        widths.iter().map(|&(_, w)| w).sum::<f32>() + (items.len().saturating_sub(1) as f32) * gap;
     let mut x = (VIRTUAL_WIDTH - pad_x - total_w).max(4.0);
     let safe_y = (top_inset_px.max(0.0) / viewport_scale.max(0.5)).clamp(0.0, 28.0);
     let y = 4.0 + safe_y;
 
     let mut hits = Vec::with_capacity(items.len());
-    for ((btn, label, active), w) in items.into_iter().zip(widths) {
+    for ((btn, label, active), (tw, w)) in items.into_iter().zip(widths) {
         let rect = [x, y, w, bar_h];
         hits.push(TouchHudHitRect { button: btn, rect });
         let (bg, border, text_col) = if active {
@@ -2662,7 +2664,6 @@ pub fn push_mobile_touch_hud_ui_with_inset(
                 [0.52, 0.94, 1.0, 1.0],
             ));
         }
-        let tw = atlas.measure_plain_width(&label, font_size, viewport_scale);
         atlas.push_plain_text(
             out,
             &label,

@@ -260,6 +260,14 @@ impl StaticSpritePortrait {
         }
     }
 
+    /// Returns `true` while this portrait has an active move/fade tween, lip-sync, or blinking expression sheet.
+    pub fn is_animating(&self) -> bool {
+        self.move_duration > 0.0
+            || self.alpha_duration > 0.0
+            || (self.visible && self.mouth_open > 0.01)
+            || (self.visible && self.layout.is_some())
+    }
+
     /// Returns `true` when this portrait is legitimately offscreen as part of an active
     /// slide-in tween heading onscreen or an intentional slide-out exit tween.
     pub fn is_intentional_offscreen_tween(&self) -> bool {

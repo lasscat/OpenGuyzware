@@ -1031,13 +1031,18 @@ impl VnPlayerCore {
             tab_defs.push(("SNS Timeline", self.gallery_ui.tab == GalleryTab::Sns));
         }
 
-        let unlocked_cgs = self.current_unlocked_cgs();
         let unlock_all = self.settings.unlock_all_gallery;
         let status_right = self
             .gallery_catalog
             .as_ref()
             .map(|c| {
-                let u = c.unlocked_cg_count(&unlocked_cgs, unlock_all);
+                let sys_cgs = &self.system_save.unlocked_cgs;
+                let rt_cgs = &self.runtime.state().unlocked_cgs;
+                let u = c
+                    .cg_groups
+                    .iter()
+                    .filter(|g| is_cg_unlocked_sets(&c.disc_id, g, sys_cgs, rt_cgs, unlock_all))
+                    .count();
                 format!(
                     "CG: {u}/{}  |  Movies: {}",
                     c.cg_groups.len(),
@@ -1078,69 +1083,90 @@ impl VnPlayerCore {
             GalleryTab::Cg => {
                 let page = self.gallery_ui.cg_selected / 9;
                 let page_start = page * 9;
-                let (total_groups, page_groups) = self
+
+                // Collect only missing thumbnail paths for the visible page before mutating `host_mut()`.
+                let pending_thumbs: Vec<(String, bool)> = self
                     .gallery_catalog
                     .as_ref()
                     .map(|c| {
+                        let sys_cgs = &self.system_save.unlocked_cgs;
+                        let rt_cgs = &self.runtime.state().unlocked_cgs;
                         let end = (page_start + 9).min(c.cg_groups.len());
-                        (c.cg_groups.len(), c.cg_groups[page_start..end].to_vec())
+                        c.cg_groups[page_start..end]
+                            .iter()
+                            .filter_map(|g| {
+                                if !is_cg_unlocked_sets(&c.disc_id, g, sys_cgs, rt_cgs, unlock_all)
+                                {
+                                    return None;
+                                }
+                                let tp = g.thumbnail_path.as_ref()?;
+                                if self.gallery_ui.cg_thumbs.contains_key(tp) {
+                                    return None;
+                                }
+                                Some((tp.clone(), !g.loose_gim_paths.is_empty()))
+                            })
+                            .collect()
                     })
-                    .unwrap_or((0, Vec::new()));
-
-                // Lazily decode thumbnails for visible page only
-                let mut thumb_keys: Vec<Option<String>> = Vec::with_capacity(page_groups.len());
-                for g in &page_groups {
-                    let is_unlocked = self
-                        .gallery_catalog
-                        .as_ref()
-                        .is_some_and(|c| c.is_cg_unlocked(g, &unlocked_cgs, unlock_all));
-                    if !is_unlocked {
-                        thumb_keys.push(None);
-                        continue;
-                    }
-                    if let Some(ref tp) = g.thumbnail_path {
-                        if !self.gallery_ui.cg_thumbs.contains_key(tp) {
-                            let asset_opt = if !g.loose_gim_paths.is_empty() {
-                                self.runtime.host_mut().resolve_loose_gim_asset(tp)
-                            } else {
-                                self.runtime.host_mut().decode_seekmap_gim_asset(tp)
-                            };
-                            if let Some(asset) = asset_opt {
-                                self.gallery_ui.cg_thumbs.insert(tp.clone(), asset);
-                            }
-                        }
-                        if let Some(asset) = self.gallery_ui.cg_thumbs.get(tp) {
-                            if let Some(img) = asset.layers.first() {
-                                let key = format!("gal_thumb#{tp}");
-                                compositor.ensure_texture(
-                                    device, queue, &key, img.width, img.height, &img.rgba,
-                                );
-                                thumb_keys.push(Some(key));
-                                continue;
-                            }
-                        }
-                    }
-                    thumb_keys.push(None);
+                    .unwrap_or_default();
+                for (tp, is_loose) in pending_thumbs {
+                    let asset_opt = if is_loose {
+                        self.runtime.host_mut().resolve_loose_gim_asset(&tp)
+                    } else {
+                        self.runtime.host_mut().decode_seekmap_gim_asset(&tp)
+                    };
+                    self.gallery_ui.cg_thumbs.insert(tp, asset_opt);
                 }
 
-                let cards: Vec<CgCardView<'_>> = page_groups
-                    .iter()
-                    .enumerate()
-                    .map(|(i, g)| {
-                        let is_unlocked = self
-                            .gallery_catalog
-                            .as_ref()
-                            .is_some_and(|c| c.is_cg_unlocked(g, &unlocked_cgs, unlock_all));
-                        CgCardView {
+                let mut total_groups = 0usize;
+                let mut thumb_keys: Vec<Option<String>> = Vec::new();
+                let mut cards: Vec<CgCardView<'_>> = Vec::new();
+                if let Some(ref cat) = self.gallery_catalog {
+                    let sys_cgs = &self.system_save.unlocked_cgs;
+                    let rt_cgs = &self.runtime.state().unlocked_cgs;
+                    total_groups = cat.cg_groups.len();
+                    let end = (page_start + 9).min(total_groups);
+                    let page_slice = &cat.cg_groups[page_start..end];
+                    thumb_keys.reserve(page_slice.len());
+                    for g in page_slice {
+                        let is_unlocked =
+                            is_cg_unlocked_sets(&cat.disc_id, g, sys_cgs, rt_cgs, unlock_all);
+                        if !is_unlocked {
+                            thumb_keys.push(None);
+                            continue;
+                        }
+                        if let Some(ref tp) = g.thumbnail_path {
+                            if let Some(Some(asset)) = self.gallery_ui.cg_thumbs.get(tp) {
+                                if let Some(img) = asset.layers.first() {
+                                    let key = format!("gal_thumb#{tp}");
+                                    compositor.ensure_texture(
+                                        device, queue, &key, img.width, img.height, &img.rgba,
+                                    );
+                                    thumb_keys.push(Some(key));
+                                    continue;
+                                }
+                            }
+                        }
+                        thumb_keys.push(None);
+                    }
+                    cards = page_slice
+                        .iter()
+                        .enumerate()
+                        .map(|(i, g)| CgCardView {
                             index: g.index,
                             title: &g.title,
                             variant_count: g.event_image_ids.len().max(g.loose_gim_paths.len()),
                             thumb_tex_key: thumb_keys[i].as_deref(),
-                            unlocked: is_unlocked,
+                            unlocked: is_cg_unlocked_sets(
+                                &cat.disc_id,
+                                g,
+                                sys_cgs,
+                                rt_cgs,
+                                unlock_all,
+                            ),
                             selected: self.gallery_ui.cg_selected == g.index,
-                        }
-                    })
-                    .collect();
+                        })
+                        .collect();
+                }
 
                 let total_pages = total_groups.div_ceil(9).max(1);
                 let page_label = format!(
@@ -1162,47 +1188,46 @@ impl VnPlayerCore {
             }
             GalleryTab::Music => {
                 let is_comm = self.gallery_ui.music_commentary_mode;
-                let unlocked_bgms = self.current_unlocked_bgms();
-                let (tracks, has_comm) = self
-                    .gallery_catalog
-                    .as_ref()
-                    .map(|c| {
-                        let list = if is_comm {
-                            c.commentary_tracks.clone()
-                        } else {
-                            c.bgm_tracks.clone()
-                        };
-                        (list, !c.commentary_tracks.is_empty())
-                    })
-                    .unwrap_or_default();
-
-                let page_start = (self.gallery_ui.music_selected / 7) * 7;
-                let page_end = (page_start + 7).min(tracks.len());
-                let slice = &tracks[page_start..page_end];
-
-                let items: Vec<GalleryListItemView<'_>> = slice
-                    .iter()
-                    .map(|t| {
-                        let unlocked = is_comm
-                            || self
-                                .gallery_catalog
+                let (items, has_comm) = if let Some(ref cat) = self.gallery_catalog {
+                    let tracks = if is_comm {
+                        &cat.commentary_tracks
+                    } else {
+                        &cat.bgm_tracks
+                    };
+                    let page_start = (self.gallery_ui.music_selected / 7) * 7;
+                    let page_end = (page_start + 7).min(tracks.len());
+                    let sys_bgms = &self.system_save.unlocked_bgms;
+                    let rt_bgms = &self.runtime.state().unlocked_bgms;
+                    let list: Vec<GalleryListItemView<'_>> = tracks[page_start..page_end]
+                        .iter()
+                        .map(|t| {
+                            let unlocked = is_comm
+                                || is_bgm_unlocked_sets(
+                                    &cat.disc_id,
+                                    t,
+                                    sys_bgms,
+                                    rt_bgms,
+                                    unlock_all,
+                                );
+                            let active = self
+                                .gallery_ui
+                                .music_now_playing
                                 .as_ref()
-                                .is_some_and(|c| c.is_bgm_unlocked(t, &unlocked_bgms, unlock_all));
-                        let active = self
-                            .gallery_ui
-                            .music_now_playing
-                            .as_ref()
-                            .is_some_and(|(mc, mi, _, _)| *mc == is_comm && *mi == t.index);
-                        GalleryListItemView {
-                            index: t.index,
-                            primary: &t.title,
-                            secondary: &t.bank_label,
-                            unlocked,
-                            selected: self.gallery_ui.music_selected == t.index,
-                            active,
-                        }
-                    })
-                    .collect();
+                                .is_some_and(|(mc, mi, _, _)| *mc == is_comm && *mi == t.index);
+                            GalleryListItemView {
+                                index: t.index,
+                                primary: &t.title,
+                                secondary: &t.bank_label,
+                                unlocked,
+                                selected: self.gallery_ui.music_selected == t.index,
+                                active,
+                            }
+                        })
+                        .collect();
+                    (list, !cat.commentary_tracks.is_empty())
+                } else {
+                    (Vec::new(), false)
+                };
 
                 let (elapsed, dur) = audio
                     .and_then(|a| a.bgm_playback_progress(0))
@@ -1238,14 +1263,15 @@ impl VnPlayerCore {
                 );
             }
             GalleryTab::Movies => {
-                let movies = self
+                let slice = self
                     .gallery_catalog
                     .as_ref()
-                    .map(|c| c.movies.clone())
-                    .unwrap_or_default();
-                let page_start = (self.gallery_ui.movie_selected / 7) * 7;
-                let page_end = (page_start + 7).min(movies.len());
-                let slice = &movies[page_start..page_end];
+                    .map(|c| {
+                        let page_start = (self.gallery_ui.movie_selected / 7) * 7;
+                        let page_end = (page_start + 7).min(c.movies.len());
+                        &c.movies[page_start..page_end]
+                    })
+                    .unwrap_or(&[]);
                 let metas: Vec<String> = slice
                     .iter()
                     .map(|m| {
@@ -1289,33 +1315,46 @@ impl VnPlayerCore {
                     {
                         self.load_selected_toradora_card();
                     }
-                    let (chars, texs) = self
-                        .gallery_catalog
-                        .as_ref()
-                        .map(|c| {
-                            (
-                                c.toradora.card_characters.clone(),
-                                c.toradora.card_textures.clone(),
-                            )
-                        })
-                        .unwrap_or_default();
-                    let mut all_labels: Vec<String> = chars
+                    let (page_start, page_labels, selected_lbl) =
+                        if let Some(ref cat) = self.gallery_catalog {
+                            let chars = &cat.toradora.card_characters;
+                            let texs = &cat.toradora.card_textures;
+                            let total = chars.len() + texs.len();
+                            let page_start = (self.gallery_ui.card_selected / 8) * 8;
+                            let page_end = (page_start + 8).min(total);
+                            let label_for = |idx: usize| -> String {
+                                if let Some(c) = chars.get(idx) {
+                                    format!("[3D Rig] {c} (card.res)")
+                                } else if let Some(t) = texs.get(idx - chars.len()) {
+                                    format!("[GIM] {}", t.name)
+                                } else {
+                                    "Toradora Card Album".into()
+                                }
+                            };
+                            let page_labels: Vec<String> =
+                                (page_start..page_end).map(label_for).collect();
+                            let sel_lbl = if self.gallery_ui.card_selected < total {
+                                label_for(self.gallery_ui.card_selected)
+                            } else {
+                                "Toradora Card Album".into()
+                            };
+                            (page_start, page_labels, sel_lbl)
+                        } else {
+                            (0, Vec::new(), "Toradora Card Album".into())
+                        };
+                    let items: Vec<GalleryListItemView<'_>> = page_labels
                         .iter()
-                        .map(|c| format!("[3D Rig] {c} (card.res)"))
-                        .collect();
-                    for t in &texs {
-                        all_labels.push(format!("[GIM] {}", t.name));
-                    }
-                    let page_start = (self.gallery_ui.card_selected / 8) * 8;
-                    let page_end = (page_start + 8).min(all_labels.len());
-                    let items: Vec<GalleryListItemView<'_>> = (page_start..page_end)
-                        .map(|idx| GalleryListItemView {
-                            index: idx,
-                            primary: &all_labels[idx],
-                            secondary: "card.dat",
-                            unlocked: true,
-                            selected: self.gallery_ui.card_selected == idx,
-                            active: false,
+                        .enumerate()
+                        .map(|(offset, lbl)| {
+                            let idx = page_start + offset;
+                            GalleryListItemView {
+                                index: idx,
+                                primary: lbl.as_str(),
+                                secondary: "card.dat",
+                                unlocked: true,
+                                selected: self.gallery_ui.card_selected == idx,
+                                active: false,
+                            }
                         })
                         .collect();
 
@@ -1331,10 +1370,6 @@ impl VnPlayerCore {
                     } else {
                         None
                     };
-                    let base_lbl = all_labels
-                        .get(self.gallery_ui.card_selected)
-                        .cloned()
-                        .unwrap_or_else(|| "Toradora Card Album".into());
                     let caption = if self.gallery_ui.card_rig_preview.is_some() {
                         let mot = self
                             .gallery_ui
@@ -1352,7 +1387,7 @@ impl VnPlayerCore {
                             self.gallery_ui.card_yaw_deg, self.gallery_ui.card_zoom_distance
                         )
                     } else {
-                        base_lbl
+                        selected_lbl
                     };
 
                     let ui_style =
@@ -1422,8 +1457,8 @@ impl VnPlayerCore {
                     let voices = self
                         .gallery_catalog
                         .as_ref()
-                        .map(|c| c.toradora.album_voices.clone())
-                        .unwrap_or_default();
+                        .map(|c| c.toradora.album_voices.as_slice())
+                        .unwrap_or(&[]);
                     let page_start = (self.gallery_ui.voice_selected / 8) * 8;
                     let page_end = (page_start + 8).min(voices.len());
                     let slice = &voices[page_start..page_end];
@@ -1476,4 +1511,56 @@ impl VnPlayerCore {
 
         self.choice_hit_rects = hits;
     }
+}
+
+fn is_cg_unlocked_sets(
+    disc_id: &str,
+    group: &crate::gallery::CgGalleryGroup,
+    sys_cgs: &std::collections::BTreeSet<String>,
+    rt_cgs: &std::collections::BTreeSet<String>,
+    unlock_all: bool,
+) -> bool {
+    if unlock_all {
+        return true;
+    }
+    if !group.loose_gim_paths.is_empty() {
+        return group.loose_gim_paths.iter().any(|p| {
+            let stem = p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase();
+            let stem_no_ext = stem.strip_suffix(".gim").unwrap_or(&stem);
+            let k1 = format!("{disc_id}:{stem_no_ext}");
+            let k2 = format!("{disc_id}:{stem}");
+            sys_cgs.contains(&k1)
+                || rt_cgs.contains(&k1)
+                || sys_cgs.contains(&k2)
+                || rt_cgs.contains(&k2)
+        });
+    }
+    group.event_image_ids.iter().any(|id| {
+        let key = format!("{disc_id}:{id}");
+        sys_cgs.contains(&key) || rt_cgs.contains(&key)
+    })
+}
+
+fn is_bgm_unlocked_sets(
+    disc_id: &str,
+    track: &crate::gallery::MusicTrackEntry,
+    sys_bgms: &std::collections::BTreeSet<String>,
+    rt_bgms: &std::collections::BTreeSet<String>,
+    unlock_all: bool,
+) -> bool {
+    if unlock_all {
+        return true;
+    }
+    if track.is_loose_file {
+        let stem = track.bank_label.to_ascii_lowercase();
+        let stem_no_ext = stem.strip_suffix(".adx").unwrap_or(&stem);
+        let k1 = format!("{disc_id}:{stem_no_ext}");
+        let k2 = format!("{disc_id}:{stem}");
+        return sys_bgms.contains(&k1)
+            || rt_bgms.contains(&k1)
+            || sys_bgms.contains(&k2)
+            || rt_bgms.contains(&k2);
+    }
+    let key = format!("{disc_id}:{}", track.track_id);
+    sys_bgms.contains(&key) || rt_bgms.contains(&key)
 }

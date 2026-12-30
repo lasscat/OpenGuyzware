@@ -1800,6 +1800,7 @@ fn settings_rows_15_16_17_update_ui_upscale_persist_and_mark_skin_dirty() {
     core.open_settings(PlayerOverlayMode::InGame);
     core.ui_skin_textures_uploaded = true;
     core.compositor_cache_dirty = false;
+    core.ui_skin_cache_dirty = false;
 
     // Row 17 (wrap up 3 times from row 0: 0 -> 19 -> 18 -> 17): Loose HD UI Packs ON -> OFF
     core.handle_action(PlayerAction::NavigateUp, &mut audio);
@@ -1813,6 +1814,7 @@ fn settings_rows_15_16_17_update_ui_upscale_persist_and_mark_skin_dirty() {
     assert!(!core.settings.allow_loose_hd_packs);
     assert!(!core.runtime.host().vfs().allow_png_overrides());
     assert!(core.compositor_cache_dirty);
+    assert!(core.ui_skin_cache_dirty);
     assert!(!core.ui_skin_textures_uploaded);
     assert!(
         !core
@@ -1821,14 +1823,16 @@ fn settings_rows_15_16_17_update_ui_upscale_persist_and_mark_skin_dirty() {
             .allow_loose_hd_packs
     );
 
-    // Row 16: UI Upscale Scale 2x -> 3x -> 4x -> 2x
+    // Row 16: UI Upscale Scale 2x -> 3x -> 4x -> 2x (scoped UI skin eviction only)
     core.ui_skin_textures_uploaded = true;
     core.compositor_cache_dirty = false;
+    core.ui_skin_cache_dirty = false;
     core.handle_action(PlayerAction::NavigateUp, &mut audio);
     assert_eq!(core.settings_selected, 16);
     core.handle_action(PlayerAction::NavigateRight, &mut audio);
     assert_eq!(core.settings.ui_upscale_scale, 3);
-    assert!(core.compositor_cache_dirty);
+    assert!(!core.compositor_cache_dirty);
+    assert!(core.ui_skin_cache_dirty);
     assert!(!core.ui_skin_textures_uploaded);
     assert_eq!(
         core.save_manager
@@ -1843,9 +1847,10 @@ fn settings_rows_15_16_17_update_ui_upscale_persist_and_mark_skin_dirty() {
     core.handle_action(PlayerAction::NavigateLeft, &mut audio);
     assert_eq!(core.settings.ui_upscale_scale, 4);
 
-    // Row 15: UI Texture Upscale Auto -> LanczosSharpen -> CrispAnime
+    // Row 15: UI Texture Upscale Auto -> LanczosSharpen -> CrispAnime (scoped UI skin eviction only)
     core.ui_skin_textures_uploaded = true;
     core.compositor_cache_dirty = false;
+    core.ui_skin_cache_dirty = false;
     core.handle_action(PlayerAction::NavigateUp, &mut audio);
     assert_eq!(core.settings_selected, 15);
     core.handle_action(PlayerAction::NavigateRight, &mut audio);
@@ -1858,7 +1863,8 @@ fn settings_rows_15_16_17_update_ui_upscale_persist_and_mark_skin_dirty() {
         core.settings.effective_ui_upscale_method(),
         UiUpscaleMethod::CrispAnime
     );
-    assert!(core.compositor_cache_dirty);
+    assert!(!core.compositor_cache_dirty);
+    assert!(core.ui_skin_cache_dirty);
     assert!(!core.ui_skin_textures_uploaded);
     assert!(core.resolved_ui_skin.is_some());
     let persisted = core.save_manager.load_or_default_settings();
@@ -2423,6 +2429,244 @@ fn gen3_progression_hub_sns_replies_mini_events_save_load_and_ending_to_title() 
     core.tick(0.016, &mut audio).unwrap();
     assert_eq!(*core.runtime.block(), RuntimeBlock::Halted);
     assert_eq!(core.overlay_mode, PlayerOverlayMode::TitleMenu);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn save_slot_cache_invalidation_and_has_any_save_cache() {
+    use crate::save::SaveSnapshot;
+    let base = std::env::temp_dir().join(format!(
+        "ogw_save_cache_test_{}_{}",
+        std::process::id(),
+        SaveSnapshot::now_unix()
+    ));
+    let disc = base.join("disc1");
+    let save_dir = base.join("saves");
+    build_m7_synthetic_disc(&disc);
+    let mount = MultiDiscMount::open_discs(&[disc], &[], false).unwrap();
+    let mut core = VnPlayerCore::open(mount, None, Some(&save_dir), false).unwrap();
+
+    assert!(!core.has_any_save_cached());
+    assert_eq!(core.cached_has_any_save, Some(false));
+
+    core.ensure_save_slots_cached();
+    assert!(core.cached_save_slots.as_ref().unwrap().is_empty());
+    assert!(core.cached_quicksave_info.as_ref().unwrap().is_none());
+
+    // Saving invalidates cached metadata and thumbnail row.
+    core.save_slot(0);
+    assert!(core.cached_save_slots.is_none());
+    assert!(core.cached_has_any_save.is_none());
+    assert!(core.has_any_save_cached());
+
+    core.ensure_save_slots_cached();
+    assert_eq!(core.cached_save_slots.as_ref().unwrap().len(), 1);
+
+    // Opening Save/Load overlay invalidates metadata cache so external changes are picked up.
+    core.open_load_slot_overlay(PlayerOverlayMode::TitleMenu);
+    assert!(core.cached_save_slots.is_none());
+    assert!(core.cached_quicksave_info.is_none());
+
+    // Deleting a slot invalidates cache and clears thumbnail upload tracking.
+    core.slot_thumb_gpu_uploaded.insert(1, (123, 0));
+    assert!(core.delete_save_slot(0));
+    assert!(core.cached_save_slots.is_none());
+    assert!(!core.slot_thumb_gpu_uploaded.contains_key(&1));
+    assert!(!core.has_any_save_cached());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn title_backdrop_is_pre_cropped_once_on_reload() {
+    use crate::assets::ResolvedGimAsset;
+    use ogw_gfx::{DecodedGim, GimPixelFormat};
+    use std::sync::Arc;
+
+    let base = std::env::temp_dir().join(format!(
+        "ogw_title_crop_test_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let disc = base.join("disc1");
+    build_m7_synthetic_disc(&disc);
+    let mount = MultiDiscMount::open_discs(&[disc], &[], false).unwrap();
+    let mut core = VnPlayerCore::open(mount, None, Some(&base.join("saves")), false).unwrap();
+
+    let mut rgba = vec![0u8; 512 * 272 * 4];
+    for y in 0..272usize {
+        for x in 0..512usize {
+            let off = (y * 512 + x) * 4;
+            rgba[off] = if x < 480 { 0x42 } else { 0xFF };
+            rgba[off + 3] = 255;
+        }
+    }
+    let asset = ResolvedGimAsset {
+        path: "synth/title_bg.gim".into(),
+        layers: Arc::new(vec![DecodedGim {
+            width: 512,
+            height: 272,
+            rgba,
+            pixel_format: GimPixelFormat::Rgba8888,
+            swizzled: false,
+            file_info: None,
+        }]),
+    };
+    core.title_backdrop = Some(asset);
+    pre_crop_title_backdrop(&mut core.title_backdrop);
+    let cropped = core
+        .title_backdrop
+        .as_ref()
+        .unwrap()
+        .layers
+        .first()
+        .unwrap();
+    assert_eq!(cropped.width, 480);
+    assert_eq!(cropped.height, 272);
+    assert_eq!(cropped.rgba.len(), 480 * 272 * 4);
+    assert_eq!(cropped.rgba[0], 0x42);
+    assert_eq!(cropped.rgba[479 * 4], 0x42);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn debounced_settings_save_flushes_on_tick_and_on_close() {
+    let base = std::env::temp_dir().join(format!(
+        "ogw_settings_debounce_test_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let disc = base.join("disc1");
+    let save_dir = base.join("saves");
+    build_m7_synthetic_disc(&disc);
+    let mount = MultiDiscMount::open_discs(&[disc], &[], false).unwrap();
+    let mut core = VnPlayerCore::open(mount, None, Some(&save_dir), false).unwrap();
+    let mut audio = NullAudioBackend::default();
+
+    let settings_path = save_dir.join("settings.json");
+    assert!(!settings_path.exists());
+
+    // Dragging a slider schedules a debounced write rather than hitting disk immediately.
+    assert!(core.set_settings_slider_from_virtual_x(0, 292.0, &mut audio));
+    assert!(!settings_path.exists());
+    assert!(core.needs_continuous_redraw());
+
+    // Ticking briefly keeps the debounce pending; ticking past 0.35s flushes to disk.
+    core.tick(0.10, &mut audio).unwrap();
+    assert!(!settings_path.exists());
+    for _ in 0..4 {
+        core.tick(0.10, &mut audio).unwrap();
+    }
+    assert!(settings_path.is_file());
+    assert!(core.settings_save_dirty_secs.is_none());
+
+    // Closing Settings flushes a pending slider change immediately without waiting for timer.
+    core.open_settings(PlayerOverlayMode::TitleMenu);
+    assert!(core.set_settings_slider_from_virtual_x(1, 360.0, &mut audio));
+    assert!(core.settings_save_dirty_secs.is_some());
+    core.handle_action(PlayerAction::CancelOrHideUi, &mut audio);
+    assert!(core.settings_save_dirty_secs.is_none());
+    let reloaded = core.save_manager.load_or_default_settings();
+    assert!((reloaded.bgm_volume - 1.0).abs() < 1e-3);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn needs_continuous_redraw_distinguishes_static_and_animated_screens() {
+    let base = std::env::temp_dir().join(format!(
+        "ogw_redraw_test_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let disc = base.join("disc1");
+    build_m7_synthetic_disc(&disc);
+    let mount = MultiDiscMount::open_discs(&[disc], &[], false).unwrap();
+    let mut core = VnPlayerCore::open(mount, None, Some(&base.join("saves")), false).unwrap();
+    let mut audio = NullAudioBackend::default();
+
+    // Static overlays return false when no toast or debounce is active.
+    core.enter_title_screen(&mut audio);
+    core.transition_snapshot_dirty = false;
+    assert!(!core.needs_continuous_redraw());
+
+    // Active toast keeps redraw active until it expires.
+    core.notify("Hello");
+    assert!(core.needs_continuous_redraw());
+    core.toast_message = None;
+    assert!(!core.needs_continuous_redraw());
+
+    core.overlay_mode = PlayerOverlayMode::SaveSlot;
+    assert!(!core.needs_continuous_redraw());
+    core.overlay_mode = PlayerOverlayMode::LoadSlot;
+    assert!(!core.needs_continuous_redraw());
+    core.overlay_mode = PlayerOverlayMode::Flowchart;
+    assert!(!core.needs_continuous_redraw());
+    core.overlay_mode = PlayerOverlayMode::Settings;
+    assert!(!core.needs_continuous_redraw());
+    core.overlay_mode = PlayerOverlayMode::Gen3Hub;
+    assert!(!core.needs_continuous_redraw());
+
+    // Gallery static tabs return false; Clock Mode returns true.
+    core.overlay_mode = PlayerOverlayMode::Gallery;
+    core.gallery_ui.tab = GalleryTab::Cg;
+    assert!(!core.needs_continuous_redraw());
+    core.gallery_ui.tab = GalleryTab::Music;
+    assert!(!core.needs_continuous_redraw());
+    core.gallery_ui.tab = GalleryTab::Movies;
+    assert!(!core.needs_continuous_redraw());
+    core.gallery_ui.tab = GalleryTab::Sns;
+    assert!(!core.needs_continuous_redraw());
+    core.gallery_ui.tab = GalleryTab::ToradoraExtras;
+    core.gallery_ui.toradora_tab = ToradoraExtraTab::VoiceGallery;
+    assert!(!core.needs_continuous_redraw());
+    core.gallery_ui.toradora_tab = ToradoraExtraTab::MpClock;
+    assert!(core.needs_continuous_redraw());
+    core.gallery_ui.toradora_tab = ToradoraExtraTab::CardAlbum;
+    core.gallery_ui.card_auto_spin = false;
+    core.gallery_ui.card_rig_preview = None;
+    assert!(!core.needs_continuous_redraw());
+    core.gallery_ui.card_auto_spin = true;
+    assert!(core.needs_continuous_redraw());
+
+    // In-game typewriter reveal returns true, settled static dialogue returns false.
+    core.overlay_mode = PlayerOverlayMode::InGame;
+    core.runtime.start_script_id(1).unwrap();
+    core.runtime.update(0.016).unwrap();
+    assert_eq!(*core.runtime.block(), RuntimeBlock::Dialogue);
+    assert!(core.needs_continuous_redraw());
+    if let Some(ref mut dlg) = core.runtime.host_mut().state.dialogue {
+        dlg.reveal_all();
+        dlg.voice_playing = false;
+    }
+    // Chapter banner set by OP 1800 keeps redraw active until it expires.
+    if core.runtime.state().banner_remaining_secs > 0.0 {
+        assert!(core.needs_continuous_redraw());
+        core.runtime.host_mut().state.banner_remaining_secs = 0.0;
+    }
+    assert!(!core.needs_continuous_redraw());
+
+    // Auto mode and screen fade wake continuous redraw.
+    core.runtime.auto_mode = true;
+    assert!(core.needs_continuous_redraw());
+    core.runtime.auto_mode = false;
+    core.runtime
+        .host_mut()
+        .state
+        .screen_overlay
+        .apply(0, 0, 255, 500, 0, false);
+    assert!(core.needs_continuous_redraw());
 
     let _ = std::fs::remove_dir_all(&base);
 }

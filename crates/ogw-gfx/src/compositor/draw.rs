@@ -64,16 +64,22 @@ impl SceneCompositor {
         commands: &[DrawCommand],
         clear_color: wgpu::Color,
     ) {
-        let mut vertices = Vec::new();
-        let mut indices = Vec::new();
+        self.flush_pending_mipmaps(device, queue);
+        let mut vertices = std::mem::take(&mut self.scratch_vertices);
+        let mut indices = std::mem::take(&mut self.scratch_indices);
+        let mut steps = std::mem::take(&mut self.scratch_steps);
+        vertices.clear();
+        indices.clear();
+        steps.clear();
         let srgb_ui = self.surface_format.is_srgb();
-        let steps = build_render_steps(
+        build_render_steps_into(
             viewport,
             camera,
             commands,
             srgb_ui,
             &mut vertices,
             &mut indices,
+            &mut steps,
         );
         self.upload_geometry(device, queue, &vertices, &indices);
 
@@ -96,11 +102,21 @@ impl SceneCompositor {
             clear_color,
             "ogw-gfx-scene-pass",
         );
+
+        self.scratch_vertices = vertices;
+        self.scratch_indices = indices;
+        self.scratch_steps = steps;
     }
 
     /// Two-pass GPU scene compositor applying hardware transitions (crossfade, horizontal/vertical
     /// wipes, iris, curtain), full-screen flash, camera shake, and color-grading filters (sepia,
     /// monochrome, mood tint) to `scene_commands` while keeping `ui_commands` razor-sharp on top.
+    ///
+    /// On identity frames (`post_effect.is_identity() && !capture_prev_snapshot`), `scene_rt` is
+    /// still kept warm so subsequent transitions (`capture_prev_snapshot`) and save thumbnails
+    /// remain accurate, while the `scene_rt` copy and UI overlay are merged into a single render
+    /// pass onto `target_view` (eliminating the redundant post-effect shader pass and `LoadOp::Load`
+    /// reload).
     #[allow(clippy::too_many_arguments)]
     pub fn render_scene_and_ui_with_effects(
         &mut self,
@@ -116,6 +132,7 @@ impl SceneCompositor {
         capture_prev_snapshot: bool,
         clear_color: wgpu::Color,
     ) {
+        self.flush_pending_mipmaps(device, queue);
         let surf_w = viewport.surface_width.round().max(1.0) as u32;
         let surf_h = viewport.surface_height.round().max(1.0) as u32;
         self.ensure_scene_targets(device, surf_w, surf_h);
@@ -126,25 +143,79 @@ impl SceneCompositor {
         }
 
         // Upload both scene + UI geometry into one shared VBO/IBO so buffer writes never alias
-        let mut vertices = Vec::new();
-        let mut indices = Vec::new();
+        let mut vertices = std::mem::take(&mut self.scratch_vertices);
+        let mut indices = std::mem::take(&mut self.scratch_indices);
+        let mut scene_steps = std::mem::take(&mut self.scratch_steps);
+        let mut ui_steps = std::mem::take(&mut self.scratch_ui_steps);
+        vertices.clear();
+        indices.clear();
+        scene_steps.clear();
+        ui_steps.clear();
         let srgb_ui = self.surface_format.is_srgb();
-        let scene_steps = build_render_steps(
+        build_render_steps_into(
             viewport,
             camera,
             scene_commands,
             srgb_ui,
             &mut vertices,
             &mut indices,
+            &mut scene_steps,
         );
-        let ui_steps = build_render_steps(
+        build_render_steps_into(
             viewport,
             CameraTransform::default(),
             ui_commands,
             srgb_ui,
             &mut vertices,
             &mut indices,
+            &mut ui_steps,
         );
+
+        let merge_identity_copy_and_ui =
+            post_effect.is_identity() && !capture_prev_snapshot && clear_color.a >= 0.999;
+        let blit_index_start = if merge_identity_copy_and_ui {
+            let base_v = vertices.len() as u32;
+            let idx_start = indices.len() as u32;
+            let c = [1.0, 1.0, 1.0, 1.0];
+            vertices.extend_from_slice(&[
+                CompositorVertex {
+                    pos: [-1.0, 1.0, 0.0],
+                    uv: [0.0, 0.0],
+                    color: c,
+                    alpha_threshold: 0.0,
+                },
+                CompositorVertex {
+                    pos: [1.0, 1.0, 0.0],
+                    uv: [1.0, 0.0],
+                    color: c,
+                    alpha_threshold: 0.0,
+                },
+                CompositorVertex {
+                    pos: [1.0, -1.0, 0.0],
+                    uv: [1.0, 1.0],
+                    color: c,
+                    alpha_threshold: 0.0,
+                },
+                CompositorVertex {
+                    pos: [-1.0, -1.0, 0.0],
+                    uv: [0.0, 1.0],
+                    color: c,
+                    alpha_threshold: 0.0,
+                },
+            ]);
+            indices.extend_from_slice(&[
+                base_v,
+                base_v + 1,
+                base_v + 2,
+                base_v,
+                base_v + 2,
+                base_v + 3,
+            ]);
+            Some(idx_start)
+        } else {
+            None
+        };
+
         self.upload_geometry(device, queue, &vertices, &indices);
         self.write_post_effect_uniforms(queue, post_effect);
 
@@ -162,19 +233,80 @@ impl SceneCompositor {
         self.execute_render_steps_to_scene_rt(encoder, scissor, &scene_steps, clear_color);
         self.has_rendered_scene_rt = true;
 
-        // Pass 2: Fullscreen GPU post-effect & transition composite onto `target_view`
-        self.execute_post_effect_pass(encoder, target_view, scissor, clear_color);
+        if let Some(idx_start) = blit_index_start {
+            // Merged Pass 2: Blit `scene_rt` + leading UI batches onto `target_view` in one pass
+            let copy_bg = self.scene_copy_bind_group.as_ref().unwrap();
+            let depth_view = &self.depth_target.as_ref().unwrap().view;
+            let merged_first_batches = match ui_steps.first() {
+                Some(RenderStep::Batches(batches)) => Some(batches.as_slice()),
+                _ => None,
+            };
+            {
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ogw-gfx-scene-copy-and-ui-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(clear_color),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                });
+                rpass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
+                rpass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                rpass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.set_pipeline(&self.pipeline_alpha);
+                rpass.set_bind_group(0, copy_bg, &[]);
+                rpass.draw_indexed(idx_start..(idx_start + 6), 0, 0..1);
+                if let Some(batches) = merged_first_batches {
+                    self.draw_batches_in_pass(&mut rpass, batches);
+                }
+            }
+            let remaining = if merged_first_batches.is_some() {
+                &ui_steps[1..]
+            } else {
+                &ui_steps[..]
+            };
+            if !remaining.is_empty() {
+                self.execute_render_steps_onto_loaded(
+                    encoder,
+                    target_view,
+                    scissor,
+                    remaining,
+                    "ogw-gfx-ui-overlay-pass",
+                );
+            }
+        } else {
+            // Pass 2: Fullscreen GPU post-effect & transition composite onto `target_view`
+            self.execute_post_effect_pass(encoder, target_view, scissor, clear_color);
 
-        // Pass 3: Crisp HiDPI UI overlays directly onto `target_view` (LoadOp::Load)
-        if !ui_steps.is_empty() {
-            self.execute_render_steps_onto_loaded(
-                encoder,
-                target_view,
-                scissor,
-                &ui_steps,
-                "ogw-gfx-ui-overlay-pass",
-            );
+            // Pass 3: Crisp HiDPI UI overlays directly onto `target_view` (LoadOp::Load)
+            if !ui_steps.is_empty() {
+                self.execute_render_steps_onto_loaded(
+                    encoder,
+                    target_view,
+                    scissor,
+                    &ui_steps,
+                    "ogw-gfx-ui-overlay-pass",
+                );
+            }
         }
+
+        self.scratch_vertices = vertices;
+        self.scratch_indices = indices;
+        self.scratch_steps = scene_steps;
+        self.scratch_ui_steps = ui_steps;
     }
 
     fn upload_geometry(
@@ -472,6 +604,7 @@ fn compute_scissor_rect(viewport: ViewportRect, surf_w: u32, surf_h: u32) -> [u3
     [scissor_x, scissor_y, scissor_w, scissor_h]
 }
 
+#[cfg(test)]
 pub(super) fn build_render_steps(
     viewport: ViewportRect,
     camera: CameraTransform,
@@ -480,7 +613,28 @@ pub(super) fn build_render_steps(
     vertices: &mut Vec<CompositorVertex>,
     indices: &mut Vec<u32>,
 ) -> Vec<RenderStep> {
-    let mut steps: Vec<RenderStep> = Vec::new();
+    let mut steps = Vec::new();
+    build_render_steps_into(
+        viewport,
+        camera,
+        commands,
+        srgb_ui_colors,
+        vertices,
+        indices,
+        &mut steps,
+    );
+    steps
+}
+
+pub(super) fn build_render_steps_into(
+    viewport: ViewportRect,
+    camera: CameraTransform,
+    commands: &[DrawCommand],
+    srgb_ui_colors: bool,
+    vertices: &mut Vec<CompositorVertex>,
+    indices: &mut Vec<u32>,
+    steps: &mut Vec<RenderStep>,
+) {
     let mut current_batches: Vec<DrawBatch> = Vec::new();
 
     for cmd in commands {
@@ -581,7 +735,6 @@ pub(super) fn build_render_steps(
     if !current_batches.is_empty() {
         steps.push(RenderStep::Batches(current_batches));
     }
-    steps
 }
 
 #[cfg(test)]

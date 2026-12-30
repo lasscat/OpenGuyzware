@@ -38,7 +38,6 @@ use ogw_script::Zz1Table;
 use ogw_script::Zz2Table;
 use ogw_script::Zz3Table;
 use ogw_vfs::maybe_gunzip;
-use ogw_vfs::CpkArchive;
 use ogw_vfs::EngineGeneration;
 use ogw_vfs::GpdaArchive;
 use ogw_vfs::MountedVfs;
@@ -228,6 +227,10 @@ impl SceneHost {
         &mut self.assets
     }
 
+    pub(crate) fn vfs_and_assets_mut(&mut self) -> (&mut MountedVfs, &mut SceneAssetResolver) {
+        (&mut self.vfs, &mut self.assets)
+    }
+
     pub fn find_script(&self, query: &str) -> Option<&ResolvedScriptEntry> {
         let cleaned = query
             .trim()
@@ -387,17 +390,34 @@ impl SceneHost {
                     "script_id {script_id} out of bounds"
                 )))
             })?;
-        let cpk_bytes = self.vfs.umd_mut().read_file("PSP_GAME/USRDIR/SCRIPT.cpk")?;
-        let cpk = CpkArchive::parse(&cpk_bytes)?;
+        let Some(cpk) = self
+            .assets
+            .open_cached_cpk(&mut self.vfs, "PSP_GAME/USRDIR/SCRIPT.cpk")?
+        else {
+            return Err(EngineError::Vfs(ogw_vfs::VfsError::NotFound(
+                "PSP_GAME/USRDIR/SCRIPT.cpk".to_string(),
+            )));
+        };
         let cmd_name = format!("{stem}_CMD.DAT");
         let mes_name = format!("{stem}_MES.DAT");
         let cmd_entry = cpk
             .find(&cmd_name)
+            .cloned()
             .ok_or(EngineError::Vfs(ogw_vfs::VfsError::NotFound(cmd_name)))?;
-        let cmd_raw = cpk.read_entry_decompressed(&cpk_bytes, cmd_entry)?;
+        let cmd_raw = self.assets.read_cpk_entry_decompressed(
+            &mut self.vfs,
+            &cpk,
+            "PSP_GAME/USRDIR/SCRIPT.cpk",
+            &cmd_entry,
+        )?;
         let ano = AnoScript::parse(&cmd_raw)?;
-        let mes = if let Some(mes_entry) = cpk.find(&mes_name) {
-            let mes_raw = cpk.read_entry_decompressed(&cpk_bytes, mes_entry)?;
+        let mes = if let Some(mes_entry) = cpk.find(&mes_name).cloned() {
+            let mes_raw = self.assets.read_cpk_entry_decompressed(
+                &mut self.vfs,
+                &cpk,
+                "PSP_GAME/USRDIR/SCRIPT.cpk",
+                &mes_entry,
+            )?;
             AnoMesTable::parse(&mes_raw)?
         } else {
             AnoMesTable {
@@ -418,13 +438,25 @@ impl SceneHost {
                     "script_id {script_id} out of bounds"
                 )))
             })?;
-        let cpk_bytes = self.vfs.umd_mut().read_file("PSP_GAME/USRDIR/DATA.cpk")?;
-        let cpk = CpkArchive::parse(&cpk_bytes)?;
+        let Some(cpk) = self
+            .assets
+            .open_cached_cpk(&mut self.vfs, "PSP_GAME/USRDIR/DATA.cpk")?
+        else {
+            return Err(EngineError::Vfs(ogw_vfs::VfsError::NotFound(
+                "PSP_GAME/USRDIR/DATA.cpk".to_string(),
+            )));
+        };
         let ssb_name = format!("{stem}.ssb");
         let ssb_entry = cpk
             .find(&ssb_name)
+            .cloned()
             .ok_or(EngineError::Vfs(ogw_vfs::VfsError::NotFound(ssb_name)))?;
-        let ssb_raw = cpk.read_entry_decompressed(&cpk_bytes, ssb_entry)?;
+        let ssb_raw = self.assets.read_cpk_entry_decompressed(
+            &mut self.vfs,
+            &cpk,
+            "PSP_GAME/USRDIR/DATA.cpk",
+            &ssb_entry,
+        )?;
         Ok(SsbScript::parse(&ssb_raw)?)
     }
 

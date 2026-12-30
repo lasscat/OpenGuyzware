@@ -1,24 +1,24 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ogw_engine::{
     canonical_series_save_id, default_patches_root_dir, detect_ppsspp_memstick_dirs,
     detect_rpcs3_data_dirs, detect_vita3k_fs_roots, export_save_bundle, import_native_save_dir,
-    import_save_bundle, inspect_community_patch, inspect_native_save_dir, inspect_save_bundle,
-    is_native_save_dir, is_save_bundle_path, is_supported_patch_drop_path, match_patch_to_library,
-    ppsspp_savedata_dir, push_native_save_to_emulator, rpcs3_savedata_roots,
-    summarize_series_saves, vita3k_savedata_roots, GalleryTab, GameLibrary, NativeImportOptions,
-    NativeSavePlatform, PatchInstallOutcome, PatchMatchResult, PlayerAction, PlayerOverlayMode,
+    import_save_bundle, inspect_native_save_dir, inspect_save_bundle, is_native_save_dir,
+    is_save_bundle_path, is_supported_patch_drop_path, ppsspp_savedata_dir,
+    push_native_save_to_emulator, rpcs3_savedata_roots, summarize_series_saves,
+    vita3k_savedata_roots, GalleryTab, GameLibrary, NativeImportOptions, NativeSavePlatform,
+    PatchInstallOutcome, PatchMatchResult, PlayerAction, PlayerOverlayMode,
     SaveBundleExportOptions, SaveBundleImportOptions, SaveImportMode, SaveManager,
-    SeriesSaveSummary, SAVE_SLOT_COUNT,
+    SeriesSaveSummary,
 };
 use ogw_vfs::is_extracted_umd_dir;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
@@ -26,14 +26,15 @@ use crate::audio_player::AudioPlayer;
 use crate::companion::{sync_dialogue_snapshot, CompanionBackendKind, CompanionUiState};
 use crate::diagnostics;
 use crate::explorer::{ExplorerState, SidebarTab};
-use crate::gamepad::GamepadController;
+use crate::gamepad::{GamepadController, GamepadInput};
 use crate::input::{set_window_fullscreen, FlowchartDragTracker, WheelAccumulator};
 use crate::library_ui::{
-    render_library_ui, LibraryAction, LibraryCoverTextures, LibraryPlatformFilter, LibrarySortOrder,
+    render_library_ui, LibraryAction, LibraryCoverTextures, LibraryPlatformFilter,
+    LibrarySortOrder, LibraryViewCache,
 };
 use crate::model::AssetCatalog;
 use crate::patch_ui::{
-    render_patch_overlays, PatchModalAction, PatchNoticeModal, PatchUiState,
+    render_patch_overlays, PatchInspectOutcome, PatchModalAction, PatchNoticeModal, PatchUiState,
     PendingPatchTargetPicker,
 };
 use crate::renderer::GpuState;
@@ -121,12 +122,17 @@ pub(crate) struct DesktopApp {
     pub(crate) library_save_summaries: HashMap<String, SeriesSaveSummary>,
     pub(crate) save_manager_ui: SaveManagerModalState,
     pub(crate) cover_textures: LibraryCoverTextures,
+    pub(crate) library_view_cache: LibraryViewCache,
+    pub(crate) cached_active_patch_badge: Option<(String, String, String, String, Option<String>)>,
+    pub(crate) next_repaint_at: Option<Instant>,
 
     pub(crate) catalog: Option<AssetCatalog>,
     pub(crate) vn: Option<VnSession>,
     pub(crate) audio: AudioPlayer,
     pub(crate) gamepad: GamepadController,
+    pub(crate) pending_gamepad_input: GamepadInput,
     pub(crate) last_gamepad_poll: Instant,
+    pub(crate) was_playable_animating: bool,
     pub(crate) gpu: Option<GpuState>,
 
     // Playable UI & window coordination state
@@ -273,11 +279,16 @@ impl DesktopApp {
             library_save_summaries: HashMap::new(),
             save_manager_ui: SaveManagerModalState::default(),
             cover_textures: LibraryCoverTextures::default(),
+            library_view_cache: LibraryViewCache::default(),
+            cached_active_patch_badge: None,
+            next_repaint_at: None,
             catalog,
             vn,
             audio: AudioPlayer::new(),
             gamepad: GamepadController::new(),
+            pending_gamepad_input: GamepadInput::default(),
             last_gamepad_poll: Instant::now(),
+            was_playable_animating: false,
             gpu: None,
             flowchart_search_buf: String::new(),
             flowchart_drag: FlowchartDragTracker::default(),
@@ -294,8 +305,94 @@ impl DesktopApp {
             gallery_drag_start_px: (0.0, 0.0),
             gallery_drag_last_px: (0.0, 0.0),
         };
+        app.refresh_library_status_cache();
+        app.refresh_active_patch_badge();
         app.refresh_library_save_summaries();
         app
+    }
+
+    pub(crate) fn refresh_library_status_cache(&mut self) {
+        self.library_view_cache.refresh_statuses(&self.library);
+    }
+
+    pub(crate) fn refresh_active_patch_badge(&mut self) {
+        self.cached_active_patch_badge = self
+            .playing_series_id
+            .as_deref()
+            .and_then(|sid| self.library.find_game(sid))
+            .and_then(|g| {
+                g.active_language_patches().first().map(|p| {
+                    (
+                        g.logical_series_id.clone(),
+                        p.id.clone(),
+                        p.language_code.clone(),
+                        p.display_name.clone(),
+                        p.authors.clone(),
+                    )
+                })
+            });
+    }
+
+    /// Returns true when the active frame is genuinely animating at display refresh rate.
+    pub(crate) fn should_continuously_redraw(&self) -> bool {
+        let live2d_animating = self.mode == AppMode::Explorer
+            && self.explorer.tab == SidebarTab::Live2d
+            && self.explorer.live2d_preview.is_some();
+        let mp_animating = self.mode == AppMode::Explorer
+            && self.explorer.tab == SidebarTab::MotionPortrait
+            && self.explorer.mp_preview.is_some();
+        let playable_animating = match self.mode {
+            AppMode::Playable => self.vn.as_ref().is_some_and(|vn| {
+                vn.pmf_player.is_decoding_live()
+                    || vn.core.needs_continuous_redraw()
+                    || self.audio.has_active_fade()
+                    || !self.pending_gamepad_input.is_empty()
+            }),
+            _ => false,
+        };
+        playable_animating || live2d_animating || mp_animating
+    }
+
+    pub(crate) fn poll_gamepad_into_pending(&mut self) -> bool {
+        let now = Instant::now();
+        let dt = now
+            .duration_since(self.last_gamepad_poll)
+            .as_secs_f32()
+            .min(0.1);
+        self.last_gamepad_poll = now;
+        let polled = self.gamepad.poll_inputs(dt);
+        let had_input = !polled.is_empty();
+        if had_input {
+            self.pending_gamepad_input.extend(polled);
+        }
+        had_input
+    }
+
+    fn tear_down_vn_session(&mut self) {
+        if let Some(ref mut vn) = self.vn {
+            vn.stop_movie(&mut self.audio);
+            vn.core.flush_pending_settings_save();
+            vn.core.persist_system_save();
+        }
+        self.was_playable_animating = false;
+    }
+
+    pub(crate) fn schedule_repaint_after(&mut self, delay: Duration) {
+        if delay.is_zero() {
+            self.next_repaint_at = None;
+            if let Some(gpu) = self.gpu.as_ref() {
+                gpu.window.request_redraw();
+            }
+            return;
+        }
+        if delay == Duration::MAX {
+            return;
+        }
+        let target = Instant::now() + delay;
+        self.next_repaint_at = Some(match self.next_repaint_at {
+            Some(prev) => prev.min(target),
+            None => target,
+        });
     }
 
     pub(crate) fn refresh_library_save_summaries(&mut self) {
@@ -304,7 +401,7 @@ impl DesktopApp {
         for game in &self.library.games {
             let mgr = SaveManager::default_for_series(&game.logical_series_id);
             let summary = summarize_series_saves(&game.logical_series_id, &mgr);
-            if mgr.has_any_save(SAVE_SLOT_COUNT) {
+            if summary.slot_count > 0 || summary.has_quicksave {
                 self.saved_series_ids.insert(game.logical_series_id.clone());
             }
             self.library_save_summaries
@@ -420,6 +517,7 @@ impl DesktopApp {
             Ok(session) => {
                 auto_select_companion_for_vn(&mut self.companion, &session);
                 self.vn = Some(session);
+                self.refresh_active_patch_badge();
                 true
             }
             Err(err) => {
@@ -440,15 +538,13 @@ impl DesktopApp {
         let disc2 = entry.disc2_path().cloned();
 
         // Tear down any previous session cleanly
-        if let Some(ref mut vn) = self.vn {
-            vn.stop_movie(&mut self.audio);
-            vn.core.persist_system_save();
-        }
+        self.tear_down_vn_session();
         self.audio.stop_all();
         self.vn = None;
         self.catalog = None;
         self.explorer.clear_previews();
         if let Some(ref mut gpu) = self.gpu {
+            gpu.free_textures(self.explorer.drain_pending_free());
             gpu.compositor.clear_texture_cache();
             gpu.live2d_compositor.clear_texture_cache();
             gpu.mp_compositor.clear_texture_cache();
@@ -462,6 +558,8 @@ impl DesktopApp {
         self.playing_series_id = Some(entry.logical_series_id.clone());
 
         self.library.mark_played(&entry.logical_series_id);
+        self.refresh_library_status_cache();
+        self.refresh_active_patch_badge();
         self.save_library();
 
         self.switch_mode(target_mode);
@@ -491,15 +589,13 @@ impl DesktopApp {
             }
         });
 
-        if let Some(ref mut vn) = self.vn {
-            vn.stop_movie(&mut self.audio);
-            vn.core.persist_system_save();
-        }
+        self.tear_down_vn_session();
         self.audio.stop_all();
         self.vn = None;
         self.catalog = None;
         self.explorer.clear_previews();
         if let Some(ref mut gpu) = self.gpu {
+            gpu.free_textures(self.explorer.drain_pending_free());
             gpu.compositor.clear_texture_cache();
             gpu.live2d_compositor.clear_texture_cache();
             gpu.mp_compositor.clear_texture_cache();
@@ -511,6 +607,7 @@ impl DesktopApp {
         self.custom_font = entry.custom_font_path.clone();
         self.initial_script = resume_script;
         self.playing_series_id = Some(entry.logical_series_id.clone());
+        self.refresh_active_patch_badge();
 
         if self.ensure_vn_session() {
             if let Some(ref mut vn) = self.vn {
@@ -525,6 +622,12 @@ impl DesktopApp {
     }
 
     pub(crate) fn poll_patch_worker(&mut self) {
+        if let Some(outcome) = self.patch_ui.poll_inspect_worker() {
+            self.handle_patch_inspect_outcome(outcome);
+            if let Some(ref gpu) = self.gpu {
+                gpu.window.request_redraw();
+            }
+        }
         let Some((result, auto_reload_playing)) = self.patch_ui.poll_worker() else {
             return;
         };
@@ -571,6 +674,8 @@ impl DesktopApp {
             return;
         }
         self.library_selected = Some(sid.clone());
+        self.refresh_library_status_cache();
+        self.refresh_active_patch_badge();
         self.save_library();
 
         let game_title = self
@@ -672,9 +777,9 @@ impl DesktopApp {
     /// - Community language patch (`.zip`, `.xdelta`, `.patch`, `.ppf`, `.bps`, `.ups`, `.ips`,
     ///   `.tar.gz`, `.7z`, `.json`, or folder) -> inspects, auto-matches across library, and installs!
     pub(crate) fn handle_dropped_path(&mut self, path: PathBuf) {
-        if self.patch_ui.active_job.is_some() {
+        if self.patch_ui.inspect_job.is_some() || self.patch_ui.active_job.is_some() {
             self.status_message =
-                "Wait for the active patch installation to finish before dropping another file."
+                "Wait for the active patch inspection or installation to finish before dropping another file."
                     .to_string();
             return;
         }
@@ -742,6 +847,7 @@ impl DesktopApp {
                         entry.logical_series_id,
                         entry.discs.len()
                     );
+                    self.refresh_library_status_cache();
                     self.refresh_library_save_summaries();
                     self.save_library();
                 }
@@ -782,6 +888,7 @@ impl DesktopApp {
                             );
                         }
                         self.playing_series_id = Some(entry.logical_series_id.clone());
+                        self.refresh_library_status_cache();
                         self.save_library();
                     }
                 }
@@ -804,8 +911,24 @@ impl DesktopApp {
         explicit_series_id: Option<&str>,
         auto_reload_playing: bool,
     ) {
-        let inspected = match inspect_community_patch(&path) {
-            Ok(i) => i,
+        self.status_message = format!(
+            "Inspecting patch {}...",
+            path.file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string())
+        );
+        self.patch_ui.start_inspect(
+            path,
+            self.library.clone(),
+            preferred_series_id.map(str::to_string),
+            explicit_series_id.map(str::to_string),
+            auto_reload_playing,
+        );
+    }
+
+    fn handle_patch_inspect_outcome(&mut self, outcome: PatchInspectOutcome) {
+        let (inspected, match_res) = match outcome.result {
+            Ok(pair) => pair,
             Err(err) => {
                 self.status_message = format!("Could not read community patch: {err}");
                 self.patch_ui.notice_modal = Some(PatchNoticeModal {
@@ -813,11 +936,13 @@ impl DesktopApp {
                     is_error: true,
                     summary: format!(
                         "Could not inspect {}",
-                        path.file_name()
+                        outcome
+                            .path
+                            .file_name()
                             .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.display().to_string())
+                            .unwrap_or_else(|| outcome.path.display().to_string())
                     ),
-                    detail_lines: vec![err.to_string()],
+                    detail_lines: vec![err],
                     installed_series_id: None,
                     installed_patch_id: None,
                 });
@@ -825,19 +950,23 @@ impl DesktopApp {
             }
         };
 
-        if let Some(forced_sid) = explicit_series_id {
-            if let Some(game) = self.library.find_game(forced_sid).cloned() {
+        if let Some(forced_sid) = outcome.explicit_series_id {
+            if let Some(game) = self.library.find_game(&forced_sid).cloned() {
                 self.patch_ui.start_install(
                     inspected,
                     game,
                     self.patches_root_dir.clone(),
-                    auto_reload_playing,
+                    outcome.auto_reload_playing,
                 );
                 return;
             }
         }
 
-        match match_patch_to_library(&inspected, &self.library, preferred_series_id) {
+        let Some(match_res) = match_res else {
+            return;
+        };
+
+        match match_res {
             PatchMatchResult::Matched {
                 series_id, reason, ..
             } => {
@@ -847,7 +976,7 @@ impl DesktopApp {
                         inspected,
                         game,
                         self.patches_root_dir.clone(),
-                        auto_reload_playing,
+                        outcome.auto_reload_playing,
                     );
                 }
             }
@@ -855,7 +984,7 @@ impl DesktopApp {
                 self.patch_ui.pending_picker = Some(PendingPatchTargetPicker {
                     inspected,
                     candidates,
-                    auto_reload_playing,
+                    auto_reload_playing: outcome.auto_reload_playing,
                 });
             }
             PatchMatchResult::NoMatchingGameInLibrary { message, .. } => {
@@ -883,10 +1012,7 @@ impl DesktopApp {
         match target {
             AppMode::Library => {
                 self.companion.clear_pending_text_sync();
-                if let Some(ref mut vn) = self.vn {
-                    vn.stop_movie(&mut self.audio);
-                    vn.core.persist_system_save();
-                }
+                self.tear_down_vn_session();
                 self.audio.stop_all();
                 self.vn = None;
                 self.catalog = None;
@@ -906,10 +1032,7 @@ impl DesktopApp {
             }
             AppMode::Explorer => {
                 self.companion.clear_pending_text_sync();
-                if let Some(ref mut vn) = self.vn {
-                    vn.stop_movie(&mut self.audio);
-                    vn.core.persist_system_save();
-                }
+                self.tear_down_vn_session();
                 self.audio.stop_vn_all();
                 if self.ensure_catalog() {
                     self.mode = AppMode::Explorer;
@@ -958,17 +1081,65 @@ impl DesktopApp {
         self.poll_patch_worker();
         self.companion.poll_and_update();
         self.reports_ui.poll_background_jobs();
-        match self.mode {
+        let _ = self.save_manager_ui.poll_scan();
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.free_textures(self.save_manager_ui.drain_pending_free());
+        }
+        self.next_repaint_at = None;
+        let egui_delay = match self.mode {
             AppMode::Library => self.render_library_frame(),
             AppMode::Explorer => self.render_explorer_frame(),
             AppMode::Playable => self.render_playable_frame(),
+        };
+        if self.should_continuously_redraw() {
+            self.was_playable_animating = self.mode == AppMode::Playable;
+            self.next_repaint_at = None;
+            if let Some(gpu) = self.gpu.as_ref() {
+                gpu.window.request_redraw();
+            }
+            return;
+        }
+        self.was_playable_animating = false;
+        self.schedule_repaint_after(egui_delay);
+        if self.mode == AppMode::Playable {
+            let toast_rem = self
+                .vn
+                .as_ref()
+                .and_then(|vn| vn.diagnostic_toast_remaining());
+            let music_progress_playing = self.audio.is_bgm_playing(0)
+                && self.vn.as_ref().is_some_and(|vn| {
+                    vn.core.overlay_mode == PlayerOverlayMode::Gallery
+                        && vn.core.active_gallery_tab() == GalleryTab::Music
+                });
+            if let Some(rem) = toast_rem {
+                self.schedule_repaint_after(rem);
+            }
+            if music_progress_playing {
+                self.schedule_repaint_after(Duration::from_millis(250));
+            }
+        }
+        if self.patch_ui.active_job.is_some()
+            || self.patch_ui.inspect_job.is_some()
+            || self.save_manager_ui.is_scanning()
+        {
+            self.schedule_repaint_after(Duration::from_millis(50));
+        }
+        if self.companion.is_connected()
+            || self.companion.is_connecting()
+            || self.companion.has_pending_text_sync()
+            || self.reports_ui.has_active_job()
+            || self.audio.is_playing()
+        {
+            self.schedule_repaint_after(Duration::from_millis(100));
         }
     }
 
-    fn render_library_frame(&mut self) {
+    fn render_library_frame(&mut self) -> Duration {
         let Some(gpu) = self.gpu.as_mut() else {
-            return;
+            return Duration::MAX;
         };
+        gpu.free_textures(self.cover_textures.drain_pending_free());
+        gpu.free_textures(self.reports_ui.textures.drain_pending_free());
 
         let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
         let ctx = gpu.egui_ctx.clone();
@@ -993,6 +1164,7 @@ impl DesktopApp {
                 &self.library_save_summaries,
                 &self.status_message,
                 &mut self.cover_textures,
+                &mut self.library_view_cache,
                 |w, h, rgba| {
                     gpu_ref.upload_rgba_texture(w, h, rgba, wgpu::FilterMode::Linear, None)
                 },
@@ -1014,6 +1186,12 @@ impl DesktopApp {
             patch_modal_action = render_patch_overlays(ctx, &mut self.patch_ui, &self.library);
         });
 
+        let egui_repaint_delay = full_output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX);
+
         gpu.egui_state
             .handle_platform_output(&gpu.window, full_output.platform_output);
         let tris = gpu
@@ -1033,9 +1211,9 @@ impl DesktopApp {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 gpu.surface.configure(&gpu.device, &gpu.config);
-                return;
+                return Duration::from_millis(16);
             }
-            Err(_) => return,
+            Err(_) => return Duration::from_millis(16),
         };
         let view = output_frame
             .texture
@@ -1082,17 +1260,27 @@ impl DesktopApp {
             gpu.egui_renderer.free_texture(id);
         }
 
+        let mut had_deferred_action = false;
         if let Some(act) = pending_action {
+            had_deferred_action = true;
             self.handle_library_action(act);
         }
         if let Some(sact) = save_manager_action {
+            had_deferred_action = true;
             self.handle_save_manager_action(sact);
         }
         if let Some(ReportsUiAction::CaptureCompanionIntoReport { bundle_dir }) = reports_action {
+            had_deferred_action = true;
             self.capture_companion_into_report(&bundle_dir);
         }
         if let Some(pact) = patch_modal_action {
+            had_deferred_action = true;
             self.handle_patch_modal_action(pact);
+        }
+        if had_deferred_action {
+            Duration::ZERO
+        } else {
+            egui_repaint_delay
         }
     }
 
@@ -1131,6 +1319,7 @@ impl DesktopApp {
                                 entry.logical_series_id,
                                 entry.discs.len()
                             );
+                            self.refresh_library_status_cache();
                             self.refresh_library_save_summaries();
                             self.save_library();
                         }
@@ -1160,6 +1349,7 @@ impl DesktopApp {
                                 entry.logical_series_id,
                                 entry.discs.len()
                             );
+                            self.refresh_library_status_cache();
                             self.refresh_library_save_summaries();
                             self.save_library();
                         }
@@ -1192,9 +1382,19 @@ impl DesktopApp {
                             .first()
                             .map(|g| g.logical_series_id.clone());
                     }
+                    self.refresh_library_status_cache();
                     self.refresh_library_save_summaries();
                     self.save_library();
                 }
+            }
+            LibraryAction::RefreshLibrary => {
+                self.refresh_library_status_cache();
+                self.refresh_active_patch_badge();
+                self.refresh_library_save_summaries();
+                self.status_message = format!(
+                    "Refreshed {} title(s) in library.",
+                    self.library.games.len()
+                );
             }
             LibraryAction::OpenReports => {
                 self.reports_ui.open_and_reload();
@@ -1215,6 +1415,7 @@ impl DesktopApp {
                                 entry.title,
                                 entry.discs.len()
                             );
+                            self.refresh_library_status_cache();
                             self.save_library();
                         }
                         Err(err) => {
@@ -1238,6 +1439,7 @@ impl DesktopApp {
                                 entry.title,
                                 entry.discs.len()
                             );
+                            self.refresh_library_status_cache();
                             self.save_library();
                         }
                         Err(err) => {
@@ -1273,6 +1475,8 @@ impl DesktopApp {
                     } else {
                         "Disabled language patch (launch to play original Japanese)".to_string()
                     };
+                    self.refresh_library_status_cache();
+                    self.refresh_active_patch_badge();
                     self.save_library();
                 }
             }
@@ -1284,6 +1488,8 @@ impl DesktopApp {
                     Ok(true) => {
                         self.status_message =
                             "Removed language patch (original disc dump untouched)".to_string();
+                        self.refresh_library_status_cache();
+                        self.refresh_active_patch_badge();
                         self.save_library();
                     }
                     Ok(false) => {}
@@ -1301,6 +1507,7 @@ impl DesktopApp {
                         self.status_message = format!("Failed to add override folder: {err}");
                     } else {
                         self.status_message = format!("Added override folder: {}", dir.display());
+                        self.refresh_library_status_cache();
                         self.save_library();
                     }
                 }
@@ -1308,6 +1515,7 @@ impl DesktopApp {
             LibraryAction::RemoveOverrideDir(sid, idx) => {
                 if self.library.remove_override_dir(&sid, idx).is_ok() {
                     self.status_message = "Removed override folder".to_string();
+                    self.refresh_library_status_cache();
                     self.save_library();
                 }
             }
@@ -1321,6 +1529,7 @@ impl DesktopApp {
                         self.status_message = format!("Failed to set font: {err}");
                     } else {
                         self.status_message = format!("Set custom font: {}", font.display());
+                        self.refresh_library_status_cache();
                         self.save_library();
                     }
                 }
@@ -1328,6 +1537,7 @@ impl DesktopApp {
             LibraryAction::ClearCustomFont(sid) => {
                 if self.library.set_custom_font(&sid, None).is_ok() {
                     self.status_message = "Reset custom font to system default".to_string();
+                    self.refresh_library_status_cache();
                     self.save_library();
                 }
             }
@@ -1363,6 +1573,8 @@ impl DesktopApp {
                         self.save_manager_ui.close();
                     }
                     self.status_message = format!("Removed {sid} from library");
+                    self.refresh_library_status_cache();
+                    self.refresh_active_patch_badge();
                     self.save_library();
                 }
             }
@@ -1372,11 +1584,9 @@ impl DesktopApp {
     fn handle_save_manager_action(&mut self, action: SaveManagerAction) {
         match action {
             SaveManagerAction::RescanEmulators => {
-                self.save_manager_ui.refresh();
-                let count = self.save_manager_ui.detected_saves.len();
-                let sid = self.save_manager_ui.series_id.clone();
                 self.save_manager_ui
-                    .set_status(format!("Found {count} emulator save folder(s) for {sid}."));
+                    .set_status("Scanning emulator saves...");
+                self.save_manager_ui.start_refresh_async(true);
             }
             SaveManagerAction::ExportBundle {
                 series_id,
@@ -1584,7 +1794,7 @@ impl DesktopApp {
                         .series_id
                         .eq_ignore_ascii_case(&res.series_id)
                 {
-                    self.save_manager_ui.refresh();
+                    self.save_manager_ui.start_refresh_async(false);
                     self.save_manager_ui.set_status(msg);
                 }
                 self.refresh_library_save_summaries();
@@ -1678,7 +1888,7 @@ impl DesktopApp {
                         .series_id
                         .eq_ignore_ascii_case(&res.series_id)
                 {
-                    self.save_manager_ui.refresh();
+                    self.save_manager_ui.start_refresh_async(false);
                     self.save_manager_ui.set_status(msg);
                 }
                 self.refresh_library_save_summaries();
@@ -1761,7 +1971,7 @@ impl DesktopApp {
                         .series_id
                         .eq_ignore_ascii_case(series_id)
                 {
-                    self.save_manager_ui.refresh();
+                    self.save_manager_ui.start_refresh_async(false);
                     self.save_manager_ui.set_status(msg);
                 }
                 self.refresh_library_save_summaries();
@@ -1820,20 +2030,68 @@ impl ApplicationHandler for DesktopApp {
         }
     }
 
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        if let Some(t) = self.next_repaint_at {
+            if now >= t {
+                self.next_repaint_at = None;
+                if let Some(gpu) = self.gpu.as_ref() {
+                    gpu.window.request_redraw();
+                }
+                event_loop.set_control_flow(ControlFlow::Wait);
+                return;
+            }
+        }
+
+        // Poll `gilrs` lightly while Playable mode sleeps on a static screen (zero GPU work
+        // unless a gamepad event arrives; 33ms when connected, 250ms for hotplug detection).
+        let mut wake_at = self.next_repaint_at;
+        if self.mode == AppMode::Playable
+            && self.vn.is_some()
+            && self.gamepad.is_available()
+            && !self.should_continuously_redraw()
+        {
+            if self.poll_gamepad_into_pending() {
+                self.next_repaint_at = None;
+                if let Some(gpu) = self.gpu.as_ref() {
+                    gpu.window.request_redraw();
+                }
+                event_loop.set_control_flow(ControlFlow::Wait);
+                return;
+            }
+            let poll_interval = if self.gamepad.has_connected_gamepad() {
+                Duration::from_millis(33)
+            } else {
+                Duration::from_millis(250)
+            };
+            let poll_at = now + poll_interval;
+            wake_at = Some(match wake_at {
+                Some(prev) => prev.min(poll_at),
+                None => poll_at,
+            });
+        }
+
+        if let Some(t) = wake_at {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(t));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
+
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
         _window_id: WindowId,
         event: WindowEvent,
     ) {
-        let mut repaint = false;
+        let mut needs_redraw = false;
         let mut egui_consumed = false;
         let mut egui_wants_kb = false;
         let mut egui_wants_ptr = false;
 
         if let Some(gpu) = self.gpu.as_mut() {
             let resp = gpu.egui_state.on_window_event(&gpu.window, &event);
-            repaint = resp.repaint;
+            needs_redraw = resp.repaint;
             egui_consumed = resp.consumed;
             egui_wants_kb = gpu.egui_ctx.wants_keyboard_input();
             egui_wants_ptr = gpu.egui_ctx.wants_pointer_input();
@@ -1841,33 +2099,25 @@ impl ApplicationHandler for DesktopApp {
 
         match event {
             WindowEvent::CloseRequested => {
-                if let Some(ref mut vn) = self.vn {
-                    vn.stop_movie(&mut self.audio);
-                    vn.core.persist_system_save();
-                }
+                self.tear_down_vn_session();
                 self.audio.stop_all();
                 event_loop.exit();
+                return;
             }
             WindowEvent::HoveredFile(path) => {
                 if !self.patch_ui.hovered_files.iter().any(|p| p == &path) {
                     self.patch_ui.hovered_files.push(path);
                 }
-                if let Some(gpu) = self.gpu.as_ref() {
-                    gpu.window.request_redraw();
-                }
+                needs_redraw = true;
             }
             WindowEvent::HoveredFileCancelled => {
                 self.patch_ui.hovered_files.clear();
-                if let Some(gpu) = self.gpu.as_ref() {
-                    gpu.window.request_redraw();
-                }
+                needs_redraw = true;
             }
             WindowEvent::DroppedFile(path) => {
                 self.patch_ui.hovered_files.clear();
                 self.handle_dropped_path(path);
-                if let Some(gpu) = self.gpu.as_ref() {
-                    gpu.window.request_redraw();
-                }
+                needs_redraw = true;
             }
             WindowEvent::ModifiersChanged(new_mods) => {
                 self.modifiers = new_mods.state();
@@ -1875,8 +2125,11 @@ impl ApplicationHandler for DesktopApp {
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.resize(new_size.width, new_size.height);
-                    gpu.window.request_redraw();
                 }
+                needs_redraw = true;
+            }
+            WindowEvent::Focused(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                needs_redraw = true;
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_physical = (position.x as f32, position.y as f32);
@@ -1892,6 +2145,7 @@ impl ApplicationHandler for DesktopApp {
                                 scale,
                             ) {
                                 vn.pan_flowchart(dx_v, dy_v);
+                                needs_redraw = true;
                             }
                         } else if self.gallery_drag_active
                             && vn.core.overlay_mode == PlayerOverlayMode::Gallery
@@ -1910,9 +2164,11 @@ impl ApplicationHandler for DesktopApp {
                                 let dy = self.cursor_physical.1 - self.gallery_drag_last_px.1;
                                 self.gallery_drag_last_px = self.cursor_physical;
                                 let _ = vn.handle_pointer_drag(dx, dy, self.gallery_drag_is_pan);
+                                needs_redraw = true;
                             }
                         } else if !egui_wants_ptr {
                             vn.handle_cursor_moved(self.cursor_physical.0, self.cursor_physical.1);
+                            needs_redraw = true;
                         }
                     }
                 }
@@ -1942,16 +2198,21 @@ impl ApplicationHandler for DesktopApp {
                                     } else {
                                         let was_in_game =
                                             vn.core.overlay_mode == PlayerOverlayMode::InGame;
-                                        let before = sync_dialogue_snapshot(vn);
+                                        let companion_syncing = was_in_game
+                                            && self.companion.is_connected()
+                                            && self.companion.config.sync_enabled;
+                                        let before =
+                                            companion_syncing.then(|| sync_dialogue_snapshot(vn));
                                         vn.handle_left_click(
                                             self.cursor_physical.0,
                                             self.cursor_physical.1,
                                             &mut self.audio,
                                         );
-                                        if was_in_game {
+                                        if let Some(before) = before {
                                             let after = sync_dialogue_snapshot(vn);
                                             self.companion.on_synced_advance(before, after, false);
                                         }
+                                        needs_redraw = true;
                                     }
                                 }
                             }
@@ -1986,6 +2247,7 @@ impl ApplicationHandler for DesktopApp {
                                             Some(source_path),
                                         );
                                     }
+                                    needs_redraw = true;
                                 }
                             } else if self.gallery_drag_active && !self.gallery_drag_is_pan {
                                 let was_moved = self.gallery_drag_moved;
@@ -1998,6 +2260,7 @@ impl ApplicationHandler for DesktopApp {
                                             self.cursor_physical.1,
                                             &mut self.audio,
                                         );
+                                        needs_redraw = true;
                                     }
                                 }
                             }
@@ -2041,6 +2304,7 @@ impl ApplicationHandler for DesktopApp {
                                 vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
                                 self.companion
                                     .mirror_player_action(PlayerAction::CancelOrHideUi);
+                                needs_redraw = true;
                             }
                         }
                         (MouseButton::Right, ElementState::Released)
@@ -2054,6 +2318,7 @@ impl ApplicationHandler for DesktopApp {
                                     vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
                                     self.companion
                                         .mirror_player_action(PlayerAction::CancelOrHideUi);
+                                    needs_redraw = true;
                                 }
                             }
                         }
@@ -2071,6 +2336,7 @@ impl ApplicationHandler for DesktopApp {
                     if steps != 0 {
                         if let Some(ref mut vn) = self.vn {
                             vn.handle_mouse_wheel(steps, &mut self.audio);
+                            needs_redraw = true;
                         }
                     }
                 }
@@ -2082,23 +2348,31 @@ impl ApplicationHandler for DesktopApp {
                     let alt_enter = code == KeyCode::Enter && self.modifiers.alt_key();
                     if (alt_enter || code == KeyCode::F12) && !key_ev.repeat {
                         self.toggle_fullscreen();
+                        needs_redraw = true;
                     } else if self.patch_ui.has_blocking_modal() {
-                        if code == KeyCode::Escape && self.patch_ui.active_job.is_none() {
+                        if code == KeyCode::Escape
+                            && self.patch_ui.active_job.is_none()
+                            && self.patch_ui.inspect_job.is_none()
+                        {
                             self.patch_ui.pending_picker = None;
                             self.patch_ui.credits_modal = None;
                             self.patch_ui.notice_modal = None;
+                            needs_redraw = true;
                         }
                     } else if self.mode == AppMode::Library && self.save_manager_ui.open {
                         if code == KeyCode::Escape && !key_ev.repeat {
                             self.save_manager_ui.close();
+                            needs_redraw = true;
                         }
                     } else if self.mode == AppMode::Library && !egui_wants_kb {
                         self.handle_library_key(code);
+                        needs_redraw = true;
                     } else if self.mode == AppMode::Explorer
                         && code == KeyCode::F1
                         && !egui_wants_kb
                     {
                         self.switch_mode(AppMode::Playable);
+                        needs_redraw = true;
                     } else if self.mode == AppMode::Playable {
                         let panel_toggle_key =
                             self.modifiers.shift_key() && matches!(code, KeyCode::F8 | KeyCode::F9);
@@ -2117,42 +2391,27 @@ impl ApplicationHandler for DesktopApp {
                         if free_photo_snap {
                             if let Some(ref mut vn) = self.vn {
                                 vn.handle_action(PlayerAction::SnapFreePhoto, &mut self.audio);
+                                needs_redraw = true;
                             }
                         } else if (diagnostic_key && !key_ev.repeat)
                             || (!diagnostic_key && !egui_wants_kb && !modal_open)
                         {
                             self.handle_playable_key(code);
+                            needs_redraw = true;
                         }
                     }
                 }
             }
             WindowEvent::RedrawRequested => {
                 self.render_frame();
-                let live2d_animating = self.explorer.tab == SidebarTab::Live2d
-                    && self.explorer.live2d_preview.is_some();
-                let mp_animating = self.explorer.tab == SidebarTab::MotionPortrait
-                    && self.explorer.mp_preview.is_some();
-                if self.mode == AppMode::Playable
-                    || self.audio.is_playing()
-                    || live2d_animating
-                    || mp_animating
-                    || self.patch_ui.active_job.is_some()
-                    || self.companion.is_connected()
-                    || self.companion.is_connecting()
-                    || self.companion.has_pending_text_sync()
-                    || self.reports_ui.has_active_job()
-                {
-                    if let Some(gpu) = self.gpu.as_ref() {
-                        gpu.window.request_redraw();
-                    }
-                }
+                return;
             }
-            _ => {
-                if repaint {
-                    if let Some(gpu) = self.gpu.as_ref() {
-                        gpu.window.request_redraw();
-                    }
-                }
+            _ => {}
+        }
+
+        if needs_redraw {
+            if let Some(gpu) = self.gpu.as_ref() {
+                gpu.window.request_redraw();
             }
         }
     }

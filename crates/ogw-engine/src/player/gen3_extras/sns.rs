@@ -1,5 +1,5 @@
 use ogw_gfx::{DecodedGim, GimPixelFormat};
-use ogw_script::{SnsPostEntry, SnsRecordKind};
+use ogw_script::SnsRecordKind;
 use ogw_vfs::EngineGeneration;
 
 use super::Gen3SnsPostFilter;
@@ -299,17 +299,6 @@ pub(in crate::player) fn crop_tweeticon_cell(
     }
 }
 
-pub(super) fn filtered_sns_posts(
-    route: &Gen3SnsRouteCatalog,
-    filter: Gen3SnsPostFilter,
-) -> Vec<&SnsPostEntry> {
-    route
-        .posts
-        .iter()
-        .filter(|p| filter.matches(p, route))
-        .collect()
-}
-
 pub(super) fn sns_filter_counts(route: &Gen3SnsRouteCatalog) -> [usize; 4] {
     let mut counts = [0usize; 4];
     for post in &route.posts {
@@ -347,12 +336,14 @@ impl VnPlayerCore {
         self.gallery_ui.sns.route_index = next;
         self.gallery_ui.sns.scroll_index = 0;
         self.gallery_ui.sns.drag_accum_px = 0.0;
+        self.gallery_ui.sns.cached_view = None;
     }
 
     pub(in crate::player) fn set_gen3_sns_filter(&mut self, filter: Gen3SnsPostFilter) {
         self.gallery_ui.sns.filter = filter;
         self.gallery_ui.sns.scroll_index = 0;
         self.gallery_ui.sns.drag_accum_px = 0.0;
+        self.gallery_ui.sns.cached_view = None;
     }
 
     pub(in crate::player) fn step_gen3_sns_scroll(&mut self, delta: isize) {

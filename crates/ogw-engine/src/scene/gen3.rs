@@ -669,6 +669,22 @@ impl Gen3SubsystemState {
         cam
     }
 
+    /// Returns `true` when any Gen 3.0 camera tween, shake decay, or visible 3D actor rig is active.
+    pub fn has_active_animation(&self) -> bool {
+        let tweening = self.camera_tween_duration > 0.0
+            && self.camera_tween_elapsed < self.camera_tween_duration;
+        let shaking = (self.camera_shake_duration > 0.0
+            && self.camera_shake_elapsed < self.camera_shake_duration)
+            || self.camera_shake_offset.iter().any(|v| v.abs() > 1e-4)
+            || self.camera_shake_target.iter().any(|v| v.abs() > 1e-4);
+        tweening
+            || shaking
+            || self
+                .actors
+                .values()
+                .any(|a| a.visible && a.bundle.is_some())
+    }
+
     /// Advances smooth `OP 1705` camera eye & shake tweens.
     pub fn update_camera(&mut self, dt: f32) {
         if dt <= 0.0 {

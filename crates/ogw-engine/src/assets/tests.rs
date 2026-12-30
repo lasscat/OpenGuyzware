@@ -461,7 +461,7 @@ mod ano_tests {
             let total = (w as usize) * (h as usize);
             let opaque_count = total * fill_ratio_pct / 100;
             let mut rgba = vec![0u8; total * 4];
-            for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+            for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 if i < opaque_count {
                     px.copy_from_slice(&[255, 255, 255, 255]);
                 }
@@ -508,5 +508,51 @@ mod ano_tests {
             file_info: None,
         };
         assert!(is_valid_title_logo_image(&near_square));
+    }
+
+    #[test]
+    fn open_cached_cpk_streams_entries_without_full_archive_reload() {
+        use ogw_vfs::{build_synthetic_cpk, MountedVfs};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let base = std::env::temp_dir().join(format!(
+            "ogw_cpk_cache_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let usrdir = base.join("PSP_GAME/USRDIR");
+        std::fs::create_dir_all(&usrdir).unwrap();
+        let cpk_bytes = build_synthetic_cpk(
+            1,
+            2048,
+            &[
+                ("", "sample.bin", 0, 7, b"CACHED!"),
+                ("sub", "other.bin", 1, 5, b"WORLD"),
+            ],
+        );
+        std::fs::write(usrdir.join("DATA.cpk"), &cpk_bytes).unwrap();
+
+        let mut vfs = MountedVfs::open(&base).unwrap();
+        let resolver = crate::assets::SceneAssetResolver::index(&vfs);
+        let cpk1 = resolver
+            .open_cached_cpk(&mut vfs, "PSP_GAME/USRDIR/DATA.cpk")
+            .unwrap()
+            .expect("DATA.cpk index");
+        let cpk2 = resolver
+            .open_cached_cpk(&mut vfs, "PSP_GAME/USRDIR/DATA.cpk")
+            .unwrap()
+            .expect("cached DATA.cpk index");
+        assert!(Arc::ptr_eq(&cpk1, &cpk2));
+
+        let entry = cpk1.find("sample.bin").unwrap().clone();
+        let data = resolver
+            .read_cpk_entry_decompressed(&mut vfs, &cpk1, "PSP_GAME/USRDIR/DATA.cpk", &entry)
+            .unwrap();
+        assert_eq!(data, b"CACHED!");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -87,10 +87,37 @@ pub(crate) struct MotionPortraitPreviewState {
     pub(crate) desired_px: (u32, u32),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum MpTargetOwner {
+    #[default]
+    None,
+    MotionPortrait,
+    PhyreMesh,
+}
+
+#[derive(Default)]
+pub(crate) struct SeekmapFilterCache {
+    pub(crate) disc_id: String,
+    pub(crate) query: String,
+    pub(crate) gim_only: bool,
+    pub(crate) groups: Vec<Vec<usize>>,
+    pub(crate) initialized: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct AudioFilterCache {
+    pub(crate) disc_id: String,
+    pub(crate) bank_idx: usize,
+    pub(crate) query: String,
+    pub(crate) indices: Vec<usize>,
+    pub(crate) initialized: bool,
+}
+
 pub(crate) struct Live2dPreviewState {
     pub(crate) model_idx: usize,
     pub(crate) model_name: String,
     pub(crate) instance: Live2dModelInstance,
+    pub(crate) param_meta: Vec<(String, String, f32, f32)>,
     pub(crate) texture_keys: Vec<String>,
     pub(crate) playing_motion_name: Option<String>,
     pub(crate) motion_looping: bool,
@@ -114,12 +141,14 @@ pub(crate) struct PhyreMeshPreviewState {
     pub(crate) zoom: f32,
     pub(crate) desired_px: (u32, u32),
     pub(crate) last_cmd_count: usize,
+    pub(crate) last_rendered_key: Option<(u32, u32, u32, (u32, u32))>,
 }
 
 pub(crate) struct PhyreAnimPreviewState {
     pub(crate) source_path: String,
     pub(crate) from_override: bool,
     pub(crate) anim: PhyreAnimationSet,
+    pub(crate) bone_ranges: Vec<String>,
     pub(crate) clip_filter: String,
 }
 
@@ -139,6 +168,10 @@ pub(crate) struct ExplorerState {
     pub(crate) mp_preview: Option<MotionPortraitPreviewState>,
     pub(crate) mp_subtab: MpSidebarSubtab,
     pub(crate) mp_filter: String,
+    pub(crate) seekmap_cache: SeekmapFilterCache,
+    pub(crate) audio_cache: AudioFilterCache,
+    pub(crate) mp_target_owner: MpTargetOwner,
+    pub(crate) pending_free_ids: Vec<TextureId>,
 }
 
 impl ExplorerState {
@@ -159,13 +192,34 @@ impl ExplorerState {
             mp_preview: None,
             mp_subtab: MpSidebarSubtab::Mp25d,
             mp_filter: String::new(),
+            seekmap_cache: SeekmapFilterCache::default(),
+            audio_cache: AudioFilterCache::default(),
+            mp_target_owner: MpTargetOwner::None,
+            pending_free_ids: Vec::new(),
         }
     }
 
+    pub(crate) fn drop_preview(&mut self) {
+        if let Some(prev) = self.preview.take() {
+            if let Some(id) = prev.texture_id {
+                self.pending_free_ids.push(id);
+            }
+        }
+    }
+
+    pub(crate) fn drain_pending_free(&mut self) -> Vec<TextureId> {
+        std::mem::take(&mut self.pending_free_ids)
+    }
+
     pub(crate) fn clear_previews(&mut self) {
-        self.preview = None;
+        self.drop_preview();
+        self.phyre_mesh_preview = None;
+        self.phyre_anim_preview = None;
         self.live2d_preview = None;
         self.mp_preview = None;
+        self.mp_target_owner = MpTargetOwner::None;
+        self.seekmap_cache.initialized = false;
+        self.audio_cache.initialized = false;
     }
 
     pub(crate) fn set_preview(
@@ -415,6 +469,7 @@ impl ExplorerState {
                         a: 1.0,
                     },
                 );
+                self.mp_target_owner = MpTargetOwner::MotionPortrait;
             }
         }
 
@@ -423,6 +478,17 @@ impl ExplorerState {
             if let (Some(ref mut pmesh), Some(ref rt)) =
                 (&mut self.phyre_mesh_preview, &gpu.mp_target)
             {
+                let render_key = (
+                    pmesh.orbit_yaw_deg.to_bits(),
+                    pmesh.orbit_pitch_deg.to_bits(),
+                    pmesh.zoom.to_bits(),
+                    (rt.width, rt.height),
+                );
+                if self.mp_target_owner == MpTargetOwner::PhyreMesh
+                    && pmesh.last_rendered_key == Some(render_key)
+                {
+                    return;
+                }
                 let vp = ViewportRect::fit_aspect(rt.width, rt.height);
                 let cam = auto_frame_phyre_camera(
                     &pmesh.mesh,
@@ -461,6 +527,8 @@ impl ExplorerState {
                         a: 1.0,
                     },
                 );
+                pmesh.last_rendered_key = Some(render_key);
+                self.mp_target_owner = MpTargetOwner::PhyreMesh;
             }
         }
     }
@@ -511,8 +579,9 @@ impl ExplorerState {
                             mesh.submeshes.len(),
                             texture_keys.len()
                         );
-                        self.preview = None;
+                        self.drop_preview();
                         self.phyre_anim_preview = None;
+                        self.mp_target_owner = MpTargetOwner::None;
                         self.phyre_mesh_preview = Some(PhyreMeshPreviewState {
                             source_path: entry.path,
                             from_override: from_ov,
@@ -523,6 +592,7 @@ impl ExplorerState {
                             zoom: 1.0,
                             desired_px: (960, 544),
                             last_cmd_count: 0,
+                            last_rendered_key: None,
                         });
                     }
                     Err(err) => *status_message = format!("Phyre mesh error: {err}"),
@@ -536,12 +606,34 @@ impl ExplorerState {
                             anim.clips.len(),
                             anim.targets.len()
                         );
-                        self.preview = None;
+                        let bone_ranges = anim
+                            .clips
+                            .iter()
+                            .map(|clip| {
+                                let mut min_b = u32::MAX;
+                                let mut max_b = 0u32;
+                                for ch in &clip.channels {
+                                    min_b = min_b.min(ch.target_bone_index);
+                                    max_b = max_b.max(ch.target_bone_index);
+                                }
+                                for cc in &clip.constant_channels {
+                                    min_b = min_b.min(cc.target_bone_index);
+                                    max_b = max_b.max(cc.target_bone_index);
+                                }
+                                if min_b <= max_b {
+                                    format!("{min_b}..={max_b}")
+                                } else {
+                                    "-".to_string()
+                                }
+                            })
+                            .collect();
+                        self.drop_preview();
                         self.phyre_mesh_preview = None;
                         self.phyre_anim_preview = Some(PhyreAnimPreviewState {
                             source_path: entry.path,
                             from_override: from_ov,
                             anim,
+                            bone_ranges,
                             clip_filter: String::new(),
                         });
                     }
@@ -630,10 +722,24 @@ impl ExplorerState {
                         loaded.model.canvas_height,
                         loaded.textures.len()
                     );
+                    let param_meta = loaded
+                        .model
+                        .params
+                        .iter()
+                        .map(|def| {
+                            (
+                                def.id.clone(),
+                                def.id.to_ascii_lowercase(),
+                                def.min,
+                                def.max,
+                            )
+                        })
+                        .collect();
                     self.live2d_preview = Some(Live2dPreviewState {
                         model_idx,
                         model_name: loaded.name,
                         instance: Live2dModelInstance::new(loaded.model),
+                        param_meta,
                         texture_keys: tex_keys,
                         playing_motion_name: None,
                         motion_looping: true,
@@ -916,20 +1022,42 @@ pub(crate) struct ExplorerActions {
     pub(crate) filter_changed: bool,
 }
 
+impl ExplorerActions {
+    pub(crate) fn has_any(&self) -> bool {
+        self.switch_to_library
+            || self.switch_to_playable
+            || self.pending_seekmap_gim.is_some()
+            || self.pending_resident_gim.is_some()
+            || self.pending_resident_audio.is_some()
+            || self.pending_bank_track.is_some()
+            || self.pending_live2d_model.is_some()
+            || self.pending_live2d_motion.is_some()
+            || self.pending_mp_bundle.is_some()
+            || self.pending_rig_char.is_some()
+            || self.pending_standalone_fmdl.is_some()
+            || self.pending_fmot.is_some()
+            || self.pending_aim.is_some()
+            || self.pending_fgeo2.is_some()
+            || self.layer_changed
+            || self.filter_changed
+    }
+}
+
 impl DesktopApp {
-    pub(crate) fn render_explorer_frame(&mut self) {
+    pub(crate) fn render_explorer_frame(&mut self) -> std::time::Duration {
         if !self.ensure_catalog() {
             self.mode = AppMode::Library;
             self.update_window_title();
-            return;
+            return std::time::Duration::ZERO;
         }
         let Some(mut catalog) = self.catalog.take() else {
-            return;
+            return std::time::Duration::MAX;
         };
         let Some(gpu) = self.gpu.as_mut() else {
             self.catalog = Some(catalog);
-            return;
+            return std::time::Duration::MAX;
         };
+        gpu.free_textures(self.explorer.drain_pending_free());
 
         let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
         let ctx = gpu.egui_ctx.clone();
@@ -966,6 +1094,12 @@ impl DesktopApp {
                 .update_texture(&gpu.device, &gpu.queue, *id, delta);
         }
 
+        let egui_repaint_delay = full_output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(std::time::Duration::MAX);
+
         let screen_desc = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [gpu.config.width, gpu.config.height],
             pixels_per_point: full_output.pixels_per_point,
@@ -976,11 +1110,11 @@ impl DesktopApp {
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 gpu.surface.configure(&gpu.device, &gpu.config);
                 self.catalog = Some(catalog);
-                return;
+                return std::time::Duration::from_millis(16);
             }
             Err(_) => {
                 self.catalog = Some(catalog);
-                return;
+                return std::time::Duration::from_millis(16);
             }
         };
 
@@ -1037,14 +1171,15 @@ impl DesktopApp {
         if actions.switch_to_library {
             self.catalog = Some(catalog);
             self.switch_mode(AppMode::Library);
-            return;
+            return std::time::Duration::ZERO;
         }
         if actions.switch_to_playable {
             self.catalog = Some(catalog);
             self.switch_mode(AppMode::Playable);
-            return;
+            return std::time::Duration::ZERO;
         }
 
+        let had_action = actions.has_any() || patch_modal_action.is_some();
         self.explorer.apply_actions(
             actions,
             &mut catalog,
@@ -1055,6 +1190,11 @@ impl DesktopApp {
         self.catalog = Some(catalog);
         if let Some(pact) = patch_modal_action {
             self.handle_patch_modal_action(pact);
+        }
+        if had_action {
+            std::time::Duration::ZERO
+        } else {
+            egui_repaint_delay
         }
     }
 }

@@ -501,6 +501,13 @@ impl AudioPlayer {
         self.bgm_telemetry[idx].loop_enabled.load(Ordering::Relaxed)
     }
 
+    /// Returns `true` when any BGM or SE fade ramp is currently active.
+    pub fn has_active_fade(&self) -> bool {
+        self.bgm_fades.iter().any(|f| f.active)
+            || !self.fading_out_bgm_sinks.is_empty()
+            || self.se_sinks.iter().any(|s| s.fade.active)
+    }
+
     pub fn is_bgm_playing(&self, channel: u8) -> bool {
         let idx = usize::from(channel.min(1));
         self.bgm_sinks[idx]
@@ -643,11 +650,12 @@ impl AudioPlayer {
     pub fn tick_audio(&mut self, dt_seconds: f32) {
         let dt = dt_seconds.max(0.0);
         for i in 0..2 {
+            let was_active = self.bgm_fades[i].active;
             let gain = self.bgm_fades[i].advance(dt);
             if let Some(ref sink) = self.bgm_sinks[i] {
                 if self.bgm_stop_on_fade_complete[i] && self.bgm_fades[i].is_finished() {
                     self.stop_bgm(i as u8);
-                } else {
+                } else if was_active {
                     let effective =
                         (self.bgm_base_volumes[i] * gain * self.bgm_volume * self.master_volume)
                             .clamp(0.0, 1.5);
@@ -659,14 +667,17 @@ impl AudioPlayer {
         let mut i = 0;
         while i < self.fading_out_bgm_sinks.len() {
             let fading = &mut self.fading_out_bgm_sinks[i];
+            let was_active = fading.fade.active;
             let gain = fading.fade.advance(dt);
             if fading.sink.empty() || fading.fade.is_finished() {
                 let done = self.fading_out_bgm_sinks.swap_remove(i);
                 done.sink.stop();
             } else {
-                let effective =
-                    (fading.base_vol * gain * self.bgm_volume * self.master_volume).clamp(0.0, 1.5);
-                fading.sink.set_volume(effective);
+                if was_active {
+                    let effective = (fading.base_vol * gain * self.bgm_volume * self.master_volume)
+                        .clamp(0.0, 1.5);
+                    fading.sink.set_volume(effective);
+                }
                 i += 1;
             }
         }
@@ -674,14 +685,17 @@ impl AudioPlayer {
         let mut j = 0;
         while j < self.se_sinks.len() {
             let se = &mut self.se_sinks[j];
+            let was_active = se.fade.active;
             let gain = se.fade.advance(dt);
             if se.sink.empty() || (se.stop_when_faded && se.fade.is_finished()) {
                 let done = self.se_sinks.remove(j);
                 done.sink.stop();
             } else {
-                let effective =
-                    (se.base_vol * gain * self.se_volume * self.master_volume).clamp(0.0, 1.5);
-                se.sink.set_volume(effective);
+                if was_active {
+                    let effective =
+                        (se.base_vol * gain * self.se_volume * self.master_volume).clamp(0.0, 1.5);
+                    se.sink.set_volume(effective);
+                }
                 j += 1;
             }
         }
@@ -996,5 +1010,17 @@ mod tests {
             pick_se_eviction_index::<(bool, f32)>(&[], |x| x.0, |x| x.1),
             None
         );
+    }
+
+    #[test]
+    fn has_active_fade_tracks_bgm_fade_ramps() {
+        let mut audio = AudioPlayer::new();
+        assert!(!audio.has_active_fade());
+        audio.bgm_fades[0] = GainRamp::fade(0.0, 1.0, 500);
+        assert!(audio.has_active_fade());
+        audio.tick_audio(0.25);
+        assert!(audio.has_active_fade());
+        audio.tick_audio(0.30);
+        assert!(!audio.has_active_fade());
     }
 }

@@ -177,10 +177,11 @@ fn fs_post(in: PostVertexOut) -> @location(0) vec4<f32> {
         curr = vec4<f32>(from_perceptual(out_p), curr.a);
     }
 
-    let prev_tex = textureSample(t_prev, s_post, suv);
-    let prev = select(prev_tex, vec4<f32>(u_post.transition_color.rgb, 1.0), u_post.transition_params.w > 0.5);
-
     let kind = u32(u_post.transition_params.x + 0.5);
+    var prev = vec4<f32>(u_post.transition_color.rgb, 1.0);
+    if (kind != 0u && u_post.transition_params.w <= 0.5) {
+        prev = textureSample(t_prev, s_post, suv);
+    }
     let p = clamp(u_post.transition_params.y, 0.0, 1.0);
     let soft = max(u_post.transition_params.z, 0.005);
 

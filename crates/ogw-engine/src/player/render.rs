@@ -78,8 +78,14 @@ impl VnPlayerCore {
         if self.compositor_cache_dirty {
             compositor.clear_texture_cache();
             self.portrait_gpu_keys.clear();
+            self.slot_thumb_gpu_uploaded.clear();
             self.ui_skin_textures_uploaded = false;
+            self.ui_skin_cache_dirty = false;
             self.compositor_cache_dirty = false;
+        } else if self.ui_skin_cache_dirty {
+            compositor.remove_textures_with_prefix("ui_skin/");
+            self.ui_skin_textures_uploaded = false;
+            self.ui_skin_cache_dirty = false;
         }
         if !self.settings.modern_ui && !self.ui_skin_textures_uploaded {
             if let Some(resolved) = &self.resolved_ui_skin {
@@ -312,7 +318,14 @@ impl VnPlayerCore {
         // Upload updated HiDPI glyph atlas only when new glyphs were rasterized
         if self.glyph_atlas.is_dirty() {
             let (aw, ah) = self.glyph_atlas.dimensions();
-            compositor.update_glyph_atlas(device, queue, aw, ah, self.glyph_atlas.rgba_bytes());
+            compositor.update_glyph_atlas_region(
+                device,
+                queue,
+                aw,
+                ah,
+                self.glyph_atlas.rgba_bytes(),
+                self.glyph_atlas.dirty_y_range(),
+            );
             self.glyph_atlas.clear_dirty();
         }
 
@@ -848,6 +861,8 @@ impl VnPlayerCore {
                         }
                     }
 
+                    let stage_part_end = part_specs.len();
+
                     // Upload character + accessory textures and evaluate hierarchical FK rigs.
                     let mut total_rig_parts = 0usize;
                     let mut total_tex = 0usize;
@@ -948,16 +963,66 @@ impl VnPlayerCore {
                             resolve_texture: resolver_fns[*r_idx].as_ref(),
                         })
                         .collect();
-                    if collect_bounds {
+                    let has_alpha_blend = scene_parts
+                        .iter()
+                        .any(|p| matches!(p.options.alpha_mode, ogw_gfx::AlphaMode::AlphaBlend));
+                    let phyre_cmds = if collect_bounds && !has_alpha_blend {
+                        // Emit stage once and each actor slice once so debug bounds reuse the
+                        // already-emitted draw commands instead of skinning/projecting twice.
+                        let mut emitted = Vec::new();
+                        if stage_part_end > 0 {
+                            emitted.extend(compose_phyre_scene_commands(
+                                &scene_parts[..stage_part_end],
+                                &gen3_cam,
+                            ));
+                        }
+                        let mut cursor = stage_part_end;
                         for (label, start, end) in actor_part_ranges {
-                            let sub_cmds =
-                                compose_phyre_scene_commands(&scene_parts[start..end], &gen3_cam);
-                            if let Some(rect) = bounds_from_draw_commands(&sub_cmds, debug_camera) {
+                            if start > cursor {
+                                emitted.extend(compose_phyre_scene_commands(
+                                    &scene_parts[cursor..start],
+                                    &gen3_cam,
+                                ));
+                            }
+                            let cmd_start = emitted.len();
+                            emitted.extend(compose_phyre_scene_commands(
+                                &scene_parts[start..end],
+                                &gen3_cam,
+                            ));
+                            if let Some(rect) =
+                                bounds_from_draw_commands(&emitted[cmd_start..], debug_camera)
+                            {
                                 actor_bounds.push(VisualDebugBox { label, rect });
                             }
+                            cursor = end;
                         }
-                    }
-                    let phyre_cmds = compose_phyre_scene_commands(&scene_parts, &gen3_cam);
+                        if cursor < scene_parts.len() {
+                            emitted.extend(compose_phyre_scene_commands(
+                                &scene_parts[cursor..],
+                                &gen3_cam,
+                            ));
+                        }
+                        emitted
+                    } else {
+                        let emitted = compose_phyre_scene_commands(&scene_parts, &gen3_cam);
+                        if collect_bounds && !actor_part_ranges.is_empty() {
+                            // Project each actor slice directly when transparent draws are
+                            // present so global alpha-blend sorting and variable submesh command
+                            // counts never misalign debug bounds.
+                            for (label, start, end) in actor_part_ranges {
+                                let actor_cmds = compose_phyre_scene_commands(
+                                    &scene_parts[start..end],
+                                    &gen3_cam,
+                                );
+                                if let Some(rect) =
+                                    bounds_from_draw_commands(&actor_cmds, debug_camera)
+                                {
+                                    actor_bounds.push(VisualDebugBox { label, rect });
+                                }
+                            }
+                        }
+                        emitted
+                    };
                     let total_cmds = phyre_cmds.len();
                     commands.extend(phyre_cmds);
 

@@ -84,7 +84,7 @@ impl GpuState {
             present_mode: wgpu::PresentMode::Fifo,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: 1,
         };
         surface.configure(&device, &config);
 
@@ -198,6 +198,50 @@ impl GpuState {
             .egui_renderer
             .register_native_texture(&self.device, &view, filter);
         (texture, id)
+    }
+
+    pub(crate) fn update_or_upload_rgba_texture(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        filter: wgpu::FilterMode,
+        existing: Option<(TextureId, wgpu::Texture, [u32; 2])>,
+    ) -> (wgpu::Texture, TextureId) {
+        let w = width.max(1);
+        let h = height.max(1);
+        if let Some((id, texture, [ew, eh])) = existing {
+            if ew == w && eh == h {
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    rgba,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(4 * w),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                return (texture, id);
+            }
+            return self.upload_rgba_texture(w, h, rgba, filter, Some(id));
+        }
+        self.upload_rgba_texture(w, h, rgba, filter, None)
+    }
+
+    pub(crate) fn free_textures(&mut self, ids: impl IntoIterator<Item = TextureId>) {
+        for id in ids {
+            self.egui_renderer.free_texture(&id);
+        }
     }
 }
 

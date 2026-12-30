@@ -12,7 +12,7 @@ use ogw_gfx::{
 use super::render::format_generation_label;
 use super::{
     ui_render_style_for, AudioOutputBackend, PendingConfirmAction, PlayerAction, PlayerOverlayMode,
-    TitleMenuItem, VnPlayerCore, SAVE_SLOT_COUNT, SAVE_TOTAL_ROWS, SETTINGS_ROW_COUNT,
+    TitleMenuItem, VnPlayerCore, SAVE_TOTAL_ROWS, SETTINGS_ROW_COUNT,
 };
 use crate::assets::UiSfxKind;
 use crate::flowchart::FlowchartNodeKind;
@@ -170,9 +170,7 @@ impl VnPlayerCore {
         };
         match item {
             TitleMenuItem::NewGame => {
-                if self.settings.confirm_destructive_actions
-                    && self.save_manager.has_any_save(SAVE_SLOT_COUNT)
-                {
+                if self.settings.confirm_destructive_actions && self.has_any_save_cached() {
                     self.pending_confirm = Some((PendingConfirmAction::NewGame, false));
                     self.play_ui_sfx(UiSfxKind::Cursor, audio);
                 } else {
@@ -180,7 +178,7 @@ impl VnPlayerCore {
                 }
             }
             TitleMenuItem::Continue => {
-                if self.save_manager.has_any_save(SAVE_SLOT_COUNT) {
+                if self.has_any_save_cached() {
                     self.play_ui_sfx(UiSfxKind::Confirm, audio);
                     self.continue_latest_save(audio);
                 } else {
@@ -522,7 +520,7 @@ impl VnPlayerCore {
                 self.adjust_setting_row(self.settings_selected, 1, audio);
             }
             PlayerAction::CancelOrHideUi => {
-                self.persist_settings();
+                self.flush_pending_settings_save();
                 self.play_ui_sfx(UiSfxKind::Cancel, audio);
                 self.overlay_mode = self.return_mode;
             }
@@ -554,7 +552,7 @@ impl VnPlayerCore {
             19 => self.settings.scene_upscale_strength = t,
             _ => return false,
         }
-        self.persist_settings();
+        self.schedule_settings_save();
         self.sync_audio_settings(audio);
         self.play_ui_sfx(UiSfxKind::Cursor, audio);
         true
@@ -567,23 +565,35 @@ impl VnPlayerCore {
         audio: &mut impl AudioOutputBackend,
     ) {
         let d = if dir < 0 { -1.0f32 } else { 1.0f32 };
+        let mut debounce_save = false;
         match row {
             0 => {
                 self.settings.master_volume =
-                    (self.settings.master_volume + d * 0.05).clamp(0.0, 1.0)
+                    (self.settings.master_volume + d * 0.05).clamp(0.0, 1.0);
+                debounce_save = true;
             }
-            1 => self.settings.bgm_volume = (self.settings.bgm_volume + d * 0.05).clamp(0.0, 1.0),
-            2 => self.settings.se_volume = (self.settings.se_volume + d * 0.05).clamp(0.0, 1.0),
+            1 => {
+                self.settings.bgm_volume = (self.settings.bgm_volume + d * 0.05).clamp(0.0, 1.0);
+                debounce_save = true;
+            }
+            2 => {
+                self.settings.se_volume = (self.settings.se_volume + d * 0.05).clamp(0.0, 1.0);
+                debounce_save = true;
+            }
             3 => {
-                self.settings.voice_volume = (self.settings.voice_volume + d * 0.05).clamp(0.0, 1.0)
+                self.settings.voice_volume =
+                    (self.settings.voice_volume + d * 0.05).clamp(0.0, 1.0);
+                debounce_save = true;
             }
             4 => {
                 self.settings.typewriter_chars_per_sec =
                     (self.settings.typewriter_chars_per_sec + d * 15.0).clamp(10.0, 240.0);
+                debounce_save = true;
             }
             5 => {
                 self.settings.auto_advance_delay_secs =
                     (self.settings.auto_advance_delay_secs + d * 0.2).clamp(0.2, 6.0);
+                debounce_save = true;
             }
             6 => self.settings.skip_unread = !self.settings.skip_unread,
             7 => self.settings.unlock_all_gallery = !self.settings.unlock_all_gallery,
@@ -599,10 +609,12 @@ impl VnPlayerCore {
             9 => self.settings.show_ruby = !self.settings.show_ruby,
             10 => {
                 self.settings.font_scale = (self.settings.font_scale + d * 0.05).clamp(0.8, 1.4);
+                debounce_save = true;
             }
             11 => {
                 self.settings.dialogue_box_opacity =
                     (self.settings.dialogue_box_opacity + d * 0.05).clamp(0.35, 1.0);
+                debounce_save = true;
             }
             12 => {
                 self.settings.confirm_destructive_actions =
@@ -657,14 +669,23 @@ impl VnPlayerCore {
             }
             19 => {
                 let next = (self.settings.scene_upscale_strength + d * 0.05).clamp(0.0, 1.0);
-                self.set_scene_upscale_strength(next);
+                self.settings.scene_upscale_strength = next;
+                self.schedule_settings_save();
+                self.notify(format!(
+                    "Scene Sharpen Strength: {}%",
+                    (next * 100.0).round() as u32
+                ));
                 self.sync_audio_settings(audio);
                 self.play_ui_sfx(UiSfxKind::Cursor, audio);
                 return;
             }
             _ => return,
         }
-        self.persist_settings();
+        if debounce_save {
+            self.schedule_settings_save();
+        } else {
+            self.persist_settings();
+        }
         self.sync_audio_settings(audio);
         self.play_ui_sfx(UiSfxKind::Cursor, audio);
     }
@@ -725,28 +746,7 @@ impl VnPlayerCore {
         let backdrop_key = if let Some(ref bg) = self.title_backdrop {
             if let Some(img) = bg.layers.first() {
                 let key = format!("title_bg#{}", bg.path);
-                if img.width == 512 && img.height == 272 {
-                    // Crop the 32 px right-edge PSP padding strip (`512x272` -> `480x272`).
-                    let crop_w = 480usize;
-                    let src_w = 512usize;
-                    let h = 272usize;
-                    let mut cropped = Vec::with_capacity(crop_w * h * 4);
-                    for y in 0..h {
-                        let start = y * src_w * 4;
-                        cropped.extend_from_slice(&img.rgba[start..start + crop_w * 4]);
-                    }
-                    compositor.ensure_texture(
-                        device,
-                        queue,
-                        &key,
-                        crop_w as u32,
-                        h as u32,
-                        &cropped,
-                    );
-                } else {
-                    compositor
-                        .ensure_texture(device, queue, &key, img.width, img.height, &img.rgba);
-                }
+                compositor.ensure_texture(device, queue, &key, img.width, img.height, &img.rgba);
                 Some(key)
             } else {
                 None
@@ -792,7 +792,7 @@ impl VnPlayerCore {
             format!("{disc_id} • {gen_label}")
         };
 
-        let has_save = self.save_manager.has_any_save(SAVE_SLOT_COUNT);
+        let has_save = self.has_any_save_cached();
         let can_switch = self.runtime.can_switch_disc();
         let items: Vec<TitleMenuItemView<'_>> = TitleMenuItem::ALL
             .iter()
@@ -850,8 +850,26 @@ impl VnPlayerCore {
         let page_start = page * PER_PAGE;
         let page_end = (page_start + PER_PAGE).min(TOTAL_ROWS);
 
-        let slots = self.save_manager.list_slots(TOTAL_ROWS - 1);
-        let q_info = self.save_manager.quicksave_info();
+        self.ensure_save_slots_cached();
+        let page_infos: Vec<(usize, String, Option<crate::save::SaveSlotInfo>)> = (page_start
+            ..page_end)
+            .map(|row_idx| {
+                if row_idx == 0 {
+                    (
+                        row_idx,
+                        "Quick Save".to_string(),
+                        self.cached_quicksave_info.as_ref().and_then(|o| o.clone()),
+                    )
+                } else {
+                    let s = row_idx - 1;
+                    let info = self
+                        .cached_save_slots
+                        .as_deref()
+                        .and_then(|slots| slots.iter().find(|item| item.slot == s).cloned());
+                    (row_idx, format!("Slot {}", s + 1), info)
+                }
+            })
+            .collect();
 
         struct SlotRowOwned {
             index: usize,
@@ -867,44 +885,34 @@ impl VnPlayerCore {
             populated: bool,
         }
 
-        let mut owned: Vec<SlotRowOwned> = Vec::with_capacity(page_end - page_start);
+        let mut owned: Vec<SlotRowOwned> = Vec::with_capacity(page_infos.len());
 
-        for row_idx in page_start..page_end {
-            let (label, info_opt) = if row_idx == 0 {
-                ("Quick Save".to_string(), q_info.as_ref())
-            } else {
-                let s = row_idx - 1;
-                (
-                    format!("Slot {}", s + 1),
-                    slots.iter().find(|item| item.slot == s),
-                )
-            };
-
+        for (row_idx, label, info_opt) in page_infos {
             if let Some(info) = info_opt {
                 let thumb_tex_key = if info.thumbnail_path.is_some() {
-                    let needs_reload =
-                        self.slot_thumb_cache
-                            .get(&row_idx)
-                            .is_none_or(|(ts, gen, _)| {
-                                *ts != info.saved_at_unix || *gen != self.slot_thumb_cache_gen
-                            });
+                    let cache_gen = self.slot_thumb_cache_gen;
+                    let needs_reload = self
+                        .slot_thumb_cache
+                        .get(&row_idx)
+                        .is_none_or(|(ts, gen, _)| *ts != info.saved_at_unix || *gen != cache_gen);
                     if needs_reload {
                         let loaded = if row_idx == 0 {
                             self.save_manager.load_quicksave_thumbnail()
                         } else {
                             self.save_manager.load_slot_thumbnail(row_idx - 1)
                         };
-                        if let Some(img) = loaded {
-                            self.slot_thumb_cache.insert(
-                                row_idx,
-                                (info.saved_at_unix, self.slot_thumb_cache_gen, img),
-                            );
-                        }
+                        self.slot_thumb_cache
+                            .insert(row_idx, (info.saved_at_unix, cache_gen, loaded));
+                        self.slot_thumb_gpu_uploaded.remove(&row_idx);
                     }
-                    if let Some((ts, gen, img)) = self.slot_thumb_cache.get(&row_idx) {
-                        let key = format!("save_thumb_{row_idx}_{ts}_{gen}");
-                        compositor
-                            .upsert_texture(device, queue, &key, img.width, img.height, &img.rgba);
+                    if let Some((ts, gen, Some(img))) = self.slot_thumb_cache.get(&row_idx) {
+                        let key = format!("save_thumb_{row_idx}");
+                        if self.slot_thumb_gpu_uploaded.get(&row_idx) != Some(&(*ts, *gen)) {
+                            compositor.upsert_texture(
+                                device, queue, &key, img.width, img.height, &img.rgba,
+                            );
+                            self.slot_thumb_gpu_uploaded.insert(row_idx, (*ts, *gen));
+                        }
                         Some(key)
                     } else {
                         None
@@ -1004,48 +1012,73 @@ impl VnPlayerCore {
         let visited = self.current_visited_flowchart_nodes();
         let unlock_all = self.settings.unlock_all_gallery;
 
+        let search_trimmed = self.flowchart_search_query.trim();
+        let search_q = search_trimmed.to_ascii_lowercase();
+        let cache_valid = match (&self.flowchart, &self.flowchart_edges_cache) {
+            (Some(graph), Some(cached)) => {
+                cached.node_count == graph.nodes.len() && cached.edge_count == graph.edges.len()
+            }
+            _ => false,
+        };
+        if !cache_valid {
+            if let Some(ref graph) = self.flowchart {
+                let id_to_idx: HashMap<&str, usize> = graph
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (n.id.as_str(), i))
+                    .collect();
+                let edges: Vec<(usize, usize)> = graph
+                    .edges
+                    .iter()
+                    .filter_map(|e| {
+                        Some((
+                            *id_to_idx.get(e.from_id.as_str())?,
+                            *id_to_idx.get(e.to_id.as_str())?,
+                        ))
+                    })
+                    .collect();
+                self.flowchart_edges_cache = Some(super::FlowchartEdgesCache {
+                    node_count: graph.nodes.len(),
+                    edge_count: graph.edges.len(),
+                    edges,
+                });
+            }
+        }
+
         let Some(ref graph) = self.flowchart else {
             return;
         };
         let total = graph.nodes.len();
         let visited_cnt = graph.visited_count(&visited);
-        let progress_label = if !self.flowchart_search_query.trim().is_empty() {
+        let progress_label = if !search_q.is_empty() {
             let match_cnt = graph
                 .nodes
                 .iter()
                 .filter(|n| {
-                    let q = self.flowchart_search_query.trim().to_ascii_lowercase();
-                    n.id.to_ascii_lowercase().contains(&q)
-                        || n.title.to_ascii_lowercase().contains(&q)
-                        || n.script_stem.to_ascii_lowercase().contains(&q)
+                    n.id.to_ascii_lowercase().contains(&search_q)
+                        || n.title.to_ascii_lowercase().contains(&search_q)
+                        || n.script_stem.to_ascii_lowercase().contains(&search_q)
                 })
                 .count();
-            format!(
-                "Search \"{}\": {match_cnt}/{total}",
-                self.flowchart_search_query.trim()
-            )
+            format!("Search \"{search_trimmed}\": {match_cnt}/{total}")
         } else if unlock_all {
             format!("{total}/{total} unlocked (Unlock All ON)")
         } else {
             format!("{visited_cnt}/{total} visited")
         };
 
-        let id_to_idx: HashMap<&str, usize> = graph
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.id.as_str(), i))
-            .collect();
-        let edge_views: Vec<FlowchartEdgeView> = graph
-            .edges
-            .iter()
-            .filter_map(|e| {
-                Some(FlowchartEdgeView {
-                    from_idx: *id_to_idx.get(e.from_id.as_str())?,
-                    to_idx: *id_to_idx.get(e.to_id.as_str())?,
-                })
+        let edge_views: Vec<FlowchartEdgeView> = self
+            .flowchart_edges_cache
+            .as_ref()
+            .map(|cached| {
+                cached
+                    .edges
+                    .iter()
+                    .map(|&(from_idx, to_idx)| FlowchartEdgeView { from_idx, to_idx })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
 
         let node_views: Vec<FlowchartNodeView<'_>> = graph
             .nodes

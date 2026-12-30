@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use ogw_audio::{AfsEntry, AudioInfo, AwbEntry, DecodedAudio};
+use ogw_audio::{AcbCueTable, AfsEntry, AudioInfo, AwbEntry, DecodedAudio};
 use ogw_gfx::{DecodedGim, FontGfAtlasSet};
 use ogw_live2d::{HitMask, MocModel, MotionClip};
 use ogw_motionportrait::{
     AimScene, Fgeo2Geometry, FmdlModel, FmotClip, FsklSkeleton, MotionPortraitInstance,
     MpEmotionTable, RigManifest, UnionActorActionTable,
 };
-use ogw_vfs::{EngineGeneration, FontGfArchive, MountedVfs, SeekmapEntry};
+use ogw_vfs::{CpkArchive, CpkEntry, EngineGeneration, FontGfArchive, MountedVfs, SeekmapEntry};
 
 use crate::fingerprint::Result;
 use crate::portrait::SpriteSheetLayout;
@@ -207,6 +207,8 @@ pub struct SceneAssetResolver {
     pub(super) gen3_font_gf: Option<Arc<FontGfAtlasSet>>,
     pub(super) bank_index_cache: Mutex<HashMap<String, Arc<CachedBankIndex>>>,
     pub(super) verified_audio_headers: Mutex<HashMap<(String, u32), ResolvedAudioHeader>>,
+    pub(super) cpk_index_cache: Mutex<HashMap<String, Arc<CpkArchive>>>,
+    pub(super) acb_cue_cache: Mutex<HashMap<String, Arc<AcbCueTable>>>,
     pub(super) gim_cache: HashMap<AssetCacheKey, ResolvedGimAsset>,
     pub(super) portrait_bundle_cache: HashMap<usize, ResolvedPortraitAsset>,
     pub(super) loose_gim_cache: HashMap<String, ResolvedGimAsset>,
@@ -723,6 +725,8 @@ impl SceneAssetResolver {
             gen3_font_gf: None,
             bank_index_cache: Mutex::new(HashMap::new()),
             verified_audio_headers: Mutex::new(HashMap::new()),
+            cpk_index_cache: Mutex::new(HashMap::new()),
+            acb_cue_cache: Mutex::new(HashMap::new()),
             gim_cache: HashMap::new(),
             portrait_bundle_cache: HashMap::new(),
             loose_gim_cache: HashMap::new(),
@@ -899,6 +903,48 @@ impl SceneAssetResolver {
         self.rig_gim_cache.clear();
         self.gen3_model_cache.clear();
         self.gen3_stage_cache.clear();
+    }
+
+    /// Returns a cached parsed [`CpkArchive`] TOC index, reusing `MountedVfs`'s mounted index
+    /// when available or opening only the header/table chunks via `CpkArchive::open_from_umd`.
+    pub(crate) fn open_cached_cpk(
+        &self,
+        vfs: &mut MountedVfs,
+        cpk_path: &str,
+    ) -> Result<Option<Arc<CpkArchive>>> {
+        let key = cpk_path.replace('\\', "/").to_ascii_lowercase();
+        if let Ok(guard) = self.cpk_index_cache.lock() {
+            if let Some(cached) = guard.get(&key) {
+                return Ok(Some(Arc::clone(cached)));
+            }
+        }
+        let archive = if let Some(mounted) = vfs.cpk_archive(cpk_path) {
+            Arc::new(mounted.clone())
+        } else if vfs.umd().exists(cpk_path) {
+            Arc::new(CpkArchive::open_from_umd(vfs.umd_mut(), cpk_path)?)
+        } else {
+            return Ok(None);
+        };
+        if let Ok(mut guard) = self.cpk_index_cache.lock() {
+            guard.insert(key, Arc::clone(&archive));
+        }
+        Ok(Some(archive))
+    }
+
+    /// Streams and decompresses a single CPK entry via range read without loading the archive into RAM.
+    pub(crate) fn read_cpk_entry_decompressed(
+        &self,
+        vfs: &mut MountedVfs,
+        cpk: &CpkArchive,
+        cpk_path: &str,
+        entry: &CpkEntry,
+    ) -> Result<Vec<u8>> {
+        if cpk.umd_path().is_some() {
+            Ok(cpk.read_entry_decompressed_from_umd(vfs.umd_mut(), entry)?)
+        } else {
+            let mut reader = vfs.open_umd_reader(cpk_path)?;
+            Ok(cpk.read_entry_decompressed_from_reader(&mut reader, entry)?)
+        }
     }
 
     pub fn generation(&self) -> EngineGeneration {

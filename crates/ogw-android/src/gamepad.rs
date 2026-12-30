@@ -26,6 +26,10 @@ impl AndroidGamepadState {
         Self::default()
     }
 
+    pub fn has_active_repeat(&self) -> bool {
+        self.active_dir.is_some()
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }

@@ -669,7 +669,7 @@ impl SceneRuntime {
             .values()
             .filter(|p| p.visible)
             .count();
-        let active_mask = self.host.state.active_speaker_slots.clone();
+        let active_mask = &self.host.state.active_speaker_slots;
         for (&slot, portrait) in self.host.state.portraits.iter_mut() {
             let is_speaking = (!active_mask.is_empty() && active_mask.contains(&slot))
                 || (speaker_slot >= 0 && slot == speaker_slot as u16)

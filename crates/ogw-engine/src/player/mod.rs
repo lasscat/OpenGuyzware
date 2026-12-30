@@ -16,7 +16,7 @@ use crate::flowchart::FlowchartGraph;
 use crate::gallery::GalleryCatalog;
 use crate::gen3_catalog::{Gen3FreePhotoCatalog, Gen3SnsCatalog};
 use crate::portrait::MotionPortraitActor;
-use crate::save::{SaveManager, SystemSave, SAVE_THUMB_HEIGHT, SAVE_THUMB_WIDTH};
+use crate::save::{SaveManager, SaveSlotInfo, SystemSave, SAVE_THUMB_HEIGHT, SAVE_THUMB_WIDTH};
 use crate::scene::SceneRuntime;
 use crate::settings::UserSettings;
 
@@ -217,7 +217,7 @@ struct GalleryUiState {
     cg_selected: usize,
     cg_fullscreen: Option<(usize, usize)>,
     cg_loaded_full: Option<(usize, usize, ResolvedGimAsset)>,
-    cg_thumbs: HashMap<String, ResolvedGimAsset>,
+    cg_thumbs: HashMap<String, Option<ResolvedGimAsset>>,
     music_commentary_mode: bool,
     music_selected: usize,
     music_now_playing: Option<(bool, usize, String, String)>,
@@ -282,6 +282,12 @@ impl Default for GalleryUiState {
     }
 }
 
+struct FlowchartEdgesCache {
+    node_count: usize,
+    edge_count: usize,
+    edges: Vec<(usize, usize)>,
+}
+
 /// Reusable Visual Novel player core shared identically by `ogw-desktop` and `ogw-android`:
 /// combines `SceneRuntime`, `SaveManager` + shared `SystemSave` + `UserSettings`,
 /// native Title Screen / Route Flowchart / Extras Gallery Hub / Settings overlays,
@@ -335,6 +341,7 @@ pub struct VnPlayerCore {
     /// True while an active external cutscene decoder is buffering before frame 0 arrives.
     pub movie_loading: bool,
     compositor_cache_dirty: bool,
+    ui_skin_cache_dirty: bool,
     /// Set `true` across hard scene resets (`NewGame`, `Load`, `FlowchartJump`, disc swap, title)
     /// so `ogw-gfx` invalidates any cached previous-scene transition snapshot.
     pub transition_snapshot_dirty: bool,
@@ -346,10 +353,23 @@ pub struct VnPlayerCore {
     gallery_bgm_override_active: bool,
     /// Last uploaded `(asset_path, key_suffix)` for each pre-composited multi-layer portrait slot.
     portrait_gpu_keys: HashMap<u16, (String, String)>,
+    /// Cached resolved Flowchart `(node_count, edge_count, edges)` indices.
+    flowchart_edges_cache: Option<FlowchartEdgesCache>,
     /// Monotonic generation bumped on save/overwrite/delete/disc-swap so same-second saves refresh thumbnails.
     slot_thumb_cache_gen: u64,
+    /// Cached Save/Load slot metadata lists invalidated on save/delete/open/disc-switch.
+    cached_save_slots: Option<Vec<SaveSlotInfo>>,
+    /// Cached Quick Save metadata (`None` = dirty, `Some(None)` = empty, `Some(Some(info))` = present).
+    cached_quicksave_info: Option<Option<SaveSlotInfo>>,
+    /// Cached result of `save_manager.has_any_save(SAVE_SLOT_COUNT)`.
+    cached_has_any_save: Option<bool>,
     /// Cached decoded `160×90` PNG thumbnails keyed by UI slot row (`0` = quicksave, `1..=11` = slots).
-    slot_thumb_cache: HashMap<usize, (u64, u64, DecodedRgbaImage)>,
+    /// `None` negative-caches missing or unreadable PNGs so disk I/O isn't retried every frame.
+    slot_thumb_cache: HashMap<usize, (u64, u64, Option<DecodedRgbaImage>)>,
+    /// Tracks which `(saved_at_unix, cache_gen)` thumbnail is currently uploaded at `save_thumb_{row_idx}`.
+    slot_thumb_gpu_uploaded: HashMap<usize, (u64, u64)>,
+    /// Pending debounced `settings.json` write countdown in seconds.
+    settings_save_dirty_secs: Option<f32>,
     /// Most recently captured `160×90` in-game RGBA frame (updated from GPU when available).
     last_ingame_thumb: Option<Vec<u8>>,
     /// True when `last_ingame_thumb` came from live GPU readback rather than software fallback.
@@ -452,13 +472,20 @@ impl VnPlayerCore {
             active_video_frame_key: None,
             movie_loading: false,
             compositor_cache_dirty: false,
+            ui_skin_cache_dirty: false,
             transition_snapshot_dirty: false,
             pending_confirm: None,
             backlog_playing_entry: None,
             gallery_bgm_override_active: false,
             portrait_gpu_keys: HashMap::new(),
+            flowchart_edges_cache: None,
             slot_thumb_cache_gen: 0,
+            cached_save_slots: None,
+            cached_quicksave_info: None,
+            cached_has_any_save: None,
             slot_thumb_cache: HashMap::new(),
+            slot_thumb_gpu_uploaded: HashMap::new(),
+            settings_save_dirty_secs: None,
             last_ingame_thumb: None,
             last_ingame_thumb_from_gpu: false,
             return_to_library_requested: false,
@@ -527,15 +554,44 @@ impl VnPlayerCore {
         self.last_ingame_thumb = None;
         self.last_ingame_thumb_from_gpu = false;
         self.transition_snapshot_dirty = true;
+        self.gen3_hub_ui.invalidate_cache();
+    }
+
+    pub(super) fn invalidate_save_slot_cache(&mut self) {
+        self.cached_save_slots = None;
+        self.cached_quicksave_info = None;
+        self.cached_has_any_save = None;
+    }
+
+    pub(super) fn ensure_save_slots_cached(&mut self) {
+        if self.cached_save_slots.is_none() {
+            self.cached_save_slots = Some(self.save_manager.list_slots(SAVE_SLOT_COUNT));
+        }
+        if self.cached_quicksave_info.is_none() {
+            self.cached_quicksave_info = Some(self.save_manager.quicksave_info());
+        }
+    }
+
+    pub(super) fn has_any_save_cached(&mut self) -> bool {
+        if let Some(cached) = self.cached_has_any_save {
+            return cached;
+        }
+        let has = self.save_manager.has_any_save(SAVE_SLOT_COUNT);
+        self.cached_has_any_save = Some(has);
+        has
     }
 
     fn invalidate_slot_thumb_row(&mut self, row_idx: usize) {
         self.slot_thumb_cache_gen = self.slot_thumb_cache_gen.wrapping_add(1);
         self.slot_thumb_cache.remove(&row_idx);
+        self.slot_thumb_gpu_uploaded.remove(&row_idx);
+        self.invalidate_save_slot_cache();
     }
 
     fn reload_title_assets(&mut self) {
-        self.title_backdrop = self.runtime.host_mut().resolve_title_backdrop_asset();
+        let mut backdrop = self.runtime.host_mut().resolve_title_backdrop_asset();
+        pre_crop_title_backdrop(&mut backdrop);
+        self.title_backdrop = backdrop;
         self.title_logo = self.runtime.host_mut().resolve_title_logo_asset();
         let upscale_cfg = self.settings.ui_upscale_config();
         self.resolved_ui_skin = Some(crate::ui_skin::UiSkinResolver::load_for_host_with_config(
@@ -545,14 +601,18 @@ impl VnPlayerCore {
         self.ui_skin_textures_uploaded = false;
         self.ui_sfx_cache.clear();
         self.flowchart = None;
+        self.flowchart_edges_cache = None;
         self.gallery_catalog = None;
         self.gen3_free_photo_catalog = None;
         self.gen3_sns_catalog = None;
         self.gallery_ui = GalleryUiState::default();
+        self.gen3_hub_ui.invalidate_cache();
+        self.cached_has_any_save = None;
     }
 
     /// Reloads the native UI skin using the active `UserSettings::ui_upscale_config()` and marks
-    /// the GPU texture cache dirty so updated textures are re-uploaded next frame.
+    /// only the `ui_skin/` GPU texture cache entries dirty so updated skin textures are
+    /// re-uploaded next frame without evicting scene textures, portraits, or render targets.
     pub fn reload_ui_skin(&mut self) {
         let upscale_cfg = self.settings.ui_upscale_config();
         self.resolved_ui_skin = Some(crate::ui_skin::UiSkinResolver::load_for_host_with_config(
@@ -560,7 +620,7 @@ impl VnPlayerCore {
             &upscale_cfg,
         ));
         self.ui_skin_textures_uploaded = false;
-        self.compositor_cache_dirty = true;
+        self.ui_skin_cache_dirty = true;
     }
 
     /// Returns the active [`ogw_gfx::UiUpscaleConfig`] derived from `self.settings`.
@@ -760,6 +820,7 @@ impl VnPlayerCore {
 
     /// Transitions into the native Title Screen & Main Menu overlay.
     pub fn enter_title_screen(&mut self, audio: &mut impl AudioOutputBackend) {
+        self.flush_pending_settings_save();
         self.persist_system_save();
         audio.stop_bgm_faded(0, 220);
         audio.stop_bgm_faded(1, 220);
@@ -776,6 +837,7 @@ impl VnPlayerCore {
                 .reset_transient_for_script();
         }
         self.reset_player_transient_visual_state();
+        self.cached_has_any_save = None;
         self.toast_message = None;
         self.overlay_mode = PlayerOverlayMode::TitleMenu;
         self.title_selected = 0;
@@ -785,6 +847,7 @@ impl VnPlayerCore {
 
     /// Opens the interactive Route Flowchart viewer (extracting the graph lazily on first open).
     pub fn open_flowchart(&mut self, return_mode: PlayerOverlayMode) {
+        self.flush_pending_settings_save();
         self.persist_system_save();
         self.ensure_flowchart_loaded();
         self.toast_message = None;
@@ -795,6 +858,7 @@ impl VnPlayerCore {
 
     /// Opens the Extras / Gallery Hub (indexing CGs, BGM, commentary, movies, & Toradora extras lazily).
     pub fn open_gallery(&mut self, return_mode: PlayerOverlayMode) {
+        self.flush_pending_settings_save();
         self.persist_system_save();
         self.ensure_gallery_loaded();
         self.toast_message = None;
@@ -814,6 +878,8 @@ impl VnPlayerCore {
 
     /// Opens the native Save Slot overlay (`Quick Save` + Slots `1..=11` with live thumbnails).
     pub fn open_save_slot_overlay(&mut self, return_mode: PlayerOverlayMode) {
+        self.flush_pending_settings_save();
+        self.invalidate_save_slot_cache();
         if self.overlay_mode == PlayerOverlayMode::InGame && !self.last_ingame_thumb_from_gpu {
             self.last_ingame_thumb = Some(self.runtime.capture_thumbnail_rgba());
         }
@@ -824,6 +890,8 @@ impl VnPlayerCore {
 
     /// Opens the native Load Slot overlay (`Quick Save` + Slots `1..=11` with live thumbnails).
     pub fn open_load_slot_overlay(&mut self, return_mode: PlayerOverlayMode) {
+        self.flush_pending_settings_save();
+        self.invalidate_save_slot_cache();
         self.return_mode = return_mode;
         self.overlay_mode = PlayerOverlayMode::LoadSlot;
         self.load_slot_selected = 0;
@@ -834,6 +902,7 @@ impl VnPlayerCore {
             let graph = FlowchartGraph::extract_from_host(self.runtime.host_mut());
             self.flowchart_selected = 0;
             self.flowchart_scroll = (0.0, 0.0);
+            self.flowchart_edges_cache = None;
             self.flowchart = Some(graph);
         }
         self.flowchart.as_ref().unwrap()
@@ -860,6 +929,36 @@ impl VnPlayerCore {
             let _ = audio.play_se(decoded.clone(), 0.85);
         }
     }
+}
+
+pub(super) fn pre_crop_title_backdrop(backdrop: &mut Option<ResolvedGimAsset>) {
+    let Some(ref mut bg) = backdrop else {
+        return;
+    };
+    let Some(img) = bg.layers.first() else {
+        return;
+    };
+    if img.width != 512 || img.height != 272 {
+        return;
+    }
+    const CROP_W: usize = 480;
+    const SRC_W: usize = 512;
+    const H: usize = 272;
+    let mut cropped = Vec::with_capacity(CROP_W * H * 4);
+    for y in 0..H {
+        let start = y * SRC_W * 4;
+        cropped.extend_from_slice(&img.rgba[start..start + CROP_W * 4]);
+    }
+    let mut layers = (*bg.layers).clone();
+    layers[0] = ogw_gfx::DecodedGim {
+        width: CROP_W as u32,
+        height: H as u32,
+        rgba: cropped,
+        pixel_format: img.pixel_format,
+        swizzled: img.swizzled,
+        file_info: img.file_info.clone(),
+    };
+    bg.layers = Arc::new(layers);
 }
 
 pub(super) fn ui_render_style_for<'a>(

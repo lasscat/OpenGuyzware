@@ -4,7 +4,7 @@ use winit::window::{Fullscreen, Window};
 
 use crate::app::{AppMode, DesktopApp};
 use crate::companion::sync_dialogue_snapshot;
-use crate::library_ui::{filter_and_sort_games, move_library_selection};
+use crate::library_ui::move_library_selection;
 
 const FLOWCHART_DRAG_THRESHOLD_PX: f32 = 6.0;
 
@@ -106,52 +106,50 @@ pub(crate) fn set_window_fullscreen(window: &Window, fullscreen: bool) {
 
 impl DesktopApp {
     pub(crate) fn handle_library_key(&mut self, code: KeyCode) {
-        let visible_ids: Vec<String> = filter_and_sort_games(
-            &self.library.games,
+        self.library_view_cache.ensure_visible(
+            &self.library,
             &self.library_filter,
             self.library_platform_filter,
             self.library_sort_order,
-        )
-        .into_iter()
-        .map(|g| g.logical_series_id.clone())
-        .collect();
+        );
+        let visible_ids = &self.library_view_cache.visible_ids;
         let cols = self.library_grid_cols.max(1) as isize;
         match code {
             KeyCode::ArrowLeft => {
                 if let Some(next) =
-                    move_library_selection(&visible_ids, self.library_selected.as_deref(), -1)
+                    move_library_selection(visible_ids, self.library_selected.as_deref(), -1)
                 {
                     self.library_selected = Some(next);
                 }
             }
             KeyCode::ArrowRight => {
                 if let Some(next) =
-                    move_library_selection(&visible_ids, self.library_selected.as_deref(), 1)
+                    move_library_selection(visible_ids, self.library_selected.as_deref(), 1)
                 {
                     self.library_selected = Some(next);
                 }
             }
             KeyCode::ArrowUp => {
                 if let Some(next) =
-                    move_library_selection(&visible_ids, self.library_selected.as_deref(), -cols)
+                    move_library_selection(visible_ids, self.library_selected.as_deref(), -cols)
                 {
                     self.library_selected = Some(next);
                 }
             }
             KeyCode::ArrowDown => {
                 if let Some(next) =
-                    move_library_selection(&visible_ids, self.library_selected.as_deref(), cols)
+                    move_library_selection(visible_ids, self.library_selected.as_deref(), cols)
                 {
                     self.library_selected = Some(next);
                 }
             }
             KeyCode::Enter => {
                 if let Some(sel) = self.library_selected.clone() {
-                    if self
-                        .library
-                        .find_game(&sel)
-                        .is_some_and(ogw_engine::GameLibraryEntry::has_available_disc)
-                    {
+                    let can_launch = self
+                        .library_view_cache
+                        .status_for(&sel)
+                        .is_some_and(|s| s.has_available_disc);
+                    if can_launch {
                         self.launch_from_library(&sel, AppMode::Playable);
                     }
                 }
@@ -171,7 +169,9 @@ impl DesktopApp {
         match code {
             KeyCode::Space | KeyCode::Enter => {
                 let prev_mode = vn.core.overlay_mode;
-                let before = sync_dialogue_snapshot(vn);
+                let companion_syncing =
+                    self.companion.is_connected() && self.companion.config.sync_enabled;
+                let before = companion_syncing.then(|| sync_dialogue_snapshot(vn));
                 vn.handle_action(PlayerAction::Advance, &mut self.audio);
                 if prev_mode == PlayerOverlayMode::Flowchart
                     && vn.core.overlay_mode == PlayerOverlayMode::InGame
@@ -190,7 +190,7 @@ impl DesktopApp {
                     let source_path = vn.core.runtime.host().vfs().umd().source_path();
                     self.companion
                         .teleport_for_script(&disc_id, &script_stem, Some(source_path));
-                } else {
+                } else if let Some(before) = before {
                     let after = sync_dialogue_snapshot(vn);
                     self.companion.on_synced_advance(before, after, false);
                 }

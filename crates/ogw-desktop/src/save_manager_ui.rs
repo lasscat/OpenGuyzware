@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use egui::{Color32, RichText, TextureId, Vec2};
 use ogw_engine::{
@@ -8,6 +9,60 @@ use ogw_engine::{
     SaveManager, SeriesSaveSummary,
 };
 use ogw_gfx::decode_png_rgba;
+
+struct SaveScanResult {
+    series_id: String,
+    summary: SeriesSaveSummary,
+    detected_saves: Vec<NativeSaveEntry>,
+    vaulted_saves: Vec<NativeVaultEntry>,
+    announce_count: bool,
+}
+
+#[derive(Default)]
+struct SaveIconCache {
+    textures: HashMap<PathBuf, (TextureId, wgpu::Texture, [u32; 2])>,
+    failed: HashSet<PathBuf>,
+    pending_free_ids: Vec<TextureId>,
+}
+
+impl SaveIconCache {
+    fn get_or_upload_icon<F>(
+        &mut self,
+        entry: &NativeSaveEntry,
+        upload_rgba: &mut F,
+    ) -> Option<(TextureId, [u32; 2])>
+    where
+        F: FnMut(u32, u32, &[u8]) -> (wgpu::Texture, TextureId),
+    {
+        if let Some((id, _, dims)) = self.textures.get(&entry.dir_path) {
+            return Some((*id, *dims));
+        }
+        if self.failed.contains(&entry.dir_path) {
+            return None;
+        }
+        let png_bytes = entry.icon_png.as_deref()?;
+        let Ok(decoded) = decode_png_rgba(png_bytes) else {
+            self.failed.insert(entry.dir_path.clone());
+            return None;
+        };
+        let (tex, id) = upload_rgba(decoded.width, decoded.height, &decoded.rgba);
+        let dims = [decoded.width, decoded.height];
+        self.textures
+            .insert(entry.dir_path.clone(), (id, tex, dims));
+        Some((id, dims))
+    }
+
+    fn clear(&mut self) {
+        self.failed.clear();
+        for (_, (id, _, _)) in self.textures.drain() {
+            self.pending_free_ids.push(id);
+        }
+    }
+
+    fn drain_pending_free(&mut self) -> Vec<TextureId> {
+        std::mem::take(&mut self.pending_free_ids)
+    }
+}
 
 /// Persistent UI state for the Game Library's portable & native emulator Save Manager modal.
 #[derive(Default)]
@@ -22,28 +77,38 @@ pub struct SaveManagerModalState {
     pub include_settings_on_export: bool,
     pub status_message: String,
     pub error_message: Option<String>,
-    icon_textures: HashMap<PathBuf, (TextureId, wgpu::Texture, [u32; 2])>,
-    failed_icons: HashSet<PathBuf>,
+    icons: SaveIconCache,
+    scan_rx: Option<Receiver<SaveScanResult>>,
     confirm_push: Option<(NativeSavePlatform, String)>,
 }
 
 impl SaveManagerModalState {
     /// Opens the modal for `series_id` / `series_title`, clears stale messages and confirmation
-    /// state, and refreshes save summaries, detected emulator saves, and vaulted native saves.
+    /// state, and launches a background scan of save summaries, emulator saves, and vaulted copies.
     pub fn open_for_series(&mut self, series_id: String, series_title: String) {
+        let series_changed = !self.series_id.eq_ignore_ascii_case(&series_id);
         self.open = true;
         self.series_id = series_id;
         self.series_title = series_title;
         self.status_message.clear();
         self.error_message = None;
         self.confirm_push = None;
-        self.refresh();
+        if series_changed {
+            self.icons.clear();
+            self.summary = SeriesSaveSummary::default();
+            self.detected_saves.clear();
+            self.vaulted_saves.clear();
+        }
+        self.start_refresh_async(false);
     }
 
-    /// Re-scans local save summaries, detected PPSSPP/RPCS3/Vita3K saves, and vaulted copies
-    /// for the active series, clearing any stale push confirmation state.
+    /// Synchronously re-scans local save summaries, detected PPSSPP/RPCS3/Vita3K saves, and
+    /// vaulted native saves for the active series, clearing any stale push confirmation state.
+    #[allow(dead_code)]
     pub fn refresh(&mut self) {
         self.confirm_push = None;
+        self.scan_rx = None;
+        self.icons.clear();
         if self.series_id.trim().is_empty() {
             self.summary = SeriesSaveSummary::default();
             self.detected_saves.clear();
@@ -54,6 +119,76 @@ impl SaveManagerModalState {
         self.summary = summarize_series_saves(&self.series_id, &mgr);
         self.detected_saves = scan_emulator_saves(Some(&self.series_id), &[], false);
         self.vaulted_saves = list_vaulted_native_saves(&mgr);
+    }
+
+    /// Starts a non-blocking background scan of emulator saves, vaulted native saves, and summaries.
+    pub fn start_refresh_async(&mut self, announce_count: bool) {
+        self.confirm_push = None;
+        let sid = self.series_id.clone();
+        if sid.trim().is_empty() {
+            self.scan_rx = None;
+            self.icons.clear();
+            self.summary = SeriesSaveSummary::default();
+            self.detected_saves.clear();
+            self.vaulted_saves.clear();
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mgr = SaveManager::default_for_series(&sid);
+            let summary = summarize_series_saves(&sid, &mgr);
+            let detected_saves = scan_emulator_saves(Some(&sid), &[], false);
+            let vaulted_saves = list_vaulted_native_saves(&mgr);
+            let _ = tx.send(SaveScanResult {
+                series_id: sid,
+                summary,
+                detected_saves,
+                vaulted_saves,
+                announce_count,
+            });
+        });
+        self.scan_rx = Some(rx);
+    }
+
+    /// Returns `true` while a background emulator save scan is running.
+    pub fn is_scanning(&self) -> bool {
+        self.scan_rx.is_some()
+    }
+
+    /// Non-blockingly polls the background save scan worker; returns `true` if state changed.
+    pub fn poll_scan(&mut self) -> bool {
+        let Some(ref rx) = self.scan_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(res) => {
+                self.scan_rx = None;
+                if !res.series_id.eq_ignore_ascii_case(&self.series_id) {
+                    return false;
+                }
+                self.icons.clear();
+                self.summary = res.summary;
+                self.detected_saves = res.detected_saves;
+                self.vaulted_saves = res.vaulted_saves;
+                if res.announce_count {
+                    let count = self.detected_saves.len();
+                    let sid = res.series_id;
+                    self.set_status(format!("Found {count} emulator save folder(s) for {sid}."));
+                }
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.scan_rx = None;
+                self.set_error("Emulator save scan stopped unexpectedly.");
+                true
+            }
+        }
+    }
+
+    /// Drains invalidated `egui::TextureId`s so the GPU renderer can free them safely.
+    pub fn drain_pending_free(&mut self) -> Vec<TextureId> {
+        self.icons.drain_pending_free()
     }
 
     /// Displays an informational/success status message and clears any active error banner.
@@ -67,36 +202,11 @@ impl SaveManagerModalState {
         self.error_message = Some(err.into());
     }
 
-    /// Closes the modal and clears any pending push confirmation.
+    /// Closes the modal and cancels pending push confirmation while keeping cached icon
+    /// textures warm for reopening the same series.
     pub fn close(&mut self) {
         self.open = false;
         self.confirm_push = None;
-    }
-
-    fn get_or_upload_icon<F>(
-        &mut self,
-        entry: &NativeSaveEntry,
-        upload_rgba: &mut F,
-    ) -> Option<(TextureId, [u32; 2])>
-    where
-        F: FnMut(u32, u32, &[u8]) -> (wgpu::Texture, TextureId),
-    {
-        if let Some((id, _, dims)) = self.icon_textures.get(&entry.dir_path) {
-            return Some((*id, *dims));
-        }
-        if self.failed_icons.contains(&entry.dir_path) {
-            return None;
-        }
-        let png_bytes = entry.icon_png.as_deref()?;
-        let Ok(decoded) = decode_png_rgba(png_bytes) else {
-            self.failed_icons.insert(entry.dir_path.clone());
-            return None;
-        };
-        let (tex, id) = upload_rgba(decoded.width, decoded.height, &decoded.rgba);
-        let dims = [decoded.width, decoded.height];
-        self.icon_textures
-            .insert(entry.dir_path.clone(), (id, tex, dims));
-        Some((id, dims))
     }
 }
 
@@ -330,6 +440,11 @@ where
                 .id_salt("save_manager_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    if state.is_scanning() {
+                        ui.add(egui::Spinner::new());
+                        ui.label(RichText::new("Scanning emulator saves...").weak().size(12.0));
+                    }
+
                     // Section 1: Detected Emulator Saves
                     ui.label(
                         RichText::new(format!(
@@ -342,7 +457,7 @@ where
                     );
                     ui.add_space(4.0);
 
-                    if state.detected_saves.is_empty() {
+                    if state.detected_saves.is_empty() && !state.is_scanning() {
                         egui::Frame::NONE
                             .fill(Color32::from_rgb(20, 25, 38))
                             .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(48, 60, 84)))
@@ -363,9 +478,8 @@ where
                                 );
                             });
                     } else {
-                        let detected_snapshot = state.detected_saves.clone();
-                        for entry in &detected_snapshot {
-                            let icon_tex = state.get_or_upload_icon(entry, &mut upload_rgba);
+                        for entry in &state.detected_saves {
+                            let icon_tex = state.icons.get_or_upload_icon(entry, &mut upload_rgba);
                             render_detected_save_card(
                                 ui,
                                 entry,
@@ -401,7 +515,7 @@ where
                     );
                     ui.add_space(4.0);
 
-                    if state.vaulted_saves.is_empty() {
+                    if state.vaulted_saves.is_empty() && !state.is_scanning() {
                         egui::Frame::NONE
                             .fill(Color32::from_rgb(20, 25, 38))
                             .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(48, 60, 84)))
@@ -417,10 +531,10 @@ where
                                 );
                             });
                     } else {
-                        let vaulted_snapshot = state.vaulted_saves.clone();
-                        for vaulted in &vaulted_snapshot {
-                            let icon_tex =
-                                state.get_or_upload_icon(&vaulted.entry, &mut upload_rgba);
+                        for vaulted in &state.vaulted_saves {
+                            let icon_tex = state
+                                .icons
+                                .get_or_upload_icon(&vaulted.entry, &mut upload_rgba);
                             let is_confirming = state.confirm_push.as_ref().is_some_and(
                                 |(p, f)| *p == vaulted.platform && f == &vaulted.folder_name,
                             );
@@ -798,5 +912,17 @@ mod tests {
         state.confirm_push = Some((NativeSavePlatform::Ps3, "BLJS10238000".to_string()));
         state.refresh();
         assert!(state.confirm_push.is_none());
+
+        // Closing the modal keeps cached icons warm instead of clearing them.
+        state.open = true;
+        state.confirm_push = Some((NativeSavePlatform::Psp, "ULJS00358000".to_string()));
+        state.icons.failed.insert(PathBuf::from("/fake/icon"));
+        state.close();
+        assert!(!state.open);
+        assert!(state.confirm_push.is_none());
+        assert!(state
+            .icons
+            .failed
+            .contains(PathBuf::from("/fake/icon").as_path()));
     }
 }

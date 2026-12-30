@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Detects existing PPSSPP memory stick / config root directories across platforms.
@@ -5,32 +6,35 @@ use std::path::{Path, PathBuf};
 /// Checks `OGW_PPSSPP_MEMSTICK` first, then standard macOS, Linux, Windows, and Android locations.
 pub fn detect_ppsspp_memstick_dirs() -> Vec<PathBuf> {
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
 
     if let Some(env_path) = non_empty_env_path("OGW_PPSSPP_MEMSTICK") {
-        push_existing_dir_unique(&mut out, env_path);
+        push_existing_dir_unique(&mut out, &mut seen, env_path);
     }
 
     if let Some(home) = home_dir() {
         #[cfg(target_os = "macos")]
         {
-            push_existing_dir_unique(&mut out, home.join(".config").join("ppsspp"));
+            push_existing_dir_unique(&mut out, &mut seen, home.join(".config").join("ppsspp"));
             push_existing_dir_unique(
                 &mut out,
+                &mut seen,
                 home.join("Library")
                     .join("Application Support")
                     .join("ppsspp"),
             );
-            push_existing_dir_unique(&mut out, home.join("Documents").join("PPSSPP"));
+            push_existing_dir_unique(&mut out, &mut seen, home.join("Documents").join("PPSSPP"));
         }
 
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
         {
             if let Some(xdg) = non_empty_env_path("XDG_CONFIG_HOME") {
-                push_existing_dir_unique(&mut out, xdg.join("ppsspp"));
+                push_existing_dir_unique(&mut out, &mut seen, xdg.join("ppsspp"));
             }
-            push_existing_dir_unique(&mut out, home.join(".config").join("ppsspp"));
+            push_existing_dir_unique(&mut out, &mut seen, home.join(".config").join("ppsspp"));
             push_existing_dir_unique(
                 &mut out,
+                &mut seen,
                 home.join(".var")
                     .join("app")
                     .join("org.ppsspp.PPSSPP")
@@ -42,17 +46,25 @@ pub fn detect_ppsspp_memstick_dirs() -> Vec<PathBuf> {
         #[cfg(target_os = "android")]
         {
             let _ = home;
-            push_existing_dir_unique(&mut out, PathBuf::from("/storage/emulated/0/PSP"));
+            push_existing_dir_unique(
+                &mut out,
+                &mut seen,
+                PathBuf::from("/storage/emulated/0/PSP"),
+            );
         }
     }
 
     #[cfg(target_os = "windows")]
     {
         if let Some(profile) = non_empty_env_path("USERPROFILE") {
-            push_existing_dir_unique(&mut out, profile.join("Documents").join("PPSSPP"));
+            push_existing_dir_unique(
+                &mut out,
+                &mut seen,
+                profile.join("Documents").join("PPSSPP"),
+            );
         }
         if let Some(appdata) = non_empty_env_path("APPDATA") {
-            push_existing_dir_unique(&mut out, appdata.join("PPSSPP"));
+            push_existing_dir_unique(&mut out, &mut seen, appdata.join("PPSSPP"));
         }
     }
 
@@ -141,9 +153,10 @@ pub(crate) fn parse_ppsspp_encrypt_save_ini(contents: &str) -> Option<bool> {
 /// Checks `OGW_RPCS3_DATA` first, then standard macOS, Linux, and Windows locations.
 pub fn detect_rpcs3_data_dirs() -> Vec<PathBuf> {
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
 
     if let Some(env_path) = non_empty_env_path("OGW_RPCS3_DATA") {
-        push_existing_dir_unique(&mut out, env_path);
+        push_existing_dir_unique(&mut out, &mut seen, env_path);
     }
 
     if let Some(home) = home_dir() {
@@ -151,6 +164,7 @@ pub fn detect_rpcs3_data_dirs() -> Vec<PathBuf> {
         {
             push_existing_dir_unique(
                 &mut out,
+                &mut seen,
                 home.join("Library")
                     .join("Application Support")
                     .join("rpcs3"),
@@ -160,11 +174,12 @@ pub fn detect_rpcs3_data_dirs() -> Vec<PathBuf> {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
         {
             if let Some(xdg) = non_empty_env_path("XDG_CONFIG_HOME") {
-                push_existing_dir_unique(&mut out, xdg.join("rpcs3"));
+                push_existing_dir_unique(&mut out, &mut seen, xdg.join("rpcs3"));
             }
-            push_existing_dir_unique(&mut out, home.join(".config").join("rpcs3"));
+            push_existing_dir_unique(&mut out, &mut seen, home.join(".config").join("rpcs3"));
             push_existing_dir_unique(
                 &mut out,
+                &mut seen,
                 home.join(".var")
                     .join("app")
                     .join("net.rpcs3.RPCS3")
@@ -180,7 +195,7 @@ pub fn detect_rpcs3_data_dirs() -> Vec<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         if let Some(appdata) = non_empty_env_path("APPDATA") {
-            push_existing_dir_unique(&mut out, appdata.join("rpcs3"));
+            push_existing_dir_unique(&mut out, &mut seen, appdata.join("rpcs3"));
         }
     }
 
@@ -190,13 +205,14 @@ pub fn detect_rpcs3_data_dirs() -> Vec<PathBuf> {
 /// Enumerates existing `dev_hdd0/home/*/savedata` directories inside an RPCS3 `data_dir`.
 pub fn rpcs3_savedata_roots(data_dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
     let leaf = data_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if leaf.eq_ignore_ascii_case("savedata") && data_dir.is_dir() {
-        push_existing_dir_unique(&mut out, data_dir.to_path_buf());
+        push_existing_dir_unique(&mut out, &mut seen, data_dir.to_path_buf());
         return out;
     }
     let home_root = data_dir.join("dev_hdd0").join("home");
-    collect_user_savedata_dirs(&home_root, &mut out);
+    collect_user_savedata_dirs(&home_root, &mut out, &mut seen);
     out
 }
 
@@ -204,18 +220,22 @@ pub fn rpcs3_savedata_roots(data_dir: &Path) -> Vec<PathBuf> {
 /// across platforms.
 pub fn detect_vita3k_fs_roots() -> Vec<PathBuf> {
     let mut out = Vec::new();
+    let mut out_seen = HashSet::new();
 
     if let Some(env_path) = non_empty_env_path("OGW_VITA3K_FS") {
-        push_existing_dir_unique(&mut out, env_path);
+        push_existing_dir_unique(&mut out, &mut out_seen, env_path);
     }
 
     #[cfg_attr(target_os = "android", allow(unused_mut))]
     let mut config_dirs: Vec<PathBuf> = Vec::new();
+    #[cfg_attr(target_os = "android", allow(unused_mut, unused_variables))]
+    let mut cfg_seen: HashSet<PathBuf> = HashSet::new();
     if let Some(home) = home_dir() {
         #[cfg(target_os = "macos")]
         {
             push_existing_dir_unique(
                 &mut config_dirs,
+                &mut cfg_seen,
                 home.join("Library")
                     .join("Application Support")
                     .join("Vita3K"),
@@ -225,14 +245,23 @@ pub fn detect_vita3k_fs_roots() -> Vec<PathBuf> {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
         {
             if let Some(xdg_cfg) = non_empty_env_path("XDG_CONFIG_HOME") {
-                push_existing_dir_unique(&mut config_dirs, xdg_cfg.join("Vita3K"));
-            }
-            push_existing_dir_unique(&mut config_dirs, home.join(".config").join("Vita3K"));
-            if let Some(xdg_data) = non_empty_env_path("XDG_DATA_HOME") {
-                push_existing_dir_unique(&mut config_dirs, xdg_data.join("Vita3K").join("Vita3K"));
+                push_existing_dir_unique(&mut config_dirs, &mut cfg_seen, xdg_cfg.join("Vita3K"));
             }
             push_existing_dir_unique(
                 &mut config_dirs,
+                &mut cfg_seen,
+                home.join(".config").join("Vita3K"),
+            );
+            if let Some(xdg_data) = non_empty_env_path("XDG_DATA_HOME") {
+                push_existing_dir_unique(
+                    &mut config_dirs,
+                    &mut cfg_seen,
+                    xdg_data.join("Vita3K").join("Vita3K"),
+                );
+            }
+            push_existing_dir_unique(
+                &mut config_dirs,
+                &mut cfg_seen,
                 home.join(".local")
                     .join("share")
                     .join("Vita3K")
@@ -247,7 +276,7 @@ pub fn detect_vita3k_fs_roots() -> Vec<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         if let Some(appdata) = non_empty_env_path("APPDATA") {
-            push_existing_dir_unique(&mut config_dirs, appdata.join("Vita3K"));
+            push_existing_dir_unique(&mut config_dirs, &mut cfg_seen, appdata.join("Vita3K"));
         }
     }
 
@@ -255,11 +284,11 @@ pub fn detect_vita3k_fs_roots() -> Vec<PathBuf> {
         let config_yml = cfg_dir.join("config.yml");
         if let Ok(yaml) = std::fs::read_to_string(&config_yml) {
             for fs_path in parse_vita3k_config_paths(&yaml) {
-                push_existing_dir_unique(&mut out, fs_path);
+                push_existing_dir_unique(&mut out, &mut out_seen, fs_path);
             }
         }
         if cfg_dir.join("ux0").join("user").is_dir() {
-            push_existing_dir_unique(&mut out, cfg_dir);
+            push_existing_dir_unique(&mut out, &mut out_seen, cfg_dir);
         }
     }
 
@@ -295,17 +324,22 @@ pub(crate) fn parse_vita3k_config_paths(yaml: &str) -> Vec<PathBuf> {
 /// Enumerates existing `ux0/user/*/savedata` directories inside a Vita3K filesystem root.
 pub fn vita3k_savedata_roots(fs_root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
     let leaf = fs_root.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if leaf.eq_ignore_ascii_case("savedata") && fs_root.is_dir() {
-        push_existing_dir_unique(&mut out, fs_root.to_path_buf());
+        push_existing_dir_unique(&mut out, &mut seen, fs_root.to_path_buf());
         return out;
     }
     let user_root = fs_root.join("ux0").join("user");
-    collect_user_savedata_dirs(&user_root, &mut out);
+    collect_user_savedata_dirs(&user_root, &mut out, &mut seen);
     out
 }
 
-fn collect_user_savedata_dirs(users_parent: &Path, out: &mut Vec<PathBuf>) {
+fn collect_user_savedata_dirs(
+    users_parent: &Path,
+    out: &mut Vec<PathBuf>,
+    seen: &mut HashSet<PathBuf>,
+) {
     if !users_parent.is_dir() {
         return;
     }
@@ -319,7 +353,7 @@ fn collect_user_savedata_dirs(users_parent: &Path, out: &mut Vec<PathBuf>) {
         .collect();
     dirs.sort();
     for savedata in dirs {
-        push_existing_dir_unique(out, savedata);
+        push_existing_dir_unique(out, seen, savedata);
     }
 }
 
@@ -348,15 +382,39 @@ fn home_dir() -> Option<PathBuf> {
     non_empty_env_path("HOME").or_else(|| non_empty_env_path("USERPROFILE"))
 }
 
-fn push_existing_dir_unique(out: &mut Vec<PathBuf>, path: PathBuf) {
+fn push_existing_dir_unique(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, path: PathBuf) {
     if !path.is_dir() {
         return;
     }
     let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-    let already_present = out.iter().any(|existing| {
-        std::fs::canonicalize(existing).unwrap_or_else(|_| existing.clone()) == key
-    });
-    if !already_present {
+    if seen.insert(key) {
         out.push(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_existing_dir_unique_deduplicates_via_canonical_hashset() {
+        let base = std::env::temp_dir().join(format!(
+            "ogw_emudir_dedup_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sub = base.join("a");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        push_existing_dir_unique(&mut out, &mut seen, sub.clone());
+        push_existing_dir_unique(&mut out, &mut seen, base.join("a").join("."));
+        push_existing_dir_unique(&mut out, &mut seen, base.join("missing"));
+        assert_eq!(out.len(), 1);
+        assert_eq!(seen.len(), 1);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

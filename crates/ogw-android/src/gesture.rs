@@ -97,6 +97,13 @@ impl TouchGestureRecognizer {
         Self::default()
     }
 
+    pub fn has_active_timer(&self) -> bool {
+        self.pointers.len() == 1
+            && self.max_simultaneous == 1
+            && !self.moved_far
+            && !self.long_press_fired
+    }
+
     /// Advances the internal hold timer; returns `Some(TouchGesture::LongPress)` once when a
     /// single stationary pointer stays pressed for at least `long_press_secs`.
     pub fn tick(&mut self, dt_seconds: f32) -> Option<TouchGesture> {

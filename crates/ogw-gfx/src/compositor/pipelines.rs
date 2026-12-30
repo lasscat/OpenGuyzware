@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::sync::Mutex;
 
+use super::post_effects::ThumbnailReadbackCache;
 use super::shaders::{
     CompositorVertex, PostEffectUniforms, COMPOSITOR_SHADER_WGSL, MIP_BLIT_SHADER_WGSL,
     POST_EFFECT_SHADER_WGSL,
@@ -415,6 +417,8 @@ impl SceneCompositor {
             post_bgl,
             post_uniform_buf,
             post_bind_group: None,
+            scene_copy_bind_group: None,
+            last_post_effect_uniforms: None,
             scene_rt: None,
             prev_scene_rt: None,
             group_rt: None,
@@ -427,10 +431,16 @@ impl SceneCompositor {
             white_tex,
             glyph_tex,
             cached_textures: HashMap::new(),
+            pending_mipgen: Vec::new(),
             vertex_buffer,
             vertex_capacity: initial_vcap,
             index_buffer,
             index_capacity: initial_icap,
+            scratch_vertices: Vec::new(),
+            scratch_indices: Vec::new(),
+            scratch_steps: Vec::new(),
+            scratch_ui_steps: Vec::new(),
+            thumb_cache: Mutex::new(ThumbnailReadbackCache::default()),
         }
     }
 
@@ -495,6 +505,20 @@ impl SceneCompositor {
                     },
                 ],
             });
+            let copy_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ogw-gfx-scene-copy-bg"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&curr_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler_linear),
+                    },
+                ],
+            });
             self.scene_rt = Some(OffscreenSceneTarget {
                 texture: curr_tex,
                 view: curr_view,
@@ -508,6 +532,7 @@ impl SceneCompositor {
                 height: h,
             });
             self.post_bind_group = Some(bg);
+            self.scene_copy_bind_group = Some(copy_bg);
             self.has_rendered_scene_rt = false;
         }
     }
@@ -706,15 +731,15 @@ pub(super) fn create_gpu_texture(
         height: h,
         depth_or_array_layers: 1,
     };
-    let mip_level_count =
-        if mip_blit_pipeline.is_some() && format == wgpu::TextureFormat::Rgba8UnormSrgb {
-            calculate_mip_levels(w, h)
-        } else {
-            1
-        };
-    let generate_mips = mip_blit_pipeline.is_some()
+    let should_generate_mips = mip_blit_pipeline.is_some()
         && format == wgpu::TextureFormat::Rgba8UnormSrgb
-        && mip_level_count > 1;
+        && (w >= 256 || h >= 256);
+    let mip_level_count = if should_generate_mips {
+        calculate_mip_levels(w, h)
+    } else {
+        1
+    };
+    let generate_mips = should_generate_mips && mip_level_count > 1;
     let usage = if generate_mips {
         wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_DST
@@ -747,67 +772,6 @@ pub(super) fn create_gpu_texture(
         },
         extent,
     );
-    if let (true, Some(mip_pipeline)) = (generate_mips, mip_blit_pipeline) {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("ogw-gfx-mipgen-encoder"),
-        });
-        for mip in 1..mip_level_count {
-            let src_view = texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("ogw-gfx-mipgen-src"),
-                format: Some(format),
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                aspect: wgpu::TextureAspect::All,
-                base_mip_level: mip - 1,
-                mip_level_count: Some(1),
-                base_array_layer: 0,
-                array_layer_count: None,
-                ..Default::default()
-            });
-            let dst_view = texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("ogw-gfx-mipgen-dst"),
-                format: Some(format),
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                aspect: wgpu::TextureAspect::All,
-                base_mip_level: mip,
-                mip_level_count: Some(1),
-                base_array_layer: 0,
-                array_layer_count: None,
-                ..Default::default()
-            });
-            let mip_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ogw-gfx-mipgen-bg"),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&src_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(sampler_clamp),
-                    },
-                ],
-            });
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ogw-gfx-mipgen-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &dst_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
-            rpass.set_pipeline(mip_pipeline);
-            rpass.set_bind_group(0, &mip_bg, &[]);
-            rpass.draw(0..3, 0..1);
-        }
-        queue.submit(Some(encoder.finish()));
-    }
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some(label),
@@ -838,10 +802,79 @@ pub(super) fn create_gpu_texture(
         ],
     });
     GpuTextureEntry {
-        _texture: texture,
+        texture,
         bind_group,
         repeat_bind_group,
         width: w,
         height: h,
+        mip_level_count,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_mipgen_passes(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    layout: &wgpu::BindGroupLayout,
+    sampler_clamp: &wgpu::Sampler,
+    mip_pipeline: &wgpu::RenderPipeline,
+    texture: &wgpu::Texture,
+    format: wgpu::TextureFormat,
+    mip_level_count: u32,
+) {
+    for mip in 1..mip_level_count {
+        let src_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("ogw-gfx-mipgen-src"),
+            format: Some(format),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            aspect: wgpu::TextureAspect::All,
+            base_mip_level: mip - 1,
+            mip_level_count: Some(1),
+            base_array_layer: 0,
+            array_layer_count: None,
+            ..Default::default()
+        });
+        let dst_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("ogw-gfx-mipgen-dst"),
+            format: Some(format),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            aspect: wgpu::TextureAspect::All,
+            base_mip_level: mip,
+            mip_level_count: Some(1),
+            base_array_layer: 0,
+            array_layer_count: None,
+            ..Default::default()
+        });
+        let mip_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ogw-gfx-mipgen-bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&src_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler_clamp),
+                },
+            ],
+        });
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ogw-gfx-mipgen-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &dst_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+        });
+        rpass.set_pipeline(mip_pipeline);
+        rpass.set_bind_group(0, &mip_bg, &[]);
+        rpass.draw(0..3, 0..1);
     }
 }

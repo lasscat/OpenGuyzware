@@ -3,7 +3,7 @@ use ogw_motionportrait::MotionPortraitSource;
 
 use crate::audio_player::AudioPlayer;
 use crate::explorer::{ExplorerActions, ExplorerState, MpPreviewKind, MpSidebarSubtab, SidebarTab};
-use crate::model::{filter_seekmap_entries, is_previewable_asset_name, AssetCatalog};
+use crate::model::{is_previewable_asset_name, AssetCatalog};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_explorer_ui(
@@ -456,18 +456,58 @@ fn render_seekmap_sidebar(
     ui.checkbox(&mut explorer.gim_only, "Previewable textures / models only");
     ui.separator();
 
+    let cache_stale = !explorer.seekmap_cache.initialized
+        || explorer.seekmap_cache.disc_id != catalog.disc_id
+        || explorer.seekmap_cache.query != explorer.search_query
+        || explorer.seekmap_cache.gim_only != explorer.gim_only
+        || explorer.seekmap_cache.groups.len() != catalog.seekmap_groups.len();
+    if cache_stale {
+        let q = explorer.search_query.trim().to_ascii_lowercase();
+        let gim_only = explorer.gim_only;
+        explorer.seekmap_cache.groups = catalog
+            .seekmap_groups
+            .iter()
+            .map(|group| {
+                group
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        if gim_only && !is_previewable_asset_name(&e.name) {
+                            return false;
+                        }
+                        q.is_empty() || e.path.to_ascii_lowercase().contains(&q)
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect()
+            })
+            .collect();
+        explorer.seekmap_cache.disc_id.clear();
+        explorer.seekmap_cache.disc_id.push_str(&catalog.disc_id);
+        explorer.seekmap_cache.query.clear();
+        explorer
+            .seekmap_cache
+            .query
+            .push_str(&explorer.search_query);
+        explorer.seekmap_cache.gim_only = gim_only;
+        explorer.seekmap_cache.initialized = true;
+    }
+
     egui::ScrollArea::vertical().show(ui, |ui| {
-        for group in &catalog.seekmap_groups {
-            let filtered =
-                filter_seekmap_entries(&group.entries, &explorer.search_query, explorer.gim_only);
-            if filtered.is_empty() {
+        for (group, filtered_indices) in catalog
+            .seekmap_groups
+            .iter()
+            .zip(explorer.seekmap_cache.groups.iter())
+        {
+            if filtered_indices.is_empty() {
                 continue;
             }
-            let header = format!("{} ({})", group.container, filtered.len());
+            let header = format!("{} ({})", group.container, filtered_indices.len());
             egui::CollapsingHeader::new(header)
                 .default_open(!explorer.search_query.is_empty())
                 .show(ui, |ui| {
-                    for entry in filtered.iter().take(400) {
+                    for &entry_idx in filtered_indices.iter().take(400) {
+                        let entry = &group.entries[entry_idx];
                         let selected = explorer
                             .preview
                             .as_ref()
@@ -483,14 +523,14 @@ fn render_seekmap_sidebar(
                         let is_previewable = is_previewable_asset_name(&entry.name);
                         let label = format!("{} ({} B)", entry.name, entry.size);
                         if ui.selectable_label(selected, label).clicked() && is_previewable {
-                            actions.pending_seekmap_gim = Some((*entry).clone());
+                            actions.pending_seekmap_gim = Some(entry.clone());
                         }
                     }
-                    if filtered.len() > 400 {
+                    if filtered_indices.len() > 400 {
                         ui.label(
                             RichText::new(format!(
                                 "... {} more (narrow filter)",
-                                filtered.len() - 400
+                                filtered_indices.len() - 400
                             ))
                             .weak(),
                         );
@@ -522,21 +562,36 @@ fn render_audio_sidebar(
         ui.separator();
 
         if let Some(bank) = catalog.audio_banks.get(explorer.selected_bank) {
-            let q = explorer.audio_search.trim().to_ascii_lowercase();
-            let matching: Vec<(usize, &String)> = bank
-                .track_names
-                .iter()
-                .enumerate()
-                .filter(|(i, name)| {
-                    q.is_empty()
-                        || name.to_ascii_lowercase().contains(&q)
-                        || i.to_string().contains(&q)
-                })
-                .collect();
+            let cache_stale = !explorer.audio_cache.initialized
+                || explorer.audio_cache.disc_id != catalog.disc_id
+                || explorer.audio_cache.bank_idx != explorer.selected_bank
+                || explorer.audio_cache.query != explorer.audio_search;
+            if cache_stale {
+                let q = explorer.audio_search.trim().to_ascii_lowercase();
+                explorer.audio_cache.indices = bank
+                    .track_names
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, name)| {
+                        q.is_empty()
+                            || name.to_ascii_lowercase().contains(&q)
+                            || i.to_string().contains(&q)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                explorer.audio_cache.disc_id.clear();
+                explorer.audio_cache.disc_id.push_str(&catalog.disc_id);
+                explorer.audio_cache.bank_idx = explorer.selected_bank;
+                explorer.audio_cache.query.clear();
+                explorer.audio_cache.query.push_str(&explorer.audio_search);
+                explorer.audio_cache.initialized = true;
+            }
 
             let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+            let matching = &explorer.audio_cache.indices;
             egui::ScrollArea::vertical().show_rows(ui, row_h, matching.len(), |ui, row_range| {
-                for &(idx, name) in &matching[row_range] {
+                for &idx in &matching[row_range] {
+                    let name = &bank.track_names[idx];
                     let label = format!("[{idx:05}] {name}");
                     if ui.button(label).clicked() {
                         actions.pending_bank_track = Some((explorer.selected_bank, idx));
@@ -666,18 +721,17 @@ fn render_live2d_params_panel(ctx: &egui::Context, explorer: &mut ExplorerState)
             ui.separator();
 
             let q = l2d.param_filter.trim().to_ascii_lowercase();
-            let defs = l2d.instance.model().params.clone();
             egui::ScrollArea::vertical()
                 .id_salt("live2d_params_scroll")
                 .show(ui, |ui| {
-                    for (idx, def) in defs.iter().enumerate() {
-                        if !q.is_empty() && !def.id.to_ascii_lowercase().contains(&q) {
+                    for (idx, (id, id_lower, min, max)) in l2d.param_meta.iter().enumerate() {
+                        if !q.is_empty() && !id_lower.contains(&q) {
                             continue;
                         }
                         let mut val = l2d.instance.param_values()[idx];
                         let resp = ui.add(
-                            egui::Slider::new(&mut val, def.min..=def.max)
-                                .text(&def.id)
+                            egui::Slider::new(&mut val, *min..=*max)
+                                .text(id)
                                 .step_by(0.01),
                         );
                         if resp.changed() {
@@ -700,7 +754,7 @@ fn render_mp_controls_panel(
     let Some(ref mut mp) = explorer.mp_preview else {
         return;
     };
-    let mp_table = catalog.resolver.mp_emotion_table().cloned();
+    let mp_table = catalog.resolver.mp_emotion_table();
     egui::SidePanel::right("mp_controls_panel")
         .default_width(300.0)
         .min_width(230.0)
@@ -774,7 +828,7 @@ fn render_mp_controls_panel(
                                         .text("Preset"),
                                 );
                             }
-                            if let Some(ref tbl) = mp_table {
+                            if let Some(tbl) = mp_table {
                                 ui.separator();
                                 ui.label(
                                     RichText::new(format!(
@@ -1093,7 +1147,7 @@ fn render_central_preview(
                         ui.strong("Const Ch");
                         ui.strong("Bone Range");
                         ui.end_row();
-                        for clip in &panim.anim.clips {
+                        for (clip_idx, clip) in panim.anim.clips.iter().enumerate() {
                             let short = clip.short_name();
                             if !q.is_empty()
                                 && !clip.name.to_ascii_lowercase().contains(&q)
@@ -1101,21 +1155,11 @@ fn render_central_preview(
                             {
                                 continue;
                             }
-                            let mut min_b = u32::MAX;
-                            let mut max_b = 0u32;
-                            for ch in &clip.channels {
-                                min_b = min_b.min(ch.target_bone_index);
-                                max_b = max_b.max(ch.target_bone_index);
-                            }
-                            for cc in &clip.constant_channels {
-                                min_b = min_b.min(cc.target_bone_index);
-                                max_b = max_b.max(cc.target_bone_index);
-                            }
-                            let bone_range = if min_b <= max_b {
-                                format!("{min_b}..={max_b}")
-                            } else {
-                                "-".to_string()
-                            };
+                            let bone_range = panim
+                                .bone_ranges
+                                .get(clip_idx)
+                                .map(String::as_str)
+                                .unwrap_or("-");
                             ui.label(short).on_hover_text(&clip.name);
                             ui.label(format!("{:.3}s", clip.duration()));
                             ui.label(clip.channels.len().to_string());

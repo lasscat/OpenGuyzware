@@ -7,9 +7,7 @@ use ogw_gfx::{
 };
 use ogw_motionportrait::{FuniArchive, FuniEntryKind};
 use ogw_script::LayerSlot;
-use ogw_vfs::{
-    maybe_gunzip, CpkArchive, EngineGeneration, GpdaArchive, MountedVfs, SeekmapEntry, TarArchive,
-};
+use ogw_vfs::{maybe_gunzip, EngineGeneration, GpdaArchive, MountedVfs, SeekmapEntry, TarArchive};
 
 use crate::fingerprint::{EngineError, Result};
 use crate::portrait::{ExpressionFrameLayers, SpriteSheetLayout};
@@ -584,15 +582,14 @@ impl SceneAssetResolver {
             self.loose_gim_cache.insert(cache_key, asset.clone());
             return Ok(Some(asset));
         }
-        if !vfs.umd().exists("PSP_GAME/USRDIR/GRAPH.CPK") {
-            return Ok(None);
-        }
-        let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/GRAPH.CPK")?;
-        let cpk = CpkArchive::parse(&cpk_bytes)?;
-        let Some(entry) = cpk.find(clean) else {
+        let Some(cpk) = self.open_cached_cpk(vfs, "PSP_GAME/USRDIR/GRAPH.CPK")? else {
             return Ok(None);
         };
-        let raw = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
+        let Some(entry) = cpk.find(clean).cloned() else {
+            return Ok(None);
+        };
+        let raw =
+            self.read_cpk_entry_decompressed(vfs, &cpk, "PSP_GAME/USRDIR/GRAPH.CPK", &entry)?;
         let gim = if entry.file_name.to_ascii_lowercase().ends_with(".psp") {
             let psp = decode_psp_tex(&raw)?;
             let psp = maybe_crop_ano_fullscreen(&entry.file_name, psp)?;
@@ -630,15 +627,14 @@ impl SceneAssetResolver {
             self.loose_gim_cache.insert(cache_key, asset.clone());
             return Ok(Some(asset));
         }
-        if !vfs.umd().exists("PSP_GAME/USRDIR/DATA.cpk") {
-            return Ok(None);
-        }
-        let cpk_bytes = vfs.umd_mut().read_file("PSP_GAME/USRDIR/DATA.cpk")?;
-        let cpk = CpkArchive::parse(&cpk_bytes)?;
-        let Some(entry) = cpk.find(clean) else {
+        let Some(cpk) = self.open_cached_cpk(vfs, "PSP_GAME/USRDIR/DATA.cpk")? else {
             return Ok(None);
         };
-        let raw = cpk.read_entry_decompressed(&cpk_bytes, entry)?;
+        let Some(entry) = cpk.find(clean).cloned() else {
+            return Ok(None);
+        };
+        let raw =
+            self.read_cpk_entry_decompressed(vfs, &cpk, "PSP_GAME/USRDIR/DATA.cpk", &entry)?;
         let low = entry.file_name.to_ascii_lowercase();
         let gim = if low.ends_with(".sup") {
             let sup = SupSprite::parse(&raw)?;
@@ -770,21 +766,19 @@ impl SceneAssetResolver {
 
         // `CpkSsb` (*Toaru Ensemble*): check `DATA.cpk/TITLE_RESOURCE.TAR` for `title_bg.gim`.
         if self.generation == EngineGeneration::CpkSsb {
-            if vfs.umd().exists("PSP_GAME/USRDIR/DATA.cpk") {
-                if let Ok(cpk_bytes) = vfs.umd_mut().read_file("PSP_GAME/USRDIR/DATA.cpk") {
-                    if let Ok(cpk) = CpkArchive::parse(&cpk_bytes) {
-                        if let Some(te) = cpk.find("TITLE_RESOURCE.TAR") {
-                            if let Ok(tar_bytes) = cpk.read_entry_decompressed(&cpk_bytes, te) {
-                                if let Ok(tar) = TarArchive::parse(&tar_bytes) {
-                                    if let Ok(gim_bytes) = tar.read_entry("title_bg.gim") {
-                                        if let Ok(gim) = decode_gim_or_png(gim_bytes) {
-                                            return Ok(Some(ResolvedGimAsset {
-                                                path: "DATA.cpk/TITLE_RESOURCE.TAR/title_bg.gim"
-                                                    .to_string(),
-                                                layers: Arc::new(vec![gim]),
-                                            }));
-                                        }
-                                    }
+            if let Ok(Some(cpk)) = self.open_cached_cpk(vfs, "PSP_GAME/USRDIR/DATA.cpk") {
+                if let Some(te) = cpk.find("TITLE_RESOURCE.TAR").cloned() {
+                    if let Ok(tar_bytes) =
+                        self.read_cpk_entry_decompressed(vfs, &cpk, "PSP_GAME/USRDIR/DATA.cpk", &te)
+                    {
+                        if let Ok(tar) = TarArchive::parse(&tar_bytes) {
+                            if let Ok(gim_bytes) = tar.read_entry("title_bg.gim") {
+                                if let Ok(gim) = decode_gim_or_png(gim_bytes) {
+                                    return Ok(Some(ResolvedGimAsset {
+                                        path: "DATA.cpk/TITLE_RESOURCE.TAR/title_bg.gim"
+                                            .to_string(),
+                                        layers: Arc::new(vec![gim]),
+                                    }));
                                 }
                             }
                         }
@@ -1001,12 +995,16 @@ impl SceneAssetResolver {
         Ok(None)
     }
 
-    /// Decodes a GIM (or GPDA GIM bundle) by exact seekmap path (used by Gallery CG viewer, Card Album, Clock Mode).
+    /// Decodes (and caches) a GIM (or GPDA GIM bundle) by exact seekmap path (used by Gallery CG viewer, Card Album, Clock Mode).
     pub fn decode_seekmap_gim_path(
         &mut self,
         vfs: &mut MountedVfs,
         seekmap_path: &str,
     ) -> Result<Option<ResolvedGimAsset>> {
+        let cache_key = format!("seekmap_path/{}", seekmap_path.trim().to_ascii_lowercase());
+        if let Some(cached) = self.loose_gim_cache.get(&cache_key) {
+            return Ok(Some(cached.clone()));
+        }
         let Some(entry) = vfs
             .seekmap()
             .and_then(|m| m.find_flexible(seekmap_path))
@@ -1016,10 +1014,12 @@ impl SceneAssetResolver {
         };
         let raw = vfs.read_seekmap_entry(&entry)?;
         let layers = decode_gim_or_bundle(&entry.path, &raw)?;
-        Ok(Some(ResolvedGimAsset {
+        let asset = ResolvedGimAsset {
             path: entry.path,
             layers: Arc::new(layers),
-        }))
+        };
+        self.loose_gim_cache.insert(cache_key, asset.clone());
+        Ok(Some(asset))
     }
 }
 
@@ -1475,7 +1475,9 @@ pub(super) fn is_valid_title_logo_image(img: &DecodedGim) -> bool {
     // Reject opaque full-rectangle splash cards (require meaningful alpha transparency).
     let opaque = img
         .rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .take(total)
         .filter(|px| px[3] >= 220)
         .count();
@@ -1527,7 +1529,7 @@ pub(super) fn is_valid_title_backdrop_image(img: &DecodedGim) -> bool {
     }
     let mut opaque = 0usize;
     let mut pure_white = 0usize;
-    for px in img.rgba.chunks_exact(4).take(total) {
+    for px in img.rgba.as_chunks::<4>().0.iter().take(total) {
         if px[3] >= 220 {
             opaque += 1;
             if px[0] >= 245 && px[1] >= 245 && px[2] >= 245 {

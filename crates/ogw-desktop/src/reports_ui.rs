@@ -111,6 +111,7 @@ impl ReportImageView {
 pub struct ReportTextureCache {
     entries: HashMap<PathBuf, (TextureId, wgpu::Texture, [u32; 2])>,
     failed: HashSet<PathBuf>,
+    pending_free_ids: Vec<TextureId>,
 }
 
 impl ReportTextureCache {
@@ -140,13 +141,21 @@ impl ReportTextureCache {
 
     pub fn invalidate_path(&mut self, path: &Path) {
         self.failed.remove(path);
-        self.entries.remove(path);
+        if let Some((id, _, _)) = self.entries.remove(path) {
+            self.pending_free_ids.push(id);
+        }
     }
 
     #[allow(dead_code)]
     pub fn clear(&mut self) {
         self.failed.clear();
-        self.entries.clear();
+        for (_, (id, _, _)) in self.entries.drain() {
+            self.pending_free_ids.push(id);
+        }
+    }
+
+    pub fn drain_pending_free(&mut self) -> Vec<TextureId> {
+        std::mem::take(&mut self.pending_free_ids)
     }
 }
 
@@ -225,6 +234,26 @@ pub struct ReportsUiState {
     gh_job_bundle_dir: Option<PathBuf>,
     pub gh_last_output: Option<String>,
     pub status_message: String,
+
+    // Cached filtered list indices, toolbar status counts, issue preview, and joined VM trace.
+    records_rev: u64,
+    filter_rev_cached: u64,
+    filter_search_cached: String,
+    filter_status_cached: Option<ReviewStatus>,
+    filter_severity_cached: Option<HumanFlagSeverity>,
+    filter_ref_cached: ReferenceEmulatorFilter,
+    cached_filtered_indices: Vec<usize>,
+    cached_counts: (usize, usize, usize, usize),
+    draft_rev: u64,
+    preview_cache_bundle: Option<String>,
+    preview_cache_draft_rev: u64,
+    cached_preview_title: String,
+    cached_preview_body: String,
+    cached_preview_combined: String,
+    cached_screenshot_files: Vec<(String, PathBuf)>,
+    cached_screenshot_names_str: String,
+    cached_trace_bundle: Option<String>,
+    cached_vm_trace_tail: String,
 }
 
 impl Default for ReportsUiState {
@@ -258,6 +287,24 @@ impl Default for ReportsUiState {
             gh_job_bundle_dir: None,
             gh_last_output: None,
             status_message: String::new(),
+            records_rev: 0,
+            filter_rev_cached: u64::MAX,
+            filter_search_cached: String::new(),
+            filter_status_cached: None,
+            filter_severity_cached: None,
+            filter_ref_cached: ReferenceEmulatorFilter::All,
+            cached_filtered_indices: Vec::new(),
+            cached_counts: (0, 0, 0, 0),
+            draft_rev: 0,
+            preview_cache_bundle: None,
+            preview_cache_draft_rev: 0,
+            cached_preview_title: String::new(),
+            cached_preview_body: String::new(),
+            cached_preview_combined: String::new(),
+            cached_screenshot_files: Vec::new(),
+            cached_screenshot_names_str: String::new(),
+            cached_trace_bundle: None,
+            cached_vm_trace_tail: String::new(),
         }
     }
 }
@@ -284,6 +331,10 @@ impl ReportsUiState {
     /// Reloads all flag bundles from disk, preserving selection when still present.
     pub fn reload(&mut self) {
         self.records = list_human_flag_bundles(&self.flags_dir);
+        self.records_rev = self.records_rev.wrapping_add(1);
+        self.recompute_counts();
+        self.preview_cache_bundle = None;
+        self.cached_trace_bundle = None;
         let still_present = self
             .selected_bundle
             .as_deref()
@@ -296,6 +347,82 @@ impl ReportsUiState {
         if bundle_changed || !self.draft_dirty {
             self.sync_draft_from_selected(true);
         }
+    }
+
+    fn recompute_counts(&mut self) {
+        let total = self.records.len();
+        let mut pending = 0usize;
+        let mut confirmed = 0usize;
+        let mut fixed = 0usize;
+        for r in &self.records {
+            match r.flag.status {
+                ReviewStatus::Pending => pending += 1,
+                ReviewStatus::ConfirmedFix => confirmed += 1,
+                ReviewStatus::VerifiedFixed => fixed += 1,
+                _ => {}
+            }
+        }
+        self.cached_counts = (total, pending, confirmed, fixed);
+    }
+
+    fn ensure_filtered_cache(&mut self) {
+        if self.filter_rev_cached == self.records_rev
+            && self.filter_search_cached == self.search_filter
+            && self.filter_status_cached == self.status_filter
+            && self.filter_severity_cached == self.severity_filter
+            && self.filter_ref_cached == self.reference_filter
+        {
+            return;
+        }
+        let q = self.search_filter.trim().to_ascii_lowercase();
+        let status_filter = self.status_filter;
+        let severity_filter = self.severity_filter;
+        let reference_filter = self.reference_filter;
+        self.cached_filtered_indices = self
+            .records
+            .iter()
+            .enumerate()
+            .filter(|(_, rec)| {
+                if let Some(status) = status_filter {
+                    if rec.flag.status != status {
+                        return false;
+                    }
+                }
+                if let Some(severity) = severity_filter {
+                    if rec.flag.severity != severity {
+                        return false;
+                    }
+                }
+                if !reference_filter.matches(rec) {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                let title_match = rec
+                    .flag
+                    .title
+                    .as_deref()
+                    .is_some_and(|t| t.to_ascii_lowercase().contains(&q));
+                let emu_match = record_reference_emulator(rec)
+                    .is_some_and(|e| e.to_ascii_lowercase().contains(&q));
+                title_match
+                    || emu_match
+                    || rec.flag.disc_id.to_ascii_lowercase().contains(&q)
+                    || rec.flag.script_stem.to_ascii_lowercase().contains(&q)
+                    || rec.flag.bug_key.to_ascii_lowercase().contains(&q)
+                    || rec.flag.note.to_ascii_lowercase().contains(&q)
+                    || rec.flag.category.label().to_ascii_lowercase().contains(&q)
+                    || rec.bundle_name.to_ascii_lowercase().contains(&q)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        self.filter_rev_cached = self.records_rev;
+        self.filter_search_cached.clear();
+        self.filter_search_cached.push_str(&self.search_filter);
+        self.filter_status_cached = status_filter;
+        self.filter_severity_cached = severity_filter;
+        self.filter_ref_cached = reference_filter;
     }
 
     /// Invalidates cached textures associated with all images inside `bundle_dir`.
@@ -495,6 +622,7 @@ impl ReportsUiState {
             self.draft_note.clear();
             self.draft_dirty = false;
         }
+        self.draft_rev = self.draft_rev.wrapping_add(1);
     }
 
     fn build_draft_flag(&self, base: &HumanBugFlag) -> HumanBugFlag {
@@ -517,6 +645,7 @@ impl ReportsUiState {
     }
 
     fn recompute_draft_dirty(&mut self, saved: &HumanFlagBundleRecord) {
+        self.draft_rev = self.draft_rev.wrapping_add(1);
         let saved_title = saved.flag.title.as_deref().unwrap_or("");
         let saved_ref_emu =
             record_reference_emulator(saved).and_then(normalize_reference_emulator_label);
@@ -555,6 +684,7 @@ impl ReportsUiState {
 
 /// Filters `records` by search query, optional review status, optional severity, and
 /// companion reference emulator filter.
+#[cfg(test)]
 pub fn filter_report_records<'a>(
     records: &'a [HumanFlagBundleRecord],
     search: &str,
@@ -1031,7 +1161,6 @@ pub fn render_reports_window<F>(
 where
     F: FnMut(u32, u32, &[u8]) -> (wgpu::Texture, TextureId),
 {
-    state.poll_background_jobs();
     if !state.open {
         return None;
     }
@@ -1079,25 +1208,18 @@ where
             }
             ui.separator();
 
-            // Compute filtered list snapshots to avoid overlapping borrows while rendering.
-            let filtered_names: Vec<String> = filter_report_records(
-                &state.records,
-                &state.search_filter,
-                state.status_filter,
-                state.severity_filter,
-                state.reference_filter,
-            )
-            .into_iter()
-            .map(|r| r.bundle_name.clone())
-            .collect();
+            // Compute cached filtered indices only when records or filter controls change.
+            state.ensure_filtered_cache();
+            let filtered_indices = state.cached_filtered_indices.clone();
 
-            if !filtered_names.is_empty()
-                && state
-                    .selected_bundle
-                    .as_deref()
-                    .is_none_or(|sel| !filtered_names.iter().any(|n| n == sel))
+            if !filtered_indices.is_empty()
+                && state.selected_bundle.as_deref().is_none_or(|sel| {
+                    !filtered_indices
+                        .iter()
+                        .any(|&i| state.records[i].bundle_name == sel)
+                })
             {
-                state.selected_bundle = Some(filtered_names[0].clone());
+                state.selected_bundle = Some(state.records[filtered_indices[0]].bundle_name.clone());
                 state.confirm_delete_bundle = None;
                 state.gh_last_output = None;
                 state.sync_draft_from_selected(true);
@@ -1116,7 +1238,7 @@ where
                 .min_width(240.0)
                 .max_width(400.0)
                 .show_inside(ui, |ui| {
-                    render_report_list(ui, state, &filtered_names);
+                    render_report_list(ui, state, &filtered_indices);
                 });
 
             // Right detail & editor pane
@@ -1156,22 +1278,7 @@ where
 }
 
 fn render_toolbar(ui: &mut egui::Ui, state: &mut ReportsUiState) {
-    let total = state.records.len();
-    let pending = state
-        .records
-        .iter()
-        .filter(|r| r.flag.status == ReviewStatus::Pending)
-        .count();
-    let confirmed = state
-        .records
-        .iter()
-        .filter(|r| r.flag.status == ReviewStatus::ConfirmedFix)
-        .count();
-    let fixed = state
-        .records
-        .iter()
-        .filter(|r| r.flag.status == ReviewStatus::VerifiedFixed)
-        .count();
+    let (total, pending, confirmed, fixed) = state.cached_counts;
 
     ui.horizontal_wrapped(|ui| {
         draw_badge_pill(
@@ -1246,8 +1353,8 @@ fn render_toolbar(ui: &mut egui::Ui, state: &mut ReportsUiState) {
     });
 }
 
-fn render_report_list(ui: &mut egui::Ui, state: &mut ReportsUiState, filtered_names: &[String]) {
-    if filtered_names.is_empty() {
+fn render_report_list(ui: &mut egui::Ui, state: &mut ReportsUiState, filtered_indices: &[usize]) {
+    if filtered_indices.is_empty() {
         ui.vertical_centered(|ui| {
             ui.add_space(28.0);
             ui.label(
@@ -1263,15 +1370,17 @@ fn render_report_list(ui: &mut egui::Ui, state: &mut ReportsUiState, filtered_na
     }
 
     let mut select_next: Option<String> = None;
+    let row_h = 74.0;
     egui::ScrollArea::vertical()
         .id_salt("reports_list_scroll")
         .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for name in filtered_names {
-                let Some(rec) = state.records.iter().find(|r| &r.bundle_name == name) else {
+        .show_rows(ui, row_h, filtered_indices.len(), |ui, row_range| {
+            for &rec_idx in &filtered_indices[row_range] {
+                let Some(rec) = state.records.get(rec_idx) else {
                     continue;
                 };
-                let is_selected = state.selected_bundle.as_deref() == Some(name.as_str());
+                let is_selected =
+                    state.selected_bundle.as_deref() == Some(rec.bundle_name.as_str());
                 let bg = if is_selected {
                     Color32::from_rgb(28, 46, 74)
                 } else {
@@ -1292,7 +1401,10 @@ fn render_report_list(ui: &mut egui::Ui, state: &mut ReportsUiState, filtered_na
                     .corner_radius(6.0)
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
-                        ui.set_width((ui.available_width() - 4.0).max(160.0));
+                        let inner_w = (ui.available_width() - 4.0).max(160.0);
+                        ui.set_width(inner_w);
+                        ui.set_min_height(row_h - 17.0);
+                        ui.set_max_height(row_h - 17.0);
                         ui.horizontal_wrapped(|ui| {
                             let (sev_bg, sev_fg) = severity_colors(rec.flag.severity);
                             draw_badge_pill(ui, rec.flag.severity.label(), sev_bg, sev_fg);
@@ -1339,7 +1451,7 @@ fn render_report_list(ui: &mut egui::Ui, state: &mut ReportsUiState, filtered_na
                     .interact(egui::Sense::click());
 
                 if resp.clicked() && !is_selected {
-                    select_next = Some(name.clone());
+                    select_next = Some(rec.bundle_name.clone());
                 }
                 ui.add_space(5.0);
             }
@@ -2005,15 +2117,39 @@ fn render_github_issue_section(
     state: &mut ReportsUiState,
     record: &HumanFlagBundleRecord,
 ) {
-    let draft_flag = state.build_draft_flag(&record.flag);
-    let (preview_title, preview_body) = build_clean_room_issue_preview(&draft_flag);
-    let screenshot_files = build_issue_screenshot_files(record);
     let busy = state.has_active_job();
 
     egui::CollapsingHeader::new("Raise / Preview GitHub Issue")
         .id_salt("reports_gh_section")
         .default_open(state.gh_panel_open)
         .show(ui, |ui| {
+            let needs_rebuild = state.preview_cache_bundle.as_deref()
+                != Some(record.bundle_name.as_str())
+                || state.preview_cache_draft_rev != state.draft_rev;
+            if needs_rebuild {
+                let draft_flag = state.build_draft_flag(&record.flag);
+                let (preview_title, preview_body) = build_clean_room_issue_preview(&draft_flag);
+                let screenshot_files = build_issue_screenshot_files(record);
+                let names: Vec<String> = screenshot_files
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (label, _))| {
+                        clean_screenshot_upload_filename(
+                            &draft_flag.disc_id,
+                            &draft_flag.bug_key,
+                            screenshot_kind_slug(label, i),
+                        )
+                    })
+                    .collect();
+                state.cached_preview_combined = format!("Title: {preview_title}\n\n{preview_body}");
+                state.cached_preview_title = preview_title;
+                state.cached_preview_body = preview_body;
+                state.cached_screenshot_names_str = names.join(", ");
+                state.cached_screenshot_files = screenshot_files;
+                state.preview_cache_bundle = Some(record.bundle_name.clone());
+                state.preview_cache_draft_rev = state.draft_rev;
+            }
+
             ui.horizontal_wrapped(|ui| {
                 ui.label("Repo:");
                 ui.add(
@@ -2030,29 +2166,24 @@ fn render_github_issue_section(
                 );
             });
 
-            if state.gh_upload_screenshots && !screenshot_files.is_empty() {
-                let names: Vec<String> = screenshot_files
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (label, _))| {
-                        clean_screenshot_upload_filename(
-                            &draft_flag.disc_id,
-                            &draft_flag.bug_key,
-                            screenshot_kind_slug(label, i),
-                        )
-                    })
-                    .collect();
+            if state.gh_upload_screenshots && !state.cached_screenshot_files.is_empty() {
                 ui.label(
-                    RichText::new(format!("Clean-room assets: {}", names.join(", ")))
-                        .weak()
-                        .size(11.0),
+                    RichText::new(format!(
+                        "Clean-room assets: {}",
+                        state.cached_screenshot_names_str
+                    ))
+                    .weak()
+                    .size(11.0),
                 );
             }
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Copy Clean-Room Markdown").clicked() {
-                    ctx.copy_text(format!("# {preview_title}\n\n{preview_body}"));
+                    ctx.copy_text(format!(
+                        "# {}\n\n{}",
+                        state.cached_preview_title, state.cached_preview_body
+                    ));
                     state.status_message = "Copied sanitized Markdown issue body.".to_string();
                 }
 
@@ -2063,14 +2194,16 @@ fn render_github_issue_section(
                     )
                     .clicked()
                 {
+                    let draft_flag = state.build_draft_flag(&record.flag);
+                    let screenshot_files = state.cached_screenshot_files.clone();
                     state.start_github_job(GitHubIssueRequest {
                         bundle_dir: record.bundle_dir.clone(),
-                        flag: draft_flag.clone(),
+                        flag: draft_flag,
                         repo: state.gh_repo.clone(),
                         upload_screenshots: state.gh_upload_screenshots,
                         screenshot_release_tag: state.gh_release_tag.clone(),
                         dry_run: true,
-                        screenshot_files: screenshot_files.clone(),
+                        screenshot_files,
                     });
                 }
 
@@ -2088,14 +2221,16 @@ fn render_github_issue_section(
                     )
                     .clicked()
                 {
+                    let draft_flag = state.build_draft_flag(&record.flag);
+                    let screenshot_files = state.cached_screenshot_files.clone();
                     state.start_github_job(GitHubIssueRequest {
                         bundle_dir: record.bundle_dir.clone(),
-                        flag: draft_flag.clone(),
+                        flag: draft_flag,
                         repo: state.gh_repo.clone(),
                         upload_screenshots: state.gh_upload_screenshots,
                         screenshot_release_tag: state.gh_release_tag.clone(),
                         dry_run: false,
-                        screenshot_files: screenshot_files.clone(),
+                        screenshot_files,
                     });
                 }
 
@@ -2111,10 +2246,10 @@ fn render_github_issue_section(
             });
 
             ui.add_space(4.0);
-            let display_text = state
+            let display_text: &str = state
                 .gh_last_output
-                .clone()
-                .unwrap_or_else(|| format!("Title: {preview_title}\n\n{preview_body}"));
+                .as_deref()
+                .unwrap_or(state.cached_preview_combined.as_str());
             egui::Frame::NONE
                 .fill(Color32::from_rgb(12, 16, 26))
                 .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(48, 62, 86)))
@@ -2183,6 +2318,10 @@ fn render_technical_details(
                 }
             });
             if !record.flag.vm_trace_tail.is_empty() {
+                if state.cached_trace_bundle.as_deref() != Some(record.bundle_name.as_str()) {
+                    state.cached_vm_trace_tail = record.flag.vm_trace_tail.join("\n");
+                    state.cached_trace_bundle = Some(record.bundle_name.clone());
+                }
                 ui.add_space(4.0);
                 egui::Frame::NONE
                     .fill(Color32::from_rgb(12, 16, 26))
@@ -2194,11 +2333,14 @@ fn render_technical_details(
                             .id_salt("reports_trace_scroll")
                             .max_height(130.0)
                             .show(ui, |ui| {
-                                let trace = record.flag.vm_trace_tail.join("\n");
                                 ui.add(
-                                    egui::Label::new(RichText::new(trace).monospace().size(10.5))
-                                        .wrap()
-                                        .selectable(true),
+                                    egui::Label::new(
+                                        RichText::new(state.cached_vm_trace_tail.as_str())
+                                            .monospace()
+                                            .size(10.5),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
                                 );
                             });
                     });

@@ -211,7 +211,7 @@ impl PhyreRenderOptions {
             cull_backface: false,
             light_dir: lighting_preset.key_light_dir(),
             tint: [1.0, 1.0, 1.0, 1.0],
-            painter_sort: true,
+            painter_sort: false,
             lighting_preset,
             cel_shading: true,
         }

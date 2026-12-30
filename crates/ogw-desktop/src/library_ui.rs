@@ -11,6 +11,7 @@ use ogw_vfs::{EngineGeneration, PortraitBackend};
 pub struct LibraryCoverTextures {
     entries: HashMap<PathBuf, (TextureId, wgpu::Texture, [u32; 2])>,
     failed: HashMap<PathBuf, ()>,
+    pending_free_ids: Vec<TextureId>,
 }
 
 impl LibraryCoverTextures {
@@ -40,7 +41,203 @@ impl LibraryCoverTextures {
 
     pub fn invalidate_path(&mut self, path: &PathBuf) {
         self.failed.remove(path);
-        self.entries.remove(path);
+        if let Some((id, _, _)) = self.entries.remove(path) {
+            self.pending_free_ids.push(id);
+        }
+    }
+
+    pub fn drain_pending_free(&mut self) -> Vec<TextureId> {
+        std::mem::take(&mut self.pending_free_ids)
+    }
+}
+
+/// Cached filesystem checks and precomputed lowercase search/sort keys for one library entry.
+#[derive(Debug, Clone, Default)]
+pub struct CachedGameStatus {
+    pub has_available_disc: bool,
+    pub disc_exists: Vec<bool>,
+    pub active_language_badge: Option<String>,
+    search_title_lower: String,
+    search_series_lower: String,
+    search_gen_lower: String,
+    search_disc_ids_lower: Vec<String>,
+    sort_title_lower: String,
+}
+
+/// Cached per-game status metadata and filtered/sorted visible indices for the Library UI.
+#[derive(Default)]
+pub struct LibraryViewCache {
+    revision: u64,
+    cached_revision: u64,
+    cached_query: String,
+    cached_platform: Option<LibraryPlatformFilter>,
+    cached_sort: Option<LibrarySortOrder>,
+    pub game_statuses: HashMap<String, CachedGameStatus>,
+    pub visible_indices: Vec<usize>,
+    pub visible_ids: Vec<String>,
+}
+
+impl LibraryViewCache {
+    /// Re-stats disc paths, active patch badges, and lowercase search/sort keys for all games.
+    pub fn refresh_statuses(&mut self, library: &GameLibrary) {
+        self.game_statuses.clear();
+        self.game_statuses.reserve(library.games.len());
+        for g in &library.games {
+            let disc_exists: Vec<bool> = g.discs.iter().map(|d| d.path.exists()).collect();
+            let has_available_disc = disc_exists.iter().any(|&e| e);
+            let title_lower = g.title.to_ascii_lowercase();
+            let status = CachedGameStatus {
+                has_available_disc,
+                disc_exists,
+                active_language_badge: g.active_language_badge(),
+                search_title_lower: title_lower,
+                search_series_lower: g.logical_series_id.to_ascii_lowercase(),
+                search_gen_lower: format_platform_generation_badge(g.generation)
+                    .to_ascii_lowercase(),
+                search_disc_ids_lower: g
+                    .discs
+                    .iter()
+                    .map(|d| d.disc_id.to_ascii_lowercase())
+                    .collect(),
+                sort_title_lower: g.title.to_lowercase(),
+            };
+            self.game_statuses
+                .insert(g.logical_series_id.clone(), status);
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Recomputes `visible_indices` and `visible_ids` only when filters, sort, or revision change.
+    pub fn ensure_visible(
+        &mut self,
+        library: &GameLibrary,
+        search_query: &str,
+        platform: LibraryPlatformFilter,
+        sort: LibrarySortOrder,
+    ) {
+        if self.cached_revision == self.revision
+            && self.cached_query == search_query
+            && self.cached_platform == Some(platform)
+            && self.cached_sort == Some(sort)
+        {
+            return;
+        }
+        let q = search_query.trim().to_ascii_lowercase();
+        let mut indices: Vec<usize> = library
+            .games
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| {
+                let platform_ok = match platform {
+                    LibraryPlatformFilter::All => true,
+                    LibraryPlatformFilter::Psp => !is_ps3_entry(g),
+                    LibraryPlatformFilter::Ps3 => is_ps3_entry(g),
+                };
+                if !platform_ok {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                if let Some(st) = self.game_statuses.get(&g.logical_series_id) {
+                    st.search_title_lower.contains(&q)
+                        || st.search_series_lower.contains(&q)
+                        || st.search_gen_lower.contains(&q)
+                        || st.search_disc_ids_lower.iter().any(|d| d.contains(&q))
+                } else {
+                    g.title.to_ascii_lowercase().contains(&q)
+                        || g.logical_series_id.to_ascii_lowercase().contains(&q)
+                        || format_platform_generation_badge(g.generation)
+                            .to_ascii_lowercase()
+                            .contains(&q)
+                        || g.discs
+                            .iter()
+                            .any(|d| d.disc_id.to_ascii_lowercase().contains(&q))
+                }
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+
+        let statuses = &self.game_statuses;
+        let sort_key = |g: &GameLibraryEntry| -> String {
+            statuses
+                .get(&g.logical_series_id)
+                .map(|s| s.sort_title_lower.clone())
+                .unwrap_or_else(|| g.title.to_lowercase())
+        };
+        match sort {
+            LibrarySortOrder::Recent => {
+                indices.sort_by(|&ai, &bi| {
+                    let a = &library.games[ai];
+                    let b = &library.games[bi];
+                    b.last_played_unix
+                        .unwrap_or(0)
+                        .cmp(&a.last_played_unix.unwrap_or(0))
+                        .then_with(|| {
+                            let ka = statuses
+                                .get(&a.logical_series_id)
+                                .map(|s| s.sort_title_lower.as_str());
+                            let kb = statuses
+                                .get(&b.logical_series_id)
+                                .map(|s| s.sort_title_lower.as_str());
+                            match (ka, kb) {
+                                (Some(la), Some(lb)) => la.cmp(lb),
+                                _ => sort_key(a).cmp(&sort_key(b)),
+                            }
+                        })
+                });
+            }
+            LibrarySortOrder::Title => {
+                indices.sort_by(|&ai, &bi| {
+                    let a = &library.games[ai];
+                    let b = &library.games[bi];
+                    let ka = statuses
+                        .get(&a.logical_series_id)
+                        .map(|s| s.sort_title_lower.as_str());
+                    let kb = statuses
+                        .get(&b.logical_series_id)
+                        .map(|s| s.sort_title_lower.as_str());
+                    let ord = match (ka, kb) {
+                        (Some(la), Some(lb)) => la.cmp(lb),
+                        _ => sort_key(a).cmp(&sort_key(b)),
+                    };
+                    ord.then_with(|| a.logical_series_id.cmp(&b.logical_series_id))
+                });
+            }
+            LibrarySortOrder::DiscId => {
+                indices.sort_by(|&ai, &bi| {
+                    let a = &library.games[ai];
+                    let b = &library.games[bi];
+                    a.logical_series_id.cmp(&b.logical_series_id).then_with(|| {
+                        let ka = statuses
+                            .get(&a.logical_series_id)
+                            .map(|s| s.sort_title_lower.as_str());
+                        let kb = statuses
+                            .get(&b.logical_series_id)
+                            .map(|s| s.sort_title_lower.as_str());
+                        match (ka, kb) {
+                            (Some(la), Some(lb)) => la.cmp(lb),
+                            _ => sort_key(a).cmp(&sort_key(b)),
+                        }
+                    })
+                });
+            }
+        }
+
+        self.visible_ids = indices
+            .iter()
+            .map(|&i| library.games[i].logical_series_id.clone())
+            .collect();
+        self.visible_indices = indices;
+        self.cached_revision = self.revision;
+        self.cached_query.clear();
+        self.cached_query.push_str(search_query);
+        self.cached_platform = Some(platform);
+        self.cached_sort = Some(sort);
+    }
+
+    pub fn status_for(&self, series_id: &str) -> Option<&CachedGameStatus> {
+        self.game_statuses.get(series_id)
     }
 }
 
@@ -143,6 +340,7 @@ pub fn format_last_played_label(unix_secs: u64) -> String {
 }
 
 /// Filters and sorts library games consistently for both rendering and keyboard navigation.
+#[cfg(test)]
 pub fn filter_and_sort_games<'a>(
     games: &'a [GameLibraryEntry],
     search_query: &str,
@@ -230,6 +428,7 @@ pub enum LibraryAction {
     AddIso,
     AddUmdFolder,
     ScanFolder,
+    RefreshLibrary,
     OpenReports,
     AttachDisc2Iso(String),
     AttachDisc2Folder(String),
@@ -307,6 +506,7 @@ pub fn render_library_ui<F>(
     save_summaries: &HashMap<String, SeriesSaveSummary>,
     status_message: &str,
     covers: &mut LibraryCoverTextures,
+    view_cache: &mut LibraryViewCache,
     mut upload_rgba: F,
 ) -> Option<LibraryAction>
 where
@@ -314,19 +514,19 @@ where
 {
     let mut action: Option<LibraryAction> = None;
 
-    let visible_games =
-        filter_and_sort_games(&library.games, search_filter, *platform_filter, *sort_order);
+    view_cache.ensure_visible(library, search_filter, *platform_filter, *sort_order);
+    let visible_indices = &view_cache.visible_indices;
 
     // Keep selection pointed at a visible game when possible
-    if !visible_games.is_empty()
+    if !visible_indices.is_empty()
         && selected_series_id.as_deref().is_none_or(|id| {
-            !visible_games
+            !visible_indices
                 .iter()
-                .any(|g| g.logical_series_id.as_str() == id)
+                .any(|&i| library.games[i].logical_series_id.as_str() == id)
         })
     {
-        *selected_series_id = Some(visible_games[0].logical_series_id.clone());
-    } else if visible_games.is_empty()
+        *selected_series_id = Some(library.games[visible_indices[0]].logical_series_id.clone());
+    } else if visible_indices.is_empty()
         && selected_series_id
             .as_deref()
             .is_none_or(|id| library.find_game(id).is_none())
@@ -369,6 +569,13 @@ where
                 action = Some(LibraryAction::ScanFolder);
             }
             if ui
+                .button("↻ Refresh")
+                .on_hover_text("Re-check disc availability, language patches, and save summaries")
+                .clicked()
+            {
+                action = Some(LibraryAction::RefreshLibrary);
+            }
+            if ui
                 .button("Reports")
                 .on_hover_text("View, edit, and raise GitHub issues for saved bug reports")
                 .clicked()
@@ -407,10 +614,10 @@ where
                 });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let count_txt = if visible_games.len() == library.games.len() {
+                let count_txt = if visible_indices.len() == library.games.len() {
                     format!("{} title(s)", library.games.len())
                 } else {
-                    format!("{} / {} title(s)", visible_games.len(), library.games.len())
+                    format!("{} / {} title(s)", visible_indices.len(), library.games.len())
                 };
                 ui.label(RichText::new(count_txt).weak().size(12.0));
             });
@@ -445,6 +652,7 @@ where
                         render_selected_game_inspector(
                             ui,
                             game,
+                            view_cache.status_for(&game.logical_series_id),
                             has_save,
                             save_summary,
                             covers,
@@ -496,7 +704,7 @@ where
             return;
         }
 
-        if visible_games.is_empty() {
+        if visible_indices.is_empty() {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(40.0);
@@ -523,13 +731,15 @@ where
             let cols = ((avail_w + gap) / (card_w + gap)).floor().max(1.0) as usize;
             *grid_cols_out = cols;
 
-            for chunk in visible_games.chunks(cols) {
+            for chunk in visible_indices.chunks(cols) {
                 ui.horizontal(|ui| {
-                    for game in chunk {
+                    for &game_idx in chunk {
+                        let game = &library.games[game_idx];
+                        let cached_status = view_cache.status_for(&game.logical_series_id);
                         let is_selected =
                             selected_series_id.as_deref() == Some(game.logical_series_id.as_str());
                         let has_save = saved_series_ids.contains(&game.logical_series_id);
-                        let can_launch = game.has_available_disc();
+                        let can_launch = cached_status.is_some_and(|s| s.has_available_disc);
                         let icon_tex = game
                             .icon0_cache_path
                             .as_ref()
@@ -653,7 +863,9 @@ where
                                             Color32::from_rgb(250, 204, 118),
                                         );
                                     }
-                                    if let Some(lang_badge) = game.active_language_badge() {
+                                    if let Some(lang_badge) = cached_status
+                                        .and_then(|s| s.active_language_badge.as_deref())
+                                    {
                                         draw_badge_pill(
                                             ui,
                                             &format!("🌐 {lang_badge}"),
@@ -749,9 +961,11 @@ fn draw_badge_pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_selected_game_inspector<F>(
     ui: &mut egui::Ui,
     game: &GameLibraryEntry,
+    cached_status: Option<&CachedGameStatus>,
     has_save: bool,
     save_summary: Option<&SeriesSaveSummary>,
     covers: &mut LibraryCoverTextures,
@@ -808,7 +1022,7 @@ fn render_selected_game_inspector<F>(
     }
 
     ui.add_space(8.0);
-    let can_launch = game.has_available_disc();
+    let can_launch = cached_status.is_some_and(|s| s.has_available_disc);
     ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(
@@ -851,8 +1065,10 @@ fn render_selected_game_inspector<F>(
 
     ui.separator();
     ui.label(RichText::new("Paired Discs").strong());
-    for disc in &game.discs {
-        let exists = disc.path.exists();
+    for (disc_idx, disc) in game.discs.iter().enumerate() {
+        let exists = cached_status
+            .and_then(|s| s.disc_exists.get(disc_idx).copied())
+            .unwrap_or(false);
         ui.horizontal_wrapped(|ui| {
             let status_col = if exists {
                 Color32::from_rgb(130, 225, 165)

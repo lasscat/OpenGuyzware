@@ -9,7 +9,7 @@ use super::{
     FreePhotoMotionOption, FREE_PHOTO_EXPRESSIONS, FREE_PHOTO_MAX_ZOOM, FREE_PHOTO_MIN_ZOOM,
     FREE_PHOTO_ROW_COUNT,
 };
-use crate::assets::{SceneAssetResolver, UiSfxKind};
+use crate::assets::UiSfxKind;
 use crate::gen3_catalog::{match_gen3_accessory_bundle_stem, Gen3FreePhotoCatalog};
 use crate::player::{AudioOutputBackend, PlayerAction, VnPlayerCore};
 use crate::scene::{gen3_face_expr_alias, gen3_stage_bundle_for_name, Gen3ActorState};
@@ -235,13 +235,6 @@ impl VnPlayerCore {
         }
     }
 
-    fn ensure_free_photo_resolver(&mut self) {
-        if self.gallery_ui.free_photo.resolver.is_none() {
-            let resolver = SceneAssetResolver::index(self.runtime.host().vfs());
-            self.gallery_ui.free_photo.resolver = Some(resolver);
-        }
-    }
-
     pub(in crate::player) fn ensure_gen3_free_photo_loaded(&mut self) {
         let Some(ref cat) = self.gen3_free_photo_catalog else {
             return;
@@ -282,14 +275,14 @@ impl VnPlayerCore {
         else {
             return;
         };
-        self.ensure_free_photo_resolver();
-
         let model_stem = costume.model_bundle_stem.clone().or_else(|| {
             let hero = heroine_prefix_hint(&costume.heroine_name, None)?;
-            self.gallery_ui.free_photo.resolver.as_ref().and_then(|r| {
-                let names = r.gen3_model_bundle_names();
-                names.iter().find(|n| n.starts_with(hero)).cloned()
-            })
+            self.runtime
+                .host()
+                .assets()
+                .gen3_model_bundle_names()
+                .into_iter()
+                .find(|n| n.starts_with(hero))
         });
         let motion_stem = costume.motion_bundle_stem.clone().or_else(|| {
             let hero = heroine_prefix_hint(&costume.heroine_name, model_stem.as_deref())?;
@@ -297,16 +290,16 @@ impl VnPlayerCore {
             if ml_prefix.is_empty() {
                 return None;
             }
-            self.gallery_ui.free_photo.resolver.as_ref().and_then(|r| {
-                r.gen3_motion_bundle_names()
-                    .into_iter()
-                    .find(|n| n.contains(ml_prefix))
-            })
+            self.runtime
+                .host()
+                .assets()
+                .gen3_motion_bundle_names()
+                .into_iter()
+                .find(|n| n.contains(ml_prefix))
         });
 
         let (model_bundle, motion_bundle) = {
-            let vfs = self.runtime.host_mut().vfs_mut();
-            let resolver = self.gallery_ui.free_photo.resolver.as_mut().unwrap();
+            let (vfs, resolver) = self.runtime.host_mut().vfs_and_assets_mut();
             let mb = model_stem
                 .as_deref()
                 .and_then(|s| resolver.resolve_gen3_phyre_bundle(vfs, s).ok().flatten());
@@ -452,10 +445,11 @@ impl VnPlayerCore {
                     .and_then(|a| heroine_prefix_hint(&a.name, a.bundle_name.as_deref()))
             });
 
-        self.ensure_free_photo_resolver();
         let resolved_stem = {
-            let resolver = self.gallery_ui.free_photo.resolver.as_ref().unwrap();
-            let acc_bundles: Vec<String> = resolver
+            let acc_bundles: Vec<String> = self
+                .runtime
+                .host()
+                .assets()
                 .gen3_model_bundle_names()
                 .into_iter()
                 .filter(|n| n.starts_with("acc_"))
@@ -470,8 +464,7 @@ impl VnPlayerCore {
         };
 
         let bundle = if let Some(ref stem) = resolved_stem {
-            let vfs = self.runtime.host_mut().vfs_mut();
-            let resolver = self.gallery_ui.free_photo.resolver.as_mut().unwrap();
+            let (vfs, resolver) = self.runtime.host_mut().vfs_and_assets_mut();
             resolver.resolve_gen3_phyre_bundle(vfs, stem).ok().flatten()
         } else {
             None
@@ -603,8 +596,6 @@ impl VnPlayerCore {
         else {
             return;
         };
-        self.ensure_free_photo_resolver();
-
         let bundle_stem = stage
             .stage_bundle_stem
             .clone()
@@ -618,8 +609,7 @@ impl VnPlayerCore {
             .or_else(|| gen3_stage_bundle_for_name(&stage.display_name).map(str::to_string));
 
         let stage_bundle = {
-            let vfs = self.runtime.host_mut().vfs_mut();
-            let resolver = self.gallery_ui.free_photo.resolver.as_mut().unwrap();
+            let (vfs, resolver) = self.runtime.host_mut().vfs_and_assets_mut();
             bundle_stem
                 .as_deref()
                 .and_then(|s| resolver.resolve_gen3_stage_bundle(vfs, s).ok().flatten())

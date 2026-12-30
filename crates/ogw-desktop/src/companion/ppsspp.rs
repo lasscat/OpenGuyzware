@@ -878,7 +878,11 @@ impl PpssppClient {
             let _ = tx.send(WorkerCmd::Shutdown);
         }
         if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+            let _ = thread::Builder::new()
+                .name("ogw-ppsspp-reaper".to_string())
+                .spawn(move || {
+                    let _ = handle.join();
+                });
         }
         self.connected_flag.store(false, Ordering::Release);
         self.evt_rx = None;

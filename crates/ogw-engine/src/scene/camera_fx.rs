@@ -116,6 +116,10 @@ impl VisualLayerState {
         }
     }
 
+    pub fn is_animating(&self) -> bool {
+        self.alpha_duration > 0.0
+    }
+
     pub fn update(&mut self, dt_seconds: f32) {
         if self.alpha_duration > 0.0 {
             self.alpha_elapsed += dt_seconds.max(0.0);
@@ -351,6 +355,10 @@ impl ColorGradingState {
         }
     }
 
+    pub fn is_fading(&self) -> bool {
+        self.fade_speed > 0.0
+    }
+
     pub fn update(&mut self, dt_seconds: f32) {
         if self.fade_speed > 0.0 {
             let step = self.fade_speed * dt_seconds.max(0.0);
@@ -480,6 +488,10 @@ impl CameraState {
         self.shake_remaining = total;
         self.shake_total_secs = total;
         self.shake_phase = 0.0;
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.pan_duration > 0.0 || self.shake_remaining > 0.0
     }
 
     pub fn update(&mut self, dt_seconds: f32) {

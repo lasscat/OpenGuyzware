@@ -444,8 +444,131 @@ fn mip_and_post_effect_wgsl_shaders_compile_and_generate_mips() {
             device.push_error_scope(wgpu::ErrorFilter::Validation);
             let mut compositor =
                 SceneCompositor::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
-            let pixels = [200u8, 120, 80, 255].repeat(16); // 4×4 RGBA -> 3 mip levels
-            compositor.ensure_texture(&device, &queue, "mip-test", 4, 4, &pixels);
+            // Tiny texture (< 256) skips mipmap generation; large texture (>= 256) queues batched mips.
+            let small_pixels = [200u8, 120, 80, 255].repeat(16); // 4×4 RGBA -> mip_level_count = 1
+            compositor.ensure_texture(&device, &queue, "ui_skin/small-icon", 4, 4, &small_pixels);
+            assert!(compositor.has_texture("ui_skin/small-icon"));
+            assert_eq!(
+                compositor.cached_textures["ui_skin/small-icon"].mip_level_count,
+                1
+            );
+            assert!(compositor.pending_mipgen.is_empty());
+
+            let big_pixels = [120u8, 180, 220, 255].repeat(256 * 256); // 256×256 -> 9 mip levels
+            compositor.ensure_texture(&device, &queue, "scene/big-bg", 256, 256, &big_pixels);
+            assert_eq!(
+                compositor.cached_textures["scene/big-bg"].mip_level_count,
+                9
+            );
+            assert_eq!(compositor.pending_mipgen.len(), 1);
+            compositor.flush_pending_mipmaps(&device, &queue);
+            assert!(compositor.pending_mipgen.is_empty());
+
+            // Same-size upsert on a mipmapped texture queues a mip refresh (deduplicated).
+            compositor.upsert_texture(&device, &queue, "scene/big-bg", 256, 256, &big_pixels);
+            compositor.upsert_texture(&device, &queue, "scene/big-bg", 256, 256, &big_pixels);
+            assert_eq!(compositor.pending_mipgen, vec!["scene/big-bg".to_string()]);
+            compositor.flush_pending_mipmaps(&device, &queue);
+            assert!(compositor.pending_mipgen.is_empty());
+
+            // Prefix eviction removes only matching keys and preserves other textures.
+            compositor.ensure_texture(&device, &queue, "ui_skin/evict-big", 256, 256, &big_pixels);
+            assert_eq!(compositor.pending_mipgen.len(), 1);
+            compositor.remove_textures_with_prefix("ui_skin/");
+            assert!(!compositor.has_texture("ui_skin/small-icon"));
+            assert!(!compositor.has_texture("ui_skin/evict-big"));
+            assert!(compositor.has_texture("scene/big-bg"));
+            assert!(compositor.pending_mipgen.is_empty());
+
+            // Verify merged identity copy + UI pass and post-effect pass compile and execute cleanly.
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("ogw-gfx-test-target"),
+                size: wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+            let vp = ViewportRect::fit_aspect(64, 64);
+            let scene_cmds = [DrawCommand::Quad(QuadCommand::textured_world(
+                "scene/big-bg",
+                [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
+                [1.0, 1.0, 1.0, 1.0],
+            ))];
+            let ui_cmds = [DrawCommand::Quad(QuadCommand::solid_hud(
+                [4.0, 4.0, 16.0, 8.0],
+                [0.2, 0.4, 0.8, 0.9],
+            ))];
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ogw-gfx-test-render"),
+            });
+            compositor.render_scene_and_ui_with_effects(
+                &device,
+                &queue,
+                &mut enc,
+                &target_view,
+                vp,
+                CameraTransform::default(),
+                &scene_cmds,
+                &ui_cmds,
+                PostEffectState::default(),
+                false,
+                wgpu::Color::BLACK,
+            );
+            compositor.render_scene_and_ui_with_effects(
+                &device,
+                &queue,
+                &mut enc,
+                &target_view,
+                vp,
+                CameraTransform::default(),
+                &scene_cmds,
+                &ui_cmds,
+                PostEffectState {
+                    transition_kind: TransitionKind::Crossfade,
+                    transition_progress: 0.5,
+                    ..Default::default()
+                },
+                true,
+                wgpu::Color::BLACK,
+            );
+            queue.submit(Some(enc.finish()));
+
+            // Verify glyph atlas sub-region upload handles dirty ranges cleanly.
+            let atlas_rgba = vec![255u8; 64 * 64 * 4];
+            compositor.update_glyph_atlas_region(
+                &device,
+                &queue,
+                64,
+                64,
+                &atlas_rgba,
+                Some((0, 64)),
+            );
+            compositor.update_glyph_atlas_region(
+                &device,
+                &queue,
+                64,
+                64,
+                &atlas_rgba,
+                Some((4, 12)),
+            );
+            compositor.update_glyph_atlas_region(&device, &queue, 64, 64, &atlas_rgba, None);
+
+            // Verify reusable thumbnail capture works twice consecutively.
+            let t1 = compositor.capture_post_effect_thumbnail_rgba(&device, &queue, 32, 18);
+            let t2 = compositor.capture_post_effect_thumbnail_rgba(&device, &queue, 32, 18);
+            assert!(t1.is_some() && t2.is_some());
+            let s1 = compositor.capture_last_scene_thumbnail_rgba(&device, &queue, vp, 32, 18);
+            let s2 = compositor.capture_last_scene_thumbnail_rgba(&device, &queue, vp, 32, 18);
+            assert!(s1.is_some() && s2.is_some());
+
             device.poll(wgpu::Maintain::Wait);
             let validation_err = pollster_block_on(device.pop_error_scope());
             assert!(
@@ -459,6 +582,98 @@ fn mip_and_post_effect_wgsl_shaders_compile_and_generate_mips() {
     assert!(shaders::MIP_BLIT_SHADER_WGSL.contains("fn vs_mip"));
     assert!(shaders::MIP_BLIT_SHADER_WGSL.contains("fn fs_mip"));
     assert!(shaders::POST_EFFECT_SHADER_WGSL.contains("fn fs_post"));
+}
+
+#[test]
+fn merged_identity_pass_attaches_depth_when_ui_empty_or_starts_with_alpha_group() {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let Some(adapter) = pollster_block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    })) else {
+        return;
+    };
+    let Ok((device, queue)) = pollster_block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("ogw-gfx-merged-pass-test"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_webgl2_defaults(),
+            memory_hints: wgpu::MemoryHints::default(),
+        },
+        None,
+    )) else {
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut compositor = SceneCompositor::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ogw-gfx-merged-pass-target"),
+        size: wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let vp = ViewportRect::fit_aspect(64, 64);
+    let scene_cmds = [DrawCommand::Quad(QuadCommand::solid_hud(
+        [0.0, 0.0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT],
+        [0.15, 0.25, 0.4, 1.0],
+    ))];
+    let alpha_group_ui = [DrawCommand::AlphaGroup {
+        commands: vec![DrawCommand::Quad(QuadCommand::solid_hud(
+            [8.0, 8.0, 24.0, 12.0],
+            [0.9, 0.7, 0.3, 1.0],
+        ))],
+        alpha: 0.5,
+    }];
+
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("ogw-gfx-merged-pass-encoder"),
+    });
+    // (a) Identity post-effect with empty UI (e.g. UI hidden / pure scene)
+    compositor.render_scene_and_ui_with_effects(
+        &device,
+        &queue,
+        &mut enc,
+        &target_view,
+        vp,
+        CameraTransform::default(),
+        &scene_cmds,
+        &[],
+        PostEffectState::default(),
+        false,
+        wgpu::Color::BLACK,
+    );
+    // (b) Identity post-effect where UI starts with a fading AlphaGroup
+    compositor.render_scene_and_ui_with_effects(
+        &device,
+        &queue,
+        &mut enc,
+        &target_view,
+        vp,
+        CameraTransform::default(),
+        &scene_cmds,
+        &alpha_group_ui,
+        PostEffectState::default(),
+        false,
+        wgpu::Color::BLACK,
+    );
+    queue.submit(Some(enc.finish()));
+    device.poll(wgpu::Maintain::Wait);
+    let validation_err = pollster_block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "wgpu validation error in merged identity pass: {validation_err:?}"
+    );
 }
 
 fn pollster_block_on<F: std::future::Future>(future: F) -> F::Output {

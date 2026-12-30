@@ -6,7 +6,7 @@ use ogw_script::{SnsPostEntry, SnsRecordKind};
 use ogw_vfs::EngineGeneration;
 
 use super::{GalleryTab, PlayerOverlayMode, ToradoraExtraTab, VnPlayerCore};
-use crate::assets::{Gen3PhyreModelBundle, ResolvedGimAsset, SceneAssetResolver};
+use crate::assets::{Gen3PhyreModelBundle, ResolvedGimAsset};
 use crate::gen3_catalog::{
     load_gen3_free_photo_catalog, load_gen3_sns_catalog, Gen3FreePhotoCatalog, Gen3SnsCatalog,
     Gen3SnsRouteCatalog,
@@ -72,7 +72,6 @@ pub(super) struct Gen3FreePhotoState {
     pub(super) actor: Option<Gen3ActorState>,
     pub(super) stage_bundle: Option<Arc<Gen3PhyreModelBundle>>,
     pub(super) stage_bg_cache: HashMap<String, Option<ResolvedGimAsset>>,
-    pub(super) resolver: Option<SceneAssetResolver>,
     pub(super) active_motions: Vec<FreePhotoMotionOption>,
 }
 
@@ -98,7 +97,6 @@ impl Default for Gen3FreePhotoState {
             actor: None,
             stage_bundle: None,
             stage_bg_cache: HashMap::new(),
-            resolver: None,
             active_motions: Vec::new(),
         }
     }
@@ -195,6 +193,21 @@ impl Gen3SnsPostFilter {
     }
 }
 
+pub(super) struct CachedSnsRouteView {
+    pub(super) route_index: usize,
+    pub(super) route_name: String,
+    pub(super) filter: Gen3SnsPostFilter,
+    pub(super) post_count: usize,
+    pub(super) schedule_count: usize,
+    pub(super) b_event_count: usize,
+    pub(super) sa_event_count: usize,
+    pub(super) filtered_indices: Vec<usize>,
+    pub(super) filter_counts: [usize; 4],
+    pub(super) schedule_summary: String,
+    pub(super) event_badges: Vec<String>,
+    pub(super) thread_meta_tags: HashMap<String, Vec<String>>,
+}
+
 #[derive(Default)]
 pub(super) struct Gen3SnsUiState {
     pub(super) route_index: usize,
@@ -203,6 +216,7 @@ pub(super) struct Gen3SnsUiState {
     pub(super) filter: Gen3SnsPostFilter,
     pub(super) avatar_cache: HashMap<String, Option<ResolvedGimAsset>>,
     pub(super) avatar_cell_cache: HashMap<(String, usize), DecodedGim>,
+    pub(super) cached_view: Option<CachedSnsRouteView>,
 }
 
 impl VnPlayerCore {
