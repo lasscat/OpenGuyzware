@@ -180,6 +180,21 @@ See [docs/visual-qa-workflow.md](docs/visual-qa-workflow.md) for the full end-to
 
 Each finding receives a deterministic `bug_key` embedded as `<!-- ogw-bug-key: ... -->` inside created GitHub issues so re-running `audit --file-issues` skips bugs that already have an issue. Low-confidence heuristic warnings (such as `blank_dialogue`) are recorded in the local report and skipped on GitHub unless `--include-low-confidence` is passed. Pass `--no-screenshots` to skip image capture/uploads, or `--screenshot-release-tag <tag>` to customize the GitHub prerelease used to host issue images.
 
+### Save Management, Portable Bundles & Emulator Save Interop
+
+OpenGuyzware supports portable `.ogwsave.zip` save bundles (with SHA-256 manifest verification and automatic timestamped pre-import backups under `<save_dir>/backups/`) as well as native **PPSSPP (PSP)**, **RPCS3 (PS3)**, and **Vita3K (PS Vita)** save-folder inspection, vaulting, and push-back:
+
+- **Desktop Game Library**: Select any title and use the **Saves & Backups** section (`Export .ogwsave.zip…`, `Import Save…`, `Import Folder…`, `Emulator Saves…`) or drag & drop a `.ogwsave.zip` bundle or `SAVEDATA` folder directly onto the library window to import safely in `Merge` mode.
+- **Emulator Save Manager**: Auto-scans standard emulator paths plus `OGW_PPSSPP_MEMSTICK`, `OGW_RPCS3_DATA`, and `OGW_VITA3K_FS`, displays `ICON0.PNG` previews alongside encryption status badges (`Decrypted`, `PSP Encrypted`, `PS3 Protected`, `Vita Encrypted`) with remediation hints and conversion fidelity (`Full`, `System Only`, `Metadata & Raw Archive`), archives native folders verbatim in `<save_dir>/native_imports/<platform>/<folder>/`, and provides two-step confirmed push-back with automatic backups.
+- **CLI (`ogw-cli save`)**:
+  ```bash
+  cargo run --release -p ogw-cli -- save list
+  cargo run --release -p ogw-cli -- save inspect /path/to/save-or-bundle
+  cargo run --release -p ogw-cli -- save export <SERIES_ID> ./backup.ogwsave.zip
+  cargo run --release -p ogw-cli -- save import /path/to/bundle-or-savedata
+  cargo run --release -p ogw-cli -- save push-emulator <SERIES_ID> --platform psp
+  ```
+
 ### Fan-Translation, Community Patch, Library, Inspection & Verification CLI (`ogw-cli`)
 ```bash
 # Inspect any downloaded community language patch (.zip, .xdelta, .patch, .ppf, .bps, .ups, .ips, .tar.gz, JSON, or folder)

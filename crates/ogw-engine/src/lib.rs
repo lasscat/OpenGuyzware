@@ -11,6 +11,7 @@ pub mod player;
 pub mod portrait;
 pub mod profile;
 pub mod save;
+pub mod save_interop;
 pub mod scene;
 pub mod script_host;
 pub mod settings;
@@ -101,6 +102,21 @@ pub use save::{
     SaveSnapshot, SavedGen3ActorState, SavedGen3ChatPanelState, SavedGen3State, SavedLayerState,
     SavedToradoraActiveScene, SavedToradoraMapEffect, SavedToradoraMapState, Sos2State, SosState,
     SystemSave, ToaruSubsystemState, TownMapPin, SAVE_THUMB_HEIGHT, SAVE_THUMB_WIDTH,
+};
+pub use save_interop::{
+    backup_directory_to, backup_series_save_dir, copy_dir_recursive, detect_ppsspp_memstick_dirs,
+    detect_rpcs3_data_dirs, detect_vita3k_fs_roots, export_save_bundle, import_native_save_dir,
+    import_native_save_dir_with_registry, import_save_bundle, inspect_native_save_dir,
+    inspect_native_save_dir_with_encrypt_hint, inspect_save_bundle, is_native_save_dir,
+    is_save_bundle_path, list_local_series_saves, list_vaulted_native_saves, merge_system_saves,
+    ppsspp_savedata_dir, push_native_save_to_emulator, read_ppsspp_encrypt_save_flag,
+    rpcs3_savedata_roots, sanitize_path_component, scan_emulator_saves, sha256_hex,
+    summarize_series_saves, vita3k_savedata_roots, ConversionFidelity, NativeAdapterImport,
+    NativeEncryptionStatus, NativeImportOptions, NativeImportResult, NativePayloadFile,
+    NativePushResult, NativeSaveAdapter, NativeSaveAdapterRegistry, NativeSaveEntry,
+    NativeSavePlatform, NativeVaultEntry, SaveBundleExportOptions, SaveBundleExportResult,
+    SaveBundleFileEntry, SaveBundleImportOptions, SaveBundleImportResult, SaveBundleManifest,
+    SaveImportMode, SeriesSaveSummary, SAVE_BUNDLE_EXTENSION, SAVE_BUNDLE_FORMAT_VERSION,
 };
 pub use scene::{
     character_key_for_mp_bundle, count_visible_chars, decode_fade_rgb, gen3_face_expr_alias,

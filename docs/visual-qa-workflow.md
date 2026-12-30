@@ -203,6 +203,7 @@ Press **`Shift+F8`** (or click the active companion button in the top HUD) to op
   - **Quick Save (`F5`) / Quick Load (`F9`)** sync paired state/save-data artifacts when companion sync is enabled (PPSSPP `.ppst`, RPCS3 `.SAVESTAT` / `dev_hdd0` snapshot, or Vita3K `ux0` save-data snapshot).
   - Click **Pin Current Scene Teleport** to store a paired OpenGuyzware snapshot + companion state under `diagnostics/companion-bookmarks/<disc_id>/` (legacy `diagnostics/ppsspp-bookmarks/<disc_id>/` entries are still read transparently). Afterward, **Chapter Jump (`F3`)**, **Route Flowchart (`F`)**, and **Reports → Jump to Script** automatically coordinate **both** OpenGuyzware and the active companion emulator!
   - Quick save/load slots and reset are available inline for backends that support them.
+  - For longer-lived cross-device backups and emulator `SAVEDATA` transfers (separate from scene bookmarks), use the Game Library **Saves & Backups** / **Emulator Saves…** manager (portable `.ogwsave.zip` bundles, drag-and-drop import, native vaulting, and confirmed push-back with automatic pre-overwrite backups) or `ogw-cli save {list, inspect, export, import, push-emulator}`.
 
 ### In-App Bug Reports Viewer, Editor & GitHub Issue Filer (`Shift+F9` / `Reports`)
 

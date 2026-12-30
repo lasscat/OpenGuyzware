@@ -14,6 +14,7 @@ pub mod tar;
 pub mod tkm;
 pub mod vfs;
 pub mod zip_reader;
+pub mod zip_writer;
 
 pub use cpk::{
     build_synthetic_cpk, decompress_crilayla, encode_crilayla_literal, is_crilayla, CpkArchive,
@@ -47,3 +48,4 @@ pub use tar::{build_synthetic_tar, TarArchive, TarEntry};
 pub use tkm::{build_synthetic_tkm, TkmArchive, TkmEntry};
 pub use vfs::{crc32_mpeg2, strip_texture_extension, AssetLocation, MountedVfs};
 pub use zip_reader::{build_synthetic_zip, is_zip, sanitize_zip_entry_path, ZipArchive, ZipEntry};
+pub use zip_writer::{ZipCompression, ZipWriter};

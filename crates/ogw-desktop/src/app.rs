@@ -1,12 +1,18 @@
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use ogw_engine::{
-    default_patches_root_dir, inspect_community_patch, is_supported_patch_drop_path,
-    match_patch_to_library, GalleryTab, GameLibrary, PatchInstallOutcome, PatchMatchResult,
-    PlayerAction, PlayerOverlayMode, SaveManager, SAVE_SLOT_COUNT,
+    canonical_series_save_id, default_patches_root_dir, detect_ppsspp_memstick_dirs,
+    detect_rpcs3_data_dirs, detect_vita3k_fs_roots, export_save_bundle, import_native_save_dir,
+    import_save_bundle, inspect_community_patch, inspect_native_save_dir, inspect_save_bundle,
+    is_native_save_dir, is_save_bundle_path, is_supported_patch_drop_path, match_patch_to_library,
+    ppsspp_savedata_dir, push_native_save_to_emulator, rpcs3_savedata_roots,
+    summarize_series_saves, vita3k_savedata_roots, GalleryTab, GameLibrary, NativeImportOptions,
+    NativeSavePlatform, PatchInstallOutcome, PatchMatchResult, PlayerAction, PlayerOverlayMode,
+    SaveBundleExportOptions, SaveBundleImportOptions, SaveImportMode, SaveManager,
+    SeriesSaveSummary, SAVE_SLOT_COUNT,
 };
 use ogw_vfs::is_extracted_umd_dir;
 use winit::application::ApplicationHandler;
@@ -32,6 +38,7 @@ use crate::patch_ui::{
 };
 use crate::renderer::GpuState;
 use crate::reports_ui::{render_reports_window, ReportImageView, ReportsUiAction, ReportsUiState};
+use crate::save_manager_ui::{render_save_manager_modal, SaveManagerAction, SaveManagerModalState};
 use crate::vn_player::VnSession;
 use crate::{Args, UiLaunchOverrides};
 
@@ -111,6 +118,8 @@ pub(crate) struct DesktopApp {
     pub(crate) library_sort_order: LibrarySortOrder,
     pub(crate) library_grid_cols: usize,
     pub(crate) saved_series_ids: HashSet<String>,
+    pub(crate) library_save_summaries: HashMap<String, SeriesSaveSummary>,
+    pub(crate) save_manager_ui: SaveManagerModalState,
     pub(crate) cover_textures: LibraryCoverTextures,
 
     pub(crate) catalog: Option<AssetCatalog>,
@@ -261,6 +270,8 @@ impl DesktopApp {
             library_sort_order: LibrarySortOrder::Recent,
             library_grid_cols: 1,
             saved_series_ids: HashSet::new(),
+            library_save_summaries: HashMap::new(),
+            save_manager_ui: SaveManagerModalState::default(),
             cover_textures: LibraryCoverTextures::default(),
             catalog,
             vn,
@@ -283,17 +294,21 @@ impl DesktopApp {
             gallery_drag_start_px: (0.0, 0.0),
             gallery_drag_last_px: (0.0, 0.0),
         };
-        app.refresh_saved_series_ids();
+        app.refresh_library_save_summaries();
         app
     }
 
-    pub(crate) fn refresh_saved_series_ids(&mut self) {
+    pub(crate) fn refresh_library_save_summaries(&mut self) {
         self.saved_series_ids.clear();
+        self.library_save_summaries.clear();
         for game in &self.library.games {
             let mgr = SaveManager::default_for_series(&game.logical_series_id);
+            let summary = summarize_series_saves(&game.logical_series_id, &mgr);
             if mgr.has_any_save(SAVE_SLOT_COUNT) {
                 self.saved_series_ids.insert(game.logical_series_id.clone());
             }
+            self.library_save_summaries
+                .insert(game.logical_series_id.clone(), summary);
         }
     }
 
@@ -664,6 +679,18 @@ impl DesktopApp {
             return;
         }
 
+        // 0. Portable .ogwsave.zip save bundles and native SAVEDATA folders in Library mode.
+        if self.mode == AppMode::Library {
+            if is_save_bundle_path(&path) {
+                self.handle_dropped_save_bundle(&path);
+                return;
+            }
+            if is_native_save_dir(&path) {
+                self.handle_dropped_native_save_dir(&path);
+                return;
+            }
+        }
+
         // 1. Custom font drop (.ttf / .otf / .ttc)
         if path.is_file()
             && path
@@ -715,7 +742,7 @@ impl DesktopApp {
                         entry.logical_series_id,
                         entry.discs.len()
                     );
-                    self.refresh_saved_series_ids();
+                    self.refresh_library_save_summaries();
                     self.save_library();
                 }
                 Err(err) => {
@@ -866,7 +893,7 @@ impl DesktopApp {
                 self.flowchart_drag.cancel();
                 self.flowchart_search_buf.clear();
                 self.last_vn_fullscreen_setting = None;
-                self.refresh_saved_series_ids();
+                self.refresh_library_save_summaries();
                 self.mode = AppMode::Library;
                 self.update_window_title();
             }
@@ -946,6 +973,7 @@ impl DesktopApp {
         let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
         let ctx = gpu.egui_ctx.clone();
         let mut pending_action: Option<LibraryAction> = None;
+        let mut save_manager_action: Option<SaveManagerAction> = None;
         let mut patch_modal_action: Option<PatchModalAction> = None;
         let mut reports_action: Option<ReportsUiAction> = None;
         let companion_has_frame = self.companion.latest_frame_png().is_some();
@@ -962,12 +990,17 @@ impl DesktopApp {
                 &mut self.library_sort_order,
                 &mut self.library_grid_cols,
                 &self.saved_series_ids,
+                &self.library_save_summaries,
                 &self.status_message,
                 &mut self.cover_textures,
                 |w, h, rgba| {
                     gpu_ref.upload_rgba_texture(w, h, rgba, wgpu::FilterMode::Linear, None)
                 },
             );
+            save_manager_action =
+                render_save_manager_modal(ctx, &mut self.save_manager_ui, |w, h, rgba| {
+                    gpu_ref.upload_rgba_texture(w, h, rgba, wgpu::FilterMode::Linear, None)
+                });
             reports_action = render_reports_window(
                 ctx,
                 &mut self.reports_ui,
@@ -1052,6 +1085,9 @@ impl DesktopApp {
         if let Some(act) = pending_action {
             self.handle_library_action(act);
         }
+        if let Some(sact) = save_manager_action {
+            self.handle_save_manager_action(sact);
+        }
         if let Some(ReportsUiAction::CaptureCompanionIntoReport { bundle_dir }) = reports_action {
             self.capture_companion_into_report(&bundle_dir);
         }
@@ -1095,7 +1131,7 @@ impl DesktopApp {
                                 entry.logical_series_id,
                                 entry.discs.len()
                             );
-                            self.refresh_saved_series_ids();
+                            self.refresh_library_save_summaries();
                             self.save_library();
                         }
                         Err(err) => {
@@ -1124,7 +1160,7 @@ impl DesktopApp {
                                 entry.logical_series_id,
                                 entry.discs.len()
                             );
-                            self.refresh_saved_series_ids();
+                            self.refresh_library_save_summaries();
                             self.save_library();
                         }
                         Err(err) => {
@@ -1156,7 +1192,7 @@ impl DesktopApp {
                             .first()
                             .map(|g| g.logical_series_id.clone());
                     }
-                    self.refresh_saved_series_ids();
+                    self.refresh_library_save_summaries();
                     self.save_library();
                 }
             }
@@ -1295,6 +1331,23 @@ impl DesktopApp {
                     self.save_library();
                 }
             }
+            LibraryAction::ExportSaveBundle(sid) => {
+                self.export_save_bundle_dialog(&sid, false);
+            }
+            LibraryAction::ImportSaveBundle(sid) => {
+                self.import_save_bundle_dialog(&sid, SaveImportMode::Merge);
+            }
+            LibraryAction::ImportNativeSaveFolder(sid) => {
+                self.import_native_folder_dialog(Some(&sid), SaveImportMode::Merge);
+            }
+            LibraryAction::OpenSaveManager(sid) => {
+                let title = self
+                    .library
+                    .find_game(&sid)
+                    .map(|g| g.title.clone())
+                    .unwrap_or_else(|| sid.clone());
+                self.save_manager_ui.open_for_series(sid, title);
+            }
             LibraryAction::RemoveGame(sid) => {
                 if self.library.remove_game(&sid) {
                     self.library_selected = self
@@ -1303,8 +1356,426 @@ impl DesktopApp {
                         .first()
                         .map(|g| g.logical_series_id.clone());
                     self.saved_series_ids.remove(&sid);
+                    self.library_save_summaries.remove(&sid);
+                    if self.save_manager_ui.open
+                        && self.save_manager_ui.series_id.eq_ignore_ascii_case(&sid)
+                    {
+                        self.save_manager_ui.close();
+                    }
                     self.status_message = format!("Removed {sid} from library");
                     self.save_library();
+                }
+            }
+        }
+    }
+
+    fn handle_save_manager_action(&mut self, action: SaveManagerAction) {
+        match action {
+            SaveManagerAction::RescanEmulators => {
+                self.save_manager_ui.refresh();
+                let count = self.save_manager_ui.detected_saves.len();
+                let sid = self.save_manager_ui.series_id.clone();
+                self.save_manager_ui
+                    .set_status(format!("Found {count} emulator save folder(s) for {sid}."));
+            }
+            SaveManagerAction::ExportBundle {
+                series_id,
+                include_settings,
+            } => {
+                self.export_save_bundle_dialog(&series_id, include_settings);
+            }
+            SaveManagerAction::ImportBundleFile { series_id, mode } => {
+                self.import_save_bundle_dialog(&series_id, mode);
+            }
+            SaveManagerAction::ImportNativeFolder { series_id, mode } => {
+                self.import_native_folder_dialog(Some(&series_id), mode);
+            }
+            SaveManagerAction::ImportDetectedNative {
+                series_id,
+                dir_path,
+                mode,
+            } => {
+                self.import_native_save_from_path(&dir_path, Some(&series_id), mode);
+            }
+            SaveManagerAction::PushVaultToEmulator {
+                series_id,
+                platform,
+                folder_name,
+            } => {
+                self.push_vault_to_emulator_action(&series_id, platform, &folder_name);
+            }
+        }
+    }
+
+    fn resolve_target_series_for_bundle(
+        &self,
+        manifest_series_id: &str,
+        disc_ids: &[String],
+    ) -> String {
+        let canonical = canonical_series_save_id(manifest_series_id);
+        if let Some(game) = self.library.games.iter().find(|g| {
+            canonical_series_save_id(&g.logical_series_id) == canonical
+                || g.discs
+                    .iter()
+                    .any(|d| canonical_series_save_id(&d.disc_id) == canonical)
+        }) {
+            return game.logical_series_id.clone();
+        }
+        for disc_id in disc_ids {
+            let disc_canon = canonical_series_save_id(disc_id);
+            if let Some(game) = self.library.games.iter().find(|g| {
+                canonical_series_save_id(&g.logical_series_id) == disc_canon
+                    || g.discs
+                        .iter()
+                        .any(|d| canonical_series_save_id(&d.disc_id) == disc_canon)
+            }) {
+                return game.logical_series_id.clone();
+            }
+        }
+        canonical
+    }
+
+    fn resolve_target_series_for_native(&self, series_id: &str, disc_id: &str) -> String {
+        let canonical = canonical_series_save_id(series_id);
+        let disc_canon = canonical_series_save_id(disc_id);
+        if let Some(game) = self.library.games.iter().find(|g| {
+            let g_canon = canonical_series_save_id(&g.logical_series_id);
+            g_canon == canonical
+                || g_canon == disc_canon
+                || g.discs.iter().any(|d| {
+                    let d_canon = canonical_series_save_id(&d.disc_id);
+                    d_canon == canonical || d_canon == disc_canon
+                })
+        }) {
+            return game.logical_series_id.clone();
+        }
+        canonical
+    }
+
+    fn handle_dropped_save_bundle(&mut self, path: &Path) {
+        let manifest = match inspect_save_bundle(path) {
+            Ok(m) => m,
+            Err(err) => {
+                let msg = format!("Invalid save bundle {}: {err}", path.display());
+                self.status_message = msg.clone();
+                if self.save_manager_ui.open {
+                    self.save_manager_ui.set_error(msg);
+                }
+                return;
+            }
+        };
+        let target_sid =
+            self.resolve_target_series_for_bundle(&manifest.series_id, &manifest.disc_ids);
+        self.import_save_bundle_from_path(path, &target_sid, SaveImportMode::Merge);
+    }
+
+    fn handle_dropped_native_save_dir(&mut self, path: &Path) {
+        let entry = match inspect_native_save_dir(path) {
+            Ok(e) => e,
+            Err(err) => {
+                let msg = format!(
+                    "Could not inspect native save folder {}: {err}",
+                    path.display()
+                );
+                self.status_message = msg.clone();
+                if self.save_manager_ui.open {
+                    self.save_manager_ui.set_error(msg);
+                }
+                return;
+            }
+        };
+        let target_sid = self.resolve_target_series_for_native(&entry.series_id, &entry.disc_id);
+        self.import_native_save_from_path(path, Some(&target_sid), SaveImportMode::Merge);
+    }
+
+    fn export_save_bundle_dialog(&mut self, series_id: &str, include_settings: bool) {
+        let default_name = format!("{series_id}.ogwsave.zip");
+        let Some(out_path) = rfd::FileDialog::new()
+            .set_title("Export OpenGuyzware Save Bundle")
+            .set_file_name(&default_name)
+            .add_filter("OpenGuyzware Save Bundle", &["zip"])
+            .save_file()
+        else {
+            return;
+        };
+        let mgr = SaveManager::default_for_series(series_id);
+        let opts = SaveBundleExportOptions {
+            include_settings,
+            include_native_vault: true,
+        };
+        match export_save_bundle(series_id, &mgr, &out_path, &opts) {
+            Ok(res) => {
+                let msg = format!(
+                    "Exported {} file(s) ({} slot(s), {} native vault file(s)) to {}",
+                    res.file_count,
+                    res.slot_count,
+                    res.native_file_count,
+                    res.output_path.display()
+                );
+                self.status_message = msg.clone();
+                if self.save_manager_ui.open
+                    && self
+                        .save_manager_ui
+                        .series_id
+                        .eq_ignore_ascii_case(series_id)
+                {
+                    self.save_manager_ui.set_status(msg);
+                }
+                self.refresh_library_save_summaries();
+            }
+            Err(err) => {
+                let msg = format!("Save export failed: {err}");
+                self.status_message = msg.clone();
+                if self.save_manager_ui.open
+                    && self
+                        .save_manager_ui
+                        .series_id
+                        .eq_ignore_ascii_case(series_id)
+                {
+                    self.save_manager_ui.set_error(msg);
+                }
+            }
+        }
+    }
+
+    fn import_save_bundle_dialog(&mut self, series_id: &str, mode: SaveImportMode) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Import OpenGuyzware Save Bundle (.ogwsave.zip)")
+            .add_filter("OpenGuyzware Save Bundle", &["zip"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.import_save_bundle_from_path(&path, series_id, mode);
+    }
+
+    fn import_save_bundle_from_path(&mut self, path: &Path, series_id: &str, mode: SaveImportMode) {
+        let mgr = SaveManager::default_for_series(series_id);
+        let opts = SaveBundleImportOptions {
+            target_series_id: Some(series_id.to_string()),
+            mode,
+            import_settings: false,
+            import_native_vault: true,
+            dry_run: false,
+        };
+        match import_save_bundle(path, &mgr, &opts) {
+            Ok(res) => {
+                let backup_note = res
+                    .backup_dir
+                    .as_ref()
+                    .map(|b| format!(" (backup: {})", b.display()))
+                    .unwrap_or_default();
+                let mode_label = match mode {
+                    SaveImportMode::Merge => "Merged",
+                    SaveImportMode::Replace => "Replaced",
+                };
+                let msg = format!(
+                    "{mode_label} bundle for {}: {} slot(s), quicksave={}, system={}, {} native file(s){backup_note}",
+                    res.series_id,
+                    res.imported_slots.len(),
+                    if res.imported_quicksave { "yes" } else { "no" },
+                    if res.merged_system_save { "yes" } else { "no" },
+                    res.imported_native_files
+                );
+                self.status_message = msg.clone();
+                if self.save_manager_ui.open
+                    && self
+                        .save_manager_ui
+                        .series_id
+                        .eq_ignore_ascii_case(&res.series_id)
+                {
+                    self.save_manager_ui.refresh();
+                    self.save_manager_ui.set_status(msg);
+                }
+                self.refresh_library_save_summaries();
+            }
+            Err(err) => {
+                let msg = format!("Save bundle import failed: {err}");
+                self.status_message = msg.clone();
+                if self.save_manager_ui.open
+                    && self
+                        .save_manager_ui
+                        .series_id
+                        .eq_ignore_ascii_case(series_id)
+                {
+                    self.save_manager_ui.set_error(msg);
+                }
+            }
+        }
+    }
+
+    fn import_native_folder_dialog(
+        &mut self,
+        target_series_id: Option<&str>,
+        mode: SaveImportMode,
+    ) {
+        let Some(dir) = rfd::FileDialog::new()
+            .set_title("Import Native Emulator Save Folder (SAVEDATA)")
+            .pick_folder()
+        else {
+            return;
+        };
+        self.import_native_save_from_path(&dir, target_series_id, mode);
+    }
+
+    fn import_native_save_from_path(
+        &mut self,
+        dir: &Path,
+        target_series_id: Option<&str>,
+        mode: SaveImportMode,
+    ) {
+        let resolved_sid = match target_series_id {
+            Some(sid) => sid.to_string(),
+            None => match inspect_native_save_dir(dir) {
+                Ok(entry) => {
+                    self.resolve_target_series_for_native(&entry.series_id, &entry.disc_id)
+                }
+                Err(err) => {
+                    let msg = format!("Native save import failed: {err}");
+                    self.status_message = msg.clone();
+                    if self.save_manager_ui.open {
+                        self.save_manager_ui.set_error(msg);
+                    }
+                    return;
+                }
+            },
+        };
+        let mgr = SaveManager::default_for_series(&resolved_sid);
+        let opts = NativeImportOptions {
+            target_series_id: Some(resolved_sid.clone()),
+            mode,
+            dry_run: false,
+        };
+        match import_native_save_dir(dir, &mgr, &opts) {
+            Ok(res) => {
+                let backup_note = res
+                    .backup_dir
+                    .as_ref()
+                    .map(|b| format!("; backup: {}", b.display()))
+                    .unwrap_or_default();
+                let mut msg = format!(
+                    "Imported {} save {} for {} ({}, {}{backup_note})",
+                    res.entry.platform.emulator_name(),
+                    res.entry.folder_name,
+                    res.series_id,
+                    res.entry.encryption.label(),
+                    res.entry.adapter_fidelity.label()
+                );
+                if !res.converted_slots.is_empty() || res.merged_system_save {
+                    msg.push_str(&format!(
+                        " — converted {} slot(s), system={}",
+                        res.converted_slots.len(),
+                        if res.merged_system_save { "yes" } else { "no" }
+                    ));
+                }
+                if let Some(first_warn) = res.warnings.first() {
+                    msg.push_str(&format!(" • Note: {first_warn}"));
+                }
+                self.status_message = msg.clone();
+                if self.save_manager_ui.open
+                    && self
+                        .save_manager_ui
+                        .series_id
+                        .eq_ignore_ascii_case(&res.series_id)
+                {
+                    self.save_manager_ui.refresh();
+                    self.save_manager_ui.set_status(msg);
+                }
+                self.refresh_library_save_summaries();
+            }
+            Err(err) => {
+                let msg = format!("Native save import failed: {err}");
+                self.status_message = msg.clone();
+                if self.save_manager_ui.open
+                    && self
+                        .save_manager_ui
+                        .series_id
+                        .eq_ignore_ascii_case(&resolved_sid)
+                {
+                    self.save_manager_ui.set_error(msg);
+                }
+            }
+        }
+    }
+
+    fn has_detected_emulator_savedata(platform: NativeSavePlatform) -> bool {
+        match platform {
+            NativeSavePlatform::Psp => detect_ppsspp_memstick_dirs()
+                .into_iter()
+                .map(|d| ppsspp_savedata_dir(&d))
+                .any(|p| p.is_dir()),
+            NativeSavePlatform::Ps3 => detect_rpcs3_data_dirs()
+                .into_iter()
+                .any(|d| !rpcs3_savedata_roots(&d).is_empty()),
+            NativeSavePlatform::Vita => detect_vita3k_fs_roots()
+                .into_iter()
+                .any(|d| !vita3k_savedata_roots(&d).is_empty()),
+        }
+    }
+
+    fn push_vault_to_emulator_action(
+        &mut self,
+        series_id: &str,
+        platform: NativeSavePlatform,
+        folder_name: &str,
+    ) {
+        let dest_override = if Self::has_detected_emulator_savedata(platform) {
+            None
+        } else {
+            let Some(chosen) = rfd::FileDialog::new()
+                .set_title(format!(
+                    "Choose {} SAVEDATA Folder",
+                    platform.emulator_name()
+                ))
+                .pick_folder()
+            else {
+                self.save_manager_ui
+                    .set_status("Emulator push cancelled — no destination folder selected.");
+                return;
+            };
+            Some(chosen)
+        };
+        let mgr = SaveManager::default_for_series(series_id);
+        match push_native_save_to_emulator(
+            &mgr,
+            platform,
+            dest_override.as_deref(),
+            Some(folder_name),
+            false,
+        ) {
+            Ok(res) => {
+                let backup_note = if res.backup_dirs.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (backed up {} existing folder(s))", res.backup_dirs.len())
+                };
+                let msg = format!(
+                    "Pushed {folder_name} to {} ({}){backup_note}",
+                    res.platform.emulator_name(),
+                    res.destination_root.display()
+                );
+                self.status_message = msg.clone();
+                if self.save_manager_ui.open
+                    && self
+                        .save_manager_ui
+                        .series_id
+                        .eq_ignore_ascii_case(series_id)
+                {
+                    self.save_manager_ui.refresh();
+                    self.save_manager_ui.set_status(msg);
+                }
+                self.refresh_library_save_summaries();
+            }
+            Err(err) => {
+                let msg = format!("Push to {} failed: {err}", platform.emulator_name());
+                self.status_message = msg.clone();
+                if self.save_manager_ui.open
+                    && self
+                        .save_manager_ui
+                        .series_id
+                        .eq_ignore_ascii_case(series_id)
+                {
+                    self.save_manager_ui.set_error(msg);
                 }
             }
         }
@@ -1616,6 +2087,10 @@ impl ApplicationHandler for DesktopApp {
                             self.patch_ui.pending_picker = None;
                             self.patch_ui.credits_modal = None;
                             self.patch_ui.notice_modal = None;
+                        }
+                    } else if self.mode == AppMode::Library && self.save_manager_ui.open {
+                        if code == KeyCode::Escape && !key_ev.repeat {
+                            self.save_manager_ui.close();
                         }
                     } else if self.mode == AppMode::Library && !egui_wants_kb {
                         self.handle_library_key(code);

@@ -5,6 +5,7 @@ mod inspect_cmd;
 mod library_cmd;
 mod patch_cmd;
 mod review_cmd;
+mod save_cmd;
 mod texture_cmd;
 mod translation_cmd;
 mod verify_assets_cmd;
@@ -217,6 +218,11 @@ enum Commands {
         #[arg(long = "series")]
         series: Option<String>,
     },
+    /// Manage local OpenGuyzware saves, portable .ogwsave.zip bundles, and native emulator saves
+    Save {
+        #[command(subcommand)]
+        action: save_cmd::SaveCommands,
+    },
     /// Scan a directory of .iso / extracted UMD dumps, extract ICON0.PNG/PIC1.PNG cover art, and verify auto multi-disc pairing
     ScanLibrary {
         /// Directory (or single .iso / UMD folder) to scan
@@ -371,6 +377,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             out_dir,
             series,
         } => cmd_install_patch(patch, discs, out_dir, series).map(|()| ExitCode::SUCCESS),
+        Commands::Save { action } => save_cmd::cmd_save(action),
         Commands::ScanLibrary { dir, out_dir } => {
             cmd_scan_library(dir, out_dir).map(|()| ExitCode::SUCCESS)
         }

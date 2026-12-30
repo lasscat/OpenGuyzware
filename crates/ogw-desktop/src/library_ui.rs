@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use egui::{Color32, RichText, TextureId, Vec2};
-use ogw_engine::{format_saved_timestamp, GameLibrary, GameLibraryEntry};
+use ogw_engine::{format_saved_timestamp, GameLibrary, GameLibraryEntry, SeriesSaveSummary};
 use ogw_gfx::decode_png_rgba;
 use ogw_vfs::{EngineGeneration, PortraitBackend};
 
@@ -241,7 +241,55 @@ pub enum LibraryAction {
     RemoveOverrideDir(String, usize),
     PickCustomFont(String),
     ClearCustomFont(String),
+    ExportSaveBundle(String),
+    ImportSaveBundle(String),
+    ImportNativeSaveFolder(String),
+    OpenSaveManager(String),
     RemoveGame(String),
+}
+
+/// Formats a concise one-line save summary for the Game Library inspector pane.
+pub fn format_save_summary_label(summary: Option<&SeriesSaveSummary>) -> String {
+    let Some(s) = summary else {
+        return "No saves yet".to_string();
+    };
+    let mut parts = Vec::new();
+    if s.slot_count > 0 {
+        let noun = if s.slot_count == 1 { "slot" } else { "slots" };
+        parts.push(format!("{} {noun}", s.slot_count));
+    }
+    if s.has_quicksave {
+        parts.push("Q.Save".to_string());
+    }
+    if s.unlocked_cg_count > 0 {
+        let noun = if s.unlocked_cg_count == 1 {
+            "CG"
+        } else {
+            "CGs"
+        };
+        parts.push(format!("{} {noun}", s.unlocked_cg_count));
+    }
+    if s.cleared_ending_count > 0 {
+        let noun = if s.cleared_ending_count == 1 {
+            "ending"
+        } else {
+            "endings"
+        };
+        parts.push(format!("{} {noun}", s.cleared_ending_count));
+    }
+    if s.native_vault_count > 0 {
+        parts.push(format!("{} native vault", s.native_vault_count));
+    }
+    if parts.is_empty() {
+        if s.has_system_save {
+            if s.read_message_count > 0 {
+                return format!("{} read line(s)", s.read_message_count);
+            }
+            return "System save".to_string();
+        }
+        return "No saves yet".to_string();
+    }
+    parts.join(" • ")
 }
 
 /// Renders the native Game Library Launcher (`egui` + `wgpu` cover art textures) and returns
@@ -256,6 +304,7 @@ pub fn render_library_ui<F>(
     sort_order: &mut LibrarySortOrder,
     grid_cols_out: &mut usize,
     saved_series_ids: &HashSet<String>,
+    save_summaries: &HashMap<String, SeriesSaveSummary>,
     status_message: &str,
     covers: &mut LibraryCoverTextures,
     mut upload_rgba: F,
@@ -375,7 +424,7 @@ where
             ui.label(RichText::new(status_message).weak());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    RichText::new("Drag & drop .iso or community language patch (.zip/.xdelta/.ppf/.bps) anywhere • Enter: launch")
+                    RichText::new("Drag & drop .iso, .ogwsave.zip, SAVEDATA folder, or community patch (.zip/.xdelta/.ppf/.bps) anywhere • Enter: launch")
                         .weak()
                         .size(11.0),
                 );
@@ -387,6 +436,7 @@ where
     if let Some(sel_id) = selected_series_id.clone() {
         if let Some(game) = library.find_game(&sel_id) {
             let has_save = saved_series_ids.contains(&game.logical_series_id);
+            let save_summary = save_summaries.get(&game.logical_series_id);
             egui::SidePanel::right("library_inspector")
                 .default_width(340.0)
                 .min_width(290.0)
@@ -396,6 +446,7 @@ where
                             ui,
                             game,
                             has_save,
+                            save_summary,
                             covers,
                             &mut upload_rgba,
                             &mut action,
@@ -702,6 +753,7 @@ fn render_selected_game_inspector<F>(
     ui: &mut egui::Ui,
     game: &GameLibraryEntry,
     has_save: bool,
+    save_summary: Option<&SeriesSaveSummary>,
     covers: &mut LibraryCoverTextures,
     upload_rgba: &mut F,
     action: &mut Option<LibraryAction>,
@@ -968,6 +1020,60 @@ fn render_selected_game_inspector<F>(
     });
 
     ui.separator();
+    ui.label(RichText::new("Saves & Backups").strong());
+    let summary_label = format_save_summary_label(save_summary);
+    let has_exportable = save_summary.is_some_and(|s| {
+        s.slot_count > 0 || s.has_quicksave || s.has_system_save || s.native_vault_count > 0
+    });
+    if has_exportable {
+        ui.label(
+            RichText::new(summary_label)
+                .size(11.5)
+                .color(Color32::from_rgb(168, 224, 255)),
+        );
+    } else {
+        ui.label(RichText::new(summary_label).weak().size(11.5));
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(has_exportable, egui::Button::new("Export .ogwsave.zip…"))
+            .on_hover_text("Export saves, thumbnails, system progress, and native vault to a portable bundle")
+            .on_disabled_hover_text("No saves or vaulted native folders exist for this title yet")
+            .clicked()
+        {
+            *action = Some(LibraryAction::ExportSaveBundle(sid.clone()));
+        }
+        if ui
+            .button("Import Save…")
+            .on_hover_text("Import a .ogwsave.zip bundle (merges safely after backing up existing saves)")
+            .clicked()
+        {
+            *action = Some(LibraryAction::ImportSaveBundle(sid.clone()));
+        }
+        if ui
+            .button("Import Folder…")
+            .on_hover_text("Import a native PPSSPP, RPCS3, or Vita3K SAVEDATA folder")
+            .clicked()
+        {
+            *action = Some(LibraryAction::ImportNativeSaveFolder(sid.clone()));
+        }
+        if ui
+            .button("Emulator Saves…")
+            .on_hover_text("Scan PPSSPP/RPCS3/Vita3K saves, inspect encryption/fidelity, import, or push vaulted saves back")
+            .clicked()
+        {
+            *action = Some(LibraryAction::OpenSaveManager(sid.clone()));
+        }
+    });
+    ui.label(
+        RichText::new(
+            "Tip: Drag & drop .ogwsave.zip bundles or SAVEDATA folders onto this window.",
+        )
+        .weak()
+        .size(10.5),
+    );
+
+    ui.separator();
     if ui
         .button(RichText::new("Remove from Library").color(Color32::from_rgb(255, 145, 145)))
         .clicked()
@@ -1158,5 +1264,50 @@ mod tests {
         );
         assert_eq!(move_library_selection(&ids, None, 1).as_deref(), Some("B"));
         assert_eq!(move_library_selection(&[], Some("A"), 1), None);
+    }
+
+    #[test]
+    fn formats_save_summary_label_concisely() {
+        assert_eq!(format_save_summary_label(None), "No saves yet");
+        assert_eq!(
+            format_save_summary_label(Some(&SeriesSaveSummary::default())),
+            "No saves yet"
+        );
+
+        let full = SeriesSaveSummary {
+            slot_count: 3,
+            has_quicksave: true,
+            has_system_save: true,
+            unlocked_cg_count: 14,
+            cleared_ending_count: 2,
+            native_vault_count: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_save_summary_label(Some(&full)),
+            "3 slots • Q.Save • 14 CGs • 2 endings • 1 native vault"
+        );
+
+        let single = SeriesSaveSummary {
+            slot_count: 1,
+            has_system_save: true,
+            unlocked_cg_count: 1,
+            cleared_ending_count: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_save_summary_label(Some(&single)),
+            "1 slot • 1 CG • 1 ending"
+        );
+
+        let sys_only = SeriesSaveSummary {
+            has_system_save: true,
+            read_message_count: 42,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_save_summary_label(Some(&sys_only)),
+            "42 read line(s)"
+        );
     }
 }

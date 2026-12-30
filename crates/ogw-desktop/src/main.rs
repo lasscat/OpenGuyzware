@@ -12,6 +12,7 @@ mod patch_ui;
 mod pmf_player;
 mod renderer;
 mod reports_ui;
+mod save_manager_ui;
 mod vn_mode;
 mod vn_player;
 
