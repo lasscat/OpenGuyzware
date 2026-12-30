@@ -12,13 +12,27 @@ use crate::save::OreimoDocumentKind;
 use crate::save::OreimoDocumentPopup;
 use crate::save::TownMapPin;
 use ogw_motionportrait::MpEmotionLevel;
+use ogw_script::BtdTopicTable;
+use ogw_script::IrOp;
+use ogw_script::IrScript;
 use ogw_script::LayerImageCmd;
 use ogw_script::LayerSlot;
 use ogw_script::ObjOperands;
+use ogw_script::ObjV1Script;
 use ogw_script::TopicMenuOption;
 use ogw_script::VoicePackEntry;
 use ogw_vfs::format_disc_id;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+/// Cached disc-level Gen 1.0 parent script graph built lazily from `data/mp/*.btd` topic tables
+/// and `0x18 JMP_SCRIPT` edges so direct jumps into continuation or S.O.S. topic scripts can
+/// seed their caller's active background without hardcoded filenames.
+#[derive(Debug, Default)]
+pub(super) struct Gen10ParentIndex {
+    btd_topic_parents: HashMap<String, Vec<String>>,
+    jump_parents: HashMap<String, Vec<(String, usize)>>,
+}
 
 impl SceneHost {
     pub(super) fn handle_gen10_game_command(
@@ -33,42 +47,7 @@ impl SceneHost {
                 if name.is_empty() {
                     return true;
                 }
-                match self.assets.resolve_loose_gim(&mut self.vfs, name) {
-                    Ok(Some(asset)) => {
-                        let is_cg = name.to_ascii_lowercase().starts_with("cg");
-                        if is_cg {
-                            self.state.stats.cg_resolved += 1;
-                            self.state.unlocked_cgs.insert(format!(
-                                "{}:{}",
-                                format_disc_id(&self.disc_id),
-                                name.to_ascii_lowercase()
-                            ));
-                        } else {
-                            self.state.stats.bg_resolved += 1;
-                        }
-                        let slot = if is_cg {
-                            LayerSlot::EventCg
-                        } else {
-                            LayerSlot::Background
-                        };
-                        let cmd = LayerImageCmd {
-                            layer: slot,
-                            image_id: 0,
-                            alpha_from: 255,
-                            alpha_to: 255,
-                            duration_ms: 0,
-                            mode: 0,
-                            scale_pct: 100,
-                        };
-                        self.state
-                            .layers
-                            .insert(slot, VisualLayerState::from_cmd(&cmd, Some(asset)));
-                    }
-                    Ok(None) => self.missing(Category::Asset, format!("BG {name} not found")),
-                    Err(err) => {
-                        self.resolution_error(Category::Asset, format!("Gen 1.0 BG {name}: {err}"))
-                    }
-                }
+                self.load_gen10_bg_layer(name, true);
             }
             // 0x37 BG_HIDE
             (0x37, _) => {
@@ -132,11 +111,23 @@ impl SceneHost {
                     self.missing(Category::Portrait, format!("BustUp {tag} not found"));
                 }
             }
-            // 0x33 CHARA_HIDE
+            // 0x33 CHARA_HIDE: bytecode form packs `[sub, chara_id, ...]`
             (0x33, ObjOperands::FixedI32(args)) => {
-                let slot = args.first().copied().unwrap_or(0).clamp(0, 15) as u16;
+                let chara_id = if args.len() >= 2 {
+                    args[1]
+                } else {
+                    args.first().copied().unwrap_or(0)
+                };
+                let slot = chara_id.clamp(0, 15) as u16;
                 if let Some(p) = self.state.portraits.get_mut(&slot) {
                     p.hide();
+                }
+                if let Some(ch) = yakusoku_chara_id_to_mp_name(chara_id) {
+                    if let Some(ref mut mp) = self.state.motion_portrait {
+                        if mp.bundle_name.to_ascii_lowercase().contains(ch) {
+                            mp.instance.visible = false;
+                        }
+                    }
                 }
             }
             // 0x5e BGM_CMD: sub=0 play `sound/bgm/<name>.adx`, sub=1 stop
@@ -260,15 +251,7 @@ impl SceneHost {
                 self.state.stats.mp_commands_handled += 1;
                 let preset = args.first().copied().unwrap_or(0).max(0) as usize;
                 if self.state.motion_portrait.is_none() {
-                    let ch = self
-                        .state
-                        .sos_state
-                        .active_character
-                        .clone()
-                        .unwrap_or_else(|| {
-                            let stem = self.current_script_stem.as_deref().unwrap_or("");
-                            infer_yakusoku_mp_char(stem).to_string()
-                        });
+                    let ch = self.resolve_yakusoku_mp_character();
                     self.load_mp_v1_actor(&ch);
                 }
                 if let Some(ref mut mp) = self.state.motion_portrait {
@@ -280,15 +263,7 @@ impl SceneHost {
                 let yaw = (args.first().copied().unwrap_or(0) as f32 * 0.05).clamp(-1.0, 1.0);
                 let pitch = (args.get(1).copied().unwrap_or(0) as f32 * 0.05).clamp(-1.0, 1.0);
                 if self.state.motion_portrait.is_none() {
-                    let ch = self
-                        .state
-                        .sos_state
-                        .active_character
-                        .clone()
-                        .unwrap_or_else(|| {
-                            let stem = self.current_script_stem.as_deref().unwrap_or("");
-                            infer_yakusoku_mp_char(stem).to_string()
-                        });
+                    let ch = self.resolve_yakusoku_mp_character();
                     self.load_mp_v1_actor(&ch);
                 }
                 if let Some(ref mut mp) = self.state.motion_portrait {
@@ -309,29 +284,24 @@ impl SceneHost {
                     self.state.sos_state.tension = val.clamp(0, 100);
                 }
             }
-            // 0x20 SOS_TALK: launch or close Gen 1.0 S.O.S. conversation backed by `data/mp/<stem>.btd`.
-            // In retail `OBJ\0` bytecode, `0x20` takes a 16-bit mode operand (`1` = enter S.O.S. using
-            // `<current_script_stem_without_s_>.btd`, `0` = exit S.O.S.); named-tag overrides are also supported.
+            // 0x20 SOS_TALK: launch Gen 1.0 S.O.S. conversation backed by `data/mp/<stem>.btd`.
+            // In retail `OBJ\0` bytecode, `0x20` takes a 0-based conversation ID (`0..=24` for the
+            // 25 retail BTD tables; `0x17 RETURN_SOS` exits S.O.S. mode).
             (0x20, ObjOperands::NamedStringArgs { tag, .. }) => {
                 self.launch_gen10_sos_talk(tag.trim());
             }
-            (0x20, ObjOperands::FixedI32(args)) => {
-                let mode = args.first().copied().unwrap_or(1);
-                if mode == 0 {
-                    self.state.sos_state.active = false;
-                } else {
-                    let derived = self
-                        .current_script_stem
-                        .as_deref()
-                        .map(|s| {
-                            s.strip_prefix("s_")
-                                .or_else(|| s.strip_prefix("S_"))
-                                .unwrap_or(s)
-                                .to_string()
-                        })
-                        .unwrap_or_default();
-                    self.launch_gen10_sos_talk(&derived);
-                }
+            (0x20, ObjOperands::FixedI32(_)) => {
+                let derived = self
+                    .current_script_stem
+                    .as_deref()
+                    .map(|s| {
+                        s.strip_prefix("s_")
+                            .or_else(|| s.strip_prefix("S_"))
+                            .unwrap_or(s)
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                self.launch_gen10_sos_talk(&derived);
             }
             // 0x21 LOAD_MAP: School Festival map event table (`data/map/map*.bin`)
             (0x21, ObjOperands::NamedStringArgs { tag, .. }) => {
@@ -533,6 +503,195 @@ impl SceneHost {
             _ => return false,
         }
         true
+    }
+
+    fn resolve_yakusoku_mp_character(&self) -> String {
+        self.state
+            .sos_state
+            .active_character
+            .clone()
+            .or_else(|| {
+                let stem = self.current_script_stem.as_deref().unwrap_or("");
+                infer_yakusoku_mp_char_strict(stem).map(str::to_string)
+            })
+            .unwrap_or_else(|| "haruhi".to_string())
+    }
+
+    fn load_gen10_bg_layer(&mut self, name: &str, record_stats_and_unlock: bool) {
+        match self.assets.resolve_loose_gim(&mut self.vfs, name) {
+            Ok(Some(asset)) => {
+                let is_cg = name.to_ascii_lowercase().starts_with("cg");
+                if record_stats_and_unlock {
+                    if is_cg {
+                        self.state.stats.cg_resolved += 1;
+                        self.state.unlocked_cgs.insert(format!(
+                            "{}:{}",
+                            format_disc_id(&self.disc_id),
+                            name.to_ascii_lowercase()
+                        ));
+                    } else {
+                        self.state.stats.bg_resolved += 1;
+                    }
+                }
+                let slot = if is_cg {
+                    LayerSlot::EventCg
+                } else {
+                    LayerSlot::Background
+                };
+                let cmd = LayerImageCmd {
+                    layer: slot,
+                    image_id: 0,
+                    alpha_from: 255,
+                    alpha_to: 255,
+                    duration_ms: 0,
+                    mode: 0,
+                    scale_pct: 100,
+                };
+                self.state
+                    .layers
+                    .insert(slot, VisualLayerState::from_cmd(&cmd, Some(asset)));
+            }
+            Ok(None) => self.missing(Category::Asset, format!("BG {name} not found")),
+            Err(err) => self.resolution_error(Category::Asset, format!("Gen 1.0 BG {name}: {err}")),
+        }
+    }
+
+    /// Seeds the caller script's active background when jumping directly into a Gen 1.0
+    /// continuation or S.O.S. topic script that displays dialogue before its own `0x36 BG_SHOW`.
+    pub(super) fn seed_gen10_inherited_bg(&mut self, script_id: usize) {
+        let Some(ir) = self.ir_cache.get(&script_id) else {
+            return;
+        };
+        if !script_needs_inherited_bg(ir) {
+            return;
+        }
+        let Some(target_stem) = self
+            .resolved_scripts
+            .get(script_id)
+            .map(|r| normalize_script_stem(&r.stem))
+        else {
+            return;
+        };
+        if self.gen10_parent_index.is_none() {
+            self.gen10_parent_index = Some(self.build_gen10_parent_index());
+        }
+        let mut visited = HashSet::new();
+        if let Some(bg_tag) = self.resolve_gen10_inherited_bg(&target_stem, 0, &mut visited) {
+            self.load_gen10_bg_layer(&bg_tag, false);
+        }
+    }
+
+    fn build_gen10_parent_index(&mut self) -> Gen10ParentIndex {
+        let mut index = Gen10ParentIndex::default();
+        let script_by_stem: HashMap<String, usize> = self
+            .resolved_scripts
+            .iter()
+            .map(|r| (normalize_script_stem(&r.stem), r.script_id))
+            .collect();
+
+        for (btd_stem, rel_path) in self.assets.loose_btd_paths() {
+            let parent_stem = format!("s_{btd_stem}");
+            if !script_by_stem.contains_key(&parent_stem) {
+                continue;
+            }
+            let Ok(raw) = self.vfs.read_virtual(&rel_path) else {
+                continue;
+            };
+            let Ok(table) = BtdTopicTable::parse(&raw) else {
+                continue;
+            };
+            for grp in table.groups {
+                for ch in grp.choices {
+                    let tgt = normalize_script_stem(&ch.target_script);
+                    if tgt.is_empty() || tgt == parent_stem {
+                        continue;
+                    }
+                    let parents = index.btd_topic_parents.entry(tgt).or_default();
+                    if !parents.contains(&parent_stem) {
+                        parents.push(parent_stem.clone());
+                    }
+                }
+            }
+        }
+
+        let script_count = self.resolved_scripts.len();
+        for sid in 0..script_count {
+            let src_stem = normalize_script_stem(&self.resolved_scripts[sid].stem);
+            let Ok(obj) = self.parse_obj_v1(sid) else {
+                continue;
+            };
+            for (insn_idx, insn) in obj.instructions.iter().enumerate() {
+                if insn.opcode == 0x18 {
+                    if let Some(ref tgt_name) = insn.text {
+                        let tgt = normalize_script_stem(tgt_name);
+                        if !tgt.is_empty() && tgt != src_stem {
+                            index
+                                .jump_parents
+                                .entry(tgt)
+                                .or_default()
+                                .push((src_stem.clone(), insn_idx));
+                        }
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    fn resolve_gen10_inherited_bg(
+        &mut self,
+        target_stem: &str,
+        depth: usize,
+        visited: &mut HashSet<String>,
+    ) -> Option<String> {
+        const MAX_DEPTH: usize = 3;
+        if depth >= MAX_DEPTH || !visited.insert(target_stem.to_string()) {
+            return None;
+        }
+        let (btd_parents, jump_parents) = {
+            let idx = self.gen10_parent_index.as_ref()?;
+            (
+                idx.btd_topic_parents
+                    .get(target_stem)
+                    .cloned()
+                    .unwrap_or_default(),
+                idx.jump_parents
+                    .get(target_stem)
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        };
+
+        for parent_stem in &btd_parents {
+            if let Some(sid) = self.find_script_flexible(parent_stem) {
+                if let Ok(obj) = self.parse_obj_v1(sid) {
+                    let Some(sos_idx) = obj.instructions.iter().position(|i| i.opcode == 0x20)
+                    else {
+                        continue;
+                    };
+                    if let Some(bg) = active_bg_before_index(&obj, sos_idx) {
+                        return Some(bg);
+                    }
+                }
+            }
+            if let Some(bg) = self.resolve_gen10_inherited_bg(parent_stem, depth + 1, visited) {
+                return Some(bg);
+            }
+        }
+
+        for (parent_stem, jmp_idx) in &jump_parents {
+            if let Some(sid) = self.find_script_flexible(parent_stem) {
+                if let Ok(obj) = self.parse_obj_v1(sid) {
+                    if let Some(bg) = active_bg_before_index(&obj, *jmp_idx) {
+                        return Some(bg);
+                    }
+                }
+            }
+            if let Some(bg) = self.resolve_gen10_inherited_bg(parent_stem, depth + 1, visited) {
+                return Some(bg);
+            }
+        }
+        None
     }
 
     fn launch_gen10_sos_talk(&mut self, btd_name: &str) {
@@ -929,19 +1088,215 @@ fn yakusoku_chara_id_to_mp_name(id: i32) -> Option<&'static str> {
     }
 }
 
-fn infer_yakusoku_mp_char(btd_name: &str) -> &'static str {
-    let low = btd_name.to_ascii_lowercase();
+pub(super) fn infer_yakusoku_mp_char_strict(stem: &str) -> Option<&'static str> {
+    let low = stem.trim().to_ascii_lowercase();
     if low.contains("mik") {
-        "mikuru"
+        Some("mikuru")
     } else if low.contains("nag") || low.contains("yuk") {
-        "nagato"
+        Some("nagato")
     } else if low.contains("koi") {
-        "koizumi"
+        Some("koizumi")
     } else if low.contains("tur") || low.contains("tsu") {
-        "turuya"
-    } else if low.contains("sha") {
-        "shamisen"
+        Some("turuya")
+    } else if low.contains("sha") || low.contains("shm") {
+        Some("shamisen")
+    } else if low.contains("har") {
+        Some("haruhi")
     } else {
-        "haruhi"
+        None
     }
+}
+
+fn infer_yakusoku_mp_char(btd_name: &str) -> &'static str {
+    infer_yakusoku_mp_char_strict(btd_name).unwrap_or("haruhi")
+}
+
+fn normalize_script_stem(name: &str) -> String {
+    let low = name.trim().to_ascii_lowercase();
+    low.strip_suffix(".dat").unwrap_or(&low).to_string()
+}
+
+/// Returns `true` if `ir` has at least one reachable entry path that presents dialogue
+/// (`IrOp::ShowDialogue`) before displaying a background (`0x36 BG_SHOW`) or after clearing it
+/// with a matching `0x37 BG_HIDE`.
+pub(super) fn script_needs_inherited_bg(ir: &IrScript) -> bool {
+    const MAX_VISITS: usize = 512;
+    const MAX_CALL_DEPTH: usize = 4;
+
+    let mut stack: Vec<(usize, Vec<usize>, Option<String>)> = vec![(0, Vec::new(), None)];
+    let mut visited: HashSet<(usize, Vec<usize>, Option<String>)> = HashSet::new();
+
+    while let Some((mut pc, mut call_stack, mut active_bg)) = stack.pop() {
+        while let Some(insn) = ir.instructions.get(pc) {
+            if visited.len() >= MAX_VISITS {
+                return false;
+            }
+            let state_key = (pc, call_stack.clone(), active_bg.clone());
+            if !visited.insert(state_key) {
+                break;
+            }
+            match &insn.op {
+                IrOp::GameCommand {
+                    opcode: 0x36,
+                    operands: ObjOperands::NamedStringArgs { tag, .. },
+                    ..
+                } => {
+                    let clean = tag.trim();
+                    if !clean.is_empty() {
+                        active_bg = Some(clean.to_ascii_lowercase());
+                    }
+                    pc += 1;
+                }
+                IrOp::GameCommand {
+                    opcode: 0x37,
+                    operands: ObjOperands::NamedStringArgs { tag, .. },
+                    ..
+                } => {
+                    let clean = tag.trim();
+                    if clean.is_empty()
+                        || active_bg
+                            .as_deref()
+                            .is_some_and(|bg| bg.eq_ignore_ascii_case(clean))
+                    {
+                        active_bg = None;
+                    }
+                    pc += 1;
+                }
+                IrOp::ShowDialogue { .. } => {
+                    if active_bg.is_none() {
+                        return true;
+                    }
+                    break;
+                }
+                IrOp::Jump { target_insn } => {
+                    pc = *target_insn;
+                }
+                IrOp::CallLocal { target_insn } => {
+                    if call_stack.len() < MAX_CALL_DEPTH {
+                        call_stack.push(pc + 1);
+                        pc = *target_insn;
+                    } else {
+                        pc += 1;
+                    }
+                }
+                IrOp::RetLocal => {
+                    if let Some(ret_pc) = call_stack.pop() {
+                        pc = ret_pc;
+                    } else {
+                        break;
+                    }
+                }
+                IrOp::BranchIf { target_insn, .. } => {
+                    stack.push((*target_insn, call_stack.clone(), active_bg.clone()));
+                    pc += 1;
+                }
+                IrOp::Choice { options, .. } => {
+                    if options.is_empty() {
+                        pc += 1;
+                    } else {
+                        for opt in options {
+                            stack.push((
+                                opt.target_insn as usize,
+                                call_stack.clone(),
+                                active_bg.clone(),
+                            ));
+                        }
+                        break;
+                    }
+                }
+                IrOp::Return | IrOp::JumpScript { .. } | IrOp::JumpScriptByName { .. } => break,
+                _ => {
+                    pc += 1;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Walks `obj` control flow from instruction 0 and returns the active `0x36 BG_SHOW` tag
+/// carried along a reachable path into `limit_idx`, ignoring dead/terminated branches
+/// (`0x00 END`, `0x16 END_SCENE`, `0x31 RETURN_TITLE`, and other `0x18 JMP_SCRIPT` exits)
+/// and clearing on empty or tag-matching `0x37 BG_HIDE`.
+pub(super) fn active_bg_before_index(obj: &ObjV1Script, limit_idx: usize) -> Option<String> {
+    const MAX_VISITS: usize = 4096;
+
+    let mut stack: Vec<(usize, Option<String>)> = vec![(0, None)];
+    let mut visited: HashSet<(usize, Option<String>)> = HashSet::new();
+
+    while let Some((mut pc, mut active_bg)) = stack.pop() {
+        while let Some(insn) = obj.instructions.get(pc) {
+            if pc == limit_idx {
+                if active_bg.is_some() {
+                    return active_bg;
+                }
+                break;
+            }
+            if visited.len() >= MAX_VISITS {
+                return None;
+            }
+            if !visited.insert((pc, active_bg.clone())) {
+                break;
+            }
+            match insn.opcode {
+                0x36 => {
+                    if let Some(ref tag) = insn.text {
+                        let clean = tag.trim();
+                        if !clean.is_empty() {
+                            active_bg = Some(clean.to_string());
+                        }
+                    }
+                    pc += 1;
+                }
+                0x37 => {
+                    let clean = insn.text.as_deref().map(str::trim).unwrap_or("");
+                    if clean.is_empty()
+                        || active_bg
+                            .as_deref()
+                            .is_some_and(|bg| bg.eq_ignore_ascii_case(clean))
+                    {
+                        active_bg = None;
+                    }
+                    pc += 1;
+                }
+                0x13 => {
+                    if let Some(tgt) = insn.target_index {
+                        pc = tgt;
+                    } else {
+                        break;
+                    }
+                }
+                0x12 | 0x1e => {
+                    if let Some(tgt) = insn.target_index {
+                        stack.push((tgt, active_bg.clone()));
+                    }
+                    pc += 1;
+                }
+                0x1c => {
+                    let mut k = pc + 1;
+                    let mut had_option = false;
+                    while let Some(next) = obj.instructions.get(k) {
+                        if next.opcode == 0x11 {
+                            had_option = true;
+                            if let Some(tgt) = next.target_index {
+                                stack.push((tgt, active_bg.clone()));
+                            }
+                            k += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if had_option {
+                        break;
+                    }
+                    pc = k;
+                }
+                0x00 | 0x16 | 0x18 | 0x31 => break,
+                _ => {
+                    pc += 1;
+                }
+            }
+        }
+    }
+    None
 }

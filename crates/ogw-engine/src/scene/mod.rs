@@ -15,7 +15,8 @@ pub mod toradora_map;
 mod tests;
 
 pub(crate) use camera_fx::{
-    background_layer_slots, foreground_layer_slots, layer_renders_behind_portraits, layer_source_uv,
+    background_layer_slots, foreground_layer_slots, layer_renders_behind_portraits,
+    layer_source_uv, layer_source_uv_for_generation,
 };
 pub use camera_fx::{
     decode_fade_rgb, CameraState, ColorGradingState, SceneTransitionState, ScreenOverlayState,
@@ -344,6 +345,7 @@ pub struct SceneHost {
     toradora_disabled_events: HashSet<String>,
     toradora_spawn_override: Option<(String, i32, i32)>,
     pending_toradora_map_commit: bool,
+    gen10_parent_index: Option<host_games::Gen10ParentIndex>,
     pub state: SceneState,
     /// When true, verifies CRI audio headers on every BGM/SE/Voice cue (used by `ogw-cli scene-smoke`).
     pub verify_audio_headers: bool,

@@ -1,6 +1,7 @@
 use super::background_layer_slots;
 use super::foreground_layer_slots;
 use super::layer_source_uv;
+use super::layer_source_uv_for_generation;
 use super::AudioCue;
 use super::CameraState;
 use super::ColorGradingState;
@@ -816,7 +817,7 @@ impl SceneRuntime {
                             img.width,
                             img.height,
                             &img.rgba,
-                            layer_source_uv(img),
+                            layer_source_uv_for_generation(generation, img),
                             [x, y, w, h],
                             [1.0, 1.0, 1.0, layer.alpha],
                         );

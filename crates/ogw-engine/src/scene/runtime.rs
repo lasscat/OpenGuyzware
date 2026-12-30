@@ -144,6 +144,9 @@ impl SceneRuntime {
             None => host.entry_script_id(),
         };
         vm.start_script(&mut host, initial_id)?;
+        if host.generation == EngineGeneration::Gen1_0 {
+            host.seed_gen10_inherited_bg(initial_id);
+        }
 
         Ok(Self {
             vm,
@@ -529,6 +532,12 @@ impl SceneRuntime {
         self.host.state.toaru.active_actors.clear();
         self.host.state.ookami.actpedia_toast = None;
         self.host.state.ookami.layer_group_stack.clear();
+        self.host.state.sos_state = SosState::default();
+        self.host.state.sos2_state.active = false;
+        self.host.state.sos2_state.active_scene_union = None;
+        self.host.state.chapter_title = None;
+        self.host.state.location_name = None;
+        self.host.state.active_bgm_label = [None, None];
         self.host.state.reset_transient_overlays();
         self.host.state.map_pins.clear();
         self.host.reset_pending_flags();
@@ -545,7 +554,18 @@ impl SceneRuntime {
         self.external_voice_rms = 0.0;
         self.movie_elapsed_secs = 0.0;
         self.host.state.audio_cues.push(AudioCue::StopVoice);
+        self.host.state.audio_cues.push(AudioCue::StopBgm {
+            channel: 0,
+            fade_ms: 0,
+        });
+        self.host.state.audio_cues.push(AudioCue::StopBgm {
+            channel: 1,
+            fade_ms: 0,
+        });
         self.vm.start_script(&mut self.host, script_id)?;
+        if self.host.generation == EngineGeneration::Gen1_0 {
+            self.host.seed_gen10_inherited_bg(script_id);
+        }
         self.block = RuntimeBlock::Ready;
         Ok(())
     }

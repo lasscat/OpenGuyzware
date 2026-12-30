@@ -28,7 +28,7 @@ use crate::assets::Gen3PhyrePartRole;
 use crate::save::OreimoDocumentKind;
 use crate::scene::{
     background_layer_slots, foreground_layer_slots, layer_renders_behind_portraits,
-    layer_source_uv, RuntimeBlock,
+    layer_source_uv, layer_source_uv_for_generation, RuntimeBlock,
 };
 
 impl VnPlayerCore {
@@ -643,7 +643,7 @@ impl VnPlayerCore {
                                             [x, y, w, h],
                                             [1.0, 1.0, 1.0, layer.alpha],
                                         );
-                                        quad.uv = layer_source_uv(img);
+                                        quad.uv = layer_source_uv_for_generation(generation, img);
                                         commands.push(DrawCommand::Quad(quad));
                                     }
                                 }

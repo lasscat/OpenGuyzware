@@ -495,19 +495,12 @@ fn verify_motionportrait_v1_on_vfs(vfs: &mut MountedVfs) -> Result<(), Box<dyn s
                                 btd_refs.push((stem.clone(), clean.to_string(), true));
                             }
                         } else {
-                            let mode = if insn.raw_args.len() >= 2 {
-                                u16::from_le_bytes([insn.raw_args[0], insn.raw_args[1]])
-                            } else {
-                                0
-                            };
-                            if mode != 0 {
-                                let derived = stem
-                                    .strip_prefix("s_")
-                                    .or_else(|| stem.strip_prefix("S_"))
-                                    .unwrap_or(&stem)
-                                    .to_string();
-                                btd_refs.push((stem.clone(), derived, false));
-                            }
+                            let derived = stem
+                                .strip_prefix("s_")
+                                .or_else(|| stem.strip_prefix("S_"))
+                                .unwrap_or(&stem)
+                                .to_string();
+                            btd_refs.push((stem.clone(), derived, false));
                         }
                     }
                     0x66 | 0x67 | 0x6a | 0x6b => {

@@ -148,6 +148,7 @@ impl SceneHost {
             toradora_disabled_events: std::collections::HashSet::new(),
             toradora_spawn_override: None,
             pending_toradora_map_commit: false,
+            gen10_parent_index: None,
             state: SceneState::default(),
             verify_audio_headers: false,
             diagnostics: RuntimeDiagnostics::new(config),

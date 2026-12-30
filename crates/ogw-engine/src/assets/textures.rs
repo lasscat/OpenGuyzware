@@ -50,8 +50,9 @@ impl SceneAssetResolver {
         }
         let raw = vfs.read_virtual(&usrdir_path)?;
         let mut layers = decode_gim_or_bundle(&usrdir_path, &raw)?;
+        let low_path = usrdir_path.to_ascii_lowercase();
         if self.generation == EngineGeneration::Gen1_0
-            && usrdir_path.to_ascii_lowercase().contains("/data/bg/")
+            && (low_path.starts_with("data/bg/") || low_path.contains("/data/bg/"))
         {
             for layer in &mut layers {
                 if let Some(cropped) = crop_padded_512_top_layer(layer) {

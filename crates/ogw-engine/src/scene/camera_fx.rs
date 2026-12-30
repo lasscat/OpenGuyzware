@@ -1,6 +1,6 @@
 use crate::assets::ResolvedGimAsset;
 use crate::portrait::smoothstep01;
-use crate::profile::PSP_VIRTUAL_WIDTH;
+use crate::profile::{PSP_VIRTUAL_HEIGHT, PSP_VIRTUAL_WIDTH};
 use ogw_gfx::ColorFilterKind;
 use ogw_gfx::DecodedGim;
 use ogw_gfx::TransitionKind;
@@ -19,6 +19,28 @@ pub(crate) fn layer_source_uv(img: &DecodedGim) -> [f32; 4] {
         [0.0, 0.0, PSP_VIRTUAL_WIDTH as f32 / 512.0, 1.0]
     } else {
         [0.0, 0.0, 1.0, 1.0]
+    }
+}
+
+/// Generation-aware source UV rect for background/CG layers.
+/// Gen 1.0 (`data/bg/*.gim`) stores taller-than-16:9 scrollable canvases inside 512×512
+/// textures (e.g. `512×399`, `512×352`, `512×318` after bottom-padding crop). When drawn
+/// full-screen onto `480×272`, center-crop vertically to preserve texel aspect ratio.
+pub(crate) fn layer_source_uv_for_generation(
+    generation: EngineGeneration,
+    img: &DecodedGim,
+) -> [f32; 4] {
+    if generation == EngineGeneration::Gen1_0
+        && img.width >= 512
+        && img.height > PSP_VIRTUAL_HEIGHT
+        && (img.width as u64) * 17 < (img.height as u64) * 32
+    {
+        let visible_h = (img.width as f32) * (PSP_VIRTUAL_HEIGHT as f32 / PSP_VIRTUAL_WIDTH as f32);
+        let v_span = (visible_h / img.height as f32).clamp(0.0, 1.0);
+        let v0 = (1.0 - v_span) * 0.5;
+        [0.0, v0, 1.0, v0 + v_span]
+    } else {
+        layer_source_uv(img)
     }
 }
 

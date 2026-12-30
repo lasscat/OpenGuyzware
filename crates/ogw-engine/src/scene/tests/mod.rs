@@ -1653,6 +1653,32 @@ fn layer_source_uv_handles_padded_and_clean_hd_dimensions() {
     assert_eq!(layer_source_uv(&gim(960, 544)), [0.0, 0.0, 1.0, 1.0]);
     assert_eq!(layer_source_uv(&gim(1920, 1088)), [0.0, 0.0, 1.0, 1.0]);
     assert_eq!(layer_source_uv(&gim(1280, 720)), [0.0, 0.0, 1.0, 1.0]);
+
+    let uv_399 = layer_source_uv_for_generation(EngineGeneration::Gen1_0, &gim(512, 399));
+    let expected_span_399 = (512.0 * 272.0 / 480.0) / 399.0;
+    assert_eq!(uv_399[0], 0.0);
+    assert_eq!(uv_399[2], 1.0);
+    assert!(((uv_399[3] - uv_399[1]) - expected_span_399).abs() < 1e-5);
+    assert!((uv_399[1] - (1.0 - expected_span_399) * 0.5).abs() < 1e-5);
+
+    let uv_352 = layer_source_uv_for_generation(EngineGeneration::Gen1_0, &gim(512, 352));
+    let expected_span_352 = (512.0 * 272.0 / 480.0) / 352.0;
+    assert!(((uv_352[3] - uv_352[1]) - expected_span_352).abs() < 1e-5);
+
+    // Exact 512x272 and 480x272 fall back to standard layer_source_uv behavior.
+    assert_eq!(
+        layer_source_uv_for_generation(EngineGeneration::Gen1_0, &gim(512, 272)),
+        padded_uv
+    );
+    assert_eq!(
+        layer_source_uv_for_generation(EngineGeneration::Gen1_0, &gim(480, 272)),
+        [0.0, 0.0, 1.0, 1.0]
+    );
+    // Non-Gen1.0 leaves 512x399 untouched.
+    assert_eq!(
+        layer_source_uv_for_generation(EngineGeneration::Gen2_0, &gim(512, 399)),
+        [0.0, 0.0, 1.0, 1.0]
+    );
 }
 
 #[test]

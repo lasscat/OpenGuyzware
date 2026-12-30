@@ -755,6 +755,24 @@ impl SceneAssetResolver {
         &self.mp_v1_rigs
     }
 
+    /// Deduplicated, sorted `(stem, rel_path)` pairs for indexed Gen 1.0 `data/mp/*.btd` tables.
+    pub(crate) fn loose_btd_paths(&self) -> Vec<(String, String)> {
+        let mut by_path: BTreeMap<String, String> = BTreeMap::new();
+        for rel_path in self.loose_btd_by_stem.values() {
+            let leaf = rel_path.rsplit('/').next().unwrap_or(rel_path);
+            let stem = leaf
+                .strip_suffix(".btd")
+                .or_else(|| leaf.strip_suffix(".BTD"))
+                .unwrap_or(leaf)
+                .to_ascii_lowercase();
+            by_path.entry(rel_path.clone()).or_insert(stem);
+        }
+        by_path
+            .into_iter()
+            .map(|(path, stem)| (stem, path))
+            .collect()
+    }
+
     /// Indexed Gen 2.0b (*Tsuisou*) `.funi` 3D Union rig containers.
     pub fn funi_entries(&self) -> &[SeekmapEntry] {
         &self.funi_entries

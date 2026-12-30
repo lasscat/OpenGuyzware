@@ -1880,3 +1880,396 @@ ON,INIT,0,\"竜児,住宅街1,300,22,0\",\"大河\",,,,,,,,\r\n";
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&save_dir);
 }
+
+#[test]
+fn gen10_start_script_id_resets_state_seeds_caller_bg_and_handles_chara_hide_and_mp_char() {
+    use crate::scene::host_games::{
+        active_bg_before_index, infer_yakusoku_mp_char_strict, script_needs_inherited_bg,
+    };
+    use ogw_script::{IrInstruction, ObjV1Script};
+
+    assert_eq!(infer_yakusoku_mp_char_strict("s_har0403"), Some("haruhi"));
+    assert_eq!(infer_yakusoku_mp_char_strict("s_0014mik0"), Some("mikuru"));
+    assert_eq!(infer_yakusoku_mp_char_strict("s_b166nag0"), Some("nagato"));
+    assert_eq!(infer_yakusoku_mp_char_strict("s_yuk0101"), Some("nagato"));
+    assert_eq!(infer_yakusoku_mp_char_strict("s_0014koi0"), Some("koizumi"));
+    assert_eq!(infer_yakusoku_mp_char_strict("s_0034tur0"), Some("turuya"));
+    assert_eq!(infer_yakusoku_mp_char_strict("s_tsu0101"), Some("turuya"));
+    assert_eq!(
+        infer_yakusoku_mp_char_strict("s_0026shm0"),
+        Some("shamisen")
+    );
+    assert_eq!(infer_yakusoku_mp_char_strict("s_sha0101"), Some("shamisen"));
+    assert_eq!(infer_yakusoku_mp_char_strict("s_0000ess0"), None);
+
+    let unique = format!(
+        "ogw_gen10_fixes_test_{}_{}",
+        std::process::id(),
+        SaveSnapshot::now_unix()
+    );
+    let root = std::env::temp_dir().join(&unique);
+    let usr = root.join("PSP_GAME/USRDIR");
+    std::fs::create_dir_all(usr.join("data/script")).unwrap();
+    std::fs::create_dir_all(usr.join("data/bg")).unwrap();
+    std::fs::create_dir_all(usr.join("data/mp")).unwrap();
+    std::fs::create_dir_all(usr.join("data/mp_haruhi/haruhi0101")).unwrap();
+    std::fs::create_dir_all(usr.join("data/mp_nagato/nagato0101")).unwrap();
+    std::fs::write(
+        root.join("UMD_DATA.BIN"),
+        b"ULJS-00124|0000000000000000|0001|G             |",
+    )
+    .unwrap();
+
+    // Padded 512x512 top-aligned BG GIM (top 320 rows opaque, bottom 192 rows alpha=0).
+    let mut padded_gim = build_synthetic_gim(512, 512);
+    let pix_off = padded_gim.len() - 512 * 512 * 4;
+    padded_gim[pix_off + 320 * 512 * 4..].fill(0);
+    // Write small valid GIMs for bg008_1, bg020_1, bg027_1; test padded crop on bg020_1.
+    let small_gim = build_synthetic_gim(16, 16);
+    std::fs::write(usr.join("data/bg/bg008_1.gim"), &small_gim).unwrap();
+    std::fs::write(usr.join("data/bg/bg020_1.gim"), &padded_gim).unwrap();
+    std::fs::write(usr.join("data/bg/bg027_1.gim"), &small_gim).unwrap();
+
+    // Two MotionPortrait v1 rigs (Haruhi + Nagato).
+    let mpb = ogw_motionportrait::build_synthetic_itom();
+    let tga = ogw_gfx::build_synthetic_grayscale_tga(16, 16, &vec![128u8; 256]);
+    for (ch, var) in [("haruhi", "haruhi0101"), ("nagato", "nagato0101")] {
+        let dir = usr.join(format!("data/mp_{ch}/{var}"));
+        std::fs::write(dir.join(format!("{var}.mpb")), &mpb).unwrap();
+        std::fs::write(dir.join("facez.tga"), &tga).unwrap();
+        std::fs::write(dir.join("hairz.tga"), &tga).unwrap();
+        std::fs::write(dir.join("face.gim"), &small_gim).unwrap();
+        std::fs::write(dir.join("hair.gim"), &small_gim).unwrap();
+    }
+
+    let push_len_str = |buf: &mut Vec<u8>, s: &[u8]| {
+        buf.extend_from_slice(&(s.len() as u16).to_le_bytes());
+        buf.extend_from_slice(s);
+    };
+
+    // BTD `0000ess0.btd` pointing to `s_har0403.dat`.
+    let mut btd = vec![0u8; 12 + 244 + 12];
+    btd[0..4].copy_from_slice(b"BTD\0");
+    btd[4..8].copy_from_slice(&1u32.to_le_bytes());
+    let goff = 12;
+    btd[goff..goff + 5].copy_from_slice(b"Topic");
+    btd[goff + 54..goff + 67].copy_from_slice(b"s_har0403.dat");
+    btd[goff + 212..goff + 215].copy_from_slice(b"Cat");
+    std::fs::write(usr.join("data/mp/0000ess0.btd"), &btd).unwrap();
+
+    // `s_0000ess0.dat`: BG_SHOW "bg008_1.gim", SOS_TALK id=0 (MUST launch `0000ess0.btd`!).
+    let mut s_ess0 = Vec::new();
+    s_ess0.extend_from_slice(&[0x36, 0x02]);
+    push_len_str(&mut s_ess0, b"bg008_1.gim");
+    s_ess0.extend_from_slice(&[0u8; 5]);
+    s_ess0.extend_from_slice(&[0x20, 0x00, 0x00]); // id=0 -> `0000ess0.btd`
+    s_ess0.push(0x00);
+    std::fs::write(
+        usr.join("data/script/s_0000ess0.dat"),
+        build_synthetic_obj_v1_blob(&s_ess0),
+    )
+    .unwrap();
+
+    // `s_har0403.dat`: MP_EXPR (no BG_SHOW!) -> dialogue -> RETURN_SOS -> END.
+    let mut s_har = Vec::new();
+    s_har.extend_from_slice(&[0x66, 0x00, 0x00, 0x00, 0x00]);
+    s_har.push(0x01);
+    push_len_str(&mut s_har, &[0x83, 0x65, 0x83, 0x58, 0x83, 0x67]);
+    s_har.push(0x17);
+    s_har.push(0x00);
+    std::fs::write(
+        usr.join("data/script/s_har0403.dat"),
+        build_synthetic_obj_v1_blob(&s_har),
+    )
+    .unwrap();
+
+    // `s_0042har0.dat`: BG_SHOW bg020_1.gim -> CHOICE:
+    //   opt0 -> BG_HIDE bg020_1.gim -> END_SCENE (dead branch!)
+    //   opt1 -> JMP_SCRIPT s_0042har3.dat (reachable with bg020_1.gim still active!)
+    let mut s_h0 = Vec::new();
+    s_h0.extend_from_slice(&[0x36, 0x02]);
+    push_len_str(&mut s_h0, b"bg020_1.gim");
+    s_h0.extend_from_slice(&[0u8; 5]);
+    s_h0.push(0x1c); // CHOICE_BEGIN
+                     // opt0: 3 bytes flags + len-str + rel i16 jump past choice block (into dead branch right after 0x1d)
+    s_h0.extend_from_slice(&[0x11, 0, 0, 0]);
+    push_len_str(&mut s_h0, b"A");
+    // opt1 size = 1 + 3 + 2 + 1 + 2 = 9, CHOICE_END = 2 -> rel = 9 + 2 = 11
+    s_h0.extend_from_slice(&11i16.to_le_bytes());
+    s_h0.extend_from_slice(&[0x11, 0, 0, 0]);
+    push_len_str(&mut s_h0, b"B");
+    // Jump over CHOICE_END (2) + opt0 dead branch (`0x37 0x02 <len=11> "bg020_1.gim" 0x16` = 16 bytes)
+    s_h0.extend_from_slice(&18i16.to_le_bytes());
+    s_h0.extend_from_slice(&[0x1d, 0x01]); // CHOICE_END
+                                           // dead opt0 branch:
+    s_h0.extend_from_slice(&[0x37, 0x02]);
+    push_len_str(&mut s_h0, b"bg020_1.gim");
+    s_h0.push(0x16); // END_SCENE
+                     // opt1 branch:
+    s_h0.push(0x18);
+    push_len_str(&mut s_h0, b"s_0042har3.dat");
+    s_h0.push(0x00);
+    std::fs::write(
+        usr.join("data/script/s_0042har0.dat"),
+        build_synthetic_obj_v1_blob(&s_h0),
+    )
+    .unwrap();
+
+    // `s_0042har3.dat`: CHARA_SHOW Haruhi -> dialogue -> CHARA_HIDE [1, 2, 30, 0] -> BG_SHOW bg027_1.gim -> END.
+    let mut s_h3 = Vec::new();
+    s_h3.extend_from_slice(&[0x32, 0x00, 0x02, 0x00, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    s_h3.push(0x01);
+    push_len_str(&mut s_h3, &[0x83, 0x65, 0x83, 0x58, 0x83, 0x67]);
+    s_h3.extend_from_slice(&[0x33, 0x01, 0x02, 0x00, 0x1E, 0x00, 0x00, 0x00]);
+    s_h3.extend_from_slice(&[0x36, 0x02]);
+    push_len_str(&mut s_h3, b"bg027_1.gim");
+    s_h3.extend_from_slice(&[0u8; 5]);
+    s_h3.push(0x00);
+    std::fs::write(
+        usr.join("data/script/s_0042har3.dat"),
+        build_synthetic_obj_v1_blob(&s_h3),
+    )
+    .unwrap();
+
+    // `s_clear_parent.dat`: BG_SHOW bg008_1.gim -> matching BG_HIDE bg008_1.gim -> JMP_SCRIPT s_black_child.dat.
+    let mut s_cp = Vec::new();
+    s_cp.extend_from_slice(&[0x36, 0x02]);
+    push_len_str(&mut s_cp, b"bg008_1.gim");
+    s_cp.extend_from_slice(&[0u8; 5]);
+    s_cp.extend_from_slice(&[0x37, 0x02]);
+    push_len_str(&mut s_cp, b"bg008_1.gim");
+    s_cp.push(0x18);
+    push_len_str(&mut s_cp, b"s_black_child.dat");
+    s_cp.push(0x00);
+    let parsed_cp = ObjV1Script::parse(&build_synthetic_obj_v1_blob(&s_cp)).unwrap();
+    assert!(active_bg_before_index(&parsed_cp, 2).is_none());
+    assert_eq!(
+        active_bg_before_index(&parsed_cp, 1).as_deref(),
+        Some("bg008_1.gim")
+    );
+    std::fs::write(
+        usr.join("data/script/s_clear_parent.dat"),
+        build_synthetic_obj_v1_blob(&s_cp),
+    )
+    .unwrap();
+
+    let mut s_bc = Vec::new();
+    s_bc.push(0x01);
+    push_len_str(&mut s_bc, &[0x83, 0x65, 0x83, 0x58, 0x83, 0x67]);
+    s_bc.push(0x00);
+    std::fs::write(
+        usr.join("data/script/s_black_child.dat"),
+        build_synthetic_obj_v1_blob(&s_bc),
+    )
+    .unwrap();
+
+    // Unit check for `script_needs_inherited_bg` across JMP -> CALL dialogue vs BG_SHOW first.
+    let ir_with_bg = IrScript {
+        script_id: Some(0),
+        name: Some("s_bg".into()),
+        generation: EngineGeneration::Gen1_0,
+        compile_timestamp: String::new(),
+        instructions: vec![
+            IrInstruction {
+                source_index: 0,
+                opcode: 0x13,
+                op: IrOp::Jump { target_insn: 2 },
+            },
+            IrInstruction {
+                source_index: 1,
+                opcode: 0x01,
+                op: IrOp::ShowDialogue {
+                    voice_id: -1,
+                    speaker_id: -1,
+                    speaker_expr: None,
+                    line: DialogueLine::parse("x"),
+                    auto_wait_ms: None,
+                    is_notice: false,
+                },
+            },
+            IrInstruction {
+                source_index: 2,
+                opcode: 0x36,
+                op: IrOp::GameCommand {
+                    opcode: 0x36,
+                    mnemonic: "BG_SHOW".into(),
+                    operands: ObjOperands::NamedStringArgs {
+                        tag: "bg008_1.gim".into(),
+                        args: vec![2],
+                    },
+                },
+            },
+            IrInstruction {
+                source_index: 3,
+                opcode: 0x14,
+                op: IrOp::CallLocal { target_insn: 1 },
+            },
+        ],
+    };
+    assert!(!script_needs_inherited_bg(&ir_with_bg));
+
+    let ir_choice_before_bg = IrScript {
+        script_id: Some(0),
+        name: Some("s_choice".into()),
+        generation: EngineGeneration::Gen1_0,
+        compile_timestamp: String::new(),
+        instructions: vec![
+            IrInstruction {
+                source_index: 0,
+                opcode: 0x1c,
+                op: IrOp::Choice {
+                    options: vec![
+                        ogw_script::ChoiceOption {
+                            target_insn: 1,
+                            text: "A".into(),
+                            condition: None,
+                        },
+                        ogw_script::ChoiceOption {
+                            target_insn: 2,
+                            text: "B".into(),
+                            condition: None,
+                        },
+                    ],
+                    cancel_option: None,
+                    is_debug_menu: false,
+                },
+            },
+            IrInstruction {
+                source_index: 1,
+                opcode: 0x36,
+                op: IrOp::GameCommand {
+                    opcode: 0x36,
+                    mnemonic: "BG_SHOW".into(),
+                    operands: ObjOperands::NamedStringArgs {
+                        tag: "bg008_1.gim".into(),
+                        args: vec![2],
+                    },
+                },
+            },
+            IrInstruction {
+                source_index: 2,
+                opcode: 0x01,
+                op: IrOp::ShowDialogue {
+                    voice_id: -1,
+                    speaker_id: -1,
+                    speaker_expr: None,
+                    line: DialogueLine::parse("x"),
+                    auto_wait_ms: None,
+                    is_notice: false,
+                },
+            },
+        ],
+    };
+    assert!(script_needs_inherited_bg(&ir_choice_before_bg));
+
+    let vfs = MountedVfs::open(&root).unwrap();
+    let mut rt = SceneRuntime::open(vfs, None).unwrap();
+
+    // 1. Entry script `s_0000ess0`: `0x20` with id=0 opens `0000ess0.btd` topic menu!
+    rt.update(0.05).unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::MpTopicMenu);
+    assert!(rt.state().sos_state.active);
+    assert_eq!(rt.state().sos_state.active_btd.as_deref(), Some("0000ess0"));
+
+    // 2. Seed stale leaked state, then jump directly to BTD topic script `s_har0403`.
+    rt.host_mut().state.sos_state.active_character = Some("nagato".into());
+    rt.host_mut().state.sos_state.mood = [4, 3, 2, 1];
+    rt.host_mut().state.sos_state.tension = 88;
+    rt.host_mut().state.sos2_state.active = true;
+    rt.host_mut().state.sos2_state.active_scene_union = Some("stale_union".into());
+    rt.host_mut().state.chapter_title = Some("Stale Chapter".into());
+    rt.host_mut().state.location_name = Some("Stale Location".into());
+    rt.host_mut().state.active_bgm_label = [Some("bgm_old.adx".into()), None];
+
+    let har0403_id = rt.host().find_script("s_har0403").unwrap().script_id;
+    rt.start_script_id(har0403_id).unwrap();
+    assert!(!rt.state().sos_state.active);
+    assert_eq!(rt.state().sos_state.active_character, None);
+    assert_eq!(rt.state().sos_state.active_btd, None);
+    assert_eq!(rt.state().sos_state.mood, [0, 0, 0, 0]);
+    assert_eq!(rt.state().sos_state.tension, 0);
+    assert!(!rt.state().sos2_state.active);
+    assert_eq!(rt.state().sos2_state.active_scene_union, None);
+    assert_eq!(rt.state().chapter_title, None);
+    assert_eq!(rt.state().location_name, None);
+    assert_eq!(rt.state().active_bgm_label, [None, None]);
+    let cues = rt.drain_audio_cues();
+    assert!(cues.iter().any(|c| matches!(c, AudioCue::StopVoice)));
+    assert!(cues.iter().any(|c| matches!(
+        c,
+        AudioCue::StopBgm {
+            channel: 0,
+            fade_ms: 0
+        }
+    )));
+    assert!(cues.iter().any(|c| matches!(
+        c,
+        AudioCue::StopBgm {
+            channel: 1,
+            fade_ms: 0
+        }
+    )));
+    assert_eq!(
+        rt.state()
+            .layers
+            .get(&LayerSlot::Background)
+            .and_then(|l| l.asset_path.as_deref()),
+        Some("data/bg/bg008_1.gim")
+    );
+    rt.update(0.05).unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+    assert_eq!(
+        rt.state()
+            .motion_portrait
+            .as_ref()
+            .map(|mp| mp.bundle_name.as_str()),
+        Some("MPV1_haruhi0101")
+    );
+
+    // 3. Jump directly to continuation `s_0042har3`: seeds `bg020_1.gim` cropped to 512x320,
+    //    and `0x33 [1, 2, 30, 0]` hides Haruhi's MotionPortrait before `bg027_1.gim`.
+    let har3_id = rt.host().find_script("s_0042har3").unwrap().script_id;
+    rt.start_script_id(har3_id).unwrap();
+    let bg_layer = rt.state().layers.get(&LayerSlot::Background).unwrap();
+    assert_eq!(bg_layer.asset_path.as_deref(), Some("data/bg/bg020_1.gim"));
+    let bg_img = bg_layer.textures.as_ref().unwrap().first().unwrap();
+    assert_eq!((bg_img.width, bg_img.height), (512, 320));
+    rt.update(0.2).unwrap();
+    assert_eq!(*rt.block(), RuntimeBlock::Dialogue);
+    assert!(
+        rt.state()
+            .motion_portrait
+            .as_ref()
+            .unwrap()
+            .instance
+            .visible
+    );
+    rt.advance().unwrap();
+    if *rt.block() == RuntimeBlock::Dialogue {
+        rt.advance().unwrap();
+    }
+    rt.update(0.05).unwrap();
+    assert!(
+        !rt.state()
+            .motion_portrait
+            .as_ref()
+            .unwrap()
+            .instance
+            .visible,
+        "0x33 CHARA_HIDE [1, 2, 30, 0] must hide Haruhi's MotionPortrait"
+    );
+    assert_eq!(
+        rt.state()
+            .layers
+            .get(&LayerSlot::Background)
+            .and_then(|l| l.asset_path.as_deref()),
+        Some("data/bg/bg027_1.gim")
+    );
+
+    // 4. Child script whose parent explicitly hid the matching BG stays without a BG.
+    let black_id = rt.host().find_script("s_black_child").unwrap().script_id;
+    rt.start_script_id(black_id).unwrap();
+    assert!(!rt.state().layers.contains_key(&LayerSlot::Background));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

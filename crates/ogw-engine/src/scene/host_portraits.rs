@@ -89,12 +89,7 @@ impl SceneHost {
             let mut fallback_mp = None;
             for sid in 0..count {
                 if let Ok(v1) = self.parse_obj_v1(sid) {
-                    let has_sos_start = v1.instructions.iter().any(|i| {
-                        i.opcode == 0x20
-                            && (i.text.is_some()
-                                || (i.raw_args.len() >= 2
-                                    && u16::from_le_bytes([i.raw_args[0], i.raw_args[1]]) != 0))
-                    });
+                    let has_sos_start = v1.instructions.iter().any(|i| i.opcode == 0x20);
                     let has_mp_ops = v1
                         .instructions
                         .iter()

@@ -1194,3 +1194,52 @@ fn gen3_event_helpers_preserve_stage_motion_face_route_and_camera_raw_bits() {
     assert_eq!(decoded.camera_dur_ms(), Some(500));
     assert_eq!(decoded.camera_raw_words().unwrap()[4], 1);
 }
+
+#[test]
+fn start_script_clears_call_stack() {
+    use crate::ir::IrInstruction;
+
+    let script_a = IrScript {
+        script_id: Some(0),
+        name: Some("s_a".into()),
+        generation: EngineGeneration::Gen1_0,
+        compile_timestamp: String::new(),
+        instructions: vec![
+            IrInstruction {
+                source_index: 0,
+                opcode: 0x14,
+                op: IrOp::CallLocal { target_insn: 1 },
+            },
+            IrInstruction {
+                source_index: 1,
+                opcode: 0x00,
+                op: IrOp::Return,
+            },
+        ],
+    };
+    let script_b = IrScript {
+        script_id: Some(1),
+        name: Some("s_b".into()),
+        generation: EngineGeneration::Gen1_0,
+        compile_timestamp: String::new(),
+        instructions: vec![IrInstruction {
+            source_index: 0,
+            opcode: 0x00,
+            op: IrOp::Return,
+        }],
+    };
+    let mut host = MapHost {
+        scripts: HashMap::from([(0, script_a), (1, script_b)]),
+        bgm_events: Vec::new(),
+        movie_events: Vec::new(),
+    };
+    let mut vm = ScriptVm::new(None, None);
+    vm.start_script(&mut host, 0).unwrap();
+    assert_eq!(vm.step(&mut host).unwrap(), VmYield::Continue);
+    assert_eq!(vm.state().call_stack.len(), 1);
+
+    vm.start_script(&mut host, 1).unwrap();
+    assert_eq!(vm.state().script_id, 1);
+    assert_eq!(vm.state().pc, 0);
+    assert!(vm.state().call_stack.is_empty());
+}

@@ -452,6 +452,7 @@ impl ScriptVm {
         let script = host.load_script(script_id)?;
         self.state.script_id = script_id;
         self.state.pc = 0;
+        self.state.call_stack.clear();
         self.state.pending_branch = None;
         self.state.pending_aaa_options.clear();
         self.state.gen22_if_ends.clear();
