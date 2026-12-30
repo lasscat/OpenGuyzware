@@ -2,10 +2,12 @@
 
 ## Companion Emulator Side-by-Side Sync (RPCS3 & Vita3K)
 
-- [ ] Generalize the desktop emulator sync bridge (`crates/ogw-desktop/src/ppsspp.rs`) into a pluggable companion-emulator backend trait supporting **PPSSPP** (PSP), **RPCS3** (PS3 / Gen 3.0), and **Vita3K** (PS Vita).
-- [ ] Add RPCS3 side-by-side co-advance, screenshot capture, paired save-state teleports, and reference attachment into `HumanBugFlag` / `ReportsUiState`.
-- [ ] Add Vita3K side-by-side co-advance, screenshot capture, paired state/bookmark teleports, and reference attachment into `HumanBugFlag` / `ReportsUiState`.
-- [ ] Extend `HumanBugFlag`, `ogw-desktop` Reports Viewer/Editor, and `ogw-cli review` (`review.html`) to label reference frames by emulator (`PPSSPP`, `RPCS3`, `Vita3K`) while staying 100% backward-compatible with existing `flag.json` bundles.
+- [x] Generalize the desktop emulator sync bridge (`crates/ogw-desktop/src/ppsspp.rs`) into a pluggable companion-emulator backend trait supporting **PPSSPP** (PSP), **RPCS3** (PS3 / Gen 3.0), and **Vita3K** (PS Vita).
+- [x] Add RPCS3 side-by-side co-advance, screenshot capture, paired save-state teleports, and reference attachment into `HumanBugFlag` / `ReportsUiState`.
+- [x] Add Vita3K side-by-side co-advance, screenshot capture, paired state/bookmark teleports, and reference attachment into `HumanBugFlag` / `ReportsUiState`.
+- [x] Extend `HumanBugFlag`, `ogw-desktop` Reports Viewer/Editor, and `ogw-cli review` (`review.html`) to label reference frames by emulator (`PPSSPP`, `RPCS3`, `Vita3K`) while staying 100% backward-compatible with existing `flag.json` bundles.
+
+> **Completed:** Implemented under `crates/ogw-desktop/src/companion/` (`mod.rs`, `transport.rs`, `ppsspp.rs`, `rpcs3.rs`, `vita3k.rs`) with CLI flags (`--ppsspp*`, `--rpcs3`, `--launch-rpcs3`, `--rpcs3-bin`, `--vita3k`, `--launch-vita3k`, `--vita3k-bin`), `OGW_PPSSPP_BIN` / `OGW_RPCS3_BIN` / `OGW_VITA3K_BIN` overrides, paired bookmarks under `diagnostics/companion-bookmarks/<disc_id>/` (reading legacy `diagnostics/ppsspp-bookmarks/<disc_id>/`), `HumanBugFlag::reference_emulator` with emulator-labeled `compare.png` headers, multi-emulator filtering/editing in `crates/ogw-desktop/src/reports_ui.rs`, and dynamic emulator filter chips/wipe labels in `review.html`.
 
 ---
 

@@ -17,6 +17,7 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::audio_player::AudioPlayer;
+use crate::companion::{sync_dialogue_snapshot, CompanionBackendKind, CompanionUiState};
 use crate::diagnostics;
 use crate::explorer::{ExplorerState, SidebarTab};
 use crate::gamepad::GamepadController;
@@ -29,7 +30,6 @@ use crate::patch_ui::{
     render_patch_overlays, PatchModalAction, PatchNoticeModal, PatchUiState,
     PendingPatchTargetPicker,
 };
-use crate::ppsspp::{sync_dialogue_snapshot, PpssppUiState};
 use crate::renderer::GpuState;
 use crate::reports_ui::{render_reports_window, ReportImageView, ReportsUiAction, ReportsUiState};
 use crate::vn_player::VnSession;
@@ -68,6 +68,16 @@ fn parse_ppsspp_addr(raw: &str, default_port: u16) -> (String, u16) {
     (trimmed.to_string(), default_port)
 }
 
+fn auto_select_companion_for_vn(companion: &mut CompanionUiState, vn: &VnSession) {
+    let host = vn.core.runtime.host();
+    companion.auto_select_backend_for_game(
+        host.generation(),
+        host.vfs().features().is_ps3,
+        Some(host.disc_id()),
+        Some(host.vfs().umd().source_path()),
+    );
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AppMode {
     Library,
@@ -93,7 +103,7 @@ pub(crate) struct DesktopApp {
     pub(crate) patches_root_dir: PathBuf,
     pub(crate) playing_series_id: Option<String>,
     pub(crate) patch_ui: PatchUiState,
-    pub(crate) ppsspp: PpssppUiState,
+    pub(crate) companion: CompanionUiState,
     pub(crate) reports_ui: ReportsUiState,
     pub(crate) library_selected: Option<String>,
     pub(crate) library_filter: String,
@@ -174,21 +184,55 @@ impl DesktopApp {
             (AppMode::Explorer, status)
         };
 
-        let mut ppsspp = PpssppUiState::new();
+        let mut companion = CompanionUiState::new();
         if let Some(ref bin) = args.ppsspp_bin {
-            ppsspp.binary_path = bin.display().to_string();
+            companion.ppsspp_binary_path = bin.display().to_string();
         }
+        if let Some(ref bin) = args.rpcs3_bin {
+            companion.rpcs3_binary_path = bin.display().to_string();
+        }
+        if let Some(ref bin) = args.vita3k_bin {
+            companion.vita3k_binary_path = bin.display().to_string();
+        }
+        if let Some(ref v) = vn {
+            auto_select_companion_for_vn(&mut companion, v);
+        }
+        let initial_source_path = vn
+            .as_ref()
+            .map(|v| v.core.runtime.host().vfs().umd().source_path())
+            .or(args.path.as_deref());
+        let initial_disc_id = vn.as_ref().map(|v| v.core.runtime.host().disc_id());
         if let Some(ref addr) = args.ppsspp_addr {
-            let (host, port) = parse_ppsspp_addr(addr, ppsspp.parsed_port());
-            ppsspp.host = host.clone();
-            ppsspp.port_text = port.to_string();
-            ppsspp.config.sync_enabled = true;
-            ppsspp.panel_open = true;
-            ppsspp.client.connect(host, port);
-        } else if args.launch_ppsspp && args.play {
-            ppsspp.config.sync_enabled = true;
-            ppsspp.panel_open = true;
-            ppsspp.launch_and_connect(args.path.as_deref());
+            let (host, port) = parse_ppsspp_addr(addr, companion.parsed_ppsspp_port());
+            companion.set_backend(CompanionBackendKind::Ppsspp, true);
+            companion.config.sync_enabled = true;
+            companion.panel_open = true;
+            companion.connect_ppsspp(host, port);
+        } else if args.rpcs3 {
+            companion.set_backend(CompanionBackendKind::Rpcs3, true);
+            companion.config.sync_enabled = true;
+            companion.panel_open = true;
+            companion.attach_running(initial_source_path, initial_disc_id);
+        } else if args.vita3k {
+            companion.set_backend(CompanionBackendKind::Vita3k, true);
+            companion.config.sync_enabled = true;
+            companion.panel_open = true;
+            companion.attach_running(initial_source_path, initial_disc_id);
+        } else if args.play && args.launch_ppsspp {
+            companion.set_backend(CompanionBackendKind::Ppsspp, true);
+            companion.config.sync_enabled = true;
+            companion.panel_open = true;
+            companion.launch_and_connect(initial_source_path, initial_disc_id);
+        } else if args.play && args.launch_rpcs3 {
+            companion.set_backend(CompanionBackendKind::Rpcs3, true);
+            companion.config.sync_enabled = true;
+            companion.panel_open = true;
+            companion.launch_and_connect(initial_source_path, initial_disc_id);
+        } else if args.play && args.launch_vita3k {
+            companion.set_backend(CompanionBackendKind::Vita3k, true);
+            companion.config.sync_enabled = true;
+            companion.panel_open = true;
+            companion.launch_and_connect(initial_source_path, initial_disc_id);
         }
 
         let ui_overrides = UiLaunchOverrides::from_args(&args);
@@ -209,7 +253,7 @@ impl DesktopApp {
             patches_root_dir,
             playing_series_id,
             patch_ui: PatchUiState::default(),
-            ppsspp,
+            companion,
             reports_ui: ReportsUiState::default(),
             library_selected,
             library_filter: String::new(),
@@ -359,6 +403,7 @@ impl DesktopApp {
             &self.diagnostics,
         ) {
             Ok(session) => {
+                auto_select_companion_for_vn(&mut self.companion, &session);
                 self.vn = Some(session);
                 true
             }
@@ -810,7 +855,7 @@ impl DesktopApp {
         }
         match target {
             AppMode::Library => {
-                self.ppsspp.clear_pending_text_sync();
+                self.companion.clear_pending_text_sync();
                 if let Some(ref mut vn) = self.vn {
                     vn.stop_movie(&mut self.audio);
                     vn.core.persist_system_save();
@@ -833,7 +878,7 @@ impl DesktopApp {
                 }
             }
             AppMode::Explorer => {
-                self.ppsspp.clear_pending_text_sync();
+                self.companion.clear_pending_text_sync();
                 if let Some(ref mut vn) = self.vn {
                     vn.stop_movie(&mut self.audio);
                     vn.core.persist_system_save();
@@ -847,9 +892,14 @@ impl DesktopApp {
         }
     }
 
-    pub(crate) fn capture_ppsspp_into_report(&mut self, bundle_dir: &std::path::Path) {
-        let Some(png) = self.ppsspp.latest_frame_png().map(|b| b.to_vec()) else {
-            self.reports_ui.status_message = "No PPSSPP frame available to capture.".to_string();
+    pub(crate) fn capture_companion_into_report(&mut self, bundle_dir: &std::path::Path) {
+        let emu_label = self
+            .companion
+            .latest_frame_emulator()
+            .unwrap_or_else(|| self.companion.active_backend())
+            .display_name();
+        let Some(png) = self.companion.latest_frame_png().map(|b| b.to_vec()) else {
+            self.reports_ui.status_message = format!("No {emu_label} frame available to capture.");
             return;
         };
         let Some(mut flag) = self
@@ -862,23 +912,24 @@ impl DesktopApp {
             self.reports_ui.status_message = "Report bundle not found.".to_string();
             return;
         };
-        match ogw_engine::attach_ppsspp_reference_to_bundle(bundle_dir, &mut flag, &png) {
+        match ogw_engine::attach_reference_to_bundle(bundle_dir, &mut flag, &png, emu_label) {
             Ok(()) => {
                 self.reports_ui.invalidate_bundle_textures(bundle_dir);
                 self.reports_ui.reload();
                 self.reports_ui.image_view = ReportImageView::SideBySide;
                 self.reports_ui.status_message =
-                    "Captured live PPSSPP frame and refreshed compare.png.".to_string();
+                    format!("Captured live {emu_label} frame and refreshed compare.png.");
             }
             Err(err) => {
-                self.reports_ui.status_message = format!("Failed to attach PPSSPP frame: {err}");
+                self.reports_ui.status_message =
+                    format!("Failed to attach {emu_label} frame: {err}");
             }
         }
     }
 
     fn render_frame(&mut self) {
         self.poll_patch_worker();
-        self.ppsspp.poll_and_update();
+        self.companion.poll_and_update();
         self.reports_ui.poll_background_jobs();
         match self.mode {
             AppMode::Library => self.render_library_frame(),
@@ -897,7 +948,8 @@ impl DesktopApp {
         let mut pending_action: Option<LibraryAction> = None;
         let mut patch_modal_action: Option<PatchModalAction> = None;
         let mut reports_action: Option<ReportsUiAction> = None;
-        let ppsspp_has_frame = self.ppsspp.latest_frame_png().is_some();
+        let companion_has_frame = self.companion.latest_frame_png().is_some();
+        let active_companion_label = self.companion.active_backend_label();
 
         let full_output = ctx.run(raw_input, |ctx| {
             let gpu_ref = &mut *gpu;
@@ -920,7 +972,8 @@ impl DesktopApp {
                 ctx,
                 &mut self.reports_ui,
                 None,
-                ppsspp_has_frame,
+                companion_has_frame,
+                active_companion_label,
                 |w, h, rgba| {
                     gpu_ref.upload_rgba_texture(w, h, rgba, wgpu::FilterMode::Linear, None)
                 },
@@ -999,8 +1052,8 @@ impl DesktopApp {
         if let Some(act) = pending_action {
             self.handle_library_action(act);
         }
-        if let Some(ReportsUiAction::CapturePpssppIntoReport { bundle_dir }) = reports_action {
-            self.capture_ppsspp_into_report(&bundle_dir);
+        if let Some(ReportsUiAction::CaptureCompanionIntoReport { bundle_dir }) = reports_action {
+            self.capture_companion_into_report(&bundle_dir);
         }
         if let Some(pact) = patch_modal_action {
             self.handle_patch_modal_action(pact);
@@ -1426,7 +1479,7 @@ impl ApplicationHandler for DesktopApp {
                                         );
                                         if was_in_game {
                                             let after = sync_dialogue_snapshot(vn);
-                                            self.ppsspp.on_synced_advance(before, after, false);
+                                            self.companion.on_synced_advance(before, after, false);
                                         }
                                     }
                                 }
@@ -1443,7 +1496,7 @@ impl ApplicationHandler for DesktopApp {
                                     if prev_mode == PlayerOverlayMode::Flowchart
                                         && vn.core.overlay_mode == PlayerOverlayMode::InGame
                                     {
-                                        self.ppsspp.clear_pending_text_sync();
+                                        self.companion.clear_pending_text_sync();
                                         let disc_id = vn.core.runtime.host().disc_id().to_string();
                                         let sid = vn.core.runtime.vm().state().script_id;
                                         let script_stem = vn
@@ -1454,8 +1507,13 @@ impl ApplicationHandler for DesktopApp {
                                             .get(sid)
                                             .map(|r| r.stem.clone())
                                             .unwrap_or_default();
-                                        self.ppsspp
-                                            .teleport_ppsspp_for_script(&disc_id, &script_stem);
+                                        let source_path =
+                                            vn.core.runtime.host().vfs().umd().source_path();
+                                        self.companion.teleport_for_script(
+                                            &disc_id,
+                                            &script_stem,
+                                            Some(source_path),
+                                        );
                                     }
                                 }
                             } else if self.gallery_drag_active && !self.gallery_drag_is_pan {
@@ -1510,7 +1568,7 @@ impl ApplicationHandler for DesktopApp {
                                 self.gallery_drag_last_px = self.cursor_physical;
                             } else if let Some(ref mut vn) = self.vn {
                                 vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
-                                self.ppsspp
+                                self.companion
                                     .mirror_player_action(PlayerAction::CancelOrHideUi);
                             }
                         }
@@ -1523,7 +1581,7 @@ impl ApplicationHandler for DesktopApp {
                             if !was_moved {
                                 if let Some(ref mut vn) = self.vn {
                                     vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
-                                    self.ppsspp
+                                    self.companion
                                         .mirror_player_action(PlayerAction::CancelOrHideUi);
                                 }
                             }
@@ -1604,7 +1662,9 @@ impl ApplicationHandler for DesktopApp {
                     || live2d_animating
                     || mp_animating
                     || self.patch_ui.active_job.is_some()
-                    || self.ppsspp.client.is_connected()
+                    || self.companion.is_connected()
+                    || self.companion.is_connecting()
+                    || self.companion.has_pending_text_sync()
                     || self.reports_ui.has_active_job()
                 {
                     if let Some(gpu) = self.gpu.as_ref() {

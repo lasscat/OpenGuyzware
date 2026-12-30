@@ -537,6 +537,8 @@ struct UnifiedReviewItem {
     is_verify_fix: bool,
     verify_status: Option<String>,
     verify_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reference_emulator: Option<String>,
     images: ReviewImages,
     initial_status: &'static str,
     initial_note: String,
@@ -637,6 +639,7 @@ fn item_from_finding(
         is_verify_fix: false,
         verify_status: None,
         verify_reason: None,
+        reference_emulator: None,
         images: ReviewImages {
             clean: img,
             annotated: None,
@@ -745,6 +748,7 @@ fn item_from_verify_fix(
         is_verify_fix: true,
         verify_status: Some(rec.status.as_str().to_string()),
         verify_reason: Some(clean_reason),
+        reference_emulator: None,
         images: ReviewImages {
             clean: after,
             annotated: strip.clone(),
@@ -883,6 +887,7 @@ fn collect_unified_items_with_verify_fix(
                 is_verify_fix: false,
                 verify_status: None,
                 verify_reason: None,
+                reference_emulator: None,
                 images: ReviewImages {
                     clean: cand.clone().or_else(|| base.clone()),
                     annotated: sbs.clone(),
@@ -951,6 +956,15 @@ fn collect_unified_items_with_verify_fix(
         } else {
             clean_note
         };
+        let reference_emulator = flag
+            .effective_reference_emulator()
+            .and_then(crate::normalize_reference_emulator_label)
+            .or_else(|| {
+                loaded
+                    .ppsspp_image_rel
+                    .as_ref()
+                    .map(|_| "PPSSPP".to_string())
+            });
         items.push(UnifiedReviewItem {
             bug_key: flag.bug_key.clone(),
             source: "human_flag",
@@ -972,6 +986,7 @@ fn collect_unified_items_with_verify_fix(
             is_verify_fix: false,
             verify_status: None,
             verify_reason: None,
+            reference_emulator,
             images: ReviewImages {
                 clean: sanitize_rel_standalone(loaded.clean_image_rel.as_deref()),
                 annotated: sanitize_rel_standalone(loaded.annotated_image_rel.as_deref()),
@@ -1078,9 +1093,14 @@ pub fn format_fix_queue_markdown(input: &ReviewDashboardInput<'_>) -> String {
     }
 
     for item in confirmed {
+        let ref_suffix = item
+            .reference_emulator
+            .as_deref()
+            .map(|emu| format!(" · Ref: {}", sanitize_for_issue(emu)))
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "- [ ] **[{} / {}]** `{}` `{}` (`{}` / `{}`) — {}",
+            "- [ ] **[{} / {}]** `{}` `{}` (`{}` / `{}`){ref_suffix} — {}",
             item.severity.to_ascii_uppercase(),
             item.source_label,
             item.disc_id,
@@ -1448,6 +1468,10 @@ main{padding:16px 20px 60px;max-width:1400px;margin:0 auto}
 .badge.vf-fixed{border-color:var(--ok);background:rgba(63,185,80,0.18);color:#7ee787}
 .badge.vf-still_failing{border-color:var(--err);background:rgba(248,81,73,0.18);color:#ff9b96}
 .badge.vf-changed_needs_human_sign_off{border-color:var(--warn);background:rgba(210,153,34,0.18);color:#f2cc60}
+.badge.ref-emu{border-color:#39d0d8;background:rgba(57,208,216,0.14);color:#79e2e8}
+.ref-chips{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px}
+button.chip-btn{padding:4px 9px;border-radius:999px;font-size:11px;font-weight:600;color:var(--muted)}
+button.chip-btn.active{background:#1f6feb;border-color:#58a6ff;color:#fff}
 .vf-reason{
   font-size:12px;
   color:#e6edf3;
@@ -1557,6 +1581,13 @@ const DASHBOARD_BODY_BEFORE_JSON: &str = r#"</h1>
     </select>
     <select id="f-disc" aria-label="Filter disc ID"><option value="all">Disc: All</option></select>
     <select id="f-category" aria-label="Filter category"><option value="all">Category: All</option></select>
+    <div class="ref-chips" id="f-ref-chips" role="group" aria-label="Filter reference emulator">
+      <button type="button" class="chip-btn active" data-ref="all" aria-pressed="true">All</button>
+      <button type="button" class="chip-btn" data-ref="any" aria-pressed="false">Any Ref</button>
+      <button type="button" class="chip-btn" data-ref="PPSSPP" aria-pressed="false">PPSSPP</button>
+      <button type="button" class="chip-btn" data-ref="RPCS3" aria-pressed="false">RPCS3</button>
+      <button type="button" class="chip-btn" data-ref="Vita3K" aria-pressed="false">Vita3K</button>
+    </div>
     <label class="check-wrap"><input type="checkbox" id="f-diff-only"> Visual Diff Only</label>
   </div>
   <div class="shortcuts">
@@ -1687,7 +1718,8 @@ const DASHBOARD_AFTER_JSON: &str = r##"</script>
       return lines.join("\n") + "\n";
     }
     confirmed.forEach(function(it){
-      lines.push("- [ ] **[" + it.severity.toUpperCase() + " / " + it.source_label + "]** `" + it.disc_id + "` `" + it.bug_key + "` (`" + it.category + "` / `" + it.code + "`) — " + it.title);
+      const refSuffix = it.reference_emulator ? " · Ref: " + it.reference_emulator : "";
+      lines.push("- [ ] **[" + it.severity.toUpperCase() + " / " + it.source_label + "]** `" + it.disc_id + "` `" + it.bug_key + "` (`" + it.category + "` / `" + it.code + "`)" + refSuffix + " — " + it.title);
       const note = decisions[it.bug_key] ? (decisions[it.bug_key].note || "").trim() : "";
       if (note) lines.push("  - Note: " + note.replace(/\s+/g, " "));
       if (it.repro_command) lines.push("  - Repro: `" + it.repro_command + "`");
@@ -1717,15 +1749,7 @@ const DASHBOARD_AFTER_JSON: &str = r##"</script>
     const im = it.images || {};
     const hasPair = Boolean(im.baseline && im.clean);
     if (it.is_verify_fix) {
-      if (it.source === "human_flag") {
-      if (hasPair) views.push({ key: "slider", label: "Wipe Slider", before: im.baseline, after: im.clean, beforeLabel: "PPSSPP", afterLabel: "OGW" });
-      if (im.clean) views.push({ key: "clean", label: "Clean", src: im.clean });
-      if (im.annotated) views.push({ key: "annotated", label: "Annotated", src: im.annotated });
-      if (im.baseline) views.push({ key: "baseline", label: "PPSSPP", src: im.baseline });
-      if (im.side_by_side) views.push({ key: "side_by_side", label: "Side-by-Side", src: im.side_by_side });
-      return views;
-    }
-    if (hasPair) views.push({ key: "slider", label: "Before / After Slider", before: im.baseline, after: im.clean });
+      if (hasPair) views.push({ key: "slider", label: "Before / After Slider", before: im.baseline, after: im.clean });
       if (im.side_by_side || im.annotated) views.push({ key: "side_by_side", label: "3-Up Strip", src: im.side_by_side || im.annotated });
       if (im.baseline) views.push({ key: "baseline", label: "Before", src: im.baseline });
       if (im.clean) views.push({ key: "clean", label: "After", src: im.clean });
@@ -1733,10 +1757,11 @@ const DASHBOARD_AFTER_JSON: &str = r##"</script>
       return views;
     }
     if (it.source === "human_flag") {
-      if (hasPair) views.push({ key: "slider", label: "Wipe Slider", before: im.baseline, after: im.clean, beforeLabel: "PPSSPP", afterLabel: "OGW" });
+      const refLabel = it.reference_emulator || "PPSSPP";
+      if (hasPair) views.push({ key: "slider", label: "Wipe Slider", before: im.baseline, after: im.clean, beforeLabel: refLabel, afterLabel: "OGW" });
       if (im.clean) views.push({ key: "clean", label: "Clean", src: im.clean });
       if (im.annotated) views.push({ key: "annotated", label: "Annotated", src: im.annotated });
-      if (im.baseline) views.push({ key: "baseline", label: "PPSSPP", src: im.baseline });
+      if (im.baseline) views.push({ key: "baseline", label: refLabel, src: im.baseline });
       if (im.side_by_side) views.push({ key: "side_by_side", label: "Side-by-Side", src: im.side_by_side });
       return views;
     }
@@ -1784,6 +1809,7 @@ const DASHBOARD_AFTER_JSON: &str = r##"</script>
 
   let visibleItems = [];
   let activeIndex = 0;
+  let refFilter = "all";
 
   function updateKpis(){
     let pending = 0, fix = 0, verified = 0, fp = 0, defer = 0, diffs = 0;
@@ -1821,9 +1847,13 @@ const DASHBOARD_AFTER_JSON: &str = r##"</script>
       if (sevFilter !== "all" && it.severity !== sevFilter) return false;
       if (discFilter !== "all" && it.disc_id !== discFilter) return false;
       if (catFilter !== "all" && it.category !== catFilter) return false;
+      if (refFilter === "any" && !it.reference_emulator) return false;
+      if (refFilter !== "all" && refFilter !== "any") {
+        if ((it.reference_emulator || "").toLowerCase() !== refFilter.toLowerCase()) return false;
+      }
       if (diffOnly && !it.is_visual_diff) return false;
       if (q) {
-        const hay = [it.bug_key, it.disc_id, it.source_label, it.category, it.code, it.title, it.summary, it.script_stem, note].join(" ").toLowerCase();
+        const hay = [it.bug_key, it.disc_id, it.source_label, it.reference_emulator || "", it.category, it.code, it.title, it.summary, it.script_stem, note].join(" ").toLowerCase();
         if (hay.indexOf(q) === -1) return false;
       }
       return true;
@@ -2028,6 +2058,9 @@ const DASHBOARD_AFTER_JSON: &str = r##"</script>
         badges.appendChild(el("span", "badge vf-" + it.verify_status, verifyStatusLabel(it.verify_status)));
       }
       badges.appendChild(el("span", "badge", it.source_label));
+      if (it.reference_emulator) {
+        badges.appendChild(el("span", "badge ref-emu", "Ref: " + it.reference_emulator));
+      }
       badges.appendChild(el("span", "badge", it.disc_id));
       badges.appendChild(el("span", "badge", it.category + " / " + it.code));
       if (it.script_stem) {
@@ -2119,6 +2152,20 @@ const DASHBOARD_AFTER_JSON: &str = r##"</script>
   ["f-search", "f-status", "f-severity", "f-disc", "f-category", "f-diff-only"].forEach(function(id){
     const evName = id === "f-search" ? "input" : "change";
     document.getElementById(id).addEventListener(evName, function(){
+      activeIndex = 0;
+      renderList(false);
+    });
+  });
+
+  const refChips = Array.from(document.querySelectorAll("#f-ref-chips button.chip-btn"));
+  refChips.forEach(function(btn){
+    btn.addEventListener("click", function(){
+      refFilter = btn.dataset.ref || "all";
+      refChips.forEach(function(other){
+        const isActive = other === btn;
+        other.classList.toggle("active", isActive);
+        other.setAttribute("aria-pressed", isActive ? "true" : "false");
+      });
       activeIndex = 0;
       renderList(false);
     });
@@ -2397,6 +2444,7 @@ mod tests {
                 status: ReviewStatus::Pending,
                 updated_at_unix_secs: 123,
                 ppsspp_screenshot: None,
+                reference_emulator: None,
                 compare_screenshot: None,
                 github_issue_url: None,
             },
@@ -2771,6 +2819,7 @@ mod tests {
             status: ReviewStatus::ConfirmedFix,
             updated_at_unix_secs: 888,
             ppsspp_screenshot: None,
+            reference_emulator: None,
             compare_screenshot: None,
             github_issue_url: None,
         };
@@ -2835,6 +2884,149 @@ mod tests {
         assert!(item["images"]["side_by_side"]
             .as_str()
             .is_some_and(|s| s.ends_with("/compare.png")));
+        assert_eq!(item["reference_emulator"], "PPSSPP");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn review_dashboard_renders_reference_emulators_chips_dynamic_labels_and_fix_queue() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ogw_ref_emu_review_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let flags_dir = tmp.join("human-flags");
+        let review_dir = tmp.join("review");
+        std::fs::create_dir_all(&review_dir).unwrap();
+
+        let base_flag = |bug_key: &str,
+                         disc_id: &str,
+                         created_at: u64,
+                         emu: Option<&str>,
+                         status: ReviewStatus| HumanBugFlag {
+            bug_key: bug_key.to_string(),
+            created_at_unix_secs: created_at,
+            disc_id: disc_id.to_string(),
+            generation: "Gen3_0".to_string(),
+            overlay_mode: "InGame".to_string(),
+            script_id: 1,
+            script_stem: "SCR_01".to_string(),
+            pc: 10,
+            category: HumanFlagCategory::Rig3dShading,
+            severity: HumanFlagSeverity::High,
+            note: "Reference emulator check".to_string(),
+            visible_layers: 1,
+            visible_portraits: 0,
+            visible_3d_actors: 1,
+            qa_flag_codes: Vec::new(),
+            vm_trace_tail: Vec::new(),
+            repro_command: "cargo run --release -p ogw-cli -- diagnose <path-to-iso>".to_string(),
+            clean_screenshot: "clean.png".to_string(),
+            annotated_screenshot: "annotated.png".to_string(),
+            title: Some(format!("Flag {bug_key}")),
+            status,
+            updated_at_unix_secs: created_at,
+            ppsspp_screenshot: Some("ppsspp.png".to_string()),
+            reference_emulator: emu.map(str::to_string),
+            compare_screenshot: Some("compare.png".to_string()),
+            github_issue_url: None,
+        };
+
+        let rpcs3_flag = base_flag(
+            "ref_rpcs3_key",
+            "BLJS-10238",
+            100,
+            Some("rpcs3"),
+            ReviewStatus::ConfirmedFix,
+        );
+        let vita3k_flag = base_flag(
+            "ref_vita3k_key",
+            "PCSG-00100",
+            200,
+            Some("vita3k"),
+            ReviewStatus::ConfirmedFix,
+        );
+        let legacy_flag = base_flag(
+            "ref_legacy_key",
+            "ULJS-00293",
+            300,
+            None,
+            ReviewStatus::ConfirmedFix,
+        );
+
+        for flag in [&rpcs3_flag, &vita3k_flag, &legacy_flag] {
+            crate::write_human_flag_bundle_with_reference(
+                &flags_dir,
+                flag,
+                b"clean",
+                b"annotated",
+                Some(b"ppsspp"),
+                Some(b"compare"),
+            )
+            .unwrap();
+        }
+
+        let loaded = load_human_flags_from_dir(&flags_dir, Some(&review_dir));
+        assert_eq!(loaded.len(), 3);
+
+        let mut decisions = TriageDecisionSet::default();
+        for key in ["ref_rpcs3_key", "ref_vita3k_key", "ref_legacy_key"] {
+            decisions.upsert(TriageDecision {
+                bug_key: key.to_string(),
+                status: ReviewStatus::ConfirmedFix,
+                note: String::new(),
+                updated_at_unix_secs: 500,
+            });
+        }
+
+        let input = ReviewDashboardInput {
+            audit_report: None,
+            pixel_qa_findings: &[],
+            human_flags: &loaded,
+            diff_report: None,
+            decisions: &decisions,
+            title: "Companion Emulator Review",
+            audit_image_prefix: "",
+            diff_image_prefix: "",
+        };
+
+        let html = render_review_dashboard_html(&input);
+        assert!(html.contains("data-ref=\"all\""));
+        assert!(html.contains("data-ref=\"any\""));
+        assert!(html.contains("data-ref=\"PPSSPP\""));
+        assert!(html.contains("data-ref=\"RPCS3\""));
+        assert!(html.contains("data-ref=\"Vita3K\""));
+        assert!(html.contains("const refLabel = it.reference_emulator || \"PPSSPP\";"));
+        assert!(html.contains("beforeLabel: refLabel, afterLabel: \"OGW\""));
+        assert!(html.contains("label: refLabel, src: im.baseline"));
+        assert!(html.contains("Ref: \" + it.reference_emulator"));
+        assert!(html.contains("refFilter"));
+
+        let marker = "<script id=\"ogw-review-data\" type=\"application/json\">";
+        let json_start = html.find(marker).unwrap() + marker.len();
+        let json_end = html[json_start..].find("</script>").unwrap() + json_start;
+        let parsed: serde_json::Value = serde_json::from_str(&html[json_start..json_end]).unwrap();
+        let items = parsed["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        let emu_for = |key: &str| {
+            items
+                .iter()
+                .find(|it| it["bug_key"] == key)
+                .and_then(|it| it["reference_emulator"].as_str())
+                .map(str::to_string)
+        };
+        assert_eq!(emu_for("ref_rpcs3_key").as_deref(), Some("RPCS3"));
+        assert_eq!(emu_for("ref_vita3k_key").as_deref(), Some("Vita3K"));
+        assert_eq!(emu_for("ref_legacy_key").as_deref(), Some("PPSSPP"));
+
+        let md = format_fix_queue_markdown(&input);
+        assert!(md.contains("· Ref: RPCS3"));
+        assert!(md.contains("· Ref: Vita3K"));
+        assert!(md.contains("· Ref: PPSSPP"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

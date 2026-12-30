@@ -3,8 +3,8 @@ use winit::keyboard::KeyCode;
 use winit::window::{Fullscreen, Window};
 
 use crate::app::{AppMode, DesktopApp};
+use crate::companion::sync_dialogue_snapshot;
 use crate::library_ui::{filter_and_sort_games, move_library_selection};
-use crate::ppsspp::sync_dialogue_snapshot;
 
 const FLOWCHART_DRAG_THRESHOLD_PX: f32 = 6.0;
 
@@ -176,7 +176,7 @@ impl DesktopApp {
                 if prev_mode == PlayerOverlayMode::Flowchart
                     && vn.core.overlay_mode == PlayerOverlayMode::InGame
                 {
-                    self.ppsspp.clear_pending_text_sync();
+                    self.companion.clear_pending_text_sync();
                     let disc_id = vn.core.runtime.host().disc_id().to_string();
                     let sid = vn.core.runtime.vm().state().script_id;
                     let script_stem = vn
@@ -187,11 +187,12 @@ impl DesktopApp {
                         .get(sid)
                         .map(|r| r.stem.clone())
                         .unwrap_or_default();
-                    self.ppsspp
-                        .teleport_ppsspp_for_script(&disc_id, &script_stem);
+                    let source_path = vn.core.runtime.host().vfs().umd().source_path();
+                    self.companion
+                        .teleport_for_script(&disc_id, &script_stem, Some(source_path));
                 } else {
                     let after = sync_dialogue_snapshot(vn);
-                    self.ppsspp.on_synced_advance(before, after, false);
+                    self.companion.on_synced_advance(before, after, false);
                 }
             }
             KeyCode::KeyP => {
@@ -201,19 +202,22 @@ impl DesktopApp {
             }
             KeyCode::ArrowUp => {
                 vn.handle_action(PlayerAction::NavigateUp, &mut self.audio);
-                self.ppsspp.mirror_player_action(PlayerAction::NavigateUp);
+                self.companion
+                    .mirror_player_action(PlayerAction::NavigateUp);
             }
             KeyCode::ArrowDown => {
                 vn.handle_action(PlayerAction::NavigateDown, &mut self.audio);
-                self.ppsspp.mirror_player_action(PlayerAction::NavigateDown);
+                self.companion
+                    .mirror_player_action(PlayerAction::NavigateDown);
             }
             KeyCode::ArrowLeft => {
                 vn.handle_action(PlayerAction::NavigateLeft, &mut self.audio);
-                self.ppsspp.mirror_player_action(PlayerAction::NavigateLeft);
+                self.companion
+                    .mirror_player_action(PlayerAction::NavigateLeft);
             }
             KeyCode::ArrowRight => {
                 vn.handle_action(PlayerAction::NavigateRight, &mut self.audio);
-                self.ppsspp
+                self.companion
                     .mirror_player_action(PlayerAction::NavigateRight);
             }
             KeyCode::KeyA => {
@@ -224,7 +228,7 @@ impl DesktopApp {
             }
             KeyCode::KeyB | KeyCode::KeyL => {
                 vn.handle_action(PlayerAction::ToggleBacklog, &mut self.audio);
-                self.ppsspp
+                self.companion
                     .mirror_player_action(PlayerAction::ToggleBacklog);
             }
             KeyCode::KeyH => {
@@ -236,7 +240,7 @@ impl DesktopApp {
             KeyCode::KeyF => {
                 if vn.core.overlay_mode == PlayerOverlayMode::Flowchart {
                     vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
-                    self.ppsspp
+                    self.companion
                         .mirror_player_action(PlayerAction::CancelOrHideUi);
                 } else {
                     vn.stop_movie(&mut self.audio);
@@ -246,7 +250,7 @@ impl DesktopApp {
             KeyCode::KeyG => {
                 if vn.core.overlay_mode == PlayerOverlayMode::Gallery {
                     vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
-                    self.ppsspp
+                    self.companion
                         .mirror_player_action(PlayerAction::CancelOrHideUi);
                 } else {
                     vn.stop_movie(&mut self.audio);
@@ -256,7 +260,7 @@ impl DesktopApp {
             KeyCode::KeyO => {
                 if vn.core.overlay_mode == PlayerOverlayMode::Settings {
                     vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
-                    self.ppsspp
+                    self.companion
                         .mirror_player_action(PlayerAction::CancelOrHideUi);
                 } else {
                     vn.handle_action(PlayerAction::OpenSettings, &mut self.audio);
@@ -265,7 +269,7 @@ impl DesktopApp {
             KeyCode::Escape => {
                 if vn.core.overlay_mode != PlayerOverlayMode::InGame {
                     vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
-                    self.ppsspp
+                    self.companion
                         .mirror_player_action(PlayerAction::CancelOrHideUi);
                 } else if vn.chapter_picker_open {
                     vn.chapter_picker_open = false;
@@ -282,7 +286,7 @@ impl DesktopApp {
                 }
             }
             KeyCode::F2 => {
-                self.ppsspp.clear_pending_text_sync();
+                self.companion.clear_pending_text_sync();
                 vn.stop_movie(&mut self.audio);
                 self.audio.stop_vn_all();
                 if vn.core.runtime.host().resolved_scripts().len() > 1 {
@@ -291,8 +295,9 @@ impl DesktopApp {
                     let _ = vn.core.runtime.start_script_id(1);
                     vn.core.overlay_mode = PlayerOverlayMode::InGame;
                     vn.notify("Jumped to Script #1");
-                    self.ppsspp
-                        .teleport_ppsspp_for_script(&disc_id, &script_stem);
+                    let source_path = vn.core.runtime.host().vfs().umd().source_path();
+                    self.companion
+                        .teleport_for_script(&disc_id, &script_stem, Some(source_path));
                 }
             }
             KeyCode::F3 => {
@@ -310,7 +315,7 @@ impl DesktopApp {
                 }
                 vn.quick_save();
                 let disc_id = vn.core.runtime.host().disc_id().to_string();
-                self.ppsspp.sync_quick_save(&disc_id);
+                self.companion.sync_quick_save(&disc_id);
             }
             KeyCode::F6 => {
                 if matches!(
@@ -318,7 +323,7 @@ impl DesktopApp {
                     PlayerOverlayMode::SaveSlot | PlayerOverlayMode::LoadSlot
                 ) {
                     vn.handle_action(PlayerAction::CancelOrHideUi, &mut self.audio);
-                    self.ppsspp
+                    self.companion
                         .mirror_player_action(PlayerAction::CancelOrHideUi);
                 } else {
                     if let Some(ref gpu) = self.gpu {
@@ -338,7 +343,7 @@ impl DesktopApp {
                 vn.handle_action(PlayerAction::OpenSettings, &mut self.audio);
             }
             KeyCode::F8 if self.modifiers.shift_key() => {
-                self.ppsspp.panel_open = !self.ppsspp.panel_open;
+                self.companion.panel_open = !self.companion.panel_open;
             }
             KeyCode::F8 => {
                 vn.switch_next_disc(&mut self.audio);
@@ -351,10 +356,11 @@ impl DesktopApp {
                 }
             }
             KeyCode::F9 => {
-                self.ppsspp.clear_pending_text_sync();
+                self.companion.clear_pending_text_sync();
                 vn.quick_load(&mut self.audio);
                 let disc_id = vn.core.runtime.host().disc_id().to_string();
-                self.ppsspp.sync_quick_load(&disc_id);
+                let source_path = vn.core.runtime.host().vfs().umd().source_path();
+                self.companion.sync_quick_load(&disc_id, Some(source_path));
             }
             KeyCode::F10 if self.modifiers.shift_key() => {
                 vn.handle_action(PlayerAction::ToggleVisualDebugBounds, &mut self.audio);

@@ -155,48 +155,62 @@ Press **`Shift+F11`** (or click the top HUD **`Flag Bug`** button) to open a non
    - `Other`
 3. Select a **Severity**: `Low`, `Medium`, or `High`.
 4. Add a short human note describing what looks wrong.
-5. When **PPSSPP** is connected (or a live PPSSPP frame is cached), keep **"Attach PPSSPP Reference + Side-by-Side Compare"** checked to automatically capture `ppsspp.png`, compose `[OPENGUYZWARE | PPSSPP]` as `compare.png`, and save paired `engine_state.json` + `ppsspp_state.ppst` snapshots so jumping back to the report teleports both engines to the exact frame.
+5. When a companion emulator (**PPSSPP**, **RPCS3**, or **Vita3K**) is connected (or a live companion frame is cached), keep **"Attach `<EMU>` Reference + Side-by-Side Compare"** checked to automatically capture `ppsspp.png` (filename preserved for backward compatibility), record `reference_emulator` in `flag.json`, compose `[OPENGUYZWARE | <EMU>]` (`PPSSPP` / `RPCS3` / `VITA3K`) as `compare.png`, and save paired `engine_state.json` + companion state/snapshot artifacts so jumping back to the report teleports or reloads both engines together.
 6. Submit (**Submit Flag** or **Submit & View Reports**) to write a clean-room bundle under:
    ```text
    diagnostics/human-flags/<disc_id>_<script>_pc<pc>_<timestamp>/
-   ├── clean.png        # Unannotated rendered frame
-   ├── annotated.png    # Frame with live visual debug bounds overlaid
-   ├── ppsspp.png       # (Optional) Live PPSSPP reference framebuffer capture
-   ├── compare.png      # (Optional) Labeled 2-up [OPENGUYZWARE | PPSSPP] comparison strip
-   ├── engine_state.json# (Optional) Exact OpenGuyzware SaveSnapshot for 1-click jump-back
-   ├── ppsspp_state.ppst# (Optional) Paired PPSSPP save state for 1-click teleport-back
-   └── flag.json        # HumanBugFlag metadata (title, status, bug_key, counts, repro command, trace tail)
+   ├── clean.png         # Unannotated rendered frame
+   ├── annotated.png     # Frame with live visual debug bounds overlaid
+   ├── ppsspp.png        # (Optional) Live companion reference capture (PPSSPP / RPCS3 / Vita3K; name kept for backward compat)
+   ├── compare.png       # (Optional) Labeled 2-up [OPENGUYZWARE | PPSSPP/RPCS3/VITA3K] comparison strip
+   ├── engine_state.json # (Optional) Exact OpenGuyzware SaveSnapshot for 1-click jump-back
+   ├── ppsspp_state.ppst # (Optional) Paired PPSSPP savestate (or RPCS3 `.SAVESTAT` / save-data snapshot)
+   └── flag.json         # HumanBugFlag metadata (title, status, bug_key, reference_emulator, counts, repro command, trace tail)
    ```
 
-### Side-by-Side PPSSPP Sync & Paired Teleports (`Shift+F8` / HUD `PPSSPP`)
+### Side-by-Side Companion Emulator Sync & Paired Teleports (`Shift+F8`)
 
-Compare OpenGuyzware 1:1 alongside **PPSSPP** using PPSSPP's built-in WebSocket debugger API (`/debugger`, subprotocol `debugger.ppsspp.org`) — no window-focus stealing or OS accessibility permissions required:
+Compare OpenGuyzware 1:1 alongside **PPSSPP (PSP)**, **RPCS3 (PS3 / Gen 3.0)**, or **Vita3K (PS Vita)**. OpenGuyzware auto-selects the companion backend from the active game's platform/generation (PSP → **PPSSPP**, PS3 / Gen 3.0 → **RPCS3**, PS Vita → **Vita3K**), and lets you switch backends manually in the **`Shift+F8`** panel or via CLI flags and environment variables:
 
 ```bash
-# Auto-launch PPSSPP alongside OpenGuyzware with --debugger=10256 enabled
+# PSP — PPSSPP WebSocket debugger (/debugger, subprotocol debugger.ppsspp.org)
 cargo run --release -p ogw-desktop -- "roms/<game>.iso" --play --launch-ppsspp
-
-# Or connect to an already-running PPSSPP instance
-# (enable Settings -> Tools -> Developer Tools -> Allow remote debugger, or run PPSSPP with --debugger=10256)
 cargo run --release -p ogw-desktop -- "roms/<game>.iso" --play --ppsspp 127.0.0.1:10256
+# Optional binary override: --ppsspp-bin <path> or OGW_PPSSPP_BIN
+
+# PS3 / Gen 3.0 — RPCS3 (auto-detects app/binary, launches EBOOT.BIN / disc dir)
+cargo run --release -p ogw-desktop -- "roms/<ps3_game>" --play --launch-rpcs3
+cargo run --release -p ogw-desktop -- "roms/<ps3_game>" --play --rpcs3
+# Optional binary override: --rpcs3-bin <path> or OGW_RPCS3_BIN
+
+# PS Vita — Vita3K (launches installed title ID alongside OpenGuyzware)
+cargo run --release -p ogw-desktop -- "roms/<vita_game>" --play --launch-vita3k
+cargo run --release -p ogw-desktop -- "roms/<vita_game>" --play --vita3k
+# Optional binary override: --vita3k-bin <path> or OGW_VITA3K_BIN
 ```
 
-Press **`Shift+F8`** (or click **`PPSSPP`** in the top HUD) to open the **PPSSPP Side-by-Side Sync** panel:
-- **Co-Advance Input Mirroring & Auto-Fill Text**: toggle **Sync Inputs** so advancing (`Space`/`Enter`/Left-click/Gamepad), D-pad navigation, and Cancel automatically mirror to PPSSPP (`○ Circle` default for Japanese PSP VNs, switchable to `× Cross`, with configurable hold duration in frames). **Auto-Fill PPSSPP Text** (enabled by default, with configurable release delay) automatically sends a paced follow-up confirm press when advancing into a new scrollable dialogue line so PPSSPP's slower typewriter finishes scrolling in lockstep with OpenGuyzware instead of falling one press behind.
-- **Re-Alignment Controls**: use **Step Both (Advance)**, **Nudge Engine**, or the compact **Nudge PPSSPP** virtual PSP pad (`↑↓←→`, `○×△□`, `L R Start Select`) whenever one side has an extra splash or screen.
-- **Live Preview & Comparison Capture**: grab live PPSSPP framebuffers (`gpu.buffer.screenshot`) right inside the panel (with optional auto-refresh after advances) and launch **Flag Comparison Bug (`Shift+F11`)** in one click.
-- **Paired Teleports & Save-State Sync**:
-  - **Quick Save (`F5`) / Quick Load (`F9`)** automatically sync a paired `quicksave.ppst` when PPSSPP Sync is enabled.
-  - Click **Pin Current Scene Teleport** to store a paired OpenGuyzware snapshot + PPSSPP `.ppst` under `diagnostics/ppsspp-bookmarks/<disc_id>/`. Afterward, **Chapter Jump (`F3`)**, **Route Flowchart (`F`)**, and **Reports → Jump to Script** automatically teleport **both** OpenGuyzware and PPSSPP together!
-  - Quick **PPSSPP Slots 1–5** (`S1..S5` / `L1..L5`) and **Reset PPSSPP** (`game.reset`) are also available inline.
+Backend transport & state-sync capabilities:
+- **PPSSPP (PSP)**: connects over PPSSPP's built-in WebSocket debugger API (`--debugger=10256` or *Settings → Tools → Developer Tools → Allow remote debugger*) with zero focus stealing or OS accessibility permissions; captures `gpu.buffer.screenshot` PNGs and syncs `.ppst` savestates + `game.reset`.
+- **RPCS3 (PS3 / Gen 3.0)**: uses RPCS3's configured keyboard/input bindings via OS input bridge, watches RPCS3's screenshot directory with window-capture fallback, orchestrates `.SAVESTAT` / `.SAVESTAT.zst` savestates (relaunching with `--savestate <path>`), and snapshots `dev_hdd0/home/*/savedata/<TITLE_ID>*` directories.
+- **Vita3K (PS Vita)**: uses Vita3K's configured input bridge, captures reference frames cleanly, and snapshots `ux0/user/*/savedata/<TITLE_ID>/` save-data directories (note: Vita3K currently lacks upstream native savestates, so paired bookmarks sync save-data snapshots instead).
+
+Press **`Shift+F8`** (or click the active companion button in the top HUD) to open the **Companion Side-by-Side Sync** panel:
+- **Backend Switcher**: auto-selected by platform/generation, with manual switching between **PPSSPP**, **RPCS3**, and **Vita3K**.
+- **Co-Advance Input Mirroring & Auto-Fill Text**: toggle **Sync Inputs** so advancing (`Space`/`Enter`/Left-click/Gamepad), D-pad navigation, and Cancel automatically mirror to the active companion emulator (`○ Circle` default for Japanese VNs, switchable to `× Cross`, with configurable hold duration in frames). On PPSSPP, **Auto-Fill Text** sends a paced follow-up confirm press when advancing into a new scrollable dialogue line so typewriter scrolling stays in lockstep.
+- **Re-Alignment Controls**: use **Step Both (Advance)**, **Nudge Engine**, or the compact **Nudge** virtual pad (`↑↓←→`, `○×△□`, `L R Start Select`) whenever one side has an extra splash or screen.
+- **Live Preview & Comparison Capture**: grab live reference frames directly inside the panel (with optional auto-refresh after advances) and launch **Flag Comparison Bug (`Shift+F11`)** in one click.
+- **Paired Teleports & Bookmarks**:
+  - **Quick Save (`F5`) / Quick Load (`F9`)** sync paired state/save-data artifacts when companion sync is enabled (PPSSPP `.ppst`, RPCS3 `.SAVESTAT` / `dev_hdd0` snapshot, or Vita3K `ux0` save-data snapshot).
+  - Click **Pin Current Scene Teleport** to store a paired OpenGuyzware snapshot + companion state under `diagnostics/companion-bookmarks/<disc_id>/` (legacy `diagnostics/ppsspp-bookmarks/<disc_id>/` entries are still read transparently). Afterward, **Chapter Jump (`F3`)**, **Route Flowchart (`F`)**, and **Reports → Jump to Script** automatically coordinate **both** OpenGuyzware and the active companion emulator!
+  - Quick save/load slots and reset are available inline for backends that support them.
 
 ### In-App Bug Reports Viewer, Editor & GitHub Issue Filer (`Shift+F9` / `Reports`)
 
 Open **`Reports`** from either the **Playable top HUD (`Shift+F9`)** or the **Game Library toolbar** to manage all reports in `diagnostics/human-flags/` without leaving the desktop app:
-- **Browse & Filter**: search by title/disc/script/note/`bug_key`, filter by triage **Status** (`Pending`, `Confirmed Fix`, `Approved FP`, `Deferred`, `Signed Off Fixed`), **Severity**, or **PPSSPP Only**.
-- **Inspect & Compare**: switch between **Side-by-Side**, interactive **Wipe Slider** (PPSSPP vs OpenGuyzware), **Engine (Clean)**, **Annotated Bounds**, and **PPSSPP Ref**; attach a reference PNG from disk or capture the live PPSSPP frame directly into an existing report.
-- **Edit & Delete**: edit **Title**, **Category**, **Severity**, **Status**, and **Note** in place (saving back to `flag.json` and synchronizing `diagnostics/review/triage-decisions.json`), jump straight back into the exact scene (`Jump to Script` teleports both OpenGuyzware and PPSSPP when paired states exist), export `diagnostics/review/review.html`, or delete obsolete reports with confirmation.
-- **Raise Clean-Room GitHub Issues**: preview the sanitized Markdown issue body, copy it to the clipboard, run a non-blocking **Dry-Run Preview (`gh`)**, or **Raise GitHub Issue (`gh`)** with automatic `<!-- ogw-bug-key: ... -->` deduplication and optional `audit-screenshots` upload (recording the created issue URL back into `flag.json`).
+- **Browse & Filter**: search by title/disc/script/emulator/note/`bug_key`, filter by triage **Status** (`Pending`, `Confirmed Fix`, `Approved FP`, `Deferred`, `Signed Off Fixed`), **Severity**, or **Ref** emulator chips (**All**, **Any**, **PPSSPP**, **RPCS3**, **Vita3K**). Legacy bundles containing `ppsspp.png` without `reference_emulator` are automatically classified as `PPSSPP`.
+- **Inspect & Compare**: switch between **Side-by-Side**, interactive **Wipe Slider** (dynamic `<EMU>` vs `OGW`), **Engine (Clean)**, **Annotated Bounds**, and **`<EMU>` Ref** (`PPSSPP Ref` / `RPCS3 Ref` / `Vita3K Ref`); attach a reference PNG from disk or capture the live frame from the active companion emulator directly into an existing report.
+- **Edit & Delete**: edit **Title**, **Category**, **Severity**, **Status**, **Reference Emulator** (`Auto / None`, `PPSSPP`, `RPCS3`, `Vita3K`), and **Note** in place (saving back to `flag.json`, re-composing `compare.png` with the updated emulator header when `clean.png` + `ppsspp.png` exist, and synchronizing `diagnostics/review/triage-decisions.json`), jump straight back into the exact scene (`Jump to Script` teleports both engines when paired states exist), export `diagnostics/review/review.html`, or delete obsolete reports with confirmation.
+- **Raise Clean-Room GitHub Issues**: preview the sanitized Markdown issue body, copy it to the clipboard, run a non-blocking **Dry-Run Preview (`gh`)**, or **Raise GitHub Issue (`gh`)** with emulator-labeled screenshot descriptions (`Side-by-Side (Engine vs <EMU>)`, `<EMU> Reference`), automatic `<!-- ogw-bug-key: ... -->` deduplication, and optional `audit-screenshots` upload (recording the created issue URL back into `flag.json`).
 
 > `F10` continues to toggle the VM/scene live debug inspector and `F11` continues to dump a full diagnostic JSON + PNG snapshot.
 
@@ -220,9 +234,9 @@ Open `diagnostics/review/review.html` directly in any browser. It is a **100% of
 
 ### Controls & Keyboard Hotkeys
 
-- **Filters**: filter items by **Status**, **Severity**, **Disc ID**, **Category**, and **Visual Diff Only**.
-- **Interactive Before / After Wipe Slider**: on both `verify-fix` and `visual_diff` cards, drag the wipe comparator (via the range slider or direct pointer drag across the image) to scrub seamlessly between the Before and After frames.
-- **Image Views**: switch between **3-Up Strip** (`[Before | After | Diff]`), **Before**, **After**, and **Diff** views (plus Clean / Annotated on human flag cards), and record reviewer notes per item.
+- **Filters**: filter items by **Status**, **Severity**, **Disc ID**, **Category**, **Reference Emulator** chips (**All**, **Any**, **PPSSPP**, **RPCS3**, **Vita3K**), and **Visual Diff Only**. Legacy human flags without `reference_emulator` default to `PPSSPP` when a reference screenshot is attached.
+- **Interactive Before / After Wipe Slider**: on `verify-fix`, `visual_diff`, and companion-reference human flag cards, drag the wipe comparator (via the range slider or direct pointer drag across the image) to scrub seamlessly between the Before / Reference (`PPSSPP`, `RPCS3`, or `Vita3K`) and After / OpenGuyzware frames.
+- **Image Views**: switch between **3-Up Strip** (`[Before | After | Diff]`), **Before**, **After**, and **Diff** views (plus Clean, Annotated, and dynamic `<EMU>` reference badges/tabs on human flag cards), and record reviewer notes per item.
 - **Final Human Sign-Off**:
   - **Sign Off Fixed** → sets status to `verified_fixed`
   - **Reopen** → returns status to `confirmed_fix`

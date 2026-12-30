@@ -1430,18 +1430,82 @@ fn human_flag_legacy_deserialization_crud_ppsspp_compare_and_issue_formatting() 
     assert_eq!(legacy.status, crate::audit::ReviewStatus::Pending);
     assert_eq!(legacy.updated_at_unix_secs, 0);
     assert_eq!(legacy.ppsspp_screenshot, None);
+    assert_eq!(legacy.reference_emulator, None);
+    assert_eq!(legacy.effective_reference_emulator(), None);
     assert_eq!(legacy.compare_screenshot, None);
     assert_eq!(legacy.github_issue_url, None);
 
-    // 2. Real PNG encoding + side-by-side comparison PNG composition.
+    // 1b. Legacy flag.json with ppsspp_screenshot and no reference_emulator infers "PPSSPP".
+    let legacy_with_ref_json = legacy_json.replace(
+        "\"annotated_screenshot\": \"annotated.png\"",
+        "\"annotated_screenshot\": \"annotated.png\",\n        \"ppsspp_screenshot\": \"ppsspp.png\"",
+    );
+    let legacy_with_ref: HumanBugFlag = serde_json::from_str(&legacy_with_ref_json).unwrap();
+    assert_eq!(legacy_with_ref.reference_emulator, None);
+    assert_eq!(
+        legacy_with_ref.effective_reference_emulator(),
+        Some("PPSSPP")
+    );
+
+    // 1c. Label normalization helpers.
+    assert_eq!(
+        normalize_reference_emulator_label("ppsspp").as_deref(),
+        Some("PPSSPP")
+    );
+    assert_eq!(
+        normalize_reference_emulator_label("  rpcs3  ").as_deref(),
+        Some("RPCS3")
+    );
+    assert_eq!(
+        normalize_reference_emulator_label("vita3k").as_deref(),
+        Some("Vita3K")
+    );
+    assert_eq!(
+        normalize_reference_emulator_label("CustomEmu /Users/alice/emu").as_deref(),
+        Some("CustomEmu <local-path>")
+    );
+    assert_eq!(normalize_reference_emulator_label("   "), None);
+    assert_eq!(reference_emulator_header_label("ppsspp"), "PPSSPP");
+    assert_eq!(reference_emulator_header_label("rpcs3"), "RPCS3");
+    assert_eq!(reference_emulator_header_label("vita3k"), "VITA3K");
+    assert_eq!(reference_emulator_header_label("   "), "PPSSPP");
+
+    // 2. Real PNG encoding + labeled side-by-side comparison PNG composition.
     let red_rgba = [220u8, 40, 40, 255].repeat(16 * 9);
     let blue_rgba = [40u8, 80, 220, 255].repeat(16 * 9);
     let engine_png = ogw_gfx::encode_png_rgba(16, 9, &red_rgba).unwrap();
     let ppsspp_png = ogw_gfx::encode_png_rgba(16, 9, &blue_rgba).unwrap();
     let compare_png = compose_side_by_side_comparison_png(&engine_png, &ppsspp_png).unwrap();
+    let compare_ppsspp_labeled =
+        compose_side_by_side_comparison_png_labeled(&engine_png, &ppsspp_png, "ppsspp").unwrap();
+    let compare_rpcs3 =
+        compose_side_by_side_comparison_png_labeled(&engine_png, &ppsspp_png, "rpcs3").unwrap();
+    let compare_vita3k =
+        compose_side_by_side_comparison_png_labeled(&engine_png, &ppsspp_png, "vita3k").unwrap();
+    assert_eq!(compare_png, compare_ppsspp_labeled);
+
     let decoded_compare = ogw_gfx::decode_png_rgba(&compare_png).unwrap();
+    let decoded_rpcs3 = ogw_gfx::decode_png_rgba(&compare_rpcs3).unwrap();
+    let decoded_vita3k = ogw_gfx::decode_png_rgba(&compare_vita3k).unwrap();
     assert!(decoded_compare.width >= 480 * 2);
     assert!(decoded_compare.height >= 272);
+    assert_eq!(decoded_compare.width, decoded_rpcs3.width);
+    assert_eq!(decoded_compare.height, decoded_rpcs3.height);
+    assert_eq!(decoded_compare.width, decoded_vita3k.width);
+    assert_eq!(decoded_compare.height, decoded_vita3k.height);
+    let header_bytes = (decoded_compare.width as usize) * 24 * 4;
+    assert_ne!(
+        &decoded_compare.rgba[..header_bytes],
+        &decoded_rpcs3.rgba[..header_bytes]
+    );
+    assert_ne!(
+        &decoded_compare.rgba[..header_bytes],
+        &decoded_vita3k.rgba[..header_bytes]
+    );
+    assert_ne!(
+        &decoded_rpcs3.rgba[..header_bytes],
+        &decoded_vita3k.rgba[..header_bytes]
+    );
 
     // 3. write_human_flag_bundle_with_reference writes all files and sanitizes title/note.
     let mut older_flag = legacy.clone();
@@ -1493,11 +1557,60 @@ fn human_flag_legacy_deserialization_crud_ppsspp_compare_and_issue_formatting() 
     assert!(newer_dir.join("ppsspp.png").is_file());
     assert!(newer_dir.join("compare.png").is_file());
     assert_eq!(newer_flag.ppsspp_screenshot.as_deref(), Some("ppsspp.png"));
+    assert_eq!(newer_flag.reference_emulator.as_deref(), Some("PPSSPP"));
     assert_eq!(
         newer_flag.compare_screenshot.as_deref(),
         Some("compare.png")
     );
     assert!(newer_flag.updated_at_unix_secs > 0);
+
+    // 5b. attach_reference_to_bundle supports RPCS3 and Vita3K with normalized labels.
+    let mut rpcs3_flag = legacy.clone();
+    rpcs3_flag.bug_key = "aa22334455667788".to_string();
+    rpcs3_flag.created_at_unix_secs = 2100;
+    rpcs3_flag.disc_id = "BLJS-10238".to_string();
+    let rpcs3_dir =
+        write_human_flag_bundle(&flags_dir, &rpcs3_flag, &engine_png, &engine_png).unwrap();
+    attach_reference_to_bundle(&rpcs3_dir, &mut rpcs3_flag, &ppsspp_png, "rpcs3").unwrap();
+    assert_eq!(rpcs3_flag.ppsspp_screenshot.as_deref(), Some("ppsspp.png"));
+    assert_eq!(rpcs3_flag.reference_emulator.as_deref(), Some("RPCS3"));
+    assert_eq!(rpcs3_flag.effective_reference_emulator(), Some("RPCS3"));
+    assert_eq!(
+        std::fs::read(rpcs3_dir.join("compare.png")).unwrap(),
+        compare_rpcs3
+    );
+    let rpcs3_reloaded: HumanBugFlag =
+        serde_json::from_slice(&std::fs::read(rpcs3_dir.join("flag.json")).unwrap()).unwrap();
+    assert_eq!(rpcs3_reloaded.reference_emulator.as_deref(), Some("RPCS3"));
+
+    let mut vita3k_flag = legacy.clone();
+    vita3k_flag.bug_key = "bb22334455667788".to_string();
+    vita3k_flag.created_at_unix_secs = 2200;
+    vita3k_flag.disc_id = "PCSG-00100".to_string();
+    let vita3k_dir =
+        write_human_flag_bundle(&flags_dir, &vita3k_flag, &engine_png, &engine_png).unwrap();
+    attach_reference_to_bundle(&vita3k_dir, &mut vita3k_flag, &ppsspp_png, "vita3k").unwrap();
+    assert_eq!(vita3k_flag.ppsspp_screenshot.as_deref(), Some("ppsspp.png"));
+    assert_eq!(vita3k_flag.reference_emulator.as_deref(), Some("Vita3K"));
+    assert_eq!(vita3k_flag.effective_reference_emulator(), Some("Vita3K"));
+    assert_eq!(
+        std::fs::read(vita3k_dir.join("compare.png")).unwrap(),
+        compare_vita3k
+    );
+    let vita3k_reloaded: HumanBugFlag =
+        serde_json::from_slice(&std::fs::read(vita3k_dir.join("flag.json")).unwrap()).unwrap();
+    assert_eq!(
+        vita3k_reloaded.reference_emulator.as_deref(),
+        Some("Vita3K")
+    );
+    let rpcs3_body = format_human_flag_issue_body(&rpcs3_reloaded, &[]);
+    assert!(rpcs3_body.contains("Reference Emulator"));
+    assert!(rpcs3_body.contains("`RPCS3`"));
+    let vita3k_body = format_human_flag_issue_body(&vita3k_reloaded, &[]);
+    assert!(vita3k_body.contains("Reference Emulator"));
+    assert!(vita3k_body.contains("`Vita3K`"));
+    delete_human_flag_bundle(&rpcs3_dir).unwrap();
+    delete_human_flag_bundle(&vita3k_dir).unwrap();
 
     // 6. update_human_flag_bundle sanitizes fields and rejects invalid github_issue_url.
     newer_flag.title = Some("   ".to_string());
@@ -1554,6 +1667,8 @@ fn human_flag_legacy_deserialization_crud_ppsspp_compare_and_issue_formatting() 
         Some(titled_flag.bug_key.as_str())
     );
     assert!(body.contains("![Clean](https://github.com/org/repo/releases/clean.png)"));
+    assert!(body.contains("Reference Emulator"));
+    assert!(body.contains("`PPSSPP`"));
     assert!(!body.contains("/Users/alice"));
     assert!(!body.contains("/home/charlie"));
 

@@ -1,5 +1,6 @@
 mod app;
 mod audio_player;
+mod companion;
 mod diagnostics;
 mod explorer;
 mod explorer_ui;
@@ -9,7 +10,6 @@ mod library_ui;
 mod model;
 mod patch_ui;
 mod pmf_player;
-mod ppsspp;
 mod renderer;
 mod reports_ui;
 mod vn_mode;
@@ -237,6 +237,30 @@ pub(crate) struct Args {
     #[arg(long = "launch-ppsspp")]
     pub(crate) launch_ppsspp: bool,
 
+    /// Open companion panel with RPCS3 backend, attach to a running RPCS3 instance, and enable co-advance sync
+    #[arg(long = "rpcs3")]
+    pub(crate) rpcs3: bool,
+
+    /// Launch RPCS3 alongside the game and enable co-advance sync
+    #[arg(long = "launch-rpcs3")]
+    pub(crate) launch_rpcs3: bool,
+
+    /// Optional path to RPCS3 executable
+    #[arg(long = "rpcs3-bin")]
+    pub(crate) rpcs3_bin: Option<PathBuf>,
+
+    /// Open companion panel with Vita3K backend, attach to a running Vita3K instance, and enable co-advance sync
+    #[arg(long = "vita3k")]
+    pub(crate) vita3k: bool,
+
+    /// Launch Vita3K alongside the game and enable co-advance sync
+    #[arg(long = "launch-vita3k")]
+    pub(crate) launch_vita3k: bool,
+
+    /// Optional path to Vita3K executable
+    #[arg(long = "vita3k-bin")]
+    pub(crate) vita3k_bin: Option<PathBuf>,
+
     #[command(flatten)]
     pub(crate) diagnostics: diagnostics::DiagnosticArgs,
 }
@@ -445,6 +469,63 @@ mod tests {
         assert_eq!(
             UiLaunchOverrides::from_args(&both).resolve_scene_upscale(SceneUpscaleFilter::Off, 0.2),
             Some((SceneUpscaleFilter::AnimeCrisp, 0.65))
+        );
+    }
+
+    #[test]
+    fn parses_companion_backend_flags() {
+        let defaults = Args::try_parse_from(["ogw-desktop"]).unwrap();
+        assert_eq!(defaults.ppsspp_addr, None);
+        assert!(!defaults.launch_ppsspp);
+        assert_eq!(defaults.ppsspp_bin, None);
+        assert!(!defaults.rpcs3);
+        assert!(!defaults.launch_rpcs3);
+        assert_eq!(defaults.rpcs3_bin, None);
+        assert!(!defaults.vita3k);
+        assert!(!defaults.launch_vita3k);
+        assert_eq!(defaults.vita3k_bin, None);
+
+        let ppsspp = Args::try_parse_from([
+            "ogw-desktop",
+            "--ppsspp",
+            "127.0.0.1:10256",
+            "--launch-ppsspp",
+            "--ppsspp-bin",
+            "/usr/local/bin/ppsspp",
+        ])
+        .unwrap();
+        assert_eq!(ppsspp.ppsspp_addr.as_deref(), Some("127.0.0.1:10256"));
+        assert!(ppsspp.launch_ppsspp);
+        assert_eq!(
+            ppsspp.ppsspp_bin,
+            Some(PathBuf::from("/usr/local/bin/ppsspp"))
+        );
+
+        let rpcs3 = Args::try_parse_from([
+            "ogw-desktop",
+            "--rpcs3",
+            "--launch-rpcs3",
+            "--rpcs3-bin",
+            "/usr/local/bin/rpcs3",
+        ])
+        .unwrap();
+        assert!(rpcs3.rpcs3);
+        assert!(rpcs3.launch_rpcs3);
+        assert_eq!(rpcs3.rpcs3_bin, Some(PathBuf::from("/usr/local/bin/rpcs3")));
+
+        let vita3k = Args::try_parse_from([
+            "ogw-desktop",
+            "--vita3k",
+            "--launch-vita3k",
+            "--vita3k-bin",
+            "/usr/local/bin/Vita3K",
+        ])
+        .unwrap();
+        assert!(vita3k.vita3k);
+        assert!(vita3k.launch_vita3k);
+        assert_eq!(
+            vita3k.vita3k_bin,
+            Some(PathBuf::from("/usr/local/bin/Vita3K"))
         );
     }
 }

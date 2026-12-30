@@ -4,7 +4,9 @@
 //! targeting PPSSPP's built-in remote debugger (`ws://<host>:<port>/debugger`, subprotocol
 //! `debugger.ppsspp.org`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+#[cfg(test)]
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -16,24 +18,32 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use egui::{Color32, RichText};
+#[cfg(test)]
 use ogw_engine::PlayerAction;
 use ogw_gfx::{decode_png_rgba, encode_png_rgba};
+#[cfg(test)]
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const WS_SUBPROTOCOL: &str = "debugger.ppsspp.org";
+#[cfg(test)]
 const DEFAULT_PORT: u16 = 10256;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_WS_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_millis(16);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(test)]
 const AUTO_REFRESH_DELAY: Duration = Duration::from_millis(220);
+#[cfg(test)]
 const DEFAULT_AUTO_COMPLETE_DELAY_MS: u32 = 90;
+#[cfg(test)]
 const MIN_AUTO_COMPLETE_DELAY_MS: u32 = 40;
+#[cfg(test)]
 const MAX_AUTO_COMPLETE_DELAY_MS: u32 = 500;
+#[cfg(test)]
 const MIN_BUTTON_RELEASE_GAP_MS: u64 = 50;
+#[cfg(test)]
 const PSP_FRAME_MS: u64 = 17;
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
@@ -60,10 +70,10 @@ pub fn sha1(input: &[u8]) -> [u8; 20] {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
@@ -158,7 +168,7 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     }
 
     let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for (idx, chunk) in clean.chunks_exact(4).enumerate() {
+    for (idx, chunk) in clean.as_chunks::<4>().0.iter().enumerate() {
         let is_last = idx + 1 == clean.len() / 4;
         let c0 = val(chunk[0]).ok_or_else(|| format!("invalid base64 byte 0x{:02x}", chunk[0]))?;
         let c1 = val(chunk[1]).ok_or_else(|| format!("invalid base64 byte 0x{:02x}", chunk[1]))?;
@@ -593,6 +603,8 @@ impl PpssppButton {
         }
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Circle => "○",
@@ -612,6 +624,7 @@ impl PpssppButton {
 }
 
 /// Primary confirm/advance button convention on PSP (Japanese VNs default to Circle).
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PpssppConfirmButton {
     #[default]
@@ -619,6 +632,7 @@ pub enum PpssppConfirmButton {
     Cross,
 }
 
+#[cfg(test)]
 impl PpssppConfirmButton {
     pub fn confirm_button(self) -> PpssppButton {
         match self {
@@ -634,6 +648,7 @@ impl PpssppConfirmButton {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Circle => "○ Circle",
@@ -1444,7 +1459,7 @@ fn decode_screenshot_value(v: &Value) -> Result<PpssppFrame, String> {
                 .is_some_and(|f| f.to_ascii_lowercase().contains("bgra"));
             let mut rgba = raw;
             if is_bgra {
-                for px in rgba.chunks_exact_mut(4) {
+                for px in rgba.as_chunks_mut::<4>().0 {
                     px.swap(0, 2);
                 }
             }
@@ -1724,6 +1739,7 @@ pub fn launch_ppsspp(binary: &Path, iso_path: Option<&Path>, port: u16) -> Resul
 // ---------------------------------------------------------------------------
 
 /// Controls which player inputs are mirrored to PPSSPP during co-play comparison.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct PpssppSyncConfig {
     pub sync_enabled: bool,
@@ -1742,6 +1758,7 @@ pub struct PpssppSyncConfig {
     pub auto_complete_delay_ms: u32,
 }
 
+#[cfg(test)]
 impl Default for PpssppSyncConfig {
     fn default() -> Self {
         Self {
@@ -1815,6 +1832,7 @@ pub fn sync_dialogue_snapshot(vn: &crate::vn_player::VnSession) -> SyncDialogueS
     }
 }
 
+#[cfg(test)]
 fn press_hold_duration_ms(press_duration_frames: u32) -> u64 {
     u64::from(press_duration_frames.clamp(1, 20)) * PSP_FRAME_MS
 }
@@ -1830,6 +1848,7 @@ pub fn should_auto_complete_dialogue(snap: SyncDialogueSnapshot, elapsed_ms: u64
     snap.total_chars >= min_chars
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingAutoComplete {
     dialogue_key: (usize, usize),
@@ -1837,6 +1856,7 @@ struct PendingAutoComplete {
     due_at: Instant,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct QueuedButtonPress {
     button: PpssppButton,
@@ -1844,6 +1864,7 @@ struct QueuedButtonPress {
 }
 
 /// Maps an OpenGuyzware `PlayerAction` to its corresponding PSP button according to `cfg`.
+#[cfg(test)]
 pub fn map_player_action_to_ppsspp(
     action: PlayerAction,
     cfg: &PpssppSyncConfig,
@@ -1861,11 +1882,13 @@ pub fn map_player_action_to_ppsspp(
 }
 
 // ---------------------------------------------------------------------------
-// Paired Scene / Script Teleport Bookmarks (`PpssppTeleportStore`)
+// Paired Scene / Script Teleport Bookmarks (`PpssppTeleportStore` — test compat)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 const BOOKMARKS_ROOT_DIR: &str = "diagnostics/ppsspp-bookmarks";
 
+#[cfg(test)]
 fn sanitize_component(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -1884,6 +1907,7 @@ fn sanitize_component(raw: &str) -> String {
 }
 
 /// A paired OpenGuyzware + PPSSPP scene bookmark stored using relative filenames only.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PpssppTeleportBookmark {
     pub id: String,
@@ -1898,6 +1922,7 @@ pub struct PpssppTeleportBookmark {
 }
 
 /// Manages paired teleport bookmarks under `diagnostics/ppsspp-bookmarks/<disc_id>/`.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct PpssppTeleportStore {
     base_dir: PathBuf,
@@ -1905,12 +1930,15 @@ pub struct PpssppTeleportStore {
     bookmarks: Vec<PpssppTeleportBookmark>,
 }
 
+#[cfg(test)]
 impl Default for PpssppTeleportStore {
     fn default() -> Self {
         Self::new(PathBuf::from(BOOKMARKS_ROOT_DIR))
     }
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 impl PpssppTeleportStore {
     pub fn new(base_dir: PathBuf) -> Self {
         Self {
@@ -2051,25 +2079,9 @@ impl PpssppTeleportStore {
     }
 }
 
-/// Actions requested by controls in the PPSSPP side-by-side sync window.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(clippy::large_enum_variant)]
-pub enum PpssppUiAction {
-    StepBoth,
-    NudgeEngineAdvance,
-    OpenFlagBugWithComparison,
-    OpenReports,
-    PinPairedTeleport,
-    LoadPairedTeleport {
-        bookmark: PpssppTeleportBookmark,
-        engine_save_path: PathBuf,
-        ppsspp_state_path: PathBuf,
-    },
-    SyncQuickSave,
-    SyncQuickLoad,
-}
-
-/// Persistent desktop UI state for the PPSSPP sync panel.
+/// Legacy PPSSPP UI state retained under `#[cfg(test)]` to exercise original text-sync tests.
+#[cfg(test)]
+#[allow(dead_code)]
 pub struct PpssppUiState {
     pub panel_open: bool,
     pub host: String,
@@ -2092,12 +2104,15 @@ pub struct PpssppUiState {
     pending_engine_reveal_for: Option<(usize, usize)>,
 }
 
+#[cfg(test)]
 impl Default for PpssppUiState {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 impl PpssppUiState {
     pub fn new() -> Self {
         let detected = detect_ppsspp_binary()
@@ -2617,497 +2632,6 @@ impl PpssppUiState {
             }
         }
     }
-}
-
-/// Renders the resizable `PPSSPP Side-by-Side Sync` floating window.
-pub fn render_ppsspp_panel<F>(
-    ctx: &egui::Context,
-    state: &mut PpssppUiState,
-    current_iso: Option<&Path>,
-    current_disc_id: Option<&str>,
-    mut upload_rgba: F,
-) -> Option<PpssppUiAction>
-where
-    F: FnMut(u32, u32, &[u8]) -> (wgpu::Texture, egui::TextureId),
-{
-    if !state.panel_open {
-        return None;
-    }
-
-    if let Some(disc_id) = current_disc_id {
-        if state.teleport_store.loaded_disc_id() != Some(disc_id) {
-            state.load_bookmarks_for_disc(disc_id);
-        }
-    }
-
-    if state.preview_dirty || (state.preview_texture.is_none() && state.last_frame.is_some()) {
-        if let Some(ref frame) = state.last_frame {
-            let (texture, tex_id) = upload_rgba(frame.width, frame.height, &frame.rgba);
-            state.preview_texture = Some((tex_id, texture, [frame.width, frame.height]));
-        }
-        state.preview_dirty = false;
-    }
-
-    let is_connected = state.client.is_connected();
-    let is_connecting = matches!(state.client.state(), PpssppConnectionState::Connecting);
-    if is_connected
-        || is_connecting
-        || state.pending_auto_refresh_at.is_some()
-        || state.has_pending_text_sync()
-    {
-        ctx.request_repaint_after(Duration::from_millis(120));
-    }
-
-    let mut open = state.panel_open;
-    let mut action = None;
-
-    egui::Window::new("PPSSPP Side-by-Side Sync")
-        .open(&mut open)
-        .resizable(true)
-        .collapsible(true)
-        .default_width(420.0)
-        .min_width(320.0)
-        .show(ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    // Connection Status Header
-                    let (dot_color, state_label) = match state.client.state() {
-                        PpssppConnectionState::Connected { .. } => {
-                            (Color32::from_rgb(76, 196, 112), "Connected")
-                        }
-                        PpssppConnectionState::Connecting => {
-                            (Color32::from_rgb(232, 184, 64), "Connecting")
-                        }
-                        PpssppConnectionState::Error(_) => {
-                            (Color32::from_rgb(220, 88, 88), "Error")
-                        }
-                        PpssppConnectionState::Disconnected => {
-                            (Color32::from_rgb(148, 154, 168), "Disconnected")
-                        }
-                    };
-                    ui.horizontal(|ui| {
-                        ui.colored_label(dot_color, "●");
-                        ui.label(RichText::new(state_label).strong());
-                        if let PpssppConnectionState::Connected {
-                            ppsspp_version,
-                            game_id,
-                            game_title,
-                        } = state.client.state()
-                        {
-                            let mut meta = Vec::new();
-                            if let Some(v) = ppsspp_version {
-                                meta.push(v.clone());
-                            }
-                            if let Some(id) = game_id {
-                                meta.push(id.clone());
-                            }
-                            if let Some(t) = game_title {
-                                meta.push(t.clone());
-                            }
-                            if !meta.is_empty() {
-                                ui.label(RichText::new(meta.join(" • ")).weak().size(11.5));
-                            }
-                        }
-                    });
-                    if !state.last_status.is_empty() {
-                        ui.label(RichText::new(&state.last_status).weak().size(11.5));
-                    }
-
-                    ui.separator();
-
-                    // Connection & Launcher Controls
-                    let tooltip = "In PPSSPP: Settings -> Tools -> Developer Tools -> Allow remote debugger, or click Launch PPSSPP";
-                    ui.horizontal(|ui| {
-                        ui.label("Host");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.host)
-                                .desired_width(130.0)
-                                .hint_text("127.0.0.1"),
-                        );
-                        ui.label("Port");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.port_text)
-                                .desired_width(64.0)
-                                .hint_text("10256"),
-                        );
-                        if is_connected || is_connecting {
-                            if ui.button("Disconnect").on_hover_text(tooltip).clicked() {
-                                state.clear_pending_text_sync();
-                                state.client.disconnect();
-                                state.last_status = "Disconnected".into();
-                            }
-                        } else if ui.button("Connect").on_hover_text(tooltip).clicked() {
-                            let port = state.parsed_port();
-                            state.last_status = format!("Connecting to {}:{}...", state.host, port);
-                            state.client.connect(state.host.clone(), port);
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Binary");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.binary_path)
-                                .desired_width(ui.available_width() - 165.0)
-                                .hint_text("Path to PPSSPP executable"),
-                        );
-                        if ui.button("Browse...").clicked() {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .set_title("Locate PPSSPP Executable")
-                                .pick_file()
-                            {
-                                state.binary_path = path.display().to_string();
-                            }
-                        }
-                        if ui
-                            .button("Launch PPSSPP")
-                            .on_hover_text(tooltip)
-                            .clicked()
-                        {
-                            state.launch_and_connect(current_iso);
-                        }
-                    });
-
-                    ui.separator();
-
-                    // Input Sync Settings
-                    ui.checkbox(
-                        &mut state.config.sync_enabled,
-                        RichText::new("Sync Inputs (Co-Advance)").strong(),
-                    );
-                    ui.horizontal(|ui| {
-                        ui.label("Confirm Button:");
-                        for mode in [PpssppConfirmButton::Circle, PpssppConfirmButton::Cross] {
-                            if ui
-                                .selectable_label(
-                                    state.config.confirm_button == mode,
-                                    mode.label(),
-                                )
-                                .clicked()
-                            {
-                                state.config.confirm_button = mode;
-                            }
-                        }
-                        ui.add_space(6.0);
-                        ui.label("Hold Frames:");
-                        ui.add(
-                            egui::DragValue::new(&mut state.config.press_duration_frames)
-                                .range(1..=20)
-                                .speed(0.2),
-                        );
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut state.config.sync_navigation, "Sync D-Pad");
-                        ui.checkbox(&mut state.config.sync_cancel, "Sync Cancel");
-                        ui.checkbox(&mut state.config.sync_backlog, "Sync Backlog (L)");
-                        ui.checkbox(
-                            &mut state.config.auto_refresh_frame,
-                            "Auto-Refresh Preview",
-                        );
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        let fill_tip = "Automatically sends a follow-up confirm press to PPSSPP after advancing into a new dialogue line so PPSSPP's slower text scroll finishes immediately instead of falling out of sync.";
-                        if ui
-                            .checkbox(
-                                &mut state.config.auto_complete_text,
-                                "Auto-Fill PPSSPP Text",
-                            )
-                            .on_hover_text(fill_tip)
-                            .changed()
-                            && !state.config.auto_complete_text
-                        {
-                            state.clear_pending_text_sync();
-                        }
-                        ui.add_enabled_ui(state.config.auto_complete_text, |ui| {
-                            ui.label("Fill Delay:");
-                            ui.add(
-                                egui::DragValue::new(&mut state.config.auto_complete_delay_ms)
-                                    .range(
-                                        MIN_AUTO_COMPLETE_DELAY_MS..=MAX_AUTO_COMPLETE_DELAY_MS,
-                                    )
-                                    .speed(5.0)
-                                    .suffix(" ms"),
-                            )
-                            .on_hover_text(
-                                "Release gap (ms) after the advance button hold before sending the follow-up press to finish PPSSPP text scrolling.",
-                            );
-                        });
-                    });
-
-                    ui.separator();
-
-                    // Side-by-Side Comparison Actions
-                    ui.label(RichText::new("Side-by-Side Actions").strong());
-                    let step_btn = egui::Button::new(
-                        RichText::new("Step Both (Advance)").strong().size(14.0),
-                    )
-                    .min_size(egui::vec2(ui.available_width(), 32.0));
-                    if ui.add(step_btn).clicked() {
-                        action = Some(PpssppUiAction::StepBoth);
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Nudge Engine").clicked() {
-                            action = Some(PpssppUiAction::NudgeEngineAdvance);
-                        }
-                        if ui
-                            .add_enabled(is_connected, egui::Button::new("Grab PPSSPP Frame"))
-                            .clicked()
-                        {
-                            state.client.request_screenshot();
-                        }
-                        if ui.button("Flag Comparison Bug (Shift+F11)").clicked() {
-                            state.pending_flag_capture = true;
-                            action = Some(PpssppUiAction::OpenFlagBugWithComparison);
-                        }
-                        if ui.button("View Reports").clicked() {
-                            action = Some(PpssppUiAction::OpenReports);
-                        }
-                    });
-
-                    ui.separator();
-
-                    // Teleports & Save States
-                    egui::CollapsingHeader::new(RichText::new("Teleports & States").strong())
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            let pin_tip = "Saves paired Engine + PPSSPP .ppst so F3 Chapter Jump, Flowchart, and Reports teleport both together!";
-                            if ui
-                                .add_enabled(
-                                    current_disc_id.is_some(),
-                                    egui::Button::new("Pin Current Scene Teleport"),
-                                )
-                                .on_hover_text(pin_tip)
-                                .clicked()
-                            {
-                                action = Some(PpssppUiAction::PinPairedTeleport);
-                            }
-
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .add_enabled(
-                                        current_disc_id.is_some(),
-                                        egui::Button::new("Sync Q.Save (F5)"),
-                                    )
-                                    .clicked()
-                                {
-                                    action = Some(PpssppUiAction::SyncQuickSave);
-                                }
-                                if ui
-                                    .add_enabled(
-                                        current_disc_id.is_some(),
-                                        egui::Button::new("Sync Q.Load (F9)"),
-                                    )
-                                    .clicked()
-                                {
-                                    action = Some(PpssppUiAction::SyncQuickLoad);
-                                }
-                                if ui
-                                    .add_enabled(is_connected, egui::Button::new("Reset PPSSPP"))
-                                    .clicked()
-                                {
-                                    state.clear_pending_text_sync();
-                                    state.client.reset_game();
-                                    state.last_status = "Resetting PPSSPP...".into();
-                                }
-                            });
-
-                            ui.add_enabled_ui(is_connected, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new("Slots:").weak().size(11.5));
-                                    for slot in 1..=5u32 {
-                                        if ui
-                                            .small_button(format!("S{slot}"))
-                                            .on_hover_text(format!("Save PPSSPP slot {slot}"))
-                                            .clicked()
-                                        {
-                                            state.client.save_state_slot(slot);
-                                        }
-                                        if ui
-                                            .small_button(format!("L{slot}"))
-                                            .on_hover_text(format!("Load PPSSPP slot {slot}"))
-                                            .clicked()
-                                        {
-                                            state.clear_pending_text_sync();
-                                            state.client.load_state_slot(slot);
-                                            if state.panel_open && state.config.auto_refresh_frame {
-                                                state.pending_auto_refresh_at =
-                                                    Some(Instant::now() + AUTO_REFRESH_DELAY);
-                                            }
-                                        }
-                                    }
-                                });
-                            });
-
-                            if let Some(disc_id) = current_disc_id {
-                                let bookmarks: Vec<PpssppTeleportBookmark> = state
-                                    .teleport_store
-                                    .bookmarks()
-                                    .iter()
-                                    .filter(|b| b.disc_id == disc_id)
-                                    .cloned()
-                                    .collect();
-                                if bookmarks.is_empty() {
-                                    ui.label(
-                                        RichText::new(
-                                            "No pinned teleports for this disc yet.",
-                                        )
-                                        .weak()
-                                        .size(11.0),
-                                    );
-                                } else {
-                                    let mut delete_id = None;
-                                    for bm in bookmarks {
-                                        let eng_path =
-                                            state.teleport_store.resolve_engine_save_path(&bm);
-                                        let ppsspp_path =
-                                            state.teleport_store.resolve_state_path(&bm);
-                                        let has_ppst = ppsspp_path.is_file();
-                                        ui.horizontal(|ui| {
-                                            let label_text = if has_ppst {
-                                                bm.label.clone()
-                                            } else {
-                                                format!("{} (no .ppst)", bm.label)
-                                            };
-                                            ui.label(RichText::new(label_text).size(11.5));
-                                            if ui.small_button("Teleport Both").clicked() {
-                                                action = Some(PpssppUiAction::LoadPairedTeleport {
-                                                    bookmark: bm.clone(),
-                                                    engine_save_path: eng_path,
-                                                    ppsspp_state_path: ppsspp_path,
-                                                });
-                                            }
-                                            if ui
-                                                .small_button("×")
-                                                .on_hover_text("Delete bookmark")
-                                                .clicked()
-                                            {
-                                                delete_id = Some(bm.id);
-                                            }
-                                        });
-                                    }
-                                    if let Some(id) = delete_id {
-                                        state.delete_bookmark(disc_id, &id);
-                                    }
-                                }
-                            } else {
-                                ui.label(
-                                    RichText::new("Load a game to view paired teleports.")
-                                        .weak()
-                                        .size(11.0),
-                                );
-                            }
-                        });
-
-                    ui.separator();
-
-                    // Virtual PSP Pad (PPSSPP Only)
-                    ui.label(RichText::new("Nudge PPSSPP Only").strong());
-                    ui.add_enabled_ui(is_connected, |ui| {
-                        ui.horizontal(|ui| {
-                            for btn in [
-                                PpssppButton::Up,
-                                PpssppButton::Down,
-                                PpssppButton::Left,
-                                PpssppButton::Right,
-                            ] {
-                                if ui
-                                    .add(
-                                        egui::Button::new(btn.label())
-                                            .min_size(egui::vec2(34.0, 24.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    state.mirror_button(btn);
-                                }
-                            }
-                            ui.separator();
-                            for btn in [
-                                PpssppButton::Circle,
-                                PpssppButton::Cross,
-                                PpssppButton::Triangle,
-                                PpssppButton::Square,
-                            ] {
-                                if ui
-                                    .add(
-                                        egui::Button::new(btn.label())
-                                            .min_size(egui::vec2(34.0, 24.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    state.mirror_button(btn);
-                                }
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            for btn in [
-                                PpssppButton::LTrigger,
-                                PpssppButton::RTrigger,
-                                PpssppButton::Start,
-                                PpssppButton::Select,
-                            ] {
-                                if ui
-                                    .add(
-                                        egui::Button::new(btn.label())
-                                            .min_size(egui::vec2(52.0, 22.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    state.mirror_button(btn);
-                                }
-                            }
-                        });
-                    });
-
-                    ui.separator();
-
-                    // Live PPSSPP Frame Preview
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Live PPSSPP Frame Preview").strong());
-                        if let Some(ref frame) = state.last_frame {
-                            let age = frame.captured_at.elapsed().as_secs_f32();
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}×{} • {age:.1}s ago",
-                                    frame.width, frame.height
-                                ))
-                                .weak()
-                                .size(11.5),
-                            );
-                        }
-                    });
-                    if let Some((tex_id, _, [w, h])) = state.preview_texture.as_ref() {
-                        let avail_w = ui.available_width().max(160.0);
-                        let aspect = if *h > 0 {
-                            (*w as f32) / (*h as f32)
-                        } else {
-                            16.0 / 9.0
-                        };
-                        let disp_h = (avail_w / aspect).max(90.0);
-                        let size = egui::vec2(avail_w, disp_h);
-                        let sized = egui::load::SizedTexture::new(*tex_id, size);
-                        ui.add(egui::Image::from_texture(sized).fit_to_exact_size(size));
-                    } else {
-                        let avail_w = ui.available_width().max(160.0);
-                        let size = egui::vec2(avail_w, avail_w * 9.0 / 16.0);
-                        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                        ui.painter().rect_filled(
-                            rect,
-                            4.0,
-                            Color32::from_rgb(24, 26, 32),
-                        );
-                        ui.painter().text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "No PPSSPP frame captured yet.\nConnect & click \"Grab PPSSPP Frame\".",
-                            egui::FontId::proportional(12.0),
-                            Color32::from_rgb(168, 174, 188),
-                        );
-                    }
-                });
-        });
-
-    state.panel_open = open;
-    action
 }
 
 // ---------------------------------------------------------------------------

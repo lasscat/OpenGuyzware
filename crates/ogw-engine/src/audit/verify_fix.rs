@@ -1065,6 +1065,7 @@ mod tests {
             status: crate::audit::ReviewStatus::Pending,
             updated_at_unix_secs: 1_700_000_000,
             ppsspp_screenshot: None,
+            reference_emulator: None,
             compare_screenshot: None,
             github_issue_url: None,
         }

@@ -7,12 +7,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use egui::{Color32, RichText, TextureId, Vec2};
 use ogw_engine::{
-    attach_ppsspp_reference_to_bundle, default_human_flags_dir, delete_human_flag_bundle,
-    extract_bug_key_from_issue_body, format_human_flag_issue_body, format_human_flag_issue_title,
-    format_saved_timestamp, list_human_flag_bundles, load_human_flags_from_dir,
-    render_review_dashboard_html, update_human_flag_bundle, HumanBugFlag, HumanFlagBundleRecord,
-    HumanFlagCategory, HumanFlagSeverity, ReviewDashboardInput, ReviewStatus, TriageDecision,
-    TriageDecisionSet,
+    attach_reference_to_bundle, compose_side_by_side_comparison_png_labeled,
+    default_human_flags_dir, delete_human_flag_bundle, extract_bug_key_from_issue_body,
+    format_human_flag_issue_body, format_human_flag_issue_title, format_saved_timestamp,
+    list_human_flag_bundles, load_human_flags_from_dir, normalize_reference_emulator_label,
+    reference_emulator_header_label, render_review_dashboard_html, update_human_flag_bundle,
+    HumanBugFlag, HumanFlagBundleRecord, HumanFlagCategory, HumanFlagSeverity,
+    ReviewDashboardInput, ReviewStatus, TriageDecision, TriageDecisionSet,
 };
 use ogw_gfx::decode_png_rgba;
 use serde::Deserialize;
@@ -28,6 +29,60 @@ const ALL_REVIEW_STATUSES: [ReviewStatus; 5] = [
     ReviewStatus::VerifiedFixed,
 ];
 
+const ALL_REFERENCE_EMULATORS: [&str; 3] = ["PPSSPP", "RPCS3", "Vita3K"];
+
+/// Filter for companion emulator reference screenshots in the Bug Reports list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReferenceEmulatorFilter {
+    #[default]
+    All,
+    AnyReference,
+    Ppsspp,
+    Rpcs3,
+    Vita3k,
+}
+
+impl ReferenceEmulatorFilter {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::AnyReference,
+        Self::Ppsspp,
+        Self::Rpcs3,
+        Self::Vita3k,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::AnyReference => "Any",
+            Self::Ppsspp => "PPSSPP",
+            Self::Rpcs3 => "RPCS3",
+            Self::Vita3k => "Vita3K",
+        }
+    }
+
+    pub fn matches(self, record: &HumanFlagBundleRecord) -> bool {
+        let emu = record_reference_emulator(record);
+        match self {
+            Self::All => true,
+            Self::AnyReference => emu.is_some(),
+            Self::Ppsspp => emu.is_some_and(|e| e.eq_ignore_ascii_case("PPSSPP")),
+            Self::Rpcs3 => emu.is_some_and(|e| e.eq_ignore_ascii_case("RPCS3")),
+            Self::Vita3k => emu.is_some_and(|e| e.eq_ignore_ascii_case("Vita3K")),
+        }
+    }
+}
+
+/// Returns the effective companion reference emulator label for a bundle record,
+/// falling back to `"PPSSPP"` when a legacy `ppsspp.png` file is attached without
+/// `reference_emulator` or `ppsspp_screenshot` metadata.
+pub fn record_reference_emulator(record: &HumanFlagBundleRecord) -> Option<&str> {
+    record
+        .flag
+        .effective_reference_emulator()
+        .or_else(|| record.ppsspp_image_path.is_some().then_some("PPSSPP"))
+}
+
 /// Display mode for the screenshot inspector inside the Bug Reports window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReportImageView {
@@ -35,18 +90,18 @@ pub enum ReportImageView {
     SideBySide,
     Clean,
     Annotated,
-    Ppsspp,
+    Reference,
     Wipe,
 }
 
 impl ReportImageView {
-    pub const fn label(self) -> &'static str {
+    pub fn label_for_emulator(self, emu: &str) -> String {
         match self {
-            Self::SideBySide => "Side-by-Side",
-            Self::Clean => "Engine (Clean)",
-            Self::Annotated => "Annotated",
-            Self::Ppsspp => "PPSSPP Ref",
-            Self::Wipe => "Wipe",
+            Self::SideBySide => "Side-by-Side".to_string(),
+            Self::Clean => "Engine (Clean)".to_string(),
+            Self::Annotated => "Annotated".to_string(),
+            Self::Reference => format!("{emu} Ref"),
+            Self::Wipe => "Wipe".to_string(),
         }
     }
 }
@@ -134,7 +189,7 @@ pub enum ReportsUiAction {
         script_id: usize,
         script_stem: String,
     },
-    CapturePpssppIntoReport {
+    CaptureCompanionIntoReport {
         bundle_dir: PathBuf,
     },
 }
@@ -149,12 +204,13 @@ pub struct ReportsUiState {
     pub search_filter: String,
     pub status_filter: Option<ReviewStatus>,
     pub severity_filter: Option<HumanFlagSeverity>,
-    pub only_with_ppsspp: bool,
+    pub reference_filter: ReferenceEmulatorFilter,
     draft_bundle: Option<String>,
     draft_title: String,
     draft_category: HumanFlagCategory,
     draft_severity: HumanFlagSeverity,
     draft_status: ReviewStatus,
+    draft_reference_emulator: Option<String>,
     draft_note: String,
     draft_dirty: bool,
     pub image_view: ReportImageView,
@@ -181,12 +237,13 @@ impl Default for ReportsUiState {
             search_filter: String::new(),
             status_filter: None,
             severity_filter: None,
-            only_with_ppsspp: false,
+            reference_filter: ReferenceEmulatorFilter::All,
             draft_bundle: None,
             draft_title: String::new(),
             draft_category: HumanFlagCategory::Other,
             draft_severity: HumanFlagSeverity::Medium,
             draft_status: ReviewStatus::Pending,
+            draft_reference_emulator: None,
             draft_note: String::new(),
             draft_dirty: false,
             image_view: ReportImageView::SideBySide,
@@ -424,6 +481,8 @@ impl ReportsUiState {
             self.draft_category = record.flag.category;
             self.draft_severity = record.flag.severity;
             self.draft_status = record.flag.status;
+            self.draft_reference_emulator =
+                record_reference_emulator(record).and_then(normalize_reference_emulator_label);
             self.draft_note = record.flag.note.clone();
             self.draft_dirty = false;
         } else {
@@ -432,6 +491,7 @@ impl ReportsUiState {
             self.draft_category = HumanFlagCategory::Other;
             self.draft_severity = HumanFlagSeverity::Medium;
             self.draft_status = ReviewStatus::Pending;
+            self.draft_reference_emulator = None;
             self.draft_note.clear();
             self.draft_dirty = false;
         }
@@ -448,17 +508,28 @@ impl ReportsUiState {
         flag.category = self.draft_category;
         flag.severity = self.draft_severity;
         flag.status = self.draft_status;
+        flag.reference_emulator = self
+            .draft_reference_emulator
+            .as_deref()
+            .and_then(normalize_reference_emulator_label);
         flag.note = self.draft_note.clone();
         flag
     }
 
-    fn recompute_draft_dirty(&mut self, saved: &HumanBugFlag) {
-        let saved_title = saved.title.as_deref().unwrap_or("");
+    fn recompute_draft_dirty(&mut self, saved: &HumanFlagBundleRecord) {
+        let saved_title = saved.flag.title.as_deref().unwrap_or("");
+        let saved_ref_emu =
+            record_reference_emulator(saved).and_then(normalize_reference_emulator_label);
+        let draft_ref_emu = self
+            .draft_reference_emulator
+            .as_deref()
+            .and_then(normalize_reference_emulator_label);
         self.draft_dirty = self.draft_title.trim() != saved_title
-            || self.draft_category != saved.category
-            || self.draft_severity != saved.severity
-            || self.draft_status != saved.status
-            || self.draft_note != saved.note;
+            || self.draft_category != saved.flag.category
+            || self.draft_severity != saved.flag.severity
+            || self.draft_status != saved.flag.status
+            || draft_ref_emu != saved_ref_emu
+            || self.draft_note != saved.flag.note;
     }
 
     fn start_github_job(&mut self, req: GitHubIssueRequest) {
@@ -483,13 +554,13 @@ impl ReportsUiState {
 }
 
 /// Filters `records` by search query, optional review status, optional severity, and
-/// whether a PPSSPP reference screenshot is attached.
+/// companion reference emulator filter.
 pub fn filter_report_records<'a>(
     records: &'a [HumanFlagBundleRecord],
     search: &str,
     status_filter: Option<ReviewStatus>,
     severity_filter: Option<HumanFlagSeverity>,
-    only_with_ppsspp: bool,
+    reference_filter: ReferenceEmulatorFilter,
 ) -> Vec<&'a HumanFlagBundleRecord> {
     let q = search.trim().to_ascii_lowercase();
     records
@@ -505,7 +576,7 @@ pub fn filter_report_records<'a>(
                     return false;
                 }
             }
-            if only_with_ppsspp && rec.ppsspp_image_path.is_none() {
+            if !reference_filter.matches(rec) {
                 return false;
             }
             if q.is_empty() {
@@ -516,7 +587,10 @@ pub fn filter_report_records<'a>(
                 .title
                 .as_deref()
                 .is_some_and(|t| t.to_ascii_lowercase().contains(&q));
+            let emu_match =
+                record_reference_emulator(rec).is_some_and(|e| e.to_ascii_lowercase().contains(&q));
             title_match
+                || emu_match
                 || rec.flag.disc_id.to_ascii_lowercase().contains(&q)
                 || rec.flag.script_stem.to_ascii_lowercase().contains(&q)
                 || rec.flag.bug_key.to_ascii_lowercase().contains(&q)
@@ -536,22 +610,25 @@ pub fn clean_screenshot_upload_filename(disc_id: &str, bug_key: &str, kind: &str
 }
 
 /// Selects the best available screenshots for attaching to a GitHub issue.
-/// Prefers `(compare, annotated)` when side-by-side output exists, else `(clean, ppsspp)`.
+/// Prefers `(compare, annotated)` when side-by-side output exists, else `(clean, reference)`.
 pub fn build_issue_screenshot_files(record: &HumanFlagBundleRecord) -> Vec<(String, PathBuf)> {
+    let ref_emu = record_reference_emulator(record)
+        .and_then(normalize_reference_emulator_label)
+        .unwrap_or_else(|| "PPSSPP".to_string());
     let mut out = Vec::new();
     if let Some(ref compare) = record.compare_image_path {
         out.push((
-            "Side-by-Side (Engine vs PPSSPP)".to_string(),
+            format!("Side-by-Side (Engine vs {ref_emu})"),
             compare.clone(),
         ));
         if let Some(ref annotated) = record.annotated_image_path {
             out.push(("Annotated Debug Bounds".to_string(), annotated.clone()));
         }
-    } else if let (Some(ref clean), Some(ref ppsspp)) =
+    } else if let (Some(ref clean), Some(ref reference)) =
         (&record.clean_image_path, &record.ppsspp_image_path)
     {
         out.push(("OpenGuyzware".to_string(), clean.clone()));
-        out.push(("PPSSPP Reference".to_string(), ppsspp.clone()));
+        out.push((format!("{ref_emu} Reference"), reference.clone()));
     } else {
         if let Some(ref clean) = record.clean_image_path {
             out.push(("OpenGuyzware".to_string(), clean.clone()));
@@ -559,8 +636,8 @@ pub fn build_issue_screenshot_files(record: &HumanFlagBundleRecord) -> Vec<(Stri
         if let Some(ref annotated) = record.annotated_image_path {
             out.push(("Annotated Debug Bounds".to_string(), annotated.clone()));
         }
-        if let Some(ref ppsspp) = record.ppsspp_image_path {
-            out.push(("PPSSPP Reference".to_string(), ppsspp.clone()));
+        if let Some(ref reference) = record.ppsspp_image_path {
+            out.push((format!("{ref_emu} Reference"), reference.clone()));
         }
     }
     out
@@ -579,8 +656,14 @@ fn screenshot_kind_slug(label: &str, index: usize) -> &'static str {
         "compare"
     } else if lower.contains("annotated") {
         "annotated"
+    } else if lower.contains("rpcs3") {
+        "rpcs3"
+    } else if lower.contains("vita3k") {
+        "vita3k"
     } else if lower.contains("ppsspp") {
         "ppsspp"
+    } else if lower.contains("reference") {
+        "reference"
     } else if lower.contains("openguyzware") || lower.contains("clean") {
         "clean"
     } else {
@@ -941,7 +1024,8 @@ pub fn render_reports_window<F>(
     ctx: &egui::Context,
     state: &mut ReportsUiState,
     current_disc_id: Option<&str>,
-    ppsspp_has_frame: bool,
+    companion_has_frame: bool,
+    active_companion_label: &str,
     mut upload_rgba: F,
 ) -> Option<ReportsUiAction>
 where
@@ -1001,7 +1085,7 @@ where
                 &state.search_filter,
                 state.status_filter,
                 state.severity_filter,
-                state.only_with_ppsspp,
+                state.reference_filter,
             )
             .into_iter()
             .map(|r| r.bundle_name.clone())
@@ -1048,7 +1132,8 @@ where
                                 state,
                                 &record,
                                 current_disc_id,
-                                ppsspp_has_frame,
+                                companion_has_frame,
+                                active_companion_label,
                                 &mut upload_rgba,
                                 &mut action,
                             );
@@ -1131,7 +1216,15 @@ fn render_toolbar(ui: &mut egui::Ui, state: &mut ReportsUiState) {
                 }
             });
 
-        ui.checkbox(&mut state.only_with_ppsspp, "PPSSPP Only");
+        ui.label("Ref:");
+        for filter in ReferenceEmulatorFilter::ALL {
+            if ui
+                .selectable_label(state.reference_filter == filter, filter.label())
+                .clicked()
+            {
+                state.reference_filter = filter;
+            }
+        }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
@@ -1205,13 +1298,11 @@ fn render_report_list(ui: &mut egui::Ui, state: &mut ReportsUiState, filtered_na
                             draw_badge_pill(ui, rec.flag.severity.label(), sev_bg, sev_fg);
                             let (st_bg, st_fg) = status_colors(rec.flag.status);
                             draw_badge_pill(ui, rec.flag.status.label(), st_bg, st_fg);
-                            if rec.ppsspp_image_path.is_some() {
-                                draw_badge_pill(
-                                    ui,
-                                    "PPSSPP",
-                                    Color32::from_rgb(58, 42, 92),
-                                    Color32::from_rgb(218, 188, 255),
-                                );
+                            if let Some(emu) = record_reference_emulator(rec) {
+                                let display_emu = normalize_reference_emulator_label(emu)
+                                    .unwrap_or_else(|| emu.to_string());
+                                let (emu_bg, emu_fg) = reference_emulator_colors(&display_emu);
+                                draw_badge_pill(ui, &display_emu, emu_bg, emu_fg);
                             }
                             if rec.flag.github_issue_url.is_some() {
                                 draw_badge_pill(
@@ -1269,7 +1360,8 @@ fn render_report_detail<F>(
     state: &mut ReportsUiState,
     record: &HumanFlagBundleRecord,
     current_disc_id: Option<&str>,
-    ppsspp_has_frame: bool,
+    companion_has_frame: bool,
+    active_companion_label: &str,
     upload_rgba: &mut F,
     action: &mut Option<ReportsUiAction>,
 ) where
@@ -1349,7 +1441,15 @@ fn render_report_detail<F>(
     ui.separator();
 
     // 2. Screenshot Inspector
-    render_screenshot_inspector(ui, state, record, ppsspp_has_frame, upload_rgba, action);
+    render_screenshot_inspector(
+        ui,
+        state,
+        record,
+        companion_has_frame,
+        active_companion_label,
+        upload_rgba,
+        action,
+    );
 
     ui.separator();
 
@@ -1386,7 +1486,7 @@ fn available_image_views(record: &HumanFlagBundleRecord) -> Vec<ReportImageView>
         views.push(ReportImageView::Annotated);
     }
     if has_ppsspp {
-        views.push(ReportImageView::Ppsspp);
+        views.push(ReportImageView::Reference);
     }
     views
 }
@@ -1395,12 +1495,20 @@ fn render_screenshot_inspector<F>(
     ui: &mut egui::Ui,
     state: &mut ReportsUiState,
     record: &HumanFlagBundleRecord,
-    ppsspp_has_frame: bool,
+    companion_has_frame: bool,
+    active_companion_label: &str,
     upload_rgba: &mut F,
     action: &mut Option<ReportsUiAction>,
 ) where
     F: FnMut(u32, u32, &[u8]) -> (wgpu::Texture, TextureId),
 {
+    let ref_emu = record_reference_emulator(record)
+        .and_then(normalize_reference_emulator_label)
+        .unwrap_or_else(|| "PPSSPP".to_string());
+    let ref_header = reference_emulator_header_label(&ref_emu);
+    let active_emu = normalize_reference_emulator_label(active_companion_label)
+        .unwrap_or_else(|| "PPSSPP".to_string());
+
     let views = available_image_views(record);
     let effective_view = if views.contains(&state.image_view) {
         state.image_view
@@ -1412,7 +1520,7 @@ fn render_screenshot_inspector<F>(
         ui.label(RichText::new("Screenshots").strong());
         for view in &views {
             if ui
-                .selectable_label(effective_view == *view, view.label())
+                .selectable_label(effective_view == *view, view.label_for_emulator(&ref_emu))
                 .clicked()
             {
                 state.image_view = *view;
@@ -1420,22 +1528,26 @@ fn render_screenshot_inspector<F>(
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let capture_label = format!("Capture Live {active_emu}");
             if ui
-                .add_enabled(ppsspp_has_frame, egui::Button::new("Capture Live PPSSPP"))
-                .on_hover_text(if ppsspp_has_frame {
-                    "Attach the latest connected PPSSPP frame as reference"
+                .add_enabled(companion_has_frame, egui::Button::new(capture_label))
+                .on_hover_text(if companion_has_frame {
+                    format!("Attach the latest connected {active_emu} frame as reference")
                 } else {
-                    "Connect PPSSPP with an active frame to capture directly"
+                    format!("Connect {active_emu} with an active frame to capture directly")
                 })
                 .clicked()
             {
-                *action = Some(ReportsUiAction::CapturePpssppIntoReport {
+                *action = Some(ReportsUiAction::CaptureCompanionIntoReport {
                     bundle_dir: record.bundle_dir.clone(),
                 });
             }
+            let attach_label = format!("Attach {active_emu} PNG...");
             if ui
-                .button("Attach Reference PNG...")
-                .on_hover_text("Attach a PPSSPP reference PNG and auto-generate compare.png")
+                .button(attach_label)
+                .on_hover_text(format!(
+                    "Attach a {active_emu} reference PNG and auto-generate compare.png"
+                ))
                 .clicked()
             {
                 if let Some(png_path) = rfd::FileDialog::new()
@@ -1445,18 +1557,19 @@ fn render_screenshot_inspector<F>(
                     match std::fs::read(&png_path) {
                         Ok(bytes) => {
                             let mut updated_flag = record.flag.clone();
-                            match attach_ppsspp_reference_to_bundle(
+                            match attach_reference_to_bundle(
                                 &record.bundle_dir,
                                 &mut updated_flag,
                                 &bytes,
+                                &active_emu,
                             ) {
                                 Ok(()) => {
                                     state.invalidate_bundle_textures(&record.bundle_dir);
                                     state.reload();
                                     state.image_view = ReportImageView::SideBySide;
-                                    state.status_message =
-                                        "Attached PPSSPP reference PNG and refreshed compare.png."
-                                            .to_string();
+                                    state.status_message = format!(
+                                        "Attached {active_emu} reference PNG and refreshed compare.png."
+                                    );
                                 }
                                 Err(err) => {
                                     state.status_message =
@@ -1550,7 +1663,7 @@ fn render_screenshot_inspector<F>(
                     paint_overlay_tag(
                         ui,
                         egui::pos2(canvas_rect.left() + 6.0, canvas_rect.top() + 6.0),
-                        "PPSSPP",
+                        &ref_emu,
                         egui::Align2::LEFT_TOP,
                     );
                     paint_overlay_tag(
@@ -1562,7 +1675,7 @@ fn render_screenshot_inspector<F>(
 
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("PPSSPP").weak().size(11.0));
+                        ui.label(RichText::new(&ref_emu).weak().size(11.0));
                         let mut pct = state.wipe_split * 100.0;
                         if ui
                             .add(
@@ -1577,7 +1690,9 @@ fn render_screenshot_inspector<F>(
                         ui.label(RichText::new("OGW").weak().size(11.0));
                     });
                 } else {
-                    ui.label(RichText::new("Failed to decode clean or PPSSPP PNG.").weak());
+                    ui.label(
+                        RichText::new(format!("Failed to decode clean or {ref_emu} PNG.")).weak(),
+                    );
                 }
             }
         }
@@ -1595,7 +1710,7 @@ fn render_screenshot_inspector<F>(
                     });
                     ui.add_space(8.0);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("PPSSPP").strong().size(11.0));
+                        ui.label(RichText::new(&ref_header).strong().size(11.0));
                         render_single_image(ui, state, ppsspp_path, half_w, max_h, upload_rgba);
                     });
                 });
@@ -1611,7 +1726,7 @@ fn render_screenshot_inspector<F>(
                 render_single_image(ui, state, p, avail_w, max_h, upload_rgba);
             }
         }
-        ReportImageView::Ppsspp => {
+        ReportImageView::Reference => {
             if let Some(ref p) = record.ppsspp_image_path {
                 render_single_image(ui, state, p, avail_w, max_h, upload_rgba);
             }
@@ -1661,7 +1776,7 @@ fn render_edit_form(ui: &mut egui::Ui, state: &mut ReportsUiState, record: &Huma
             )
             .changed()
         {
-            state.recompute_draft_dirty(&record.flag);
+            state.recompute_draft_dirty(record);
         }
     });
 
@@ -1673,7 +1788,7 @@ fn render_edit_form(ui: &mut egui::Ui, state: &mut ReportsUiState, record: &Huma
                 .clicked()
             {
                 state.draft_category = cat;
-                state.recompute_draft_dirty(&record.flag);
+                state.recompute_draft_dirty(record);
             }
         }
     });
@@ -1686,7 +1801,7 @@ fn render_edit_form(ui: &mut egui::Ui, state: &mut ReportsUiState, record: &Huma
                 .clicked()
             {
                 state.draft_severity = sev;
-                state.recompute_draft_dirty(&record.flag);
+                state.recompute_draft_dirty(record);
             }
         }
     });
@@ -1699,8 +1814,45 @@ fn render_edit_form(ui: &mut egui::Ui, state: &mut ReportsUiState, record: &Huma
                 .clicked()
             {
                 state.draft_status = st;
-                state.recompute_draft_dirty(&record.flag);
+                state.recompute_draft_dirty(record);
             }
+        }
+    });
+
+    ui.horizontal(|ui| {
+        ui.label("Reference Emulator:");
+        let selected_label = state
+            .draft_reference_emulator
+            .as_deref()
+            .unwrap_or("Auto / None");
+        let prev_draft = state.draft_reference_emulator.clone();
+        egui::ComboBox::from_id_salt("reports_edit_ref_emu_combo")
+            .selected_text(selected_label)
+            .width(135.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.draft_reference_emulator, None, "Auto / None");
+                for emu in ALL_REFERENCE_EMULATORS {
+                    ui.selectable_value(
+                        &mut state.draft_reference_emulator,
+                        Some(emu.to_string()),
+                        emu,
+                    );
+                }
+                if let Some(ref custom) = prev_draft {
+                    if !ALL_REFERENCE_EMULATORS
+                        .iter()
+                        .any(|known| known.eq_ignore_ascii_case(custom))
+                    {
+                        ui.selectable_value(
+                            &mut state.draft_reference_emulator,
+                            Some(custom.clone()),
+                            custom.as_str(),
+                        );
+                    }
+                }
+            });
+        if state.draft_reference_emulator != prev_draft {
+            state.recompute_draft_dirty(record);
         }
     });
 
@@ -1714,7 +1866,7 @@ fn render_edit_form(ui: &mut egui::Ui, state: &mut ReportsUiState, record: &Huma
         )
         .changed()
     {
-        state.recompute_draft_dirty(&record.flag);
+        state.recompute_draft_dirty(record);
     }
 
     ui.add_space(6.0);
@@ -1731,14 +1883,69 @@ fn render_edit_form(ui: &mut egui::Ui, state: &mut ReportsUiState, record: &Huma
             .on_hover_text("Persist edits to flag.json and sync triage-decisions.json")
             .clicked()
         {
+            let prev_ref_emu =
+                record_reference_emulator(record).and_then(normalize_reference_emulator_label);
             let mut updated = state.build_draft_flag(&record.flag);
+            let next_ref_emu = updated
+                .effective_reference_emulator()
+                .and_then(normalize_reference_emulator_label);
+            let mut compare_note = String::new();
+            let mut refreshed_compare = false;
+            if prev_ref_emu != next_ref_emu {
+                if let (Some(ref clean_path), Some(ref ref_path)) =
+                    (&record.clean_image_path, &record.ppsspp_image_path)
+                {
+                    let label = next_ref_emu.as_deref().unwrap_or("PPSSPP");
+                    match (std::fs::read(clean_path), std::fs::read(ref_path)) {
+                        (Ok(clean_bytes), Ok(ref_bytes)) => {
+                            match compose_side_by_side_comparison_png_labeled(
+                                &clean_bytes,
+                                &ref_bytes,
+                                label,
+                            ) {
+                                Ok(compare_png) => {
+                                    let compare_path = record.bundle_dir.join("compare.png");
+                                    if let Err(err) = std::fs::write(&compare_path, compare_png) {
+                                        compare_note = format!(
+                                            " (warning: failed to update compare.png: {err})"
+                                        );
+                                    } else {
+                                        updated.compare_screenshot =
+                                            Some("compare.png".to_string());
+                                        refreshed_compare = true;
+                                    }
+                                }
+                                Err(err) => {
+                                    compare_note = format!(
+                                        " (warning: failed to re-compose compare.png: {err})"
+                                    );
+                                }
+                            }
+                        }
+                        _ => {
+                            compare_note =
+                                " (warning: failed to read PNGs to update compare.png)".to_string();
+                        }
+                    }
+                }
+            }
             match update_human_flag_bundle(&record.bundle_dir, &mut updated) {
                 Ok(()) => {
+                    if refreshed_compare {
+                        state.invalidate_bundle_textures(&record.bundle_dir);
+                    }
                     state.draft_dirty = false;
                     state.reload();
                     state.sync_triage_decisions_file();
-                    state.status_message =
-                        "Saved report changes and synced triage decisions.".to_string();
+                    state.status_message = if refreshed_compare {
+                        format!(
+                            "Saved report changes, refreshed compare.png, and synced triage decisions.{compare_note}"
+                        )
+                    } else {
+                        format!(
+                            "Saved report changes and synced triage decisions.{compare_note}"
+                        )
+                    };
                 }
                 Err(err) => {
                     state.status_message = format!("Failed to save report: {err}");
@@ -2056,6 +2263,27 @@ fn status_colors(status: ReviewStatus) -> (Color32, Color32) {
     }
 }
 
+fn reference_emulator_colors(emu: &str) -> (Color32, Color32) {
+    match emu.to_ascii_lowercase().as_str() {
+        "ppsspp" => (
+            Color32::from_rgb(58, 42, 92),
+            Color32::from_rgb(218, 188, 255),
+        ),
+        "rpcs3" => (
+            Color32::from_rgb(28, 66, 88),
+            Color32::from_rgb(158, 224, 252),
+        ),
+        "vita3k" => (
+            Color32::from_rgb(24, 72, 74),
+            Color32::from_rgb(152, 240, 232),
+        ),
+        _ => (
+            Color32::from_rgb(54, 62, 78),
+            Color32::from_rgb(206, 218, 236),
+        ),
+    }
+}
+
 fn draw_badge_pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
     egui::Frame::NONE
         .fill(bg)
@@ -2147,6 +2375,7 @@ mod tests {
             status,
             updated_at_unix_secs: 1_700_000_000,
             ppsspp_screenshot: None,
+            reference_emulator: None,
             compare_screenshot: None,
             github_issue_url: None,
         }
@@ -2173,8 +2402,8 @@ mod tests {
     }
 
     #[test]
-    fn filters_records_by_search_status_severity_and_ppsspp() {
-        let r1 = sample_record(
+    fn filters_records_by_search_status_severity_and_reference_emulator() {
+        let legacy_ppsspp = sample_record(
             "b1",
             sample_flag(
                 "aaaa1111bbbb2222",
@@ -2190,8 +2419,34 @@ mod tests {
             true,
             true,
         );
-        let r2 = sample_record(
-            "b2",
+        let mut rpcs3_flag = sample_flag(
+            "bbbb2222cccc3333",
+            "BLJS-10238",
+            "sc004",
+            Some("Shader seam"),
+            HumanFlagSeverity::Medium,
+            ReviewStatus::Pending,
+            "Lighting mismatch",
+        );
+        rpcs3_flag.ppsspp_screenshot = Some("ppsspp.png".to_string());
+        rpcs3_flag.reference_emulator = Some("RPCS3".to_string());
+        let rpcs3 = sample_record("b2", rpcs3_flag, true, true, true, true);
+
+        let mut vita3k_flag = sample_flag(
+            "eeee5555ffff6666",
+            "PCSG-00123",
+            "sc007",
+            Some("Font baseline"),
+            HumanFlagSeverity::Medium,
+            ReviewStatus::Pending,
+            "Text slightly low",
+        );
+        vita3k_flag.ppsspp_screenshot = Some("ppsspp.png".to_string());
+        vita3k_flag.reference_emulator = Some("Vita3K".to_string());
+        let vita3k = sample_record("b3", vita3k_flag, true, true, true, true);
+
+        let no_ref = sample_record(
+            "b4",
             sample_flag(
                 "cccc3333dddd4444",
                 "NPJH-50568",
@@ -2206,36 +2461,93 @@ mod tests {
             false,
             false,
         );
-        let records = vec![r1, r2];
+        let records = vec![legacy_ppsspp, rpcs3, vita3k, no_ref];
 
         assert_eq!(
-            filter_report_records(&records, "", None, None, false).len(),
-            2
+            filter_report_records(&records, "", None, None, ReferenceEmulatorFilter::All).len(),
+            4
         );
         assert_eq!(
-            filter_report_records(&records, "", Some(ReviewStatus::ConfirmedFix), None, false)
-                .len(),
+            filter_report_records(
+                &records,
+                "",
+                Some(ReviewStatus::ConfirmedFix),
+                None,
+                ReferenceEmulatorFilter::All
+            )
+            .len(),
             1
         );
         assert_eq!(
-            filter_report_records(&records, "", None, Some(HumanFlagSeverity::Low), false).len(),
+            filter_report_records(
+                &records,
+                "",
+                None,
+                Some(HumanFlagSeverity::Low),
+                ReferenceEmulatorFilter::All
+            )
+            .len(),
             1
         );
-        let ppsspp_only = filter_report_records(&records, "", None, None, true);
+        assert_eq!(
+            filter_report_records(
+                &records,
+                "",
+                None,
+                None,
+                ReferenceEmulatorFilter::AnyReference
+            )
+            .len(),
+            3
+        );
+        let ppsspp_only =
+            filter_report_records(&records, "", None, None, ReferenceEmulatorFilter::Ppsspp);
         assert_eq!(ppsspp_only.len(), 1);
         assert_eq!(ppsspp_only[0].bundle_name, "b1");
 
-        let by_script = filter_report_records(&records, "sc009", None, None, false);
-        assert_eq!(by_script.len(), 1);
-        assert_eq!(by_script[0].bundle_name, "b2");
+        let rpcs3_only =
+            filter_report_records(&records, "", None, None, ReferenceEmulatorFilter::Rpcs3);
+        assert_eq!(rpcs3_only.len(), 1);
+        assert_eq!(rpcs3_only[0].bundle_name, "b2");
 
-        let by_title = filter_report_records(&records, "clipped", None, None, false);
+        let vita3k_only =
+            filter_report_records(&records, "", None, None, ReferenceEmulatorFilter::Vita3k);
+        assert_eq!(vita3k_only.len(), 1);
+        assert_eq!(vita3k_only[0].bundle_name, "b3");
+
+        let by_emu_search =
+            filter_report_records(&records, "vita3k", None, None, ReferenceEmulatorFilter::All);
+        assert_eq!(by_emu_search.len(), 1);
+        assert_eq!(by_emu_search[0].bundle_name, "b3");
+
+        let by_legacy_emu_search =
+            filter_report_records(&records, "ppsspp", None, None, ReferenceEmulatorFilter::All);
+        assert_eq!(by_legacy_emu_search.len(), 1);
+        assert_eq!(by_legacy_emu_search[0].bundle_name, "b1");
+
+        let by_rpcs3_search =
+            filter_report_records(&records, "rpcs3", None, None, ReferenceEmulatorFilter::All);
+        assert_eq!(by_rpcs3_search.len(), 1);
+        assert_eq!(by_rpcs3_search[0].bundle_name, "b2");
+
+        let by_script =
+            filter_report_records(&records, "sc009", None, None, ReferenceEmulatorFilter::All);
+        assert_eq!(by_script.len(), 1);
+        assert_eq!(by_script[0].bundle_name, "b4");
+
+        let by_title = filter_report_records(
+            &records,
+            "clipped",
+            None,
+            None,
+            ReferenceEmulatorFilter::All,
+        );
         assert_eq!(by_title.len(), 1);
         assert_eq!(by_title[0].bundle_name, "b1");
     }
 
     #[test]
-    fn tracks_draft_dirty_state_accurately() {
+    fn tracks_draft_dirty_state_including_reference_emulator() {
         let flag = sample_flag(
             "1111222233334444",
             "ULJS-00293",
@@ -2245,24 +2557,34 @@ mod tests {
             ReviewStatus::Pending,
             "Initial note",
         );
-        let rec = sample_record("b1", flag.clone(), true, true, false, false);
+        let rec = sample_record("b1", flag.clone(), true, true, true, false);
         let mut state = ReportsUiState {
-            records: vec![rec],
+            records: vec![rec.clone()],
             selected_bundle: Some("b1".to_string()),
             ..ReportsUiState::default()
         };
         state.sync_draft_from_selected(true);
         assert!(!state.draft_dirty);
+        assert_eq!(state.draft_reference_emulator.as_deref(), Some("PPSSPP"));
 
         state.draft_note = "Updated note".to_string();
-        state.recompute_draft_dirty(&flag);
+        state.recompute_draft_dirty(&rec);
         assert!(state.draft_dirty);
 
         state.sync_draft_from_selected(true);
         assert!(!state.draft_dirty);
 
+        state.draft_reference_emulator = Some("RPCS3".to_string());
+        state.recompute_draft_dirty(&rec);
+        assert!(state.draft_dirty);
+        assert_eq!(
+            state.build_draft_flag(&flag).reference_emulator.as_deref(),
+            Some("RPCS3")
+        );
+
+        state.sync_draft_from_selected(true);
         state.draft_status = ReviewStatus::ConfirmedFix;
-        state.recompute_draft_dirty(&flag);
+        state.recompute_draft_dirty(&rec);
         assert!(state.draft_dirty);
         assert_eq!(
             state.build_draft_flag(&flag).status,
@@ -2271,7 +2593,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_clean_screenshot_names_and_preferred_upload_pairs() {
+    fn builds_clean_screenshot_names_labels_and_slugs_for_all_emulators() {
         assert_eq!(
             clean_screenshot_upload_filename("ULJS-00293", "abcd1234ef567890", "compare"),
             "ULJS-00293_abcd1234ef567890_compare.png"
@@ -2281,7 +2603,25 @@ mod tests {
             "bad_disc_key_1_ppsspp_ref.png"
         );
 
-        let flag = sample_flag(
+        assert_eq!(
+            ReportImageView::Reference.label_for_emulator("PPSSPP"),
+            "PPSSPP Ref"
+        );
+        assert_eq!(
+            ReportImageView::Reference.label_for_emulator("RPCS3"),
+            "RPCS3 Ref"
+        );
+        assert_eq!(
+            ReportImageView::Reference.label_for_emulator("Vita3K"),
+            "Vita3K Ref"
+        );
+
+        assert_eq!(screenshot_kind_slug("PPSSPP Reference", 1), "ppsspp");
+        assert_eq!(screenshot_kind_slug("RPCS3 Reference", 1), "rpcs3");
+        assert_eq!(screenshot_kind_slug("Vita3K Reference", 1), "vita3k");
+        assert_eq!(screenshot_kind_slug("Custom Reference", 1), "reference");
+
+        let base_flag = sample_flag(
             "abcd1234ef567890",
             "ULJS-00293",
             "sc001",
@@ -2290,17 +2630,33 @@ mod tests {
             ReviewStatus::Pending,
             "",
         );
-        let with_compare = sample_record("b1", flag.clone(), true, true, true, true);
-        let compare_files = build_issue_screenshot_files(&with_compare);
-        assert_eq!(compare_files.len(), 2);
-        assert!(compare_files[0].0.contains("Side-by-Side"));
-        assert!(compare_files[1].0.contains("Annotated"));
 
-        let clean_and_ppsspp = sample_record("b2", flag, true, true, true, false);
-        let pair_files = build_issue_screenshot_files(&clean_and_ppsspp);
-        assert_eq!(pair_files.len(), 2);
-        assert_eq!(pair_files[0].0, "OpenGuyzware");
-        assert_eq!(pair_files[1].0, "PPSSPP Reference");
+        for (emu_opt, expected_emu, expected_slug) in [
+            (None, "PPSSPP", "ppsspp"),
+            (Some("RPCS3"), "RPCS3", "rpcs3"),
+            (Some("Vita3K"), "Vita3K", "vita3k"),
+        ] {
+            let mut flag = base_flag.clone();
+            flag.ppsspp_screenshot = Some("ppsspp.png".to_string());
+            flag.reference_emulator = emu_opt.map(ToOwned::to_owned);
+
+            let with_compare = sample_record("b_cmp", flag.clone(), true, true, true, true);
+            let compare_files = build_issue_screenshot_files(&with_compare);
+            assert_eq!(compare_files.len(), 2);
+            assert_eq!(
+                compare_files[0].0,
+                format!("Side-by-Side (Engine vs {expected_emu})")
+            );
+            assert_eq!(screenshot_kind_slug(&compare_files[0].0, 0), "compare");
+            assert!(compare_files[1].0.contains("Annotated"));
+
+            let pair_record = sample_record("b_pair", flag, true, true, true, false);
+            let pair_files = build_issue_screenshot_files(&pair_record);
+            assert_eq!(pair_files.len(), 2);
+            assert_eq!(pair_files[0].0, "OpenGuyzware");
+            assert_eq!(pair_files[1].0, format!("{expected_emu} Reference"));
+            assert_eq!(screenshot_kind_slug(&pair_files[1].0, 1), expected_slug);
+        }
     }
 
     #[test]

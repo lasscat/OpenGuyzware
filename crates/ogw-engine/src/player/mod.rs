@@ -33,11 +33,13 @@ mod session;
 mod tests;
 
 pub use human_flag::{
-    attach_ppsspp_reference_to_bundle, compose_side_by_side_comparison_png,
+    attach_ppsspp_reference_to_bundle, attach_reference_to_bundle,
+    compose_side_by_side_comparison_png, compose_side_by_side_comparison_png_labeled,
     compute_human_flag_bug_key, default_human_flags_dir, delete_human_flag_bundle,
     format_human_flag_issue_body, format_human_flag_issue_title, list_human_flag_bundles,
-    update_human_flag_bundle, write_human_flag_bundle, write_human_flag_bundle_with_reference,
-    HumanBugFlag, HumanFlagBundleRecord, HumanFlagCategory, HumanFlagSeverity,
+    normalize_reference_emulator_label, reference_emulator_header_label, update_human_flag_bundle,
+    write_human_flag_bundle, write_human_flag_bundle_with_reference, HumanBugFlag,
+    HumanFlagBundleRecord, HumanFlagCategory, HumanFlagSeverity,
 };
 pub use session::{dispatch_audio_cues, AudioOutputBackend, NullAudioBackend};
 

@@ -111,9 +111,58 @@ pub struct HumanBugFlag {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ppsspp_screenshot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_emulator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compare_screenshot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_issue_url: Option<String>,
+}
+
+impl HumanBugFlag {
+    /// Returns the effective companion reference emulator label for this flag,
+    /// falling back to `"PPSSPP"` for legacy bundles that only record `ppsspp_screenshot`.
+    pub fn effective_reference_emulator(&self) -> Option<&str> {
+        if let Some(trimmed) = self
+            .reference_emulator
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(trimmed);
+        }
+        if self.ppsspp_screenshot.is_some() {
+            Some("PPSSPP")
+        } else {
+            None
+        }
+    }
+}
+
+/// Normalizes a companion reference emulator label for clean-room persistence and UI badges.
+///
+/// Maps `"ppsspp"` -> `"PPSSPP"`, `"rpcs3"` -> `"RPCS3"`, and `"vita3k"` -> `"Vita3K"`
+/// case-insensitively while preserving other sanitized non-empty labels.
+pub fn normalize_reference_emulator_label(raw: &str) -> Option<String> {
+    let clean = sanitize_for_issue(raw);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = match trimmed.to_ascii_lowercase().as_str() {
+        "ppsspp" => "PPSSPP".to_string(),
+        "rpcs3" => "RPCS3".to_string(),
+        "vita3k" => "Vita3K".to_string(),
+        _ => trimmed.to_string(),
+    };
+    Some(normalized)
+}
+
+/// Returns the uppercase ASCII label used in 5×7 bitmap tile headers on comparison strips
+/// (e.g. `"PPSSPP"`, `"RPCS3"`, or `"VITA3K"`), defaulting to `"PPSSPP"` when blank.
+pub fn reference_emulator_header_label(raw: &str) -> String {
+    normalize_reference_emulator_label(raw)
+        .unwrap_or_else(|| "PPSSPP".to_string())
+        .to_ascii_uppercase()
 }
 
 /// On-disk human bug flag bundle resolved from `diagnostics/human-flags/<bundle>/`.
@@ -371,10 +420,44 @@ impl VnPlayerCore {
             status: ReviewStatus::Pending,
             updated_at_unix_secs: created_at_unix_secs,
             ppsspp_screenshot: None,
+            reference_emulator: None,
             compare_screenshot: None,
             github_issue_url: None,
         }
     }
+}
+
+/// Composes a labeled `480×272`-per-tile side-by-side PNG comparing an OpenGuyzware capture
+/// against a companion reference emulator screenshot (`PPSSPP`, `RPCS3`, or `Vita3K`).
+pub fn compose_side_by_side_comparison_png_labeled(
+    engine_png: &[u8],
+    reference_png: &[u8],
+    reference_label: &str,
+) -> std::result::Result<Vec<u8>, String> {
+    let header_label = reference_emulator_header_label(reference_label);
+    let engine = ogw_gfx::decode_png_rgba(engine_png)
+        .map_err(|e| format!("failed to decode engine PNG: {e}"))?;
+    let reference = ogw_gfx::decode_png_rgba(reference_png)
+        .map_err(|e| format!("failed to decode {header_label} PNG: {e}"))?;
+    let tile_engine = ogw_gfx::ContactSheetTile {
+        label: "OPENGUYZWARE",
+        width: engine.width,
+        height: engine.height,
+        rgba: &engine.rgba,
+    };
+    let tile_reference = ogw_gfx::ContactSheetTile {
+        label: &header_label,
+        width: reference.width,
+        height: reference.height,
+        rgba: &reference.rgba,
+    };
+    let (w, h, rgba) =
+        ogw_gfx::compose_contact_sheet_rgba(&[tile_engine, tile_reference], 2, 480, 272);
+    if w == 0 || h == 0 || rgba.is_empty() {
+        return Err("failed to compose side-by-side comparison sheet".to_string());
+    }
+    ogw_gfx::encode_png_rgba(w, h, &rgba)
+        .map_err(|e| format!("failed to encode comparison PNG: {e}"))
 }
 
 /// Composes a labeled `480×272`-per-tile side-by-side PNG comparing an OpenGuyzware capture
@@ -383,29 +466,7 @@ pub fn compose_side_by_side_comparison_png(
     engine_png: &[u8],
     ppsspp_png: &[u8],
 ) -> std::result::Result<Vec<u8>, String> {
-    let engine = ogw_gfx::decode_png_rgba(engine_png)
-        .map_err(|e| format!("failed to decode engine PNG: {e}"))?;
-    let ppsspp = ogw_gfx::decode_png_rgba(ppsspp_png)
-        .map_err(|e| format!("failed to decode PPSSPP PNG: {e}"))?;
-    let tile_engine = ogw_gfx::ContactSheetTile {
-        label: "OPENGUYZWARE",
-        width: engine.width,
-        height: engine.height,
-        rgba: &engine.rgba,
-    };
-    let tile_ppsspp = ogw_gfx::ContactSheetTile {
-        label: "PPSSPP",
-        width: ppsspp.width,
-        height: ppsspp.height,
-        rgba: &ppsspp.rgba,
-    };
-    let (w, h, rgba) =
-        ogw_gfx::compose_contact_sheet_rgba(&[tile_engine, tile_ppsspp], 2, 480, 272);
-    if w == 0 || h == 0 || rgba.is_empty() {
-        return Err("failed to compose side-by-side comparison sheet".to_string());
-    }
-    ogw_gfx::encode_png_rgba(w, h, &rgba)
-        .map_err(|e| format!("failed to encode comparison PNG: {e}"))
+    compose_side_by_side_comparison_png_labeled(engine_png, ppsspp_png, "PPSSPP")
 }
 
 /// Writes a self-contained human bug flag bundle (`clean.png`, `annotated.png`, optional
@@ -432,6 +493,10 @@ pub fn write_human_flag_bundle_with_reference(
     persisted.title = sanitize_optional_title(persisted.title.as_deref());
     persisted.note = sanitize_for_issue(&persisted.note);
     persisted.github_issue_url = sanitize_github_issue_url(persisted.github_issue_url.as_deref());
+    persisted.reference_emulator = persisted
+        .reference_emulator
+        .as_deref()
+        .and_then(normalize_reference_emulator_label);
 
     let clean_name = if is_safe_single_filename(&persisted.clean_screenshot) {
         persisted.clean_screenshot.clone()
@@ -556,28 +621,35 @@ pub fn update_human_flag_bundle(bundle_dir: &Path, flag: &mut HumanBugFlag) -> s
     flag.note = sanitize_for_issue(&flag.note);
     flag.title = sanitize_optional_title(flag.title.as_deref());
     flag.github_issue_url = sanitize_github_issue_url(flag.github_issue_url.as_deref());
+    flag.reference_emulator = flag
+        .reference_emulator
+        .as_deref()
+        .and_then(normalize_reference_emulator_label);
     flag.updated_at_unix_secs = flag.updated_at_unix_secs.max(now_unix_secs());
     let json = serde_json::to_vec_pretty(flag)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     std::fs::write(flag_path, json)
 }
 
-/// Writes a PPSSPP reference screenshot (`ppsspp.png`) into an existing bundle directory,
+/// Writes a companion reference emulator screenshot (`ppsspp.png`, preserved for backward
+/// compatibility) into an existing bundle directory, records `reference_emulator`,
 /// auto-generates `compare.png` when `clean.png` is present and decodable, and persists `flag.json`.
-pub fn attach_ppsspp_reference_to_bundle(
+pub fn attach_reference_to_bundle(
     bundle_dir: &Path,
     flag: &mut HumanBugFlag,
-    ppsspp_png: &[u8],
-) -> std::io::Result<()> {
+    reference_png: &[u8],
+    reference_emulator: &str,
+) -> std::result::Result<(), String> {
     let flag_path = bundle_dir.join("flag.json");
     if !flag_path.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "flag.json not found in bundle directory",
-        ));
+        return Err("flag.json not found in bundle directory".to_string());
     }
-    std::fs::write(bundle_dir.join("ppsspp.png"), ppsspp_png)?;
+    std::fs::write(bundle_dir.join("ppsspp.png"), reference_png)
+        .map_err(|e| format!("failed to write ppsspp.png: {e}"))?;
     flag.ppsspp_screenshot = Some("ppsspp.png".to_string());
+    let emu = normalize_reference_emulator_label(reference_emulator)
+        .unwrap_or_else(|| "PPSSPP".to_string());
+    flag.reference_emulator = Some(emu.clone());
 
     let clean_path = resolve_bundle_image_path(bundle_dir, &flag.clean_screenshot, "clean.png")
         .or_else(|| {
@@ -586,14 +658,28 @@ pub fn attach_ppsspp_reference_to_bundle(
         });
     if let Some(clean_path) = clean_path {
         if let Ok(clean_bytes) = std::fs::read(clean_path) {
-            if let Ok(compare_png) = compose_side_by_side_comparison_png(&clean_bytes, ppsspp_png) {
-                std::fs::write(bundle_dir.join("compare.png"), compare_png)?;
+            if let Ok(compare_png) =
+                compose_side_by_side_comparison_png_labeled(&clean_bytes, reference_png, &emu)
+            {
+                std::fs::write(bundle_dir.join("compare.png"), compare_png)
+                    .map_err(|e| format!("failed to write compare.png: {e}"))?;
                 flag.compare_screenshot = Some("compare.png".to_string());
             }
         }
     }
 
     update_human_flag_bundle(bundle_dir, flag)
+        .map_err(|e| format!("failed to update flag.json: {e}"))
+}
+
+/// Writes a PPSSPP reference screenshot (`ppsspp.png`) into an existing bundle directory,
+/// auto-generates `compare.png` when `clean.png` is present and decodable, and persists `flag.json`.
+pub fn attach_ppsspp_reference_to_bundle(
+    bundle_dir: &Path,
+    flag: &mut HumanBugFlag,
+    ppsspp_png: &[u8],
+) -> std::result::Result<(), String> {
+    attach_reference_to_bundle(bundle_dir, flag, ppsspp_png, "PPSSPP")
 }
 
 /// Safely deletes an existing human bug flag bundle directory containing `flag.json`.
@@ -659,6 +745,12 @@ pub fn format_human_flag_issue_body(
     let _ = writeln!(out, "| **Category** | {} |", flag.category.label());
     let _ = writeln!(out, "| **Severity** | {} |", flag.severity.label());
     let _ = writeln!(out, "| **Status** | {} |", flag.status.label());
+    if let Some(emu) = flag
+        .effective_reference_emulator()
+        .and_then(normalize_reference_emulator_label)
+    {
+        let _ = writeln!(out, "| **Reference Emulator** | `{emu}` |");
+    }
     let _ = writeln!(
         out,
         "| **Visible Scene Counts** | layers=`{}`, portraits=`{}`, 3d_actors=`{}` |",
